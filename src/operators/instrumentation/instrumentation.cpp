@@ -3,7 +3,9 @@
 #include <time.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -18,20 +20,14 @@ namespace {
     inline void cuda_check(cudaError_t result, const char* what)
     {
         if (result != cudaSuccess) {
-            throw std::runtime_error(
-                std::string(what) + ": " + cudaGetErrorString(result));
+            throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(result));
         }
     }
 
     struct Stats {
-        double min_us;
-        double mean_us;
-        double p50_us;
-        double p99_us;
-        double max_us;
+        double min_us, mean_us, p50_us, p99_us, max_us;
     };
 
-    // `deltas_ns` is sorted ascending on return.
     Stats compute_stats(std::vector<int64_t>& deltas_ns)
     {
         std::sort(deltas_ns.begin(), deltas_ns.end());
@@ -44,13 +40,13 @@ namespace {
             const size_t index = static_cast<size_t>(q * static_cast<double>(n - 1) + 0.5);
             return static_cast<double>(deltas_ns[index]) / 1e3;
         };
-        Stats stats;
-        stats.min_us = static_cast<double>(deltas_ns.front()) / 1e3;
-        stats.mean_us = (sum / static_cast<double>(n)) / 1e3;
-        stats.p50_us = quantile(0.50);
-        stats.p99_us = quantile(0.99);
-        stats.max_us = static_cast<double>(deltas_ns.back()) / 1e3;
-        return stats;
+        Stats s;
+        s.min_us = static_cast<double>(deltas_ns.front()) / 1e3;
+        s.mean_us = (sum / static_cast<double>(n)) / 1e3;
+        s.p50_us = quantile(0.50);
+        s.p99_us = quantile(0.99);
+        s.max_us = static_cast<double>(deltas_ns.back()) / 1e3;
+        return s;
     }
 
     void print_stats_line(const char* name, Stats const& s, size_t n)
@@ -65,9 +61,11 @@ void InstrumentationOp::setup(holoscan::OperatorSpec& spec)
 {
     spec.input<holoscan::TensorMap>("input");
     spec.param(record_capacity_, "record_capacity", "RecordCapacity",
-        "Number of per-frame records to preallocate", int64_t { 600 });
-    spec.param(print_every_, "print_every", "PrintEvery",
-        "Print one per-frame line every N frames", int64_t { 60 });
+        "Per-frame records to preallocate for the stdout summary", int64_t { 600 });
+    spec.param(print_every_, "print_every", "PrintEvery", "Print one line every N frames",
+        int64_t { 60 });
+    spec.param(metrics_file_, "metrics_file", "MetricsFile",
+        "Per-run .bin path for the metrics stream (empty = disabled)", std::string {});
 }
 
 void InstrumentationOp::start()
@@ -78,10 +76,40 @@ void InstrumentationOp::start()
     frame_count_ = 0;
     missing_timestamp_count_ = 0;
     summary_printed_ = false;
+
+    ring_.assign(kRingSize, MetricsRecord {});
+    ring_head_.store(0);
+    ring_tail_.store(0);
+    drops_.store(0);
+
+    write_enabled_ = false;
+    if (!metrics_file_.get().empty()) {
+        file_ = std::fopen(metrics_file_.get().c_str(), "wb");
+        if (file_ == nullptr) {
+            std::fprintf(stderr, "InstrumentationOp: cannot open %s; metrics stream disabled\n",
+                metrics_file_.get().c_str());
+        } else {
+            write_enabled_ = true;
+            running_.store(true);
+            writer_ = std::thread(&InstrumentationOp::writer_loop, this);
+            std::printf("InstrumentationOp: writing metrics to %s\n",
+                metrics_file_.get().c_str());
+        }
+    }
 }
 
 void InstrumentationOp::stop()
 {
+    if (running_.load()) {
+        running_.store(false);
+        if (writer_.joinable()) {
+            writer_.join();
+        }
+    }
+    if (file_ != nullptr) {
+        std::fclose(file_);
+        file_ = nullptr;
+    }
     if (!summary_printed_) {
         print_summary();
         summary_printed_ = true;
@@ -101,19 +129,19 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     }
     const auto& tensor = maybe_tensor_map->begin()->second;
 
-    // t0/t1 from the app metadata published by RoceReceiverOp. The operator's
-    // metadata dictionary is merged from the incoming message during
-    // receive(), so this must come after op_input.receive().
+    // Guard against a null/empty metadata dictionary (a known intermittent GXF
+    // metadata-handling issue on HSB samples can otherwise segfault here).
     auto meta = metadata();
-    const int64_t timestamp_s = meta->get<int64_t>("timestamp_s", 0);
-    const int64_t timestamp_ns = meta->get<int64_t>("timestamp_ns", 0);
-    const int64_t received_s = meta->get<int64_t>("received_s", 0);
-    const int64_t received_ns = meta->get<int64_t>("received_ns", 0);
-    const int64_t frame_number = meta->get<int64_t>("frame_number", -1);
+    int64_t timestamp_s = 0, timestamp_ns = 0, received_s = 0, received_ns = 0, frame_number = -1;
+    if (meta) {
+        timestamp_s = meta->get<int64_t>("timestamp_s", 0);
+        timestamp_ns = meta->get<int64_t>("timestamp_ns", 0);
+        received_s = meta->get<int64_t>("received_s", 0);
+        received_ns = meta->get<int64_t>("received_ns", 0);
+        frame_number = meta->get<int64_t>("frame_number", -1);
+    }
 
     const cudaStream_t stream = op_input.receive_cuda_stream("input");
-
-    // Make the ROI result available on the host, then take t2.
     cuda_check(cudaMemcpyAsync(pinned_roi_mean_, tensor->data(), sizeof(float),
                    cudaMemcpyDeviceToHost, stream),
         "cudaMemcpyAsync(roi_mean)");
@@ -122,11 +150,28 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     const int64_t t2_ns = int64_t(now.tv_sec) * kNsPerSecond + int64_t(now.tv_nsec);
-
     const int64_t t0_ns = timestamp_s * kNsPerSecond + timestamp_ns;
     const int64_t t1_ns = received_s * kNsPerSecond + received_ns;
     if ((timestamp_s == 0) && (timestamp_ns == 0)) {
         missing_timestamp_count_++;
+    }
+
+    // Producer side of the SPSC ring: fixed store, no allocation, no syscalls.
+    const uint64_t head = ring_head_.load(std::memory_order_relaxed);
+    const uint64_t tail = ring_tail_.load(std::memory_order_acquire);
+    if (head - tail < kRingSize) {
+        uint32_t roi_bits;
+        std::memcpy(&roi_bits, pinned_roi_mean_, sizeof(roi_bits));
+        MetricsRecord& slot = ring_[head & (kRingSize - 1)];
+        slot.frame_idx = static_cast<uint64_t>(frame_number);
+        slot.t0_ns = t0_ns;
+        slot.t1_ns = t1_ns;
+        slot.t2_ns = t2_ns;
+        slot.aux = (static_cast<uint64_t>(drops_.load(std::memory_order_relaxed)) << 32)
+            | roi_bits;
+        ring_head_.store(head + 1, std::memory_order_release);
+    } else {
+        drops_.fetch_add(1, std::memory_order_relaxed);
     }
 
     if (records_.size() < records_.capacity()) {
@@ -136,7 +181,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
 
     if ((frame_count_ % print_every_.get()) == 1 || print_every_.get() == 1) {
         std::printf(
-            "frame %6ld (hsb frame_number %ld): t1-t0=%9.1f us  t2-t1=%9.1f us  t2-t0=%9.1f us  roi_mean=%.1f\n",
+            "frame %6ld (hsb %ld): t1-t0=%9.1f us  t2-t1=%9.1f us  t2-t0=%9.1f us  roi=%.1f\n",
             static_cast<long>(frame_count_), static_cast<long>(frame_number),
             static_cast<double>(t1_ns - t0_ns) / 1e3, static_cast<double>(t2_ns - t1_ns) / 1e3,
             static_cast<double>(t2_ns - t0_ns) / 1e3, static_cast<double>(*pinned_roi_mean_));
@@ -144,40 +189,66 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     }
 }
 
+void InstrumentationOp::writer_loop()
+{
+    // Drain the ring and append fixed 40-byte MetricsRecord to the run file. The
+    // Mac dashboard tails this file over SSH. Flush after each drain so `tail -f`
+    // sees records promptly.
+    while (running_.load(std::memory_order_relaxed)) {
+        uint64_t tail = ring_tail_.load(std::memory_order_relaxed);
+        uint64_t head = ring_head_.load(std::memory_order_acquire);
+        bool wrote = false;
+        while (tail < head) {
+            const MetricsRecord& rec = ring_[tail & (kRingSize - 1)];
+            std::fwrite(&rec, sizeof(MetricsRecord), 1, file_);
+            wrote = true;
+            tail++;
+            ring_tail_.store(tail, std::memory_order_release);
+            head = ring_head_.load(std::memory_order_acquire);
+        }
+        if (wrote) {
+            std::fflush(file_);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+    // final drain
+    uint64_t tail = ring_tail_.load(std::memory_order_relaxed);
+    const uint64_t head = ring_head_.load(std::memory_order_acquire);
+    for (; tail < head; ++tail) {
+        std::fwrite(&ring_[tail & (kRingSize - 1)], sizeof(MetricsRecord), 1, file_);
+    }
+    std::fflush(file_);
+}
+
 void InstrumentationOp::print_summary() const
 {
-    std::vector<int64_t> t1_t0;
-    std::vector<int64_t> t2_t1;
-    std::vector<int64_t> t2_t0;
+    std::vector<int64_t> t1_t0, t2_t1, t2_t0;
     t1_t0.reserve(records_.size());
     t2_t1.reserve(records_.size());
     t2_t0.reserve(records_.size());
     for (const auto& r : records_) {
         if ((r.t0_ns == 0) || (r.t1_ns == 0)) {
-            continue; // frame without valid receiver timestamps
+            continue;
         }
         t1_t0.push_back(r.t1_ns - r.t0_ns);
         t2_t1.push_back(r.t2_ns - r.t1_ns);
         t2_t0.push_back(r.t2_ns - r.t0_ns);
     }
-
     std::printf("\n==== critical_under_load latency summary ====\n");
-    std::printf("frames processed: %ld, recorded: %zu, with valid timestamps: %zu, missing FPGA timestamp: %ld\n",
+    std::printf("frames processed: %ld, recorded: %zu, valid timestamps: %zu, ring drops: %u\n",
         static_cast<long>(frame_count_), records_.size(), t1_t0.size(),
-        static_cast<long>(missing_timestamp_count_));
+        drops_.load(std::memory_order_relaxed));
     if (t1_t0.empty()) {
         std::printf("no frames with valid timestamps; no stats.\n");
         std::fflush(stdout);
         return;
     }
     const size_t n = t1_t0.size();
-    Stats s_t1_t0 = compute_stats(t1_t0);
-    Stats s_t2_t1 = compute_stats(t2_t1);
-    Stats s_t2_t0 = compute_stats(t2_t0);
-    std::printf("t0 = PTP at FPGA (frame start), t1 = host receive, t2 = host after ROI result\n");
-    print_stats_line("t1-t0", s_t1_t0, n);
-    print_stats_line("t2-t1", s_t2_t1, n);
-    print_stats_line("t2-t0", s_t2_t0, n);
+    Stats s01 = compute_stats(t1_t0), s12 = compute_stats(t2_t1), s02 = compute_stats(t2_t0);
+    std::printf("t0 = PTP at FPGA (bench-unreliable absolute), t1 = host receive, t2 = ROI ready\n");
+    print_stats_line("t1-t0", s01, n);
+    print_stats_line("t2-t1", s12, n);
+    print_stats_line("t2-t0", s02, n);
     std::printf("=============================================\n");
     std::fflush(stdout);
 }

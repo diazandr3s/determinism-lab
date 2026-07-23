@@ -2,27 +2,36 @@
  * InstrumentationOp: per-frame latency instrumentation for the Determinism
  * Lab "critical" branch.
  *
- * Timestamps (all CLOCK_REALTIME / PTP domain, nanoseconds):
- *   t0 = timestamp_s/timestamp_ns  (PTP time at the FPGA when the first
- *        sensor data of the frame arrived; from app metadata, set by
- *        RoceReceiverOp)
- *   t1 = received_s/received_ns    (host time when the receiver thread saw
- *        the end-of-frame event; from app metadata)
- *   t2 = clock_gettime(CLOCK_REALTIME) taken here, after the ROI result is
- *        available on the host.
+ * Timestamps (nanoseconds):
+ *   t0 = timestamp_s/timestamp_ns  (PTP time at the FPGA, frame start; from app
+ *        metadata set by RoceReceiverOp). NOTE: absolute FPGA-vs-host offset is
+ *        bench-unreliable (bitstream skew) — the demo uses compute-path jitter.
+ *   t1 = received_s/received_ns    (host receive of end-of-frame; app metadata)
+ *   t2 = clock_gettime(CLOCK_REALTIME) here, after the ROI result is on the host.
  *
- * Prints one per-frame line every `print_every` frames and a stats summary
- * (min/mean/p50/p99/max in microseconds) on shutdown. Per-frame records go
- * into a preallocated vector: no per-frame allocation.
+ * Hot path (compute): reads metadata, one D2H copy + stream sync, pushes a fixed
+ * record into a lock-free SPSC ring. NO allocation, NO file I/O on this path.
+ * A separate writer thread (NOT on the isolated cores) drains the ring and
+ * appends fixed 40-byte MetricsRecord (metrics_wire.hpp) to a per-run file on the
+ * devkit. The Mac-side dashboard PULLS that file over SSH (`tail -f`) and does all
+ * aggregation/rendering — nothing but cheap appends run on the measured host.
+ * (Push-to-Mac isn't possible: devkits can't route back over the VPN.)
+ *
+ * Also keeps the stdout per-frame line + shutdown stats summary for headless use.
  */
 
 #ifndef DETERMINISM_LAB_OPERATORS_INSTRUMENTATION_HPP
 #define DETERMINISM_LAB_OPERATORS_INSTRUMENTATION_HPP
 
+#include <atomic>
 #include <cstdint>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include <holoscan/holoscan.hpp>
+
+#include "common/metrics_wire.hpp"
 
 namespace determinism_lab {
 
@@ -41,22 +50,39 @@ public:
 private:
     struct FrameRecord {
         int64_t frame_number;
-        int64_t t0_ns; // PTP at FPGA, first data of frame
-        int64_t t1_ns; // host receive (end of frame seen)
-        int64_t t2_ns; // host, ROI result available
+        int64_t t0_ns;
+        int64_t t1_ns;
+        int64_t t2_ns;
         float roi_mean;
     };
 
     void print_summary() const;
+    void writer_loop(); // drains the ring, appends records to the run file; own thread
 
+    // config
     holoscan::Parameter<int64_t> record_capacity_;
     holoscan::Parameter<int64_t> print_every_;
+    holoscan::Parameter<std::string> metrics_file_; // per-run .bin path (empty => no stream)
 
+    // stdout stats
     std::vector<FrameRecord> records_; // preallocated in start()
-    float* pinned_roi_mean_ = nullptr; // pinned host destination for D2H copy
+    float* pinned_roi_mean_ = nullptr;
     int64_t frame_count_ = 0;
     int64_t missing_timestamp_count_ = 0;
     bool summary_printed_ = false;
+
+    // lock-free SPSC ring (producer = compute thread, consumer = publisher thread)
+    static constexpr size_t kRingSize = 8192; // power of 2
+    std::vector<MetricsRecord> ring_; // sized kRingSize in start()
+    std::atomic<uint64_t> ring_head_ { 0 }; // producer index (monotonic)
+    std::atomic<uint64_t> ring_tail_ { 0 }; // consumer index (monotonic)
+    std::atomic<uint32_t> drops_ { 0 }; // ring-full drops
+
+    // writer
+    std::thread writer_;
+    std::atomic<bool> running_ { false };
+    std::FILE* file_ = nullptr;
+    bool write_enabled_ = false;
 };
 
 } // namespace determinism_lab

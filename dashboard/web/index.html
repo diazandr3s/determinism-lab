@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Determinism Lab</title>
+<link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css" />
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --edge: #30363d; --text: #e6edf3;
+    --muted: #8b949e; --crit: #58a6ff; --p99: #f778ba; --load: #f0883e; --ok: #3fb950;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 13px/1.5 -apple-system, "SF Pro Text", Segoe UI, Roboto, sans-serif; }
+  header { padding: 12px 18px; border-bottom: 1px solid var(--edge);
+           display: flex; align-items: baseline; gap: 14px; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  #panes { display: grid; gap: 14px; padding: 16px;
+           grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
+  .pane { background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
+          padding: 14px; }
+  .pane h2 { margin: 0 0 2px; font-size: 14px; font-weight: 600; }
+  .tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
+  .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--edge);
+         color: var(--muted); }
+  .tag.on { color: var(--bg); background: var(--load); border-color: var(--load); font-weight: 600; }
+  .tag.knob { color: var(--bg); background: var(--ok); border-color: var(--ok); font-weight: 600; }
+  .tag.dot { color: var(--muted); }
+  .tag.dot.online::before { content: "● "; color: var(--ok); }
+  .tag.dot.offline::before { content: "● "; color: #6e7681; }
+  .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 10px 0 12px; }
+  .stat { text-align: center; }
+  .stat .v { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat.p99 .v { color: var(--p99); }
+  .stat .k { font-size: 10px; color: var(--muted); letter-spacing: .04em; }
+  .stat .k .unit { color: #6e7681; }
+  .controls { display: flex; gap: 8px; align-items: center; margin: 4px 0 12px; }
+  .btn { font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 7px; cursor: pointer;
+         border: 1px solid var(--edge); background: #21262d; color: var(--text); }
+  .btn:hover { border-color: #58a6ff; }
+  .btn.load-on { background: var(--load); border-color: var(--load); color: #0d1117; }
+  .btn.load-off { background: #21262d; }
+  .btn.stop { color: #f85149; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; align-items: start; }
+  canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
+                border-radius: 6px; }
+  .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Determinism Lab</h1>
+  <span class="sub">critical-path compute latency (sensor&rarr;reflex result, µs) &mdash; live. the story is jitter: how tight the distribution stays under GPU load.</span>
+</header>
+<div id="panes"></div>
+<div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock shared scale (for comparison)</label></div>
+
+<script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
+<script>
+const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
+const panes = {};   // host_id -> {el, plot, data, hist}
+let lockY = false;
+document.getElementById("lockY").addEventListener("change", e => lockY = e.target.checked);
+
+function mkPane(hostId) {
+  const el = document.createElement("div");
+  el.className = "pane";
+  el.innerHTML = `
+    <h2>${HOST_NAMES[hostId] || ("host " + hostId)}</h2>
+    <div class="tags" id="tags-${hostId}"></div>
+    <div class="controls" id="controls-${hostId}"></div>
+    <div class="stats" id="stats-${hostId}"></div>
+    <div class="charts">
+      <div id="chart-${hostId}"></div>
+      <canvas class="hist" id="hist-${hostId}"></canvas>
+    </div>`;
+  document.getElementById("panes").appendChild(el);
+
+  const opts = {
+    width: 640, height: 220, cursor: {show: false},
+    scales: {x: {time: false}, y: {auto: !lockY}},
+    axes: [
+      {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"}},
+      {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"},
+       label: "compute latency (µs)", labelSize: 30},
+    ],
+    series: [
+      {},
+      {label: "compute µs", stroke: "#58a6ff", width: 1, points: {show: false}},
+    ],
+    legend: {show: false},
+  };
+  const plot = new uPlot(opts, [[], []], document.getElementById(`chart-${hostId}`));
+  panes[hostId] = {el, plot, hist: document.getElementById(`hist-${hostId}`)};
+}
+
+function drawHist(canvas, vals, p99) {
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width = canvas.clientWidth, H = canvas.height = canvas.clientHeight;
+  ctx.clearRect(0, 0, W, H);
+  if (!vals.length) return;
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const BINS = 40, span = (hi - lo) || 1;
+  const bins = new Array(BINS).fill(0);
+  for (const v of vals) bins[Math.min(BINS - 1, Math.floor((v - lo) / span * BINS))]++;
+  const bmax = Math.max(...bins);
+  const bw = W / BINS;
+  ctx.fillStyle = "#58a6ff";
+  for (let i = 0; i < BINS; i++) {
+    const h = (bins[i] / bmax) * (H - 24);
+    ctx.fillRect(i * bw + 1, H - 16 - h, bw - 1.5, h);
+  }
+  // p99 marker
+  const px = (p99 - lo) / span * W;
+  ctx.strokeStyle = "#f778ba"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H - 16); ctx.stroke();
+  ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
+  ctx.fillText(lo.toFixed(0), 2, H - 4);
+  ctx.fillText(hi.toFixed(0) + " µs", W - 46, H - 4);
+  ctx.fillStyle = "#f778ba"; ctx.fillText("p99", Math.min(W - 24, px + 3), 12);
+}
+
+function render(msg) {
+  for (const [hid, h] of Object.entries(msg.hosts)) {
+    const hostId = +hid;
+    if (!panes[hostId]) mkPane(hostId);
+    const p = panes[hostId];
+
+    // tags
+    const tags = [`<span class="tag dot ${h.online ? "online" : "offline"}">${h.online ? "live" : "offline"}</span>`,
+      `<span class="tag">${h.source} → ${h.gpu}</span>`,
+      `<span class="tag ${h.knobs.includes("load") ? "on" : ""}">Depth Anything load: ${h.knobs.includes("load") ? "ON" : "off"}</span>`];
+    for (const k of ["k1", "k2", "k3", "k4"])
+      if (h.knobs.includes(k)) tags.push(`<span class="tag knob">${k.toUpperCase()}</span>`);
+    if (h.gaps) tags.push(`<span class="tag">${h.gaps} pkt gaps</span>`);
+    document.getElementById(`tags-${hostId}`).innerHTML = tags.join("");
+
+    // controls — only re-render on state change so buttons stay clickable
+    const loadOn = h.knobs.includes("load");
+    if (p.lastLoadOn !== loadOn) {
+      p.lastLoadOn = loadOn;
+      document.getElementById(`controls-${hostId}`).innerHTML =
+        `<button class="btn ${loadOn ? "load-on" : "load-off"}" onclick="ctl(${hostId},'restart',${!loadOn})">Depth Anything Load: ${loadOn ? "ON" : "OFF"}</button>` +
+        `<button class="btn" onclick="ctl(${hostId},'restart',${loadOn})">Restart pipeline</button>` +
+        `<button class="btn stop" onclick="ctl(${hostId},'stop',false)">Stop</button>`;
+    }
+
+    // stats — values are MICROSECONDS; label unit explicitly (no CSS uppercase, which
+    // mangles "µs" into "ΜS"/"MS")
+    const s = h.stats || {};
+    const cells = [
+      ["P50", s.p50, "µs"], ["MEAN", s.mean, "µs"], ["P99", s.p99, "µs"],
+      ["MAX", s.max, "µs"], ["STD", s.std, "µs"], ["SAMPLES", s.n, ""],
+    ];
+    document.getElementById(`stats-${hostId}`).innerHTML = cells.map(([name, v, unit]) =>
+      `<div class="stat ${name.toLowerCase()}"><div class="v">${v ?? "–"}</div>` +
+      `<div class="k">${name}${unit ? ` <span class="unit">${unit}</span>` : ""}</div></div>`).join("");
+
+    // chart
+    const xs = h.chart_frames.map((_, i) => i);
+    p.plot.setData([xs, h.chart_compute]);
+    if (lockY) p.plot.setScale("y", {min: 0, max: 8000});
+    drawHist(p.hist, h.chart_compute, s.p99 || 0);
+  }
+}
+
+function ctl(hostId, action, load) {
+  fetch("/control", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({host_id: hostId, action, load}),
+  }).catch(() => {});
+}
+
+function connect() {
+  const es = new EventSource("/stream");
+  es.onmessage = e => render(JSON.parse(e.data));
+  es.onerror = () => { es.close(); setTimeout(connect, 1000); };
+}
+connect();
+</script>
+</body>
+</html>

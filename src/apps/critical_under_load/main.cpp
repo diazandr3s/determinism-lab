@@ -31,9 +31,11 @@
 #include <holoscan/holoscan.hpp>
 #include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
 #include <holoscan/operators/format_converter/format_converter.hpp>
+#include <holoscan/operators/holoviz/holoviz.hpp>
 #include <holoscan/operators/inference/inference.hpp>
 
 #include "common/metrics_wire.hpp"
+#include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
@@ -56,7 +58,8 @@ public:
         hololink::DataChannel& hololink_channel, const std::string& ibv_name, uint32_t ibv_port,
         std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera,
         hololink::sensors::imx274_mode::Mode camera_mode, int64_t frame_limit, bool enable_load,
-        const std::string& engine_path, const MetricsConfig& metrics)
+        const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
+        bool show_depth)
         : cuda_context_(cuda_context)
         , cuda_device_ordinal_(cuda_device_ordinal)
         , hololink_channel_(hololink_channel)
@@ -68,6 +71,8 @@ public:
         , enable_load_(enable_load)
         , engine_path_(engine_path)
         , metrics_(metrics)
+        , show_camera_(show_camera)
+        , show_depth_(show_depth)
     {
     }
     CriticalUnderLoadApp() = delete;
@@ -113,6 +118,50 @@ public:
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
         add_flow(csi_to_bayer_operator, roi_reduce_operator, { { "output", "input" } });
         add_flow(roi_reduce_operator, instrumentation_operator, { { "output", "input" } });
+
+        const auto bayer_format_viz = camera_->get_bayer_format();
+        const auto pixel_format_viz = camera_->get_pixel_format();
+
+        // Optional camera-view Holoviz (--show-camera): a THIRD consumer of the same
+        // Bayer frame off csi_to_bayer (critical + load + camera-viz). Mirrors the Stage A
+        // imx274_player viz chain: ImageProcessorOp -> BayerDemosaicOp (RGBA16) -> HolovizOp
+        // presenting on the monitor. Purpose: put GPU graphics-rendering load next to the
+        // critical path so we can measure whether rendering perturbs it. Metadata is OFF on
+        // every op here so this extra fan-out never races the critical branch's metadata
+        // merge (see the load-branch note below).
+        if (show_camera_) {
+            auto image_processor_camera = make_operator<hololink::operators::ImageProcessorOp>(
+                "image_processor_camera", Arg("optical_black", 50),
+                Arg("bayer_format", int(bayer_format_viz)),
+                Arg("pixel_format", int(pixel_format_viz)));
+
+            const uint32_t rgba_components_per_pixel = 4;
+            auto demosaic_camera_pool = make_resource<BlockMemoryPool>("demosaic_pool_camera",
+                1, // device memory
+                camera_->get_width() * rgba_components_per_pixel * sizeof(uint16_t)
+                    * camera_->get_height(),
+                4);
+            auto demosaic_camera = make_operator<ops::BayerDemosaicOp>("demosaic_camera",
+                Arg("pool", demosaic_camera_pool), Arg("generate_alpha", true),
+                Arg("alpha_value", 65535), Arg("bayer_grid_pos", int(bayer_format_viz)),
+                Arg("interpolation_mode", 0));
+
+            auto holoviz_camera = make_operator<ops::HolovizOp>("holoviz_camera",
+                Arg("headless", false), Arg("framebuffer_srgb", true),
+                Arg("window_title", std::string("Determinism Lab -- Camera")));
+
+            for (auto& op : {
+                     std::static_pointer_cast<holoscan::Operator>(image_processor_camera),
+                     std::static_pointer_cast<holoscan::Operator>(demosaic_camera),
+                     std::static_pointer_cast<holoscan::Operator>(holoviz_camera),
+                 }) {
+                op->enable_metadata(false);
+            }
+
+            add_flow(csi_to_bayer_operator, image_processor_camera, { { "output", "input" } });
+            add_flow(image_processor_camera, demosaic_camera, { { "output", "receiver" } });
+            add_flow(demosaic_camera, holoviz_camera, { { "transmitter", "receivers" } });
+        }
 
         if (!enable_load_) {
             return;
@@ -174,8 +223,6 @@ public:
             Arg("enable_fp16", true),
             Arg("allocator", make_resource<UnboundedAllocator>("inference_pool_load")));
 
-        auto null_sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
-
         // The load branch is a discard-output antagonist that needs no frame metadata.
         // With app metadata enabled + fan-out + the multithreaded scheduler, having a
         // SECOND branch merge csi_to_bayer's metadata concurrently races in
@@ -187,8 +234,7 @@ public:
                  std::static_pointer_cast<holoscan::Operator>(fc1),
                  std::static_pointer_cast<holoscan::Operator>(fc2),
                  std::static_pointer_cast<holoscan::Operator>(format_converter_load),
-                 std::static_pointer_cast<holoscan::Operator>(da_inference),
-                 std::static_pointer_cast<holoscan::Operator>(null_sink) }) {
+                 std::static_pointer_cast<holoscan::Operator>(da_inference) }) {
             op->enable_metadata(false);
         }
 
@@ -198,7 +244,29 @@ public:
         add_flow(fc1, fc2, { { "tensor", "source_video" } });
         add_flow(fc2, format_converter_load, { { "tensor", "source_video" } });
         add_flow(format_converter_load, da_inference, { { "tensor", "receivers" } });
-        add_flow(da_inference, null_sink, { { "transmitter", "input" } });
+
+        if (show_depth_) {
+            // Optional depth-map Holoviz (--show-depth, requires --load): route the Depth
+            // Anything output to a colorize op that min-max normalizes the 1x518x518 float32
+            // depth to an RGBA8888 grayscale image, then present it. This adds a SECOND
+            // Holoviz (GPU graphics load) alongside the camera view. Metadata OFF on all ops
+            // (they sit on the metadata-off load branch downstream of da_inference).
+            auto depth_colorize = make_operator<determinism_lab::DepthColorizeOp>("depth_colorize");
+            auto holoviz_depth = make_operator<ops::HolovizOp>("holoviz_depth",
+                Arg("headless", false), Arg("framebuffer_srgb", true),
+                Arg("window_title", std::string("Determinism Lab -- Depth")));
+            for (auto& op : { std::static_pointer_cast<holoscan::Operator>(depth_colorize),
+                     std::static_pointer_cast<holoscan::Operator>(holoviz_depth) }) {
+                op->enable_metadata(false);
+            }
+            add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
+            add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
+        } else {
+            // No depth viz: discard the inference output (pure antagonist).
+            auto null_sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
+            null_sink->enable_metadata(false);
+            add_flow(da_inference, null_sink, { { "transmitter", "input" } });
+        }
     }
 
 private:
@@ -213,6 +281,8 @@ private:
     const bool enable_load_ = false;
     const std::string engine_path_;
     const MetricsConfig metrics_;
+    const bool show_camera_ = false;
+    const bool show_depth_ = false;
 };
 
 // ptp_synchronize() only waits for FPGA_PTP_SYNC_STAT (sync messages seen);
@@ -260,6 +330,11 @@ void usage(const char* program)
         << std::endl
         << "  --camera-mode=N             0=3840x2160@60 RAW10, 1=1920x1080@60 RAW10,"
         << " 2=3840x2160@60 RAW12 (default 0)" << std::endl
+        << "  --load                      enable the Depth Anything GPU-load branch" << std::endl
+        << "  --show-camera               present a camera-view Holoviz window (needs X11)"
+        << std::endl
+        << "  --show-depth                present a depth-map Holoviz window (needs --load + X11)"
+        << std::endl
         << "  --log-level=LEVEL           trace|debug|info|warn|error (default info)" << std::endl;
 }
 
@@ -277,6 +352,8 @@ int main(int argc, char** argv)
     bool skip_reset = false;
     int camera_mode_index = 0;
     bool enable_load = false;
+    bool show_camera = false;
+    bool show_depth = false;
     std::string engine_path = "/work/models/depth_anything_v2_vits_dgpu.engine";
     MetricsConfig metrics;
     holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
@@ -292,6 +369,8 @@ int main(int argc, char** argv)
         { "skip-reset", no_argument, nullptr, 0 },
         { "camera-mode", required_argument, nullptr, 0 },
         { "load", no_argument, nullptr, 0 },
+        { "show-camera", no_argument, nullptr, 0 },
+        { "show-depth", no_argument, nullptr, 0 },
         { "engine", required_argument, nullptr, 0 },
         { "metrics-dir", required_argument, nullptr, 0 },
         { "host-id", required_argument, nullptr, 0 },
@@ -339,6 +418,10 @@ int main(int argc, char** argv)
                 camera_mode_index = std::stoi(argument);
             } else if (name == "load") {
                 enable_load = true;
+            } else if (name == "show-camera") {
+                show_camera = true;
+            } else if (name == "show-depth") {
+                show_depth = true;
             } else if (name == "engine") {
                 engine_path = argument;
             } else if (name == "metrics-dir") {
@@ -375,6 +458,14 @@ int main(int argc, char** argv)
     }
     const auto camera_mode
         = static_cast<hololink::sensors::imx274_mode::Mode>(camera_mode_index);
+    // The depth-map viz shows the Depth Anything output, which only exists on the load
+    // branch; without --load there is nothing to display, so ignore --show-depth.
+    if (show_depth && !enable_load) {
+        std::cerr << "--show-depth requires --load (depth comes from the load branch); "
+                     "ignoring --show-depth."
+                  << std::endl;
+        show_depth = false;
+    }
     // Reflect load state into the knobs bitmask so the dashboard annotates it (b0=load).
     metrics.source = 3; // roce (T7000); refine per --transport in Stage F
     if (enable_load) {
@@ -395,12 +486,13 @@ int main(int argc, char** argv)
         if (std::FILE* j = std::fopen(sidecar.c_str(), "w")) {
             std::fprintf(j,
                 "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
-                "\"gpu_target\":%lld,\"knobs\":%lld,\"load\":%s,\"camera_mode\":%d,"
-                "\"frame_limit\":%lld}\n",
+                "\"gpu_target\":%lld,\"knobs\":%lld,\"load\":%s,\"show_camera\":%s,"
+                "\"show_depth\":%s,\"camera_mode\":%d,\"frame_limit\":%lld}\n",
                 run_id.c_str(), static_cast<long long>(now_t),
                 static_cast<long long>(metrics.host_id), static_cast<long long>(metrics.source),
                 static_cast<long long>(metrics.gpu_target), static_cast<long long>(metrics.knobs),
-                enable_load ? "true" : "false", camera_mode_index,
+                enable_load ? "true" : "false", show_camera ? "true" : "false",
+                show_depth ? "true" : "false", camera_mode_index,
                 static_cast<long long>(frame_limit));
             std::fclose(j);
         }
@@ -432,7 +524,7 @@ int main(int argc, char** argv)
 
         auto application = holoscan::make_application<CriticalUnderLoadApp>(cu_context,
             cu_device_ordinal, hololink_channel, ibv_name, ibv_port, camera, camera_mode,
-            frame_limit, enable_load, engine_path, metrics);
+            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
         application->scheduler(application->make_scheduler<holoscan::EventBasedScheduler>(

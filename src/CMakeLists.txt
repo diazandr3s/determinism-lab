@@ -34,4 +34,5 @@ find_package(Hololink REQUIRED CONFIG PATHS "${HOLOLINK_CMAKE_DIR}" NO_DEFAULT_P
 add_subdirectory(operators/roi_reduce)
 add_subdirectory(operators/instrumentation)
 add_subdirectory(operators/gpu_load)
+add_subdirectory(operators/depth_colorize)
 add_subdirectory(apps/critical_under_load)

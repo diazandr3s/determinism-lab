@@ -14,8 +14,10 @@ target_link_libraries(critical_under_load
     holoscan::ops::bayer_demosaic
     holoscan::ops::format_converter
     holoscan::ops::inference
+    holoscan::ops::holoviz
     roi_reduce
     instrumentation
     gpu_load
+    depth_colorize
     CUDA::cuda_driver
 )

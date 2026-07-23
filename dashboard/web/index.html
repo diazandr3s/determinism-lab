@@ -161,8 +161,7 @@ function render(msg) {
     const STATUS_LABEL = {live: "live", starting: "starting up", offline: "offline"};
     const status = h.status || (h.online ? "live" : "offline");
     const tags = [`<span class="tag dot ${status}">${STATUS_LABEL[status]}</span>`,
-      `<span class="tag">${h.source} → ${h.gpu}</span>`,
-      `<span class="tag ${h.knobs.includes("load") ? "on" : ""}">Depth Anything load: ${h.knobs.includes("load") ? "ON" : "off"}</span>`];
+      `<span class="tag">${h.source} → ${h.gpu}</span>`];
     for (const k of ["k1", "k2", "k3", "k4"])
       if (h.knobs.includes(k)) tags.push(`<span class="tag knob">${k.toUpperCase()}</span>`);
     if (h.gaps) tags.push(`<span class="tag">${h.gaps} pkt gaps</span>`);
@@ -180,7 +179,7 @@ function render(msg) {
       const busy = status === "live" || status === "starting";
       const off = status === "offline";
       document.getElementById(`controls-${hostId}`).innerHTML =
-        `<button class="btn toggle ${loadOn ? "load-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${!loadOn},${camOn},${depthOn})">${loadOn ? "Disable" : "Enable"} Depth Anything</button>` +
+        `<button class="btn toggle ${loadOn ? "load-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${!loadOn},${camOn},${depthOn})">AI Workload: ${loadOn ? "ON" : "OFF"}</button>` +
         `<button class="btn toggle ${camOn ? "cam-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${loadOn},${!camOn},${depthOn})">Camera view: ${camOn ? "ON" : "OFF"}</button>` +
         `<button class="btn toggle ${depthOn ? "depth-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${loadOn},${camOn},${!depthOn})">Depth map: ${depthOn ? "ON" : "OFF"}</button>` +
         `<button class="btn start" onclick="clk(this);ctl(${hostId},'start',${loadOn},${camOn},${depthOn})" ${busy ? "disabled" : ""}>Start</button>` +
@@ -225,36 +224,36 @@ function drawFlow(hostId, h) {
   const lc = loadOn ? "n-load-on" : "n-load-off";
   const le = loadOn ? "edge-load-on" : "edge-load-off";
   const camCls = camOn ? "n-cam-on" : "n-load-off";
-  const depthCls = depthOn ? "n-depth-on" : lc;
+  const depthCls = depthOn ? "n-depth-on" : "n-load-off";  // grey when the depth view is off
   const src = (h.source || "?").toUpperCase();
   const gpu = (h.gpu || "?").toUpperCase();
   const CAM_MODE = {0: "IMX274 · 4K@60fps", 1: "IMX274 · 1080p@60fps", 2: "IMX274 · 4K@60fps"};
   const cam = CAM_MODE[h.camera_mode] || "IMX274 · 4K@60fps";
-  const svg = `<svg viewBox="0 0 940 210" preserveAspectRatio="xMidYMid meet">
+  const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
+  const depthEdge = depthOn ? "edge-depth-on" : le;
+  const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
     <text class="band" x="436" y="12" fill="#58a6ff">critical path (measured)</text>
+    <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" x="436" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
-    <text class="band" x="288" y="150" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <path class="edge" d="M136,87 L152,87"/>
     <path class="edge" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
     <path class="edge ${le}" d="M380,87 C408,87 414,132 436,132"/>
-    <path class="edge ${camOn ? "edge-cam-on" : "edge-load-off"}" d="M334,108 L334,164"/>
+    <path class="edge ${camEdge}" d="M380,87 L786,87 L786,61"/>
     <path class="edge edge-crit" d="M532,40 L560,40"/>
     <path class="edge ${le}" d="M556,132 L584,132"/>
-    <path class="edge ${depthOn ? "edge-depth-on" : le}" d="M722,132 L746,132"/>
+    <path class="edge ${depthEdge}" d="M722,132 L746,132"/>
     ${fnode(8, 66, 128, 42, "n-shared", "HSB Camera", cam)}
     ${fnode(152, 66, 120, 42, "n-shared", src + " receiver", src + " → " + gpu)}
-    ${fnode(288, 66, 92, 42, "n-shared", "CSI→Bayer", "")}
+    ${fnode(288, 66, 92, 42, "n-shared", "CSI→Bayer", "unpack raw")}
     ${fnode(436, 19, 96, 42, "n-critical", "ROI reduce", "128² mean")}
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
+    ${fnode(712, 19, 148, 42, camCls, "Holoviz", "camera feed")}
     ${fnode(436, 111, 120, 42, lc, "Preprocess ×3", "→ 518² fp32")}
     ${fnode(584, 111, 138, 42, lc, "Depth Anything", "ViT-S TRT")}
-    ${depthOn
-      ? fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")
-      : fnode(746, 111, 54, 42, lc, "sink", "")}
-    ${fnode(288, 164, 150, 40, camCls, "Holoviz", camOn ? "camera view" : "off")}
+    ${fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")}
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 }

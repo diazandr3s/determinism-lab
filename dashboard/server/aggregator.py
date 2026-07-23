@@ -37,7 +37,8 @@ HOSTS = {
 }
 
 _lock = threading.Lock()
-DISCARD_SECONDS = 2.5  # discard each run's first seconds (CUDA/TRT warmup, settling)
+DISCARD_SECONDS = 3.0  # discard each run's first seconds (frame-1 CUDA/TRT/Holoviz warmup,
+#                        GPU clock ramp, settling). Steady-state by ~1s; 3s = margin. Tunable.
 START_GRACE = 60.0  # after a start/restart request, show "starting" until data flows
 
 state = defaultdict(

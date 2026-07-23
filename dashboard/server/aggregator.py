@@ -62,9 +62,10 @@ def stats(vals):
     mean = sum(s) / n
     var = sum((x - mean) ** 2 for x in s) / n
     q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
+    # values are milliseconds; 2 decimals keeps sub-ms differences visible
     return {
-        "n": n, "min": round(s[0], 1), "mean": round(mean, 1), "p50": round(q(0.50), 1),
-        "p99": round(q(0.99), 1), "max": round(s[-1], 1), "std": round(var ** 0.5, 1),
+        "n": n, "min": round(s[0], 2), "mean": round(mean, 2), "p50": round(q(0.50), 2),
+        "p99": round(q(0.99), 2), "max": round(s[-1], 2), "std": round(var ** 0.5, 2),
     }
 
 
@@ -155,7 +156,7 @@ def host_worker(host_id, alias, rdir):
                     _f, t0, t1, t2, _aux = metrics_wire._RECORD.unpack_from(buf, i * rec)
                     if warming:
                         continue  # discard this run's warmup/settling window entirely
-                    c = (t2 - t1) / 1e3
+                    c = (t2 - t1) / 1e6  # milliseconds
                     st["compute"].append(c)
                     st["frames"].append(_f)
                     if c > st["run_max"]:
@@ -200,7 +201,7 @@ def snapshot():
                 "gaps": 0,
                 "stats": s,
                 "chart_frames": list(st["frames"])[-CHART:],
-                "chart_compute": [round(x, 1) for x in compute[-CHART:]],
+                "chart_compute": [round(x, 3) for x in compute[-CHART:]],  # ms
             }
     return out
 

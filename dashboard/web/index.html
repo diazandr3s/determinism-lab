@@ -74,7 +74,7 @@
 <body>
 <header>
   <h1>Determinism Lab</h1>
-  <span class="sub">critical-path compute latency (sensor&rarr;result, µs) &mdash; live. the story is jitter: how tight the distribution stays under GPU (AI) load.</span>
+  <span class="sub">critical-path compute latency (sensor&rarr;result, ms) &mdash; live. the story is jitter: how tight the distribution stays under GPU (AI) load. (frame budget @60fps = 16.7 ms)</span>
 </header>
 <div id="panes"></div>
 <div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock shared scale (for comparison)</label></div>
@@ -107,7 +107,7 @@ function mkPane(hostId) {
     axes: [
       {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"}},
       {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"},
-       label: "compute latency (µs)", labelSize: 30},
+       label: "compute latency (ms)", labelSize: 30},
     ],
     series: [
       {},
@@ -140,8 +140,8 @@ function drawHist(canvas, vals, p99) {
   ctx.strokeStyle = "#f778ba"; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H - 16); ctx.stroke();
   ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
-  ctx.fillText(lo.toFixed(0), 2, H - 4);
-  ctx.fillText(hi.toFixed(0) + " µs", W - 46, H - 4);
+  ctx.fillText(lo.toFixed(2), 2, H - 4);
+  ctx.fillText(hi.toFixed(2) + " ms", W - 56, H - 4);
   ctx.fillStyle = "#f778ba"; ctx.fillText("p99", Math.min(W - 24, px + 3), 12);
 }
 
@@ -185,8 +185,8 @@ function render(msg) {
     const s = h.stats || {};
     // p50/mean/p99/std over the rolling window; MAX is the per-run worst-case (warmup excluded).
     const cells = [
-      ["p50", "P50", s.p50, "µs"], ["mean", "MEAN", s.mean, "µs"], ["p99", "P99", s.p99, "µs"],
-      ["max", "MAX ⟨run⟩", s.max, "µs"], ["std", "STD", s.std, "µs"], ["n", "SAMPLES", s.n, ""],
+      ["p50", "P50", s.p50, "ms"], ["mean", "MEAN", s.mean, "ms"], ["p99", "P99", s.p99, "ms"],
+      ["max", "MAX ⟨run⟩", s.max, "ms"], ["std", "STD", s.std, "ms"], ["n", "SAMPLES", s.n, ""],
     ];
     document.getElementById(`stats-${hostId}`).innerHTML = cells.map(([cls, name, v, unit]) =>
       `<div class="stat ${cls}"><div class="v">${v ?? "–"}</div>` +
@@ -195,7 +195,7 @@ function render(msg) {
     // chart
     const xs = h.chart_frames.map((_, i) => i);
     p.plot.setData([xs, h.chart_compute]);
-    if (lockY) p.plot.setScale("y", {min: 0, max: 8000});
+    if (lockY) p.plot.setScale("y", {min: 0, max: 15});  // ms, shared scale for comparison
     drawHist(p.hist, h.chart_compute, s.p99 || 0);
   }
 }

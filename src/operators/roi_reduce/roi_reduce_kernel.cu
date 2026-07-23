@@ -1,0 +1,52 @@
+/*
+ * CUDA kernel for RoiReduceOp: mean brightness of a centered ROI in a
+ * single-channel uint16 image. Trivially cheap by design: one block.
+ */
+
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+namespace determinism_lab {
+
+namespace {
+
+    constexpr int kBlockSize = 256;
+
+    __global__ void roi_mean_kernel(const uint16_t* __restrict__ image, int image_width,
+        int roi_x, int roi_y, int roi_width, int roi_height, float* __restrict__ out_mean)
+    {
+        __shared__ float partial[kBlockSize];
+        const int tid = threadIdx.x;
+        const int n = roi_width * roi_height;
+        float sum = 0.0f;
+        for (int i = tid; i < n; i += blockDim.x) {
+            const int ry = i / roi_width;
+            const int rx = i - ry * roi_width;
+            sum += static_cast<float>(image[(roi_y + ry) * image_width + (roi_x + rx)]);
+        }
+        partial[tid] = sum;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                partial[tid] += partial[tid + stride];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            *out_mean = partial[0] / static_cast<float>(n);
+        }
+    }
+
+} // anonymous namespace
+
+void launch_roi_mean(const uint16_t* image, int height, int width, int roi_width,
+    int roi_height, float* out_mean, cudaStream_t stream)
+{
+    const int roi_x = (width - roi_width) / 2;
+    const int roi_y = (height - roi_height) / 2;
+    roi_mean_kernel<<<1, kBlockSize, 0, stream>>>(
+        image, width, roi_x, roi_y, roi_width, roi_height, out_mean);
+}
+
+} // namespace determinism_lab

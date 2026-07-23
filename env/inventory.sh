@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Stage 0 inventory: collect hardware/software facts from each devkit over SSH.
+# Usage: ./inventory.sh [host ...]     (default: t7000 mini spark)
+# Output: env/inventory/<host>.txt — used to fill the TBD fields in hosts.yaml.
+set -u
+cd "$(dirname "$0")"
+mkdir -p inventory
+
+HOSTS=("${@:-t7000 mini spark}")
+[ $# -eq 0 ] && HOSTS=(t7000 mini spark)
+
+REMOTE_SCRIPT='
+echo "== identity =="; hostname; id
+echo "== os =="; cat /etc/os-release 2>/dev/null | head -4; cat /etc/nv_tegra_release 2>/dev/null
+echo "== kernel (RT check: expect PREEMPT_RT / -rt suffix) =="; uname -a
+echo "== gpu/driver =="; nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || nvidia-smi -L 2>/dev/null || echo "nvidia-smi unavailable"
+echo "== cuda =="; nvcc --version 2>/dev/null | tail -1; ls /usr/local/ | grep -i cuda
+echo "== network interfaces + drivers =="
+for i in $(ls /sys/class/net | grep -v lo); do
+  drv=$(ethtool -i "$i" 2>/dev/null | awk "/^driver:/{print \$2}")
+  state=$(cat /sys/class/net/$i/operstate 2>/dev/null)
+  speed=$(cat /sys/class/net/$i/speed 2>/dev/null || echo "?")
+  echo "  $i driver=${drv:-?} state=$state speed=${speed}Mb/s"
+done
+echo "== infiniband devices (ConnectX) =="; ls /sys/class/infiniband 2>/dev/null || echo "none"
+echo "== docker =="; docker --version 2>/dev/null; docker info 2>/dev/null | grep -i "default runtime"
+echo "== nvidia container toolkit =="; nvidia-ctk --version 2>/dev/null | head -1 || echo "not installed"
+echo "== linuxptp =="; which ptp4l phc2sys 2>/dev/null || echo "not installed"
+echo "== sudo check =="; sudo -n true 2>/dev/null && echo "passwordless sudo OK" || echo "passwordless sudo NOT configured"
+echo "== disk =="; df -h / | tail -1
+echo "== usb cameras =="; ls /dev/video* 2>/dev/null || echo "none"
+'
+
+for h in ${HOSTS[@]}; do
+  echo "--- inventorying $h ---"
+  if ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "$REMOTE_SCRIPT" > "inventory/$h.txt" 2>&1; then
+    echo "    wrote inventory/$h.txt"
+  else
+    echo "    FAILED (ssh key auth set up?)" | tee -a "inventory/$h.txt"
+  fi
+done

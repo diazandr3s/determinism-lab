@@ -28,7 +28,9 @@
   .tag.on { color: var(--bg); background: var(--load); border-color: var(--load); font-weight: 600; }
   .tag.knob { color: var(--bg); background: var(--ok); border-color: var(--ok); font-weight: 600; }
   .tag.dot { color: var(--muted); }
-  .tag.dot.online::before { content: "● "; color: var(--ok); }
+  .tag.dot.live::before { content: "● "; color: var(--ok); }
+  .tag.dot.starting::before { content: "● "; color: #d29922; }
+  .tag.dot.starting { color: #d29922; }
   .tag.dot.offline::before { content: "● "; color: #6e7681; }
   .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 10px 0 12px; }
   .stat { text-align: center; }
@@ -36,14 +38,30 @@
   .stat.p99 .v { color: var(--p99); }
   .stat .k { font-size: 10px; color: var(--muted); letter-spacing: .04em; }
   .stat .k .unit { color: #6e7681; }
-  .controls { display: flex; gap: 8px; align-items: center; margin: 4px 0 12px; }
+  .controls { display: flex; gap: 8px; align-items: center; margin: 4px 0 10px; }
+  .flow { margin: 4px 0 14px; }
+  .flow svg { width: 100%; height: auto; display: block; }
+  .flow .node { fill: #0b0f14; stroke-width: 1.5; }
+  .flow .label { fill: var(--text); font: 600 11px -apple-system, sans-serif; }
+  .flow .sub { fill: var(--muted); font: 9px -apple-system, sans-serif; }
+  .flow .n-shared { stroke: #388bfd; }
+  .flow .n-critical { stroke: var(--crit); }
+  .flow .n-load-on { stroke: var(--load); }
+  .flow .n-load-off { stroke: #373e47; }
+  .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
+  .flow .edge { stroke: #484f58; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+  .flow .edge-crit { stroke: #2b6cb0; }
+  .flow .edge-load-on { stroke: #b46026; }
+  .flow .edge-load-off { stroke: #30363d; }
+  .flow .band { font: 600 9px sans-serif; letter-spacing: .04em; }
   .btn { font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 7px; cursor: pointer;
          border: 1px solid var(--edge); background: #21262d; color: var(--text); }
-  .btn:hover { border-color: #58a6ff; }
-  .btn.load-on { background: var(--load); border-color: var(--load); color: #0d1117; }
-  .btn.load-off { background: #21262d; }
-  .btn.stop { color: #f85149; }
-  .btn:disabled { opacity: .5; cursor: default; }
+  .btn:hover:not(:disabled) { border-color: #58a6ff; }
+  .btn.toggle.load-on { background: var(--load); border-color: var(--load); color: #0d1117; }
+  .btn.start { background: #238636; border-color: #2ea043; color: #fff; }
+  .btn.stop { background: #b62324; border-color: #da3633; color: #fff; }
+  .btn:disabled { opacity: .35; cursor: default; background: #21262d; color: var(--muted);
+                  border-color: var(--edge); }
   .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; align-items: start; }
   canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
                 border-radius: 6px; }
@@ -72,6 +90,7 @@ function mkPane(hostId) {
     <h2>${HOST_NAMES[hostId] || ("host " + hostId)}</h2>
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
+    <div class="flow" id="flow-${hostId}"></div>
     <div class="stats" id="stats-${hostId}"></div>
     <div class="charts">
       <div id="chart-${hostId}"></div>
@@ -129,8 +148,10 @@ function render(msg) {
     if (!panes[hostId]) mkPane(hostId);
     const p = panes[hostId];
 
-    // tags
-    const tags = [`<span class="tag dot ${h.online ? "online" : "offline"}">${h.online ? "live" : "offline"}</span>`,
+    // tags — 3-state status: live / starting up / offline
+    const STATUS_LABEL = {live: "live", starting: "starting up", offline: "offline"};
+    const status = h.status || (h.online ? "live" : "offline");
+    const tags = [`<span class="tag dot ${status}">${STATUS_LABEL[status]}</span>`,
       `<span class="tag">${h.source} → ${h.gpu}</span>`,
       `<span class="tag ${h.knobs.includes("load") ? "on" : ""}">Depth Anything load: ${h.knobs.includes("load") ? "ON" : "off"}</span>`];
     for (const k of ["k1", "k2", "k3", "k4"])
@@ -138,25 +159,33 @@ function render(msg) {
     if (h.gaps) tags.push(`<span class="tag">${h.gaps} pkt gaps</span>`);
     document.getElementById(`tags-${hostId}`).innerHTML = tags.join("");
 
-    // controls — only re-render on state change so buttons stay clickable
+    // controls — re-render only on load/status change so buttons stay clickable.
+    // Toggle DA flips the load (restart); Start/Stop control the pipeline and gray out
+    // by status.
     const loadOn = h.knobs.includes("load");
-    if (p.lastLoadOn !== loadOn) {
-      p.lastLoadOn = loadOn;
+    if (p.lastLoadOn !== loadOn || p.lastStatus !== status) {
+      p.lastLoadOn = loadOn; p.lastStatus = status;
+      const busy = status === "live" || status === "starting";
       document.getElementById(`controls-${hostId}`).innerHTML =
-        `<button class="btn ${loadOn ? "load-on" : "load-off"}" onclick="ctl(${hostId},'restart',${!loadOn})">Depth Anything Load: ${loadOn ? "ON" : "OFF"}</button>` +
-        `<button class="btn" onclick="ctl(${hostId},'restart',${loadOn})">Restart pipeline</button>` +
-        `<button class="btn stop" onclick="ctl(${hostId},'stop',false)">Stop</button>`;
+        `<button class="btn toggle ${loadOn ? "load-on" : ""}" onclick="ctl(${hostId},'restart',${!loadOn})">Toggle Depth Anything</button>` +
+        `<button class="btn start" onclick="ctl(${hostId},'start',${loadOn})" ${busy ? "disabled" : ""}>Start</button>` +
+        `<button class="btn stop" onclick="ctl(${hostId},'stop',false)" ${status === "offline" ? "disabled" : ""}>Stop</button>`;
     }
+
+    // operator flow diagram — redraw only when the pipeline shape changes
+    const flowKey = `${loadOn}|${h.source}|${h.gpu}`;
+    if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h); }
 
     // stats — values are MICROSECONDS; label unit explicitly (no CSS uppercase, which
     // mangles "µs" into "ΜS"/"MS")
     const s = h.stats || {};
+    // p50/mean/p99/std over the rolling window; MAX is the per-run worst-case (warmup excluded).
     const cells = [
-      ["P50", s.p50, "µs"], ["MEAN", s.mean, "µs"], ["P99", s.p99, "µs"],
-      ["MAX", s.max, "µs"], ["STD", s.std, "µs"], ["SAMPLES", s.n, ""],
+      ["p50", "P50", s.p50, "µs"], ["mean", "MEAN", s.mean, "µs"], ["p99", "P99", s.p99, "µs"],
+      ["max", "MAX ⟨run⟩", s.max, "µs"], ["std", "STD", s.std, "µs"], ["n", "SAMPLES", s.n, ""],
     ];
-    document.getElementById(`stats-${hostId}`).innerHTML = cells.map(([name, v, unit]) =>
-      `<div class="stat ${name.toLowerCase()}"><div class="v">${v ?? "–"}</div>` +
+    document.getElementById(`stats-${hostId}`).innerHTML = cells.map(([cls, name, v, unit]) =>
+      `<div class="stat ${cls}"><div class="v">${v ?? "–"}</div>` +
       `<div class="k">${name}${unit ? ` <span class="unit">${unit}</span>` : ""}</div></div>`).join("");
 
     // chart
@@ -165,6 +194,43 @@ function render(msg) {
     if (lockY) p.plot.setScale("y", {min: 0, max: 8000});
     drawHist(p.hist, h.chart_compute, s.p99 || 0);
   }
+}
+
+function fnode(x, y, w, h, cls, label, sub) {
+  const dim = cls === "n-load-off";
+  return `<rect class="node ${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/>` +
+    `<text class="label${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
+    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
+}
+
+function drawFlow(hostId, h) {
+  const loadOn = h.knobs.includes("load");
+  const lc = loadOn ? "n-load-on" : "n-load-off";
+  const le = loadOn ? "edge-load-on" : "edge-load-off";
+  const src = (h.source || "?").toUpperCase();
+  const gpu = (h.gpu || "?").toUpperCase();
+  const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
+    <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
+      orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+    <text class="band" x="440" y="12" fill="#58a6ff">REFLEX PATH &mdash; measured</text>
+    <text class="band" x="440" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">GPU LOAD PATH${loadOn ? "" : " (off)"}</text>
+    <path class="edge" d="M104,87 L128,87"/>
+    <path class="edge" d="M252,87 L276,87"/>
+    <path class="edge edge-crit" d="M372,87 C404,87 412,40 436,40"/>
+    <path class="edge ${le}" d="M372,87 C404,87 412,132 436,132"/>
+    <path class="edge edge-crit" d="M536,40 L560,40"/>
+    <path class="edge ${le}" d="M560,132 L584,132"/>
+    <path class="edge ${le}" d="M722,132 L746,132"/>
+    ${fnode(8, 66, 96, 42, "n-shared", "HSB Camera", "IMX274")}
+    ${fnode(132, 66, 120, 42, "n-shared", src + " receiver", src + " → " + gpu)}
+    ${fnode(280, 66, 92, 42, "n-shared", "CSI→Bayer", "")}
+    ${fnode(436, 19, 96, 42, "n-critical", "ROI reduce", "reflex")}
+    ${fnode(560, 19, 132, 42, "n-critical", "Instrumentation", "measure t")}
+    ${fnode(436, 111, 120, 42, lc, "Preprocess ×3", "→ 518² fp32")}
+    ${fnode(584, 111, 138, 42, lc, "Depth Anything", "ViT-S TRT")}
+    ${fnode(746, 111, 54, 42, lc, "sink", "")}
+  </svg>`;
+  document.getElementById(`flow-${hostId}`).innerHTML = svg;
 }
 
 function ctl(hostId, action, load) {

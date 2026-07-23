@@ -37,6 +37,9 @@ HOSTS = {
 }
 
 _lock = threading.Lock()
+DISCARD_SECONDS = 2.5  # discard each run's first seconds (CUDA/TRT warmup, settling)
+START_GRACE = 60.0  # after a start/restart request, show "starting" until data flows
+
 state = defaultdict(
     lambda: {
         "compute": deque(maxlen=WINDOW),
@@ -44,6 +47,9 @@ state = defaultdict(
         "run_id": None,
         "config": {},
         "last_rx": 0.0,
+        "run_max": 0.0,  # historical worst-case THIS run (post-warmup)
+        "run_started_at": None,  # wall time of this run's first record
+        "starting_requested_at": 0.0,  # wall time a start/restart was requested
     }
 )
 
@@ -119,6 +125,8 @@ def host_worker(host_id, alias, rdir):
                 st["frames"].clear()
                 st["run_id"] = cfg.get("run_id")
                 st["config"] = cfg
+                st["run_max"] = 0.0
+                st["run_started_at"] = None
             tail = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5",
                  alias, f"tail -f -c +1 {newest}"],
@@ -137,13 +145,22 @@ def host_worker(host_id, alias, rdir):
         buf += chunk
         n = len(buf) // rec
         if n:
+            now = time.time()
             with _lock:
                 st = state[host_id]
+                if st["run_started_at"] is None:
+                    st["run_started_at"] = now
+                warming = (now - st["run_started_at"]) < DISCARD_SECONDS
                 for i in range(n):
                     _f, t0, t1, t2, _aux = metrics_wire._RECORD.unpack_from(buf, i * rec)
-                    st["compute"].append((t2 - t1) / 1e3)
+                    if warming:
+                        continue  # discard this run's warmup/settling window entirely
+                    c = (t2 - t1) / 1e3
+                    st["compute"].append(c)
                     st["frames"].append(_f)
-                st["last_rx"] = time.time()
+                    if c > st["run_max"]:
+                        st["run_max"] = c
+                st["last_rx"] = now
             buf = buf[n * rec :]
 
 
@@ -156,14 +173,32 @@ def snapshot():
             cfg = st["config"]
             knob_bits = cfg.get("knobs", 0)
             knobs = [k for k, b in metrics_wire.KNOB_BITS.items() if knob_bits & b]
+
+            data_recent = (now - st["last_rx"]) < 3.0
+            past_warmup = (st["run_started_at"] is not None
+                           and (now - st["run_started_at"]) >= DISCARD_SECONDS)
+            if data_recent and past_warmup:
+                status = "live"
+            elif data_recent and not past_warmup:
+                status = "starting"  # receiving, but discarding the warmup window
+            elif (now - st["starting_requested_at"]) < START_GRACE:
+                status = "starting"  # start/restart requested, app still coming up (PTP sync)
+            else:
+                status = "offline"
+
+            s = stats(compute)
+            if s and st["run_max"] > 0:
+                s["max"] = round(st["run_max"], 1)  # historical worst-case this run (post-warmup)
+
             out["hosts"][host_id] = {
-                "online": (now - st["last_rx"]) < 3.0,
+                "status": status,
+                "online": status == "live",  # kept for button enable/disable
                 "source": metrics_wire.SOURCE_NAMES.get(cfg.get("source"), "?"),
                 "gpu": metrics_wire.GPU_NAMES.get(cfg.get("gpu_target"), "?"),
                 "knobs": knobs,
                 "run_id": st["run_id"],
                 "gaps": 0,
-                "stats": stats(compute),
+                "stats": s,
                 "chart_frames": list(st["frames"])[-CHART:],
                 "chart_compute": [round(x, 1) for x in compute[-CHART:]],
             }
@@ -193,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
         alias, rdir = HOSTS[host_id]
         script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
         gpu = 1 if body.get("gpu") == "igpu" else 0
+        with _lock:
+            state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
         if action == "stop":
             cmd = f"HOST_ID={host_id} GPU={gpu} bash {script} stop"
         else:

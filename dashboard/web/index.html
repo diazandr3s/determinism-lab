@@ -48,16 +48,22 @@
   .flow .n-critical { stroke: var(--crit); }
   .flow .n-load-on { stroke: var(--load); }
   .flow .n-load-off { stroke: #373e47; }
+  .flow .n-cam-on { stroke: #39c5cf; }
+  .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
   .flow .edge { stroke: #484f58; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
   .flow .edge-crit { stroke: #2b6cb0; }
   .flow .edge-load-on { stroke: #b46026; }
   .flow .edge-load-off { stroke: #30363d; }
+  .flow .edge-cam-on { stroke: #2a8a91; }
+  .flow .edge-depth-on { stroke: #6f42c1; }
   .flow .band { font: 600 9px sans-serif; letter-spacing: .04em; }
   .btn { font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 7px; cursor: pointer;
          border: 1px solid var(--edge); background: #21262d; color: var(--text); }
   .btn:hover:not(:disabled) { border-color: #58a6ff; }
   .btn.toggle.load-on { background: var(--load); border-color: var(--load); color: #0d1117; }
+  .btn.toggle.cam-on { background: #39c5cf; border-color: #39c5cf; color: #0d1117; }
+  .btn.toggle.depth-on { background: #a371f7; border-color: #a371f7; color: #0d1117; }
   .btn.start { background: #238636; border-color: #2ea043; color: #fff; }
   .btn.stop { background: #b62324; border-color: #da3633; color: #fff; }
   .btn:disabled { opacity: .35; cursor: default; background: #21262d; color: var(--muted);
@@ -162,22 +168,27 @@ function render(msg) {
     if (h.gaps) tags.push(`<span class="tag">${h.gaps} pkt gaps</span>`);
     document.getElementById(`tags-${hostId}`).innerHTML = tags.join("");
 
-    // controls — re-render only on load/status change so buttons stay clickable.
-    // Toggle DA flips the load (restart); Start/Stop control the pipeline and gray out
-    // by status.
+    // controls — re-render only on state change so buttons stay clickable. The three
+    // toggles each flip one workload (Depth Anything / camera Holoviz / depth Holoviz) and
+    // restart; Start/Stop control the pipeline and gray out by status.
     const loadOn = h.knobs.includes("load");
-    if (p.lastLoadOn !== loadOn || p.lastStatus !== status) {
-      p.lastLoadOn = loadOn; p.lastStatus = status;
+    const camOn = !!h.show_camera;
+    const depthOn = !!h.show_depth;
+    const ctlKey = `${loadOn}|${camOn}|${depthOn}|${status}`;
+    if (p.lastCtlKey !== ctlKey) {
+      p.lastCtlKey = ctlKey;
       const busy = status === "live" || status === "starting";
-      const daLabel = loadOn ? "Disable Depth Anything" : "Enable Depth Anything";
+      const off = status === "offline";
       document.getElementById(`controls-${hostId}`).innerHTML =
-        `<button class="btn toggle ${loadOn ? "load-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${!loadOn})">${daLabel}</button>` +
-        `<button class="btn start" onclick="clk(this);ctl(${hostId},'start',${loadOn})" ${busy ? "disabled" : ""}>Start</button>` +
-        `<button class="btn stop" onclick="clk(this);ctl(${hostId},'stop',false)" ${status === "offline" ? "disabled" : ""}>Stop</button>`;
+        `<button class="btn toggle ${loadOn ? "load-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${!loadOn},${camOn},${depthOn})">${loadOn ? "Disable" : "Enable"} Depth Anything</button>` +
+        `<button class="btn toggle ${camOn ? "cam-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${loadOn},${!camOn},${depthOn})">Camera view: ${camOn ? "ON" : "OFF"}</button>` +
+        `<button class="btn toggle ${depthOn ? "depth-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${loadOn},${camOn},${!depthOn})">Depth map: ${depthOn ? "ON" : "OFF"}</button>` +
+        `<button class="btn start" onclick="clk(this);ctl(${hostId},'start',${loadOn},${camOn},${depthOn})" ${busy ? "disabled" : ""}>Start</button>` +
+        `<button class="btn stop" onclick="clk(this);ctl(${hostId},'stop',false,false,false)" ${off ? "disabled" : ""}>Stop</button>`;
     }
 
     // operator flow diagram — redraw only when the pipeline shape changes
-    const flowKey = `${loadOn}|${h.source}|${h.gpu}`;
+    const flowKey = `${loadOn}|${camOn}|${depthOn}|${h.source}|${h.gpu}|${h.camera_mode}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h); }
 
     // stats — values are MICROSECONDS; label unit explicitly (no CSS uppercase, which
@@ -209,30 +220,41 @@ function fnode(x, y, w, h, cls, label, sub) {
 
 function drawFlow(hostId, h) {
   const loadOn = h.knobs.includes("load");
+  const camOn = !!h.show_camera;
+  const depthOn = !!h.show_depth;
   const lc = loadOn ? "n-load-on" : "n-load-off";
   const le = loadOn ? "edge-load-on" : "edge-load-off";
+  const camCls = camOn ? "n-cam-on" : "n-load-off";
+  const depthCls = depthOn ? "n-depth-on" : lc;
   const src = (h.source || "?").toUpperCase();
   const gpu = (h.gpu || "?").toUpperCase();
-  const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
+  const CAM_MODE = {0: "IMX274 · 4K@60fps", 1: "IMX274 · 1080p@60fps", 2: "IMX274 · 4K@60fps"};
+  const cam = CAM_MODE[h.camera_mode] || "IMX274 · 4K@60fps";
+  const svg = `<svg viewBox="0 0 940 210" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" x="440" y="12" fill="#58a6ff">critical path (measured)</text>
-    <text class="band" x="440" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
-    <path class="edge" d="M104,87 L128,87"/>
-    <path class="edge" d="M252,87 L276,87"/>
-    <path class="edge edge-crit" d="M372,87 C404,87 412,40 436,40"/>
-    <path class="edge ${le}" d="M372,87 C404,87 412,132 436,132"/>
-    <path class="edge edge-crit" d="M536,40 L560,40"/>
-    <path class="edge ${le}" d="M560,132 L584,132"/>
-    <path class="edge ${le}" d="M722,132 L746,132"/>
-    ${fnode(8, 66, 96, 42, "n-shared", "HSB Camera", "IMX274")}
-    ${fnode(132, 66, 120, 42, "n-shared", src + " receiver", src + " → " + gpu)}
-    ${fnode(280, 66, 92, 42, "n-shared", "CSI→Bayer", "")}
+    <text class="band" x="436" y="12" fill="#58a6ff">critical path (measured)</text>
+    <text class="band" x="436" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" x="288" y="150" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
+    <path class="edge" d="M136,87 L152,87"/>
+    <path class="edge" d="M272,87 L288,87"/>
+    <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
+    <path class="edge ${le}" d="M380,87 C408,87 414,132 436,132"/>
+    <path class="edge ${camOn ? "edge-cam-on" : "edge-load-off"}" d="M334,108 L334,164"/>
+    <path class="edge edge-crit" d="M532,40 L560,40"/>
+    <path class="edge ${le}" d="M556,132 L584,132"/>
+    <path class="edge ${depthOn ? "edge-depth-on" : le}" d="M722,132 L746,132"/>
+    ${fnode(8, 66, 128, 42, "n-shared", "HSB Camera", cam)}
+    ${fnode(152, 66, 120, 42, "n-shared", src + " receiver", src + " → " + gpu)}
+    ${fnode(288, 66, 92, 42, "n-shared", "CSI→Bayer", "")}
     ${fnode(436, 19, 96, 42, "n-critical", "ROI reduce", "128² mean")}
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
     ${fnode(436, 111, 120, 42, lc, "Preprocess ×3", "→ 518² fp32")}
     ${fnode(584, 111, 138, 42, lc, "Depth Anything", "ViT-S TRT")}
-    ${fnode(746, 111, 54, 42, lc, "sink", "")}
+    ${depthOn
+      ? fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")
+      : fnode(746, 111, 54, 42, lc, "sink", "")}
+    ${fnode(288, 164, 150, 40, camCls, "Holoviz", camOn ? "camera view" : "off")}
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 }
@@ -246,11 +268,12 @@ function clk(btn) {
   btn.classList.add("pending");
 }
 
-function ctl(hostId, action, load) {
+function ctl(hostId, action, load, cam, depth) {
   fetch("/control", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({host_id: hostId, action, load}),
+    body: JSON.stringify({host_id: hostId, action, load,
+                          show_camera: cam, show_depth: depth}),
   }).catch(() => {});
 }
 

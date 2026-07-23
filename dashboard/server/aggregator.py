@@ -196,6 +196,9 @@ def snapshot():
                 "online": status == "live",  # kept for button enable/disable
                 "source": metrics_wire.SOURCE_NAMES.get(cfg.get("source"), "?"),
                 "gpu": metrics_wire.GPU_NAMES.get(cfg.get("gpu_target"), "?"),
+                "camera_mode": cfg.get("camera_mode", 0),
+                "show_camera": bool(cfg.get("show_camera", False)),
+                "show_depth": bool(cfg.get("show_depth", False)),
                 "knobs": knobs,
                 "run_id": st["run_id"],
                 "gaps": 0,
@@ -223,6 +226,10 @@ class Handler(BaseHTTPRequestHandler):
         host_id = int(body.get("host_id", 1))
         action = body.get("action", "")  # "start" | "restart" | "stop"
         load = bool(body.get("load", False))
+        show_camera = bool(body.get("show_camera", False))
+        show_depth = bool(body.get("show_depth", False))
+        if show_depth:
+            load = True  # depth map comes from the Depth Anything branch
         if host_id not in HOSTS or action not in ("start", "restart", "stop"):
             self.send_error(400)
             return
@@ -234,7 +241,8 @@ class Handler(BaseHTTPRequestHandler):
         if action == "stop":
             cmd = f"HOST_ID={host_id} GPU={gpu} bash {script} stop"
         else:
-            flags = "--load" if load else ""
+            flags = " ".join(f for f, on in [("--load", load), ("--show-camera", show_camera),
+                                             ("--show-depth", show_depth)] if on)
             cmd = f"HOST_ID={host_id} GPU={gpu} bash {script} start {flags}"
         # fire-and-forget; the dashboard will pick up the new run file automatically
         subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],

@@ -33,7 +33,10 @@ set -euo pipefail
 #     "engine plan file is generated on an incompatible device, expecting compute 12.0 got 11.0"
 # and, worse, silently benchmarks the wrong GPU.
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
-echo "building/benchmarking on CUDA device: $(nvidia-smi --query-gpu=name --format=csv,noheader -i ${CUDA_VISIBLE_DEVICES} 2>/dev/null || echo unknown)"
+# NOTE: do NOT resolve this with `nvidia-smi -i`. nvidia-smi and CUDA index the GPUs
+# DIFFERENTLY on this platform (nvidia-smi 0 = Thor iGPU, CUDA 0 = dGPU), so an nvidia-smi
+# lookup reports the wrong device and reads like the build went to the iGPU when it did not.
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES} (CUDA indexing: 0 = dGPU / sm_120, unset = Thor iGPU / sm_110)"
 
 TARGET=dgpu           # dgpu (RTX PRO 6000) or igpu (Thor) — affects only the output name
 MODEL=vits            # ViT-S: the only Apache-2.0 weights variant

@@ -52,8 +52,11 @@
   .status.live { color: var(--ok); }
   .status.starting, .status.restarting { color: #d29922; animation: pulse 1.1s ease-in-out infinite; }
   .status.stopping { color: #da3633; animation: pulse 1.1s ease-in-out infinite; }
-  .status.offline { color: #6e7681; }
+  /* idle = host is up, measurement app just is not running. Yellow, not grey: grey reads as
+     "this machine is off", which is what "unreachable" means. */
+  .status.offline { color: var(--tran); }
   .status.unreachable { color: #da3633; }
+  .tab .tdot.offline { color: var(--tran); }
   .tab .tdot.unreachable { color: #da3633; }
   .tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
   .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--edge);
@@ -208,10 +211,12 @@ const HOST_CAPS = {
 const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true};
 // Critical kernel options — what actually runs between frame-received and
 // result-ready. The measurement is identical for all of them, so they are directly comparable.
+// The row is already labelled "Critical Workload", so the options only need the state itself.
+// N-Body is "tunable", not "heavy": at 16k bodies it is lighter than ROI Mean is at 4K.
 const KERNELS = [
-  ["off",   "Critical: Off (no compute)"],
-  ["roi",   "Critical: ROI Mean (light)"],
-  ["nbody", "Critical: N-Body (heavy)"],
+  ["off",   "Off"],
+  ["roi",   "ROI Mean (light)"],
+  ["nbody", "N-Body (tunable)"],
 ];
 // N-body dial. Work is N² interactions, so latency scales quadratically: the top of the range
 // deliberately overruns the 16.7 ms frame budget so "missing the deadline" is demonstrable.
@@ -608,17 +613,22 @@ function refresh(hostId) {
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
+    // Only carry the .tip class when there is actually a tip — otherwise the hover panel
+    // renders as an empty box (content: attr(data-tip) on a missing attribute).
     const tog = (which, label, on, cls, opt = {}) =>
-      `<button class="btn toggle tip ${on ? cls : ""}${opt.disabled ? " ph" : ""}" ` +
+      `<button class="btn toggle ${opt.tip ? "tip " : ""}${on ? cls : ""}${opt.disabled ? " ph" : ""}" ` +
       `${opt.disabled ? "disabled" : ""} ${opt.tip ? `data-tip="${opt.tip}"` : ""} ` +
       `onclick="toggle(${hostId},'${which}')">` +
       // No ON/OFF suffix: the colour already says it. Disabled controls keep "N/A" because
       // "unavailable on this host" is not something colour alone conveys.
       `${label}${opt.disabled ? ": N/A" : ""}</button>`;
-    const vizOpt = gfxOff
+    const vizTip = (what) => gfxOff
       ? {disabled: true, tip: "Graphics are OFF on this host, so there is no display server to " +
                               "present to. Turn Graphics ON to use the viewers."}
-      : {};
+      : {tip: `Opens a Holoviz window on the host showing ${what}.&#10;` +
+              `Note this is itself a graphics load on the measurement GPU — useful to see, but ` +
+              `it perturbs the numbers, which is exactly what the iGPU Graphics knob is meant ` +
+              `to solve.`};
     const row = (label, ...items) =>
       `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
 
@@ -640,8 +650,9 @@ function refresh(hostId) {
             `off disconnects any remote desktop session. It works whether or not the measurement ` +
             `app is running (status "idle").`) +
         `"></button>`,
-        tog("cam", "Camera", d.cam, "cam-on", vizOpt),
-        tog("depth", "Depth Map", d.depth, "depth-on", vizOpt)) +
+        tog("cam", "Camera", d.cam, "cam-on", vizTip("the live camera feed")),
+        tog("depth", "Depth Map", d.depth, "depth-on",
+            vizTip("the Depth Anything output (requires the AI workload)"))) +
 
       row("Critical Workload",
         `<select class="sel tip" onchange="setKernel(${hostId}, this.value)" data-tip="` +
@@ -649,9 +660,9 @@ function refresh(hostId) {
         `is identical for all three, so they are directly comparable.&#10;` +
         `Off — no compute (bare pipeline floor).&#10;` +
         `ROI Mean — 128² reduction, GPU-trivial (~1.2 ms total).&#10;` +
-        `N-Body — all-pairs N² physics step, seeded from the camera frame; the tunable heavy option.">` +
+        `N-Body — all-pairs N² physics step, seeded from the camera frame; the tunable option (light at 16k, over-budget at 256k).">` +
           KERNELS.map(([v, l]) =>
-            `<option value="${v}"${d.kernel === v ? " selected" : ""}>Workload: ${l}</option>`).join("") +
+            `<option value="${v}"${d.kernel === v ? " selected" : ""}>${l}</option>`).join("") +
         `</select>`,
         d.kernel === "nbody"
           ? `<span class="slider tip" data-tip="` +

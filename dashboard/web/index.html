@@ -243,12 +243,15 @@ const KERNELS = [
 // deliberately overruns the 16.7 ms frame budget so "missing the deadline" is demonstrable.
 const BODIES_MIN = 16384, BODIES_MAX = 262144, BODIES_STEP = 16384;
 const fmtK = n => `${Math.round(n / 1024)}k`;
-// Depth Anything V2 encoder sizes (placeholder — not wired to the backend yet). Only Small is
-// Apache-2.0; Base/Large are CC-BY-NC-4.0 and need license clearance for an enablement asset.
-const BACKBONES = [
-  ["small", "Small (ViT-S, Apache-2.0)"],
-  ["base",  "Base (ViT-B, CC-BY-NC)"],
-  ["large", "Large (ViT-L, CC-BY-NC)"],
+// AI input resolution — the antagonist's intensity dial. The AI branch runs at frame rate, so
+// resolution is what decides how much of each 16.7 ms period it occupies. Depth Anything V3
+// SMALL (Apache-2.0) exports a genuinely dynamic-shape graph, so ONE engine serves every size:
+// changing this is a restart, not a rebuild. Sizes must be multiples of 14 (ViT patch size).
+const AI_SIZES = [
+  [294,  "294² · light"],
+  [504,  "504² · moderate"],
+  [714,  "714² · heavy"],
+  [1008, "1008² · over budget"],
 ];
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
@@ -416,7 +419,7 @@ function render(msg) {
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
-        backbone: "small",                // Depth Anything encoder size (placeholder)
+        ai_size: h.ai_input_size || 504,  // AI input resolution = antagonist intensity dial
         igpu: false,                      // route graphics to the iGPU (placeholder)
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
@@ -646,7 +649,7 @@ function refresh(hostId) {
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.backbone}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
+               + `|${d.kernel}|${d.ai_size}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
@@ -718,19 +721,21 @@ function refresh(hostId) {
 
       row("AI Workload",
         tog("load", "AI", d.load, "load-on", {tip:
-          "Runs Depth Anything V2 on the same GPU as the critical path — the antagonist whose " +
-          "contention the determinism knobs are meant to contain.&#10;" +
-          "MEASURED CAVEAT: it is currently fed from the camera fan-out, so it is frame-rate " +
-          "limited to 60 inferences/s and only reaches ~10% GPU utilisation (109 W of 300 W). " +
-          "Until that is fixed it creates far less contention than intended."}),
-        `<select class="sel tip ph" disabled data-tip="` +
-        `Depth Anything V2 encoder size — not wired up yet.&#10;` +
-        `Small (ViT-S, 25M) is Apache-2.0 and is what ships today.&#10;` +
-        `Base (97M) and Large (335M) are CC-BY-NC-4.0 — NON-COMMERCIAL, so they need license ` +
-        `clearance before going into a field-enablement asset.&#10;` +
-        `A larger encoder would also raise GPU utilisation, partly addressing the 10% duty cycle.">` +
-          BACKBONES.map(([v, l]) =>
-            `<option value="${v}"${d.backbone === v ? " selected" : ""}>Backbone: ${l}</option>`).join("") +
+          "Runs Depth Anything V3 SMALL (Apache-2.0) on the same GPU as the critical path — the " +
+          "antagonist whose contention the determinism knobs are meant to contain.&#10;" +
+          "It is deliberately SOFT real-time: fed from the camera fan-out at 60 fps, so it " +
+          "should keep up but a miss only degrades its own output. The critical path is the HARD " +
+          "real-time one. Raise the resolution until the AI branch misses its deadline while the " +
+          "critical path holds — that contrast is the point."}),
+        `<select class="sel tip" onchange="setAiSize(${hostId}, this.value)" data-tip="` +
+        `AI input resolution — the antagonist's intensity dial.&#10;` +
+        `The AI branch runs at frame rate, so resolution decides how much of each 16.7 ms period ` +
+        `it occupies. Depth Anything V3 exports a genuinely dynamic-shape graph, so ONE engine ` +
+        `covers every size here: changing it is a restart, not a rebuild.&#10;` +
+        `Sizes are multiples of 14 (ViT patch size). Watch the GPU readout beside the status to ` +
+        `see the duty cycle move.">` +
+          AI_SIZES.map(([v, l]) =>
+            `<option value="${v}"${d.ai_size === v ? " selected" : ""}>AI res: ${l}</option>`).join("") +
         `</select>`) +
       `</div></details>` +
 
@@ -843,7 +848,7 @@ function isDirty(u) {
   const d = u.desired, a = u.applied;
   return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
       || d.distributed !== a.distributed || d.rtos !== a.rtos || d.pin !== a.pin
-      || d.greenctx !== a.greenctx || d.kernel !== a.kernel || d.bodies !== a.bodies;
+      || d.greenctx !== a.greenctx || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size;
 }
 
 // Remember which control sections are expanded. Deliberately does NOT call refresh(): the
@@ -855,6 +860,11 @@ function setSection(hostId, key, open) {
 
 // Critical-kernel selection + its dial. Both are sticky config: they stage into `desired` and
 // apply on Start/Restart, like every other pipeline setting.
+function setAiSize(hostId, value) {
+  ui[hostId].desired.ai_size = +value;
+  refresh(hostId);
+}
+
 function setKernel(hostId, value) {
   ui[hostId].desired.kernel = value;
   refresh(hostId);
@@ -898,7 +908,7 @@ function toggle(hostId, which) {
   if (which === "rtos")     { d.rtos = !d.rtos; }
   if (which === "pin")      { d.pin = !d.pin; }
   if (which === "greenctx") { d.greenctx = !d.greenctx; }
-  // "igpu" and "backbone" are disabled placeholders — not toggleable yet.
+  // "igpu" is a disabled placeholder — not toggleable yet.
   // "distributed" is a disabled placeholder (V2, not implemented) — no toggle.
   refresh(hostId);
 }
@@ -939,7 +949,8 @@ function ctl(hostId, action, d) {
     body: JSON.stringify({host_id: hostId, action, load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed,
-                          kernel: d.kernel || "roi", bodies: d.bodies || 65536}),
+                          kernel: d.kernel || "roi", bodies: d.bodies || 65536,
+                          ai_size: d.ai_size || 504}),
   }).catch(() => {});
 }
 

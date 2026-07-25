@@ -78,7 +78,7 @@
               color: var(--muted); min-width: 118px; }
   /* Run controls sit inline with the status in the pane header. */
   .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
-  .actions .hint { margin: 0; }
+  .actions .hint { margin: 0; color: #f0883e; font-weight: 700; }
   .flow { margin: 4px 0 10px; }
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
@@ -184,7 +184,6 @@
 <body>
 <header>
   <h1>Determinism Lab</h1>
-  <span class="sub">two measured stages per device &mdash; <b style="color:#58a6ff">host compute</b> (receive&rarr;result) and <b style="color:#d29922">photon&rarr;host</b> (sensor&rarr;receive) &mdash; live. the story is jitter: how tight each distribution stays under <b style="color:#f85149">AI</b> load. (frame budget @60fps = 16.7 ms)</span>
 </header>
 <div id="tabs"></div>
 <div id="panes"></div>
@@ -260,7 +259,7 @@ function mkRow(hostId, key, cls, title, sub) {
   // key: "t" (photon->host / transport) or "c" (host compute)
   return `
     <div class="mrow" id="mrow-${key}-${hostId}">
-      <h3 class="rowtitle ${cls}">${title}<span class="rowsub">${sub}</span></h3>
+      <h3 class="rowtitle ${cls}">${title}<span class="rowsub" id="rowsub-${key}-${hostId}">${sub}</span></h3>
       <div class="measured m-${key}" id="measured-${key}-${hostId}"></div>
       <div class="mbody">
         <div class="stats" id="stats-${key}-${hostId}"></div>
@@ -483,7 +482,8 @@ function drawFlow(hostId, h, u) {
     <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     <path class="edge" d="M136,87 L152,87"/>
-    <path class="edge" d="M272,87 L288,87"/>
+    <!-- receive stamp (t1) happens at the capture node, so everything downstream is host compute -->
+    <path class="edge edge-crit" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
     <path class="edge ${le}" d="M380,87 C408,87 414,132 436,132"/>
     <path class="edge ${camEdge}" d="M380,87 L786,87 L786,61"/>
@@ -492,7 +492,7 @@ function drawFlow(hostId, h, u) {
     <path class="edge ${depthEdge}" d="M722,132 L746,132"/>
     ${fnode(8, 66, 128, 42, "n-shared", camLabel[0], camLabel[1])}
     ${fnode(152, 66, 120, 42, "n-shared", rxLabel[0], rxLabel[1])}
-    ${fnode(288, 66, 92, 42, "n-shared", prepLabel[0], prepLabel[1])}
+    ${fnode(288, 66, 92, 42, "n-critical", prepLabel[0], prepLabel[1])}
     ${fnode(436, 19, 96, 42, u.kernel === "off" ? "n-load-off" : "n-critical",
             kernelNode[0], kernelNode[1])}
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
@@ -507,18 +507,32 @@ function drawFlow(hostId, h, u) {
   const kname = u.kernel === "nbody" ? `N-Body (${fmtK(u.bodies)})`
               : u.kernel === "off"   ? "no compute"
               :                        "ROI reduce";
-  const pipe = isUsb ? `V4L2 → FormatConverter → ${kname} → Benchmark`
+  // These MUST list exactly the blue nodes in the diagram: the receive stamp (t1) happens at the
+  // capture node, so the capture op itself is NOT part of host compute — everything after it is.
+  const pipe = isUsb ? `FormatConverter → ${kname} → Benchmark`
                      : `CSI→Bayer → ${kname} → Benchmark`;
   document.getElementById(`measured-c-${hostId}`).innerHTML =
     `What's measured — from the <b>frame arriving on the host</b> to the <b>critical-path result ready</b>. ` +
     `<span>${pipe}.</span>`;
 
-  // Row 1 (photon->host): transport. Only meaningful for the HSB/RoCE path.
+  // Photon->host: the yellow nodes. Absolute latency needs the FPGA's PTP stamp, which only the
+  // HSB path has; the USB webcam gives no hardware timestamp at all.
   document.getElementById(`measured-t-${hostId}`).innerHTML = isUsb
-    ? `What's measured — <b>sensor → host</b> latency <span>(not available on the USB path — no hardware timestamp).</span>`
+    ? `What's measured — <b>sensor → host</b> latency ` +
+      `<span>(not available on the USB path: the webcam provides no hardware timestamp, so there ` +
+      `is no sensor-side reference clock. USB webcam → V4L2 capture.)</span>`
     : `What's measured — from the FPGA's PTP stamp of the <b>first sensor data out</b> ` +
       `(frame-readout start) to <b>host receive</b>. ` +
-      `<span>Sensor readout (~1 frame) + HSB→RoCE→host transport/buffering.</span>`;
+      `<span>HSB camera → RoCE receiver: sensor readout (~1 frame) + transport/buffering.</span>`;
+
+  // Row subtitles are source-specific too (the USB path has no HSB or RoCE in it).
+  const subT = document.getElementById(`rowsub-t-${hostId}`);
+  if (subT) {
+    subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
+                             : "sensor readout + HSB→RoCE→host transport";
+  }
+  const subC = document.getElementById(`rowsub-c-${hostId}`);
+  if (subC) subC.textContent = "critical-path compute on the host";
 }
 
 // What status to SHOW. The real pipeline restart lags ~20-40 s; when we've just asked for a
@@ -592,7 +606,9 @@ function refresh(hostId) {
       `<button class="btn toggle tip ${on ? cls : ""}${opt.disabled ? " ph" : ""}" ` +
       `${opt.disabled ? "disabled" : ""} ${opt.tip ? `data-tip="${opt.tip}"` : ""} ` +
       `onclick="toggle(${hostId},'${which}')">` +
-      `${label}: ${opt.disabled ? "N/A" : (on ? "ON" : "OFF")}</button>`;
+      // No ON/OFF suffix: the colour already says it. Disabled controls keep "N/A" because
+      // "unavailable on this host" is not something colour alone conveys.
+      `${label}${opt.disabled ? ": N/A" : ""}</button>`;
     const vizOpt = gfxOff
       ? {disabled: true, tip: "Graphics are OFF on this host, so there is no display server to " +
                               "present to. Turn Graphics ON to use the viewers."}

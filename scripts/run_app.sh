@@ -70,6 +70,8 @@ case "$ACTION" in
     # Critical kernel: off | roi (128^2 mean) | nbody (N^2, BODIES is the dial).
     [ -n "${KERNEL:-}" ]          && APP_FLAGS+=(--critical-kernel "$KERNEL")
     [ -n "${BODIES:-}" ]          && APP_FLAGS+=(--bodies "$BODIES")
+    # AI-branch input resolution: the antagonist's intensity dial (multiple of 14).
+    [ -n "${AI_SIZE:-}" ]         && APP_FLAGS+=(--ai-input-size "$AI_SIZE")
 
     [ -n "${KNOBS:-}" ]           && APP_FLAGS+=(--knobs "$KNOBS")
     [ -n "${CRITICAL_CORE:-}" ]   && APP_FLAGS+=(--critical-core "$CRITICAL_CORE")

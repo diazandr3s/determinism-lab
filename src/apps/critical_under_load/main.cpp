@@ -76,6 +76,12 @@ struct MetricsConfig {
 struct WorkloadConfig {
     std::string kernel = "roi"; // off | roi | nbody
     int32_t bodies = 65536; // nbody only
+    // AI-branch input resolution. The antagonist runs at frame rate, so this is what decides how
+    // much of each 16.7 ms frame period it occupies -- its intensity dial. Depth Anything V3
+    // exports a genuinely dynamic-shape graph, so ONE engine serves every size here.
+    // Measured on the T7000 dGPU with DA3-SMALL: 294=3.2ms (19% of budget), 504=6.2 (37%),
+    // 714=12.9 (77%), 1008=26.5 (159%, i.e. deliberately over budget).
+    int32_t ai_input_size = 504; // must be a multiple of 14 (ViT patch size)
 };
 
 // Build the selected critical kernel, or nullptr for "off". Both options take the frame as
@@ -206,8 +212,8 @@ public:
         auto fc_load = make_operator<ops::FormatConverterOp>("v4l2_fc_load",
             Arg("in_dtype", std::string("rgba8888")),
             Arg("out_tensor_name", std::string("preprocessed")),
-            Arg("out_dtype", std::string("float32")), Arg("resize_width", 518),
-            Arg("resize_height", 518), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
+            Arg("out_dtype", std::string("float32")), Arg("resize_width", workload_.ai_input_size),
+            Arg("resize_height", workload_.ai_input_size), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
             Arg("out_channel_order", std::vector<int> { 0, 1, 2 }),
             Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_load_pool")), load_stream);
 
@@ -455,8 +461,8 @@ public:
         auto format_converter_load = make_operator<ops::FormatConverterOp>("fc3_load",
             Arg("in_dtype", std::string("rgba8888")),
             Arg("out_tensor_name", std::string("preprocessed")),
-            Arg("out_dtype", std::string("float32")), Arg("resize_width", 518),
-            Arg("resize_height", 518), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
+            Arg("out_dtype", std::string("float32")), Arg("resize_width", workload_.ai_input_size),
+            Arg("resize_height", workload_.ai_input_size), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
             Arg("out_channel_order", std::vector<int>{ 0, 1, 2 }),
             Arg("pool", make_resource<UnboundedAllocator>("fc3_pool_load")), load_stream);
 
@@ -662,7 +668,9 @@ int main(int argc, char** argv)
     bool enable_load = false;
     bool show_camera = false;
     bool show_depth = false;
-    std::string engine_path = "/work/models/depth_anything_v2_vits_dgpu.engine";
+    // Depth Anything V3 SMALL: Apache-2.0, and its ONNX export is genuinely dynamic-shape, so a
+    // single engine covers every --ai-input-size. (DA2 needed one static engine per size.)
+    std::string engine_path = "/work/models/da3_DA3-SMALL_dgpu.engine";
     MetricsConfig metrics;
     holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
 
@@ -695,6 +703,7 @@ int main(int argc, char** argv)
         { "workers", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
         { "bodies", required_argument, nullptr, 0 },
+        { "ai-input-size", required_argument, nullptr, 0 },
         { "no-result-sync", no_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "critical-core", required_argument, nullptr, 0 },
@@ -757,6 +766,13 @@ int main(int argc, char** argv)
                 workload.kernel = argument;
             } else if (name == "bodies") {
                 workload.bodies = std::stoi(argument);
+            } else if (name == "ai-input-size") {
+                workload.ai_input_size = std::stoi(argument);
+                if (workload.ai_input_size % 14 != 0) {
+                    std::cerr << "Invalid --ai-input-size " << workload.ai_input_size
+                              << ": must be a multiple of 14 (ViT patch size)" << std::endl;
+                    return EXIT_FAILURE;
+                }
             } else if (name == "no-result-sync") {
                 metrics.result_sync = false;
             } else if (name == "knobs") {
@@ -930,14 +946,14 @@ int main(int argc, char** argv)
                 "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
                 "\"gpu_target\":%lld,\"knobs\":%lld,\"load\":%s,\"show_camera\":%s,"
                 "\"show_depth\":%s,\"camera_mode\":%d,\"frame_limit\":%lld,"
-                "\"kernel\":\"%s\",\"bodies\":%d}\n",
+                "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d}\n",
                 run_id.c_str(), static_cast<long long>(now_t),
                 static_cast<long long>(metrics.host_id), static_cast<long long>(metrics.source),
                 static_cast<long long>(metrics.gpu_target), static_cast<long long>(metrics.knobs),
                 enable_load ? "true" : "false", show_camera ? "true" : "false",
                 show_depth ? "true" : "false", camera_mode_index,
                 static_cast<long long>(frame_limit), workload.kernel.c_str(),
-                static_cast<int>(workload.bodies));
+                static_cast<int>(workload.bodies), static_cast<int>(workload.ai_input_size));
             std::fclose(j);
         }
         std::cout << "metrics run: " << metrics.metrics_file << std::endl;

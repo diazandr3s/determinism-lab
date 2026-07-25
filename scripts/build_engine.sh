@@ -91,6 +91,8 @@ curl -sLO https://raw.githubusercontent.com/nvidia-holoscan/holoscan-sdk/refs/he
 echo "== [4/4] export + build one fp16 engine per size"
 for SIZE in "${SIZE_LIST[@]}"; do
   echo "-- ${SIZE}x${SIZE} --------------------------------------------------"
+  ENGINE="${OUT_DIR}/depth_anything_v2_${MODEL}_${TARGET}_${SIZE}.engine"
+  if [ -s "${ENGINE}" ]; then echo "   already built, skipping"; continue; fi
   # export_v2.py bakes the traced size into the graph (see the header note), so each size needs
   # its own export as well as its own engine.
   PYTHONPATH="$PWD" python3 export_v2.py --encoder ${MODEL} --input-size ${SIZE} >/dev/null
@@ -104,8 +106,10 @@ for SIZE in "${SIZE_LIST[@]}"; do
   fi
   # Median inference time = how much of the 16.7 ms frame budget this resolution consumes,
   # i.e. the AI branch's duty cycle at 60 fps.
+  # `|| true`: with `set -e -o pipefail`, a grep that finds no match aborts the whole script.
+  # That silently killed a 3-size build after the first engine.
   ms=$(trtexec --loadEngine="${ENGINE}" --iterations=50 2>/dev/null \
-       | grep -oE "median: [0-9.]+ ms" | head -1 | grep -oE "[0-9.]+")
+       | grep -oE "median: [0-9.]+ ms" | head -1 | grep -oE "[0-9.]+" || true)
   duty=$(python3 -c "print(f'{100*${ms:-0}/16.7:.0f}')" 2>/dev/null || echo "?")
   printf "   engine: %s\n   %sx%s: %s ms/inference -> ~%s%% of the 16.7 ms frame budget\n" \
          "$(basename "${ENGINE}")" "${SIZE}" "${SIZE}" "${ms:-?}" "${duty}"

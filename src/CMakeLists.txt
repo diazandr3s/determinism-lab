@@ -47,3 +47,6 @@ add_subdirectory(operators/arrival_stamp)
 add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
 add_subdirectory(apps/critical_under_load)
+# V2: the same pipeline split across fragments/processes (UCX). Additive — the single-app build
+# above is unchanged, so the two can be measured against each other.
+add_subdirectory(apps/critical_distributed)

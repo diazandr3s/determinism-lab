@@ -17,6 +17,16 @@
 #     hololink-demo:2.7.0 bash /work/scripts/build_engine_da3.sh'
 set -euo pipefail
 
+# CUDA DEVICE SELECTION IS NOT OPTIONAL HERE. On IGX Thor, CUDA enumerates ONE device per
+# process (a documented mixed-coherency restriction), and with CUDA_VISIBLE_DEVICES UNSET that
+# device is the Thor iGPU (sm_110) -- NOT the dGPU. The app runs with CUDA_VISIBLE_DEVICES=0,
+# which selects the RTX PRO 6000 (sm_120). Building without pinning it produces an sm_110 engine
+# that the app refuses at load:
+#     "engine plan file is generated on an incompatible device, expecting compute 12.0 got 11.0"
+# and, worse, silently benchmarks the wrong GPU.
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+echo "building/benchmarking on CUDA device: $(nvidia-smi --query-gpu=name --format=csv,noheader -i ${CUDA_VISIBLE_DEVICES} 2>/dev/null || echo unknown)"
+
 TARGET=dgpu
 MODELS="DA3-SMALL,DA3-BASE"     # both Apache-2.0; LARGE/GIANT are CC-BY-NC, deliberately excluded
 OUT_DIR=/work/models

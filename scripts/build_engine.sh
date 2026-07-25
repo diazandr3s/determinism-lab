@@ -61,10 +61,34 @@ mkdir -p checkpoints
 curl -L -o checkpoints/depth_anything_v2_${MODEL}.pth \
   "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_${MODEL}.pth?download=true"
 
-echo "== [2/3] fetch graph_surgeon (HSDK InferenceOp compatibility)"
+echo "== [2/4] force the legacy ONNX tracer"
+# Newer torch defaults to the dynamo exporter, which internally converts the graph to opset 17
+# no matter what opset_version you ask for -- and onnx's version converter has no Resize adapter
+# for 17, so the export dies with:
+#     RuntimeError: adapter_lookup: No Adapter To Version $17 for Resize
+# The legacy TorchScript exporter honours opset 11 directly. Signature-guarded so this still
+# works on torch versions predating the `dynamo` kwarg.
+python3 - <<'PATCH'
+import pathlib
+p = pathlib.Path("export_v2.py")
+s = p.read_text()
+old = ('torch.onnx.export(depth_anything, dummy_input, onnx_path, opset_version=11,'
+       ' input_names=["input"], output_names=["output"], verbose=True)')
+assert old in s, "export call not found — upstream exporter changed"
+s = s.replace(old,
+    'import inspect as _insp\n    '
+    '_kw = {"dynamo": False} if "dynamo" in'
+    ' _insp.signature(torch.onnx.export).parameters else {}\n    '
+    'torch.onnx.export(depth_anything, dummy_input, onnx_path, opset_version=11,'
+    ' input_names=["input"], output_names=["output"], verbose=False, **_kw)')
+p.write_text(s)
+print("exporter patched: legacy tracer, opset 11")
+PATCH
+
+echo "== [3/4] fetch graph_surgeon (HSDK InferenceOp compatibility)"
 curl -sLO https://raw.githubusercontent.com/nvidia-holoscan/holoscan-sdk/refs/heads/main/scripts/graph_surgeon.py
 
-echo "== [3/3] export + build one fp16 engine per size"
+echo "== [4/4] export + build one fp16 engine per size"
 for SIZE in "${SIZE_LIST[@]}"; do
   echo "-- ${SIZE}x${SIZE} --------------------------------------------------"
   # export_v2.py bakes the traced size into the graph (see the header note), so each size needs
@@ -75,7 +99,7 @@ for SIZE in "${SIZE_LIST[@]}"; do
 
   ENGINE="${OUT_DIR}/depth_anything_v2_${MODEL}_${TARGET}_${SIZE}.engine"
   trtexec --onnx="${ONNX}" --saveEngine="${ENGINE}" --fp16 --skipInference >/dev/null 2>&1
-  if [ ! -f "${ENGINE}" ]; then
+  if [ ! -s "${ENGINE}" ]; then   # -s not -f: a failed trtexec leaves a 0-byte file behind
     echo "   FAILED to build engine for ${SIZE}" >&2; continue
   fi
   # Median inference time = how much of the 16.7 ms frame budget this resolution consumes,

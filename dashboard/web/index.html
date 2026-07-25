@@ -79,8 +79,10 @@
               margin: 4px 0 10px; }
   /* Collapsed by default: the controls are reference surface, not something to wade through
      every time. Native <details> so it stays keyboard-accessible. */
-  .ctlsec { flex: 1 1 400px; min-width: 0; }
-  .ctlsec.knobs { border-left: 1px solid var(--edge); padding-left: 16px; }
+  /* Both sections carry the left rule, so they read as two peer groups rather than one
+     "normal" block and one annexed to it. */
+  .ctlsec { flex: 1 1 400px; min-width: 0; border-left: 1px solid var(--edge);
+            padding-left: 16px; }
   .ctlsec > summary { cursor: pointer; list-style: none; user-select: none; padding: 3px 0;
                       font-size: 10px; font-weight: 700; letter-spacing: .08em;
                       text-transform: uppercase; color: var(--muted); }

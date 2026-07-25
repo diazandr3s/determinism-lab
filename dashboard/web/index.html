@@ -53,6 +53,8 @@
   .status.starting, .status.restarting { color: #d29922; animation: pulse 1.1s ease-in-out infinite; }
   .status.stopping { color: #da3633; animation: pulse 1.1s ease-in-out infinite; }
   .status.offline { color: #6e7681; }
+  .status.unreachable { color: #da3633; }
+  .tab .tdot.unreachable { color: #da3633; }
   .tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
   .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--edge);
          color: var(--muted); }
@@ -232,8 +234,10 @@ const last = {};    // host_id -> last server snapshot (drives status/stats/char
 // instantly; whether that restarts the pipeline depends on whether it's running.
 // host_id -> {load, cam, depth, pendingStart, pendingSince, runIdAtClick}
 const ui = {};
+// "idle" (not "offline") because the status describes the measurement APP, not the host — the
+// host is up and its graphics switch still works. "unreachable" is the genuinely-offline case.
 const STATUS_LABEL = {live: "live", starting: "starting up", restarting: "restarting",
-                      stopping: "shutting down", offline: "offline"};
+                      stopping: "shutting down", offline: "idle", unreachable: "unreachable"};
 let lockY = false;
 document.getElementById("lockY").addEventListener("change", e => lockY = e.target.checked);
 
@@ -541,6 +545,8 @@ function drawFlow(hostId, h, u) {
 // so a start that never comes up doesn't flash forever).
 function displayStatus(hostId, h) {
   const u = ui[hostId];
+  // Host itself not answering: nothing else we show about it is meaningful.
+  if (h.reachable === false) { u.pendingStart = false; u.pendingStop = false; return "unreachable"; }
   if (u.pendingStop) {
     if (h.status === "offline") { u.pendingStop = false; return "offline"; }
     if (Date.now() - u.stopSince > 30000) { u.pendingStop = false; return h.status; }
@@ -621,13 +627,19 @@ function refresh(hostId) {
       `<div class="ctlcol"><div class="colhead">Configuration</div>` +
       row("Graphics",
         // Light switch, not a staged button: this one applies immediately.
-        `<button class="swi tip ${gfxOff ? "" : "on"}" ` +
+        `<button class="swi tip ${gfxOff ? "" : "on"}" ${ds === "unreachable" ? "disabled" : ""} ` +
         `onclick="toggleGraphics(${hostId})" data-tip="` +
-        `Runs/stops the desktop (gdm → Xorg + gnome-shell + any NoMachine session) on this host.&#10;` +
-        `Those render on the SAME GPU we measure on: with graphics running we measured compute ` +
-        `spikes to 70 ms under AI load; with them stopped, max 3.15 ms and zero spikes over 5 ms.&#10;` +
-        `Unlike the other controls this takes effect IMMEDIATELY — no Restart. Switching it off ` +
-        `disconnects any remote desktop session."></button>`,
+        (ds === "unreachable"
+          ? `Host is unreachable over SSH, so its graphics cannot be controlled.`
+          : `Runs/stops the desktop (gdm → Xorg + gnome-shell + any NoMachine session) on this ` +
+            `host.&#10;` +
+            `Those render on the SAME GPU we measure on: with graphics running we measured ` +
+            `compute spikes to 70 ms under AI load; with them stopped, max 3.15 ms and zero ` +
+            `spikes over 5 ms.&#10;` +
+            `Unlike the other controls this takes effect IMMEDIATELY — no Restart. Switching it ` +
+            `off disconnects any remote desktop session. It works whether or not the measurement ` +
+            `app is running (status "idle").`) +
+        `"></button>`,
         tog("cam", "Camera", d.cam, "cam-on", vizOpt),
         tog("depth", "Depth Map", d.depth, "depth-on", vizOpt)) +
 
@@ -738,8 +750,10 @@ function refresh(hostId) {
       // Hint sits to the LEFT of the buttons so it grows away from them instead of shoving
       // them around when it appears.
       (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``) +
-      `<button class="${primaryCls}" onclick="apply(${hostId})" ${primaryEnabled ? "" : "disabled"}>${primaryLabel}</button>` +
-      `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>`;
+      `<button class="${primaryCls}" onclick="apply(${hostId})" ` +
+      `${primaryEnabled && ds !== "unreachable" ? "" : "disabled"}>${primaryLabel}</button>` +
+      `<button class="btn stop" onclick="stop(${hostId})" ` +
+      `${ds === "offline" || ds === "unreachable" ? "disabled" : ""}>Stop</button>`;
   }
 }
 

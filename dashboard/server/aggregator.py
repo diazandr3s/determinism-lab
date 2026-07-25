@@ -258,6 +258,10 @@ def snapshot():
                 "run_id": st["run_id"],
                 "gaps": st["gap_count"],
                 "graphics_enabled": st["graphics"],
+                # The graphics poll doubles as a host liveness check: it returns None only when
+                # the ssh itself failed, i.e. the host is unreachable (distinct from "reachable
+                # but the measurement app is not running").
+                "reachable": st["graphics"] is not None,
                 "kernel": cfg.get("kernel", "roi"),
                 "bodies": cfg.get("bodies", 65536),
                 "stats": s,  # back-compat alias for compute

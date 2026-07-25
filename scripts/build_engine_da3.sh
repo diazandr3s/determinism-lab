@@ -110,8 +110,14 @@ VERIFY
   for s in "${BR[@]}"; do
     [ "$s" -lt "$MIN_RES" ] && continue
     [ "$s" -gt "$MAX_RES" ] && continue
+    # This trtexec prints "GPU latency: X ms" per interval and no "median:" line -- matching on
+    # "median:" silently produced FAIL for every size. Take the median of the samples instead.
     ms=$(trtexec --loadEngine="${ENGINE}" --shapes="${IN_NAME}:1x3x${s}x${s}" \
-         --iterations=50 2>/dev/null | grep -oE "median: [0-9.]+ ms" | head -1 | grep -oE "[0-9.]+" || true)
+         --iterations=50 2>&1 | grep -oE "GPU latency: [0-9.]+" | grep -oE "[0-9.]+$" \
+         | python3 -c "
+import sys
+v = sorted(float(x) for x in sys.stdin if x.strip())
+print(f'{v[len(v)//2]:.2f}' if v else '')" 2>/dev/null || true)
     duty=$(python3 -c "print(f'{100*${ms:-0}/16.7:.0f}')" 2>/dev/null || echo "?")
     printf "   %-5s : %-8s ms/inference -> ~%s%% of the 16.7 ms frame budget\n" \
            "${s}" "${ms:-FAIL}" "${duty}"

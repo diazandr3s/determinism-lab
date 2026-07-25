@@ -8,7 +8,12 @@
 <style>
   :root {
     --bg: #0d1117; --panel: #161b22; --edge: #30363d; --text: #e6edf3;
-    --muted: #8b949e; --crit: #58a6ff; --p99: #f778ba; --load: #f0883e; --ok: #3fb950;
+    --muted: #8b949e; --p99: #f778ba; --ok: #3fb950;
+    /* One colour per pipeline stage, used identically in the diagram, the charts and the text:
+       blue = host compute (critical), yellow = photon->host (transport), red = AI workload. */
+    --crit: #58a6ff;   /* host compute  */
+    --tran: #d29922;   /* photon -> host */
+    --load: #f85149;   /* AI workload    */
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -59,10 +64,18 @@
   .stat.p99 .v { color: var(--p99); }
   .stat .k { font-size: 10px; color: var(--muted); letter-spacing: .04em; }
   .stat .k .unit { color: #6e7681; }
-  .controls { display: flex; flex-direction: column; gap: 5px; margin: 4px 0 10px; }
+  /* Two columns side by side: pipeline configuration on the left, determinism knobs on the
+     right, split by a vertical rule (this also fills the empty right-hand space). */
+  .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start;
+              margin: 4px 0 10px; }
+  .ctlcol { display: flex; flex-direction: column; gap: 5px; flex: 1 1 400px; min-width: 0; }
+  .ctlcol.knobs { border-left: 1px solid var(--edge); padding-left: 16px; }
+  .colhead { font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+             color: var(--muted); margin-bottom: 1px; }
+  .ctlcol.knobs .colhead { color: var(--ok); }
   .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
-              color: var(--muted); min-width: 120px; }
+              color: var(--muted); min-width: 118px; }
   /* Run controls sit inline with the status in the pane header. */
   .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
   .actions .hint { margin: 0; }
@@ -70,6 +83,7 @@
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
   .measured b { color: var(--crit); font-weight: 650; }
+  .measured.m-t b { color: var(--tran); }   /* photon->host caption keys off the same yellow */
   .measured span { color: var(--muted); }
   .flow svg { width: 100%; height: auto; display: block; }
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
@@ -77,16 +91,16 @@
      resolved in screen pixels and would stay fixed while the diagram scales with its viewBox. */
   .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif; }
   .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; }
-  .flow .n-shared { stroke: #388bfd; }
+  .flow .n-shared { stroke: var(--tran); }   /* sensor -> host = the photon->host stage */
   .flow .n-critical { stroke: var(--crit); }
   .flow .n-load-on { stroke: var(--load); }
   .flow .n-load-off { stroke: #373e47; }
   .flow .n-cam-on { stroke: #39c5cf; }
   .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
-  .flow .edge { stroke: #484f58; stroke-width: 1.5; fill: none; }
+  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->host stage */
   .flow .edge-crit { stroke: #2b6cb0; }
-  .flow .edge-load-on { stroke: #b46026; }
+  .flow .edge-load-on { stroke: #a02622; }
   .flow .edge-load-off { stroke: #30363d; }
   .flow .edge-cam-on { stroke: #2a8a91; }
   .flow .edge-depth-on { stroke: #6f42c1; }
@@ -110,6 +124,18 @@
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
+  /* Light switch, for controls that take effect IMMEDIATELY (no Restart needed) — visually
+     distinct from the staged ON/OFF buttons. Uses ::before for the knob so ::after stays free
+     for the .tip hover panel. */
+  .swi { position: relative; width: 44px; height: 22px; flex: none; padding: 0; cursor: pointer;
+         border-radius: 999px; border: 1px solid var(--edge); background: #30363d;
+         transition: background .15s, border-color .15s; }
+  .swi::before { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+                 border-radius: 50%; background: #8b949e;
+                 transition: transform .15s, background .15s; }
+  .swi.on { background: var(--ok); border-color: var(--ok); }
+  .swi.on::before { transform: translateX(22px); background: #0d1117; }
+  .swi:hover { border-color: #58a6ff; }
   /* Instant tooltips: native title= waits ~1s, which is too slow when the point of the tooltip
      is to tell you exactly what a knob sets. These appear immediately on hover. */
   .tip { position: relative; }
@@ -144,7 +170,7 @@
   .mrow:first-of-type { border-top: none; margin-top: 4px; }
   .rowtitle { margin: 0 0 2px; font-size: 13px; font-weight: 700; letter-spacing: .01em;
               display: flex; align-items: baseline; gap: 8px; }
-  .rowtitle.t { color: #d29922; }   /* photon->host accent (amber) */
+  .rowtitle.t { color: var(--tran); }   /* photon->host accent */
   .rowtitle.c { color: var(--crit); }  /* host compute accent (blue) */
   .rowtitle .rowsub { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
   .mrow .measured { border-top: none; padding-top: 0; margin: 2px 0 8px; }
@@ -158,7 +184,7 @@
 <body>
 <header>
   <h1>Determinism Lab</h1>
-  <span class="sub">two latency stages per device &mdash; <b style="color:#d29922">photon&rarr;host</b> (sensor&rarr;receive) and <b style="color:#58a6ff">host compute</b> (receive&rarr;result) &mdash; live. the story is jitter: how tight each distribution stays under GPU (AI) load. (frame budget @60fps = 16.7 ms)</span>
+  <span class="sub">two measured stages per device &mdash; <b style="color:#58a6ff">host compute</b> (receive&rarr;result) and <b style="color:#d29922">photon&rarr;host</b> (sensor&rarr;receive) &mdash; live. the story is jitter: how tight each distribution stays under <b style="color:#f85149">AI</b> load. (frame budget @60fps = 16.7 ms)</span>
 </header>
 <div id="tabs"></div>
 <div id="panes"></div>
@@ -235,7 +261,7 @@ function mkRow(hostId, key, cls, title, sub) {
   return `
     <div class="mrow" id="mrow-${key}-${hostId}">
       <h3 class="rowtitle ${cls}">${title}<span class="rowsub">${sub}</span></h3>
-      <div class="measured" id="measured-${key}-${hostId}"></div>
+      <div class="measured m-${key}" id="measured-${key}-${hostId}"></div>
       <div class="mbody">
         <div class="stats" id="stats-${key}-${hostId}"></div>
         <div class="charts">
@@ -259,8 +285,8 @@ function mkPane(hostId) {
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
     <div class="flow" id="flow-${hostId}"></div>
-    ${mkRow(hostId, "t", "t", "Photon &rarr; Host", "sensor readout + HSB&rarr;RoCE&rarr;host transport")}
-    ${mkRow(hostId, "c", "c", "Host Compute", "critical-path compute on the host")}`;
+    ${mkRow(hostId, "c", "c", "Host Compute", "critical-path compute on the host")}
+    ${mkRow(hostId, "t", "t", "Photon &rarr; Host", "sensor readout + HSB&rarr;RoCE&rarr;host transport")}`;
   document.getElementById("panes").appendChild(el);
 
   const plotT = mkPlot(`chart-t-${hostId}`, "photon→host (ms)", "#d29922");
@@ -451,9 +477,10 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">critical path</text>
+    <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; host</text>
+    <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">host compute</text>
     <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
-    <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     <path class="edge" d="M136,87 L152,87"/>
     <path class="edge" d="M272,87 L288,87"/>
@@ -574,15 +601,17 @@ function refresh(hostId) {
       `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
 
     document.getElementById(`controls-${hostId}`).innerHTML =
-      // ---------------- app configuration ----------------
+      // ================= left column: pipeline configuration =================
+      `<div class="ctlcol"><div class="colhead">Configuration</div>` +
       row("Graphics",
-        `<button class="btn toggle tip ${gfxOff ? "" : "cam-on"}" ` +
+        // Light switch, not a staged button: this one applies immediately.
+        `<button class="swi tip ${gfxOff ? "" : "on"}" ` +
         `onclick="toggleGraphics(${hostId})" data-tip="` +
         `Runs/stops the desktop (gdm → Xorg + gnome-shell + any NoMachine session) on this host.&#10;` +
-        `Those render on the SAME GPU we measure on: with Graphics ON we measured compute spikes ` +
-        `to 70 ms under AI load; with it OFF, max 3.15 ms and zero spikes over 5 ms.&#10;` +
-        `Applies immediately. Turning it OFF disconnects any remote desktop session.">` +
-        `Graphics: ${gfxOff ? "OFF" : "ON"}</button>`,
+        `Those render on the SAME GPU we measure on: with graphics running we measured compute ` +
+        `spikes to 70 ms under AI load; with them stopped, max 3.15 ms and zero spikes over 5 ms.&#10;` +
+        `Unlike the other controls this takes effect IMMEDIATELY — no Restart. Switching it off ` +
+        `disconnects any remote desktop session."></button>`,
         tog("cam", "Camera", d.cam, "cam-on", vizOpt),
         tog("depth", "Depth Map", d.depth, "depth-on", vizOpt)) +
 
@@ -625,10 +654,10 @@ function refresh(hostId) {
           BACKBONES.map(([v, l]) =>
             `<option value="${v}"${d.backbone === v ? " selected" : ""}>Backbone: ${l}</option>`).join("") +
         `</select>`) +
+      `</div>` +
 
-      // ---------------- determinism knobs ----------------
-      `<div class="knobsep"><span>Determinism Knobs</span></div>` +
-
+      // ================= right column: determinism knobs =================
+      `<div class="ctlcol knobs"><div class="colhead">Determinism Knobs</div>` +
       row("Distributed Apps",
         `<button class="btn toggle ph tip" disabled data-tip="` +
         `Not implemented yet (V2). Splits the single graph into SEPARATE apps that talk over ` +
@@ -640,7 +669,7 @@ function refresh(hostId) {
         `Distributed: N/A</button>`) +
 
       row("Host",
-        tog("rtos", "RTOS", d.rtos, "knob-on", cap.rt ? {tip:
+        tog("rtos", "PREEMPT_RT", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
           "• critical operators run SCHED_FIFO at priority 80&#10;" +
           "• the Holoscan EBS dispatcher runs SCHED_FIFO prio 80 on core " +
@@ -668,8 +697,9 @@ function refresh(hostId) {
           "branch's share.&#10;" +
           "T7000 dGPU: 16 SMs critical / 168 AI (of 188). Spark GB10: 16 / 32 (of 48).&#10;" +
           "The trade: the critical kernel is capped at its partition even when the GPU is idle — " +
-          "you give up peak speed for a guaranteed floor. Only visible with a critical kernel " +
-          "heavy enough to use the SMs (i.e. N-Body, not ROI Mean)."}
+          "you give up peak speed for a guaranteed floor.&#10;" +
+          "Works with any critical workload; note that with a GPU-trivial one (ROI Mean) the " +
+          "effect is hard to measure, since that kernel barely uses SMs in the first place."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
         tog("igpu", "iGPU Graphics", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:
           "Not implemented yet. Routes the desktop and the Holoviz windows to the Thor iGPU so " +
@@ -680,7 +710,7 @@ function refresh(hostId) {
           : {disabled: true, tip:
           "This host has a single GPU, so there is no second GPU to move graphics onto. Only the " +
           "T7000 (dGPU + Thor iGPU) can separate rendering from compute."})) +
-      "";
+      `</div>`;
   }
 
   // Start/Restart + Stop live up next to the status, not down in the config block — the rows
@@ -689,9 +719,11 @@ function refresh(hostId) {
   if (p.lastActKey !== actKey) {
     p.lastActKey = actKey;
     document.getElementById(`actions-${hostId}`).innerHTML =
+      // Hint sits to the LEFT of the buttons so it grows away from them instead of shoving
+      // them around when it appears.
+      (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``) +
       `<button class="${primaryCls}" onclick="apply(${hostId})" ${primaryEnabled ? "" : "disabled"}>${primaryLabel}</button>` +
-      `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>` +
-      (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``);
+      `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>`;
   }
 }
 

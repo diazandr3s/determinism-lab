@@ -63,8 +63,9 @@
   .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
               color: var(--muted); min-width: 120px; }
-  .startstop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 3px; }
-  .startstop .hint { margin: 0; }
+  /* Run controls sit inline with the status in the pane header. */
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+  .actions .hint { margin: 0; }
   .flow { margin: 4px 0 10px; }
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
@@ -72,8 +73,10 @@
   .measured span { color: var(--muted); }
   .flow svg { width: 100%; height: auto; display: block; }
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
-  .flow .label { fill: var(--text); font: 600 11px -apple-system, sans-serif; }
-  .flow .sub { fill: var(--muted); font: 9px -apple-system, sans-serif; }
+  /* NOTE: font-size is set as an SVG attribute (user units), not here — a CSS px size is
+     resolved in screen pixels and would stay fixed while the diagram scales with its viewBox. */
+  .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif; }
+  .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; }
   .flow .n-shared { stroke: #388bfd; }
   .flow .n-critical { stroke: var(--crit); }
   .flow .n-load-on { stroke: var(--load); }
@@ -87,7 +90,7 @@
   .flow .edge-load-off { stroke: #30363d; }
   .flow .edge-cam-on { stroke: #2a8a91; }
   .flow .edge-depth-on { stroke: #6f42c1; }
-  .flow .band { font: 600 9px sans-serif; letter-spacing: .04em; }
+  .flow .band { font-weight: 600; font-family: sans-serif; letter-spacing: .04em; }
   .btn { font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 7px; cursor: pointer;
          border: 1px solid var(--edge); background: #21262d; color: var(--text); }
   .btn:hover:not(:disabled) { border-color: #58a6ff; }
@@ -117,7 +120,12 @@
     letter-spacing: 0; text-transform: none; text-align: left; white-space: pre-line;
     box-shadow: 0 6px 20px rgba(0,0,0,.6); opacity: 0; visibility: hidden;
   }
+  /* Raise the hovered control itself: without this, buttons LATER in the row paint over the
+     tooltip (they are siblings created after it), which hid the Camera/Depth/Distributed tips. */
+  .tip:hover { z-index: 70; }
   .tip:hover::after { opacity: 1; visibility: visible; }
+  /* Controls near the right edge flip the panel so it cannot run off the pane. */
+  .tip.tip-left::after { left: auto; right: 0; }
   /* Section divider introducing the determinism-knob rows. */
   .knobsep { display: flex; align-items: center; gap: 10px; margin: 10px 0 3px;
              font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
@@ -246,6 +254,7 @@ function mkPane(hostId) {
     <div class="panehead">
       <h2>${HOST_NAMES[hostId] || ("host " + hostId)}</h2>
       <span class="status" id="status-${hostId}"></span>
+      <span class="actions" id="actions-${hostId}"></span>
     </div>
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
@@ -410,8 +419,8 @@ function fillRow(hostId, key, s, chart, plot, hist, color, lockScale) {
 function fnode(x, y, w, h, cls, label, sub) {
   const dim = cls === "n-load-off";
   return `<rect class="node ${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/>` +
-    `<text class="label${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
-    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
+    `<text class="label${dim ? " load-off-txt" : ""}" font-size="11" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
+    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" font-size="9" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
 }
 
 function drawFlow(hostId, h, u) {
@@ -442,10 +451,10 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" x="436" y="12" fill="#58a6ff">critical path</text>
-    <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
-    <text class="band" x="436" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
-    <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
+    <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">critical path</text>
+    <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
+    <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     <path class="edge" d="M136,87 L152,87"/>
     <path class="edge" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
@@ -671,11 +680,18 @@ function refresh(hostId) {
           : {disabled: true, tip:
           "This host has a single GPU, so there is no second GPU to move graphics onto. Only the " +
           "T7000 (dGPU + Thor iGPU) can separate rendering from compute."})) +
-      `<div class="startstop">` +
-        `<button class="${primaryCls}" onclick="apply(${hostId})" ${primaryEnabled ? "" : "disabled"}>${primaryLabel}</button>` +
-        `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>` +
-        (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``) +
-      `</div>`;
+      "";
+  }
+
+  // Start/Restart + Stop live up next to the status, not down in the config block — the rows
+  // were getting crowded and the run controls are a different kind of action.
+  const actKey = `${ds}|${dirty}`;
+  if (p.lastActKey !== actKey) {
+    p.lastActKey = actKey;
+    document.getElementById(`actions-${hostId}`).innerHTML =
+      `<button class="${primaryCls}" onclick="apply(${hostId})" ${primaryEnabled ? "" : "disabled"}>${primaryLabel}</button>` +
+      `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>` +
+      (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``);
   }
 }
 

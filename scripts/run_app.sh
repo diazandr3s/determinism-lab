@@ -15,7 +15,20 @@ UNIT=cul-app
 HOST_ID="${HOST_ID:-1}"
 GPU="${GPU:-0}"
 FRAMES="${FRAMES:-0}"
+# Camera source: "off" = real IMX274 sensor pixels (default); a number N = built-in test
+# pattern N (11 = color bars) for lighting-independent bring-up. Latency is identical either way.
+PATTERN="${PATTERN:-off}"
+# Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline).
+SOURCE="${SOURCE:-roce}"
+VIDEO_DEVICE="${VIDEO_DEVICE:-/dev/video0}"
+# 1080p@30 needs MJPG (uncompressed YUYV caps ~5fps at 1080p over USB). The Holoscan
+# V4L2 op decodes MJPG->RGBA internally. Closest the C615 gets to the HSB 4K@60 path.
+VIDEO_WIDTH="${VIDEO_WIDTH:-1920}"
+VIDEO_HEIGHT="${VIDEO_HEIGHT:-1080}"
+VIDEO_FORMAT="${VIDEO_FORMAT:-MJPG}"
+VIDEO_FPS="${VIDEO_FPS:-30}"
 HOME_DIR="$HOME/determinism-lab"
+mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; must exist
 
 stop_app() {
   sudo systemctl stop "$UNIT" 2>/dev/null || true
@@ -35,6 +48,32 @@ case "$ACTION" in
     # When either Holoviz viz flag is passed (--show-camera / --show-depth), the container
     # must present Vulkan on the host's X server, so add the X11 display mounts/env and let
     # the container's root user connect. Otherwise run headless as before.
+    # Per-source app flags: HSB uses the IMX274 test-pattern flag; V4L2 uses the webcam knobs.
+    if [ "$SOURCE" = "v4l2" ]; then
+      # Depth Anything engine is GPU-arch-specific; the Spark (GB10/sm_121) needs its own,
+      # not the T7000 dGPU default baked into the app.
+      APP_FLAGS=(--source v4l2 --video-device "$VIDEO_DEVICE" --video-width "$VIDEO_WIDTH" \
+                 --video-height "$VIDEO_HEIGHT" --video-format "$VIDEO_FORMAT" --video-fps "$VIDEO_FPS" \
+                 --engine "${ENGINE:-/work/models/depth_anything_v2_vits_spark.engine}")
+    else
+      APP_FLAGS=(--pattern "$PATTERN")
+    fi
+
+    # Fast restart: skip the FPGA reset + PTP re-convergence (~30-40s) on a WARM restart, where
+    # the FPGA is still powered and PTP is still locked. Set by the dashboard only for "restart"
+    # (not a cold "start"). Harmless no-op on the V4L2/USB path (no reset there).
+    [ -n "${SKIP_RESET:-}" ]      && APP_FLAGS+=(--skip-reset)
+
+    # Determinism knobs (Stage E): KNOBS is a comma list (k1,k2,k3,k4; empty = all off).
+    # Optional per-host tuning of cores / green-context SM split via env (defaults in the app
+    # target the T7000 dGPU). The container already runs --privileged (needed for SCHED_FIFO).
+    [ -n "${KNOBS:-}" ]           && APP_FLAGS+=(--knobs "$KNOBS")
+    [ -n "${CRITICAL_CORE:-}" ]   && APP_FLAGS+=(--critical-core "$CRITICAL_CORE")
+    [ -n "${LOAD_CORE:-}" ]       && APP_FLAGS+=(--load-core "$LOAD_CORE")
+    [ -n "${DISPATCHER_CORE:-}" ] && APP_FLAGS+=(--dispatcher-core "$DISPATCHER_CORE")
+    [ -n "${CRITICAL_SMS:-}" ]    && APP_FLAGS+=(--critical-sms "$CRITICAL_SMS")
+    [ -n "${LOAD_SMS:-}" ]        && APP_FLAGS+=(--load-sms "$LOAD_SMS")
+
     X11_ARGS=()
     for a in "$@"; do
       case "$a" in
@@ -60,7 +99,7 @@ case "$ACTION" in
         -e NVIDIA_VISIBLE_DEVICES=all -e CUDA_VISIBLE_DEVICES="$GPU" \
         hololink-demo:2.7.0 \
         /work/build/apps/critical_under_load/critical_under_load \
-        --frame-limit "$FRAMES" --pattern 11 --metrics-dir /work/results \
+        --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
         --host-id "$HOST_ID" "$@"
     echo "started (host_id=$HOST_ID gpu=$GPU frames=$FRAMES flags=$*)"
     ;;

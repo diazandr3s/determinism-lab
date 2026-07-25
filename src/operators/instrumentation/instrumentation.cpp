@@ -123,6 +123,12 @@ void InstrumentationOp::stop()
 void InstrumentationOp::compute(holoscan::InputContext& op_input,
     holoscan::OutputContext& /*op_output*/, holoscan::ExecutionContext& /*context*/)
 {
+    // Stamp op entry (host clock) so a spike can be split into host-pipeline time (t1->entry)
+    // vs the GPU stream-drain wait (below).
+    struct timespec entry_ts;
+    clock_gettime(CLOCK_REALTIME, &entry_ts);
+    const int64_t t_entry_ns = int64_t(entry_ts.tv_sec) * kNsPerSecond + int64_t(entry_ts.tv_nsec);
+
     auto maybe_tensor_map = op_input.receive<holoscan::TensorMap>("input");
     if (!maybe_tensor_map || maybe_tensor_map->empty()) {
         throw std::runtime_error("InstrumentationOp: no input tensor received");
@@ -133,11 +139,14 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     // metadata-handling issue on HSB samples can otherwise segfault here).
     auto meta = metadata();
     int64_t timestamp_s = 0, timestamp_ns = 0, received_s = 0, received_ns = 0, frame_number = -1;
+    int64_t metadata_s = 0, metadata_ns = 0;
     if (meta) {
         timestamp_s = meta->get<int64_t>("timestamp_s", 0);
         timestamp_ns = meta->get<int64_t>("timestamp_ns", 0);
         received_s = meta->get<int64_t>("received_s", 0);
         received_ns = meta->get<int64_t>("received_ns", 0);
+        metadata_s = meta->get<int64_t>("metadata_s", 0);
+        metadata_ns = meta->get<int64_t>("metadata_ns", 0);
         frame_number = meta->get<int64_t>("frame_number", -1);
     }
 
@@ -145,6 +154,10 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     cuda_check(cudaMemcpyAsync(pinned_roi_mean_, tensor->data(), sizeof(float),
                    cudaMemcpyDeviceToHost, stream),
         "cudaMemcpyAsync(roi_mean)");
+    struct timespec bsync_ts;
+    clock_gettime(CLOCK_REALTIME, &bsync_ts);
+    const int64_t t_before_sync_ns
+        = int64_t(bsync_ts.tv_sec) * kNsPerSecond + int64_t(bsync_ts.tv_nsec);
     cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
 
     struct timespec now;
@@ -152,6 +165,9 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     const int64_t t2_ns = int64_t(now.tv_sec) * kNsPerSecond + int64_t(now.tv_nsec);
     const int64_t t0_ns = timestamp_s * kNsPerSecond + timestamp_ns;
     const int64_t t1_ns = received_s * kNsPerSecond + received_ns;
+    // FPGA end-of-frame (metadata packet formation): splits transport (t1-t0) into
+    // FPGA readout (t0->tm) vs transmit + host receiver wake-up (tm->t1).
+    const int64_t tm_ns = metadata_s * kNsPerSecond + metadata_ns;
     if ((timestamp_s == 0) && (timestamp_ns == 0)) {
         missing_timestamp_count_++;
     }
@@ -179,12 +195,33 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     }
     frame_count_++;
 
+    // Spike-triggered breakdown (rare -> no flood): where does a compute spike live?
+    //   upstream (t1->entry) = receive to this op = CSI/Bayer + ROI-reduce + host scheduling
+    //   gpu_sync_wait (before_sync->t2) = stream drain (ROI kernel + D2H) blocked behind the GPU
+    constexpr double kSpikeThresholdUs = 4000.0;
+    if (double(t2_ns - t1_ns) / 1e3 > kSpikeThresholdUs) {
+        std::printf("SPIKE frame %6ld: t2-t1=%9.1f us | upstream(t1->entry)=%9.1f  launch=%7.1f  "
+                    "gpu_sync_wait=%9.1f us  (drops=%u)\n",
+            static_cast<long>(frame_number), double(t2_ns - t1_ns) / 1e3,
+            double(t_entry_ns - t1_ns) / 1e3, double(t_before_sync_ns - t_entry_ns) / 1e3,
+            double(t2_ns - t_before_sync_ns) / 1e3, drops_.load(std::memory_order_relaxed));
+        std::fflush(stdout);
+    }
+
     if ((frame_count_ % print_every_.get()) == 1 || print_every_.get() == 1) {
+        // Base line is common to both builds. The FPGA-readout vs transmit split only
+        // makes sense when the FPGA end-of-frame stamp is present (HSB/RoCE path); the
+        // Spark V4L2 path has no t0/metadata, so we omit the split there.
         std::printf(
-            "frame %6ld (hsb %ld): t1-t0=%9.1f us  t2-t1=%9.1f us  t2-t0=%9.1f us  roi=%.1f\n",
+            "frame %6ld (hsb %ld): t1-t0=%9.1f us  t2-t1=%9.1f us  t2-t0=%9.1f us  roi=%.1f",
             static_cast<long>(frame_count_), static_cast<long>(frame_number),
             static_cast<double>(t1_ns - t0_ns) / 1e3, static_cast<double>(t2_ns - t1_ns) / 1e3,
             static_cast<double>(t2_ns - t0_ns) / 1e3, static_cast<double>(*pinned_roi_mean_));
+        if (tm_ns > 0 && t0_ns > 0) {
+            std::printf("  | readout(t0->tm)=%9.1f us  xmit+host(tm->t1)=%9.1f us",
+                static_cast<double>(tm_ns - t0_ns) / 1e3, static_cast<double>(t1_ns - tm_ns) / 1e3);
+        }
+        std::printf("\n");
         std::fflush(stdout);
     }
 }

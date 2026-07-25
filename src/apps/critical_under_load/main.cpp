@@ -7,6 +7,7 @@
  */
 
 #include <getopt.h>
+#include <sys/utsname.h>
 
 #include <chrono>
 #include <cstdint>
@@ -15,9 +16,13 @@
 #include <ctime>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 
+// HSB/RoCE front-end (T7000/Mini). Absent on the DGX Spark build (HAVE_HOLOLINK off).
+#ifdef HAVE_HOLOLINK
 #include <hololink/common/cuda_helper.hpp>
 #include <hololink/core/data_channel.hpp>
 #include <hololink/core/enumerator.hpp>
@@ -27,14 +32,23 @@
 #include <hololink/operators/image_processor/image_processor.hpp>
 #include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+#endif
 
 #include <holoscan/holoscan.hpp>
-#include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
+// Holoscan-only ops used by BOTH front-ends (the Depth Anything load branch and viz
+// run on every platform, HSB or USB), so these are never gated on hololink.
 #include <holoscan/operators/format_converter/format_converter.hpp>
 #include <holoscan/operators/holoviz/holoviz.hpp>
 #include <holoscan/operators/inference/inference.hpp>
+#include <holoscan/operators/v4l2_video_capture/v4l2_video_capture.hpp>
+#ifdef HAVE_HOLOLINK
+#include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
+#endif
+
+#include "knobs.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "operators/arrival_stamp/arrival_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
@@ -52,6 +66,177 @@ struct MetricsConfig {
     int64_t knobs = 0; // KnobBit bitmask
 };
 
+// USB/V4L2 baseline (DGX Spark, or any host via --source v4l2). Reuses the exact
+// measurement tail of the HSB critical path:
+//   V4L2VideoCaptureOp -> ArrivalStampOp (t1) -> FormatConverterOp (RGBA8888 tensor)
+//     -> RoiReduceOp (128^2 mean) -> InstrumentationOp (t2).
+// No hololink dependency, so it builds on the Spark's Holoscan-only image.
+class UsbBaselineApp : public holoscan::Application {
+public:
+    UsbBaselineApp(std::string video_device, int32_t width, int32_t height,
+        std::string pixel_format, float frame_rate, int64_t frame_limit, bool enable_load,
+        const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
+        bool show_depth, const determinism_lab::KnobConfig& knobs)
+        : video_device_(std::move(video_device))
+        , width_(width)
+        , height_(height)
+        , pixel_format_(std::move(pixel_format))
+        , frame_rate_(frame_rate)
+        , frame_limit_(frame_limit)
+        , enable_load_(enable_load)
+        , engine_path_(engine_path)
+        , metrics_(metrics)
+        , show_camera_(show_camera)
+        , show_depth_(show_depth)
+        , knobs_(knobs)
+    {
+    }
+    UsbBaselineApp() = delete;
+
+    void compose() override
+    {
+        using namespace holoscan;
+
+        std::shared_ptr<Condition> condition;
+        if (frame_limit_) {
+            condition = make_condition<CountCondition>("count", frame_limit_);
+        } else {
+            condition = make_condition<BooleanCondition>("ok", true);
+        }
+
+        // K3 green context (null when off/unsupported -> empty ArgLists -> default streams).
+        auto gc = determinism_lab::make_green_context_pools(*this, knobs_);
+        ArgList crit_stream, load_stream;
+        if (gc.active) {
+            crit_stream.add(Arg("cuda_stream_pool", gc.critical));
+            load_stream.add(Arg("cuda_stream_pool", gc.load));
+        }
+
+        // V4L2 capture converts to RGBA8888 by default (pass_through off). width/height/
+        // frame_rate=0 means "device default"; pixel_format is a fourcc string (e.g. YUYV).
+        auto source = make_operator<ops::V4L2VideoCaptureOp>("v4l2", condition,
+            Arg("device", video_device_), Arg("width", static_cast<uint32_t>(width_)),
+            Arg("height", static_cast<uint32_t>(height_)), Arg("frame_rate", frame_rate_),
+            Arg("pixel_format", pixel_format_),
+            Arg("allocator", make_resource<UnboundedAllocator>("v4l2_pool")));
+
+        auto stamp = make_operator<determinism_lab::ArrivalStampOp>("arrival_stamp");
+
+        // Critical branch: RGBA8888 passthrough into a named tensor so RoiReduceOp gets a
+        // TensorMap, then the same ROI-mean -> Benchmark tail as the HSB path.
+        auto format_converter = make_operator<ops::FormatConverterOp>("v4l2_fc",
+            Arg("in_dtype", std::string("rgba8888")), Arg("out_dtype", std::string("rgba8888")),
+            Arg("out_tensor_name", std::string("frame")),
+            Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_pool")), crit_stream);
+
+        auto roi_reduce = make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
+            Arg("roi_width", 128), Arg("roi_height", 128), crit_stream);
+
+        const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
+        auto instrumentation = make_operator<determinism_lab::InstrumentationOp>(
+            "instrumentation", Arg("record_capacity", record_capacity),
+            Arg("print_every", int64_t { 30 }), Arg("metrics_file", metrics_.metrics_file));
+
+        add_flow(source, stamp, { { "signal", "input" } });
+        add_flow(stamp, format_converter, { { "output", "source_video" } });
+        add_flow(format_converter, roi_reduce, { { "tensor", "input" } });
+        add_flow(roi_reduce, instrumentation, { { "output", "input" } });
+
+        std::vector<std::shared_ptr<Operator>> critical_ops {
+            source, stamp, format_converter, roi_reduce, instrumentation,
+        };
+        std::vector<std::shared_ptr<Operator>> load_ops;
+
+        // Optional camera-view Holoviz: a second consumer of the RGBA frame off the arrival
+        // stamp. Metadata OFF (like the HSB viz) so it never races the critical metadata.
+        if (show_camera_) {
+            auto holoviz_camera = make_operator<ops::HolovizOp>("holoviz_camera",
+                Arg("headless", false), Arg("framebuffer_srgb", true),
+                Arg("window_title", std::string("Determinism Lab -- Camera")));
+            holoviz_camera->enable_metadata(false);
+            add_flow(stamp, holoviz_camera, { { "output", "receivers" } });
+        }
+
+        // The load branch is scoped so the critical-branch thread pinning (K1/K2) below runs
+        // whether or not the antagonist is enabled.
+        if (enable_load_) {
+        // GPU-load branch (Depth Anything ViT-S) -- the antagonist that saturates the GPU
+        // against the critical path. Present on ALL platforms so the contention story is the
+        // same everywhere. The V4L2 frame is already RGBA8888, so unlike the Bayer/HSB path we
+        // need only a single FormatConverter to reach the engine input (RGB 518x518 float32).
+        auto fc_load = make_operator<ops::FormatConverterOp>("v4l2_fc_load",
+            Arg("in_dtype", std::string("rgba8888")),
+            Arg("out_tensor_name", std::string("preprocessed")),
+            Arg("out_dtype", std::string("float32")), Arg("resize_width", 518),
+            Arg("resize_height", 518), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
+            Arg("out_channel_order", std::vector<int> { 0, 1, 2 }),
+            Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_load_pool")), load_stream);
+
+        ops::InferenceOp::DataMap model_path_map;
+        model_path_map.insert("depth", engine_path_);
+        ops::InferenceOp::DataVecMap pre_processor_map;
+        pre_processor_map.insert("depth", { "preprocessed" });
+        ops::InferenceOp::DataVecMap inference_map;
+        inference_map.insert("depth", { "inference_output" });
+        auto da_inference = make_operator<ops::InferenceOp>("da_inference",
+            Arg("backend", std::string("trt")), Arg("model_path_map", model_path_map),
+            Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
+            Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
+            Arg("enable_fp16", true),
+            Arg("allocator", make_resource<UnboundedAllocator>("v4l2_inference_pool")),
+            load_stream);
+        load_ops = { fc_load, da_inference };
+
+        // Metadata OFF on the whole load/viz branch (discard-output antagonist): a second
+        // metadata-consuming fan-out off the stamp would race MetadataDictionary::update on
+        // the multithreaded scheduler (see the HSB load-branch note).
+        for (auto& op : { std::static_pointer_cast<holoscan::Operator>(fc_load),
+                 std::static_pointer_cast<holoscan::Operator>(da_inference) }) {
+            op->enable_metadata(false);
+        }
+
+        add_flow(stamp, fc_load, { { "output", "source_video" } });
+        add_flow(fc_load, da_inference, { { "tensor", "receivers" } });
+
+        if (show_depth_) {
+            auto depth_colorize = make_operator<determinism_lab::DepthColorizeOp>("depth_colorize");
+            auto holoviz_depth = make_operator<ops::HolovizOp>("holoviz_depth",
+                Arg("headless", false), Arg("framebuffer_srgb", true),
+                Arg("window_title", std::string("Determinism Lab -- Depth")));
+            for (auto& op : { std::static_pointer_cast<holoscan::Operator>(depth_colorize),
+                     std::static_pointer_cast<holoscan::Operator>(holoviz_depth) }) {
+                op->enable_metadata(false);
+            }
+            add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
+            add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
+        } else {
+            auto null_sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
+            null_sink->enable_metadata(false);
+            add_flow(da_inference, null_sink, { { "transmitter", "input" } });
+        }
+        }  // end if (enable_load_)
+
+        // K1/K2: pin the two branches onto their own worker threads/cores. On the Spark (non-RT
+        // DGX-OS kernel) K1 auto-degrades to default-priority pinning (have_rt_kernel=false).
+        determinism_lab::apply_thread_pinning(*this, knobs_, critical_ops, load_ops);
+    }
+
+private:
+    const std::string video_device_;
+    const int32_t width_;
+    const int32_t height_;
+    const std::string pixel_format_;
+    const float frame_rate_;
+    const int64_t frame_limit_;
+    const bool enable_load_ = false;
+    const std::string engine_path_;
+    const MetricsConfig metrics_;
+    const bool show_camera_ = false;
+    const bool show_depth_ = false;
+    const determinism_lab::KnobConfig knobs_;
+};
+
+#ifdef HAVE_HOLOLINK
 class CriticalUnderLoadApp : public holoscan::Application {
 public:
     explicit CriticalUnderLoadApp(CUcontext cuda_context, int cuda_device_ordinal,
@@ -59,7 +244,7 @@ public:
         std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera,
         hololink::sensors::imx274_mode::Mode camera_mode, int64_t frame_limit, bool enable_load,
         const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
-        bool show_depth)
+        bool show_depth, const determinism_lab::KnobConfig& knobs)
         : cuda_context_(cuda_context)
         , cuda_device_ordinal_(cuda_device_ordinal)
         , hololink_channel_(hololink_channel)
@@ -73,6 +258,7 @@ public:
         , metrics_(metrics)
         , show_camera_(show_camera)
         , show_depth_(show_depth)
+        , knobs_(knobs)
     {
     }
     CriticalUnderLoadApp() = delete;
@@ -88,6 +274,17 @@ public:
             condition = make_condition<BooleanCondition>("ok", true);
         }
         camera_->set_mode(camera_mode_);
+
+        // K3: green-context SM partitions. Pools are null when K3 is off/unsupported, in which
+        // case these ArgLists stay empty and every operator keeps its default stream. When
+        // active, the critical kernel is bound to the critical partition and the load branch to
+        // the load partition, so the antagonist physically cannot occupy the critical SMs.
+        auto gc = determinism_lab::make_green_context_pools(*this, knobs_);
+        ArgList crit_stream, load_stream;
+        if (gc.active) {
+            crit_stream.add(Arg("cuda_stream_pool", gc.critical));
+            load_stream.add(Arg("cuda_stream_pool", gc.load));
+        }
 
         auto csi_to_bayer_pool = make_resource<BlockMemoryPool>("csi_to_bayer_pool",
             1, // storage_type: device memory
@@ -108,7 +305,7 @@ public:
             Arg("device_stop", std::function<void()>([this] { camera_->stop(); })));
 
         auto roi_reduce_operator = make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
-            Arg("roi_width", 128), Arg("roi_height", 128));
+            Arg("roi_width", 128), Arg("roi_height", 128), crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
         auto instrumentation_operator = make_operator<determinism_lab::InstrumentationOp>(
@@ -118,6 +315,13 @@ public:
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
         add_flow(csi_to_bayer_operator, roi_reduce_operator, { { "output", "input" } });
         add_flow(roi_reduce_operator, instrumentation_operator, { { "output", "input" } });
+
+        // Critical branch operators (K1/K2 pin these to their own worker/core). The camera-view
+        // Holoviz fan-out (below) is deliberately excluded — it is a separate rendering load.
+        std::vector<std::shared_ptr<Operator>> critical_ops {
+            receiver_operator, csi_to_bayer_operator, roi_reduce_operator, instrumentation_operator,
+        };
+        std::vector<std::shared_ptr<Operator>> load_ops;
 
         const auto bayer_format_viz = camera_->get_bayer_format();
         const auto pixel_format_viz = camera_->get_pixel_format();
@@ -163,10 +367,9 @@ public:
             add_flow(demosaic_camera, holoviz_camera, { { "transmitter", "receivers" } });
         }
 
-        if (!enable_load_) {
-            return;
-        }
-
+        // The load branch is scoped so the critical-branch thread pinning (K1/K2) below runs
+        // whether or not the antagonist is enabled.
+        if (enable_load_) {
         // GPU-load branch (Depth Anything ViT-S): fan out the same Bayer frame off
         // csi_to_bayer, run the heavy transformer to create GPU contention, discard the
         // result. Exists only to pressure the shared GPU against the critical branch.
@@ -184,7 +387,7 @@ public:
             3);
         auto demosaic_load = make_operator<ops::BayerDemosaicOp>("demosaic_load",
             Arg("pool", demosaic_pool), Arg("generate_alpha", true), Arg("alpha_value", 65535),
-            Arg("bayer_grid_pos", int(bayer_format)), Arg("interpolation_mode", 0));
+            Arg("bayer_grid_pos", int(bayer_format)), Arg("interpolation_mode", 0), load_stream);
 
         // Preprocess to the engine input (RGB 518x518 float32 [0,1], matching the holohub
         // depth_anything_v2 app; NO ImageNet mean/std). FormatConverter only reaches float32
@@ -195,17 +398,17 @@ public:
         // stage (as in holohub), not on the 16-bit input.
         auto fc1 = make_operator<ops::FormatConverterOp>("fc1_load",
             Arg("in_dtype", std::string("rgba16161616")), Arg("out_dtype", std::string("rgb888")),
-            Arg("pool", make_resource<UnboundedAllocator>("fc1_pool_load")));
+            Arg("pool", make_resource<UnboundedAllocator>("fc1_pool_load")), load_stream);
         auto fc2 = make_operator<ops::FormatConverterOp>("fc2_load",
             Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
-            Arg("pool", make_resource<UnboundedAllocator>("fc2_pool_load")));
+            Arg("pool", make_resource<UnboundedAllocator>("fc2_pool_load")), load_stream);
         auto format_converter_load = make_operator<ops::FormatConverterOp>("fc3_load",
             Arg("in_dtype", std::string("rgba8888")),
             Arg("out_tensor_name", std::string("preprocessed")),
             Arg("out_dtype", std::string("float32")), Arg("resize_width", 518),
             Arg("resize_height", 518), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
             Arg("out_channel_order", std::vector<int>{ 0, 1, 2 }),
-            Arg("pool", make_resource<UnboundedAllocator>("fc3_pool_load")));
+            Arg("pool", make_resource<UnboundedAllocator>("fc3_pool_load")), load_stream);
 
         // Depth Anything TensorRT engine. model "depth" -> preprocessed input tensor;
         // output named "inference_output" (engine bindings INPUT__0 / output_old handled
@@ -221,7 +424,14 @@ public:
             Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
             Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
             Arg("enable_fp16", true),
-            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool_load")));
+            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool_load")),
+            load_stream);
+
+        // Load-branch operators (K1/K2 pin these to a separate worker/core so the antagonist
+        // never shares the critical branch's thread). image_processor_load is included for
+        // pinning even though it keeps its default stream (hololink op; no green-ctx binding).
+        load_ops = { image_processor_load, demosaic_load, fc1, fc2, format_converter_load,
+            da_inference };
 
         // The load branch is a discard-output antagonist that needs no frame metadata.
         // With app metadata enabled + fan-out + the multithreaded scheduler, having a
@@ -267,6 +477,11 @@ public:
             null_sink->enable_metadata(false);
             add_flow(da_inference, null_sink, { { "transmitter", "input" } });
         }
+        }  // end if (enable_load_)
+
+        // K1/K2: pin the two branches onto their own worker threads/cores (SCHED_FIFO for the
+        // critical branch under K1). No-op when neither pinning knob is set.
+        determinism_lab::apply_thread_pinning(*this, knobs_, critical_ops, load_ops);
     }
 
 private:
@@ -283,6 +498,7 @@ private:
     const MetricsConfig metrics_;
     const bool show_camera_ = false;
     const bool show_depth_ = false;
+    const determinism_lab::KnobConfig knobs_;
 };
 
 // ptp_synchronize() only waits for FPGA_PTP_SYNC_STAT (sync messages seen);
@@ -313,6 +529,7 @@ bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololin
     }
     return true;
 }
+#endif // HAVE_HOLOLINK
 
 void usage(const char* program)
 {
@@ -320,6 +537,16 @@ void usage(const char* program)
         << "Usage: " << program << " [options]" << std::endl
         << "Options:" << std::endl
         << "  -h, --help                  display this information" << std::endl
+        << "  --source=roce|v4l2          front-end: HSB/IMX274 (default) or USB webcam"
+        << std::endl
+        << "  --video-device=PATH         V4L2 device for --source v4l2 (default /dev/video0)"
+        << std::endl
+        << "  --video-width=N             V4L2 width (default 640; 0 = device default)" << std::endl
+        << "  --video-height=N            V4L2 height (default 480; 0 = device default)"
+        << std::endl
+        << "  --video-format=FOURCC       V4L2 pixel format (default YUYV; e.g. MJPG)" << std::endl
+        << "  --video-fps=F               V4L2 frame rate (default 30; 0 = device default)"
+        << std::endl
         << "  --hololink=IP               IP address of the HSB (default 192.168.0.3)" << std::endl
         << "  --ibv-name=NAME             IBV device to use (default roceP4p3s0f1)" << std::endl
         << "  --ibv-port=N                IBV port (default 1)" << std::endl
@@ -336,6 +563,36 @@ void usage(const char* program)
         << "  --show-depth                present a depth-map Holoviz window (needs --load + X11)"
         << std::endl
         << "  --log-level=LEVEL           trace|debug|info|warn|error (default info)" << std::endl;
+}
+
+// One EBS configuration used by EVERY source (roce/coe/v4l2) so cross-device latency is a
+// fair comparison, not an artifact of scheduler settings. The periodic dispatcher wake-up
+// is gated to >=8 workers by default; we run 3, so a light/idle graph would otherwise lag
+// ~2 frame periods until a busy op pumps it (observed on the Spark V4L2 baseline). These
+// args re-enable prompt dispatch for a 3-worker graph. Verified: no regression on T7000/HSB.
+void configure_scheduler(holoscan::Application& app, const std::string& mode, int workers)
+{
+    // "busypoll" (default): keep an idle multi-worker graph responsive without a busy op to pump
+    // it (else it lags ~2 frame periods -- see the Spark V4L2 baseline, whose source posts no
+    // async events between frames). Workers stay awake (queue-stealing) so the periodic
+    // dispatcher notify keeps firing; min_workers=1 enables it for our workers.
+    // "simple": stock EBS, no busy-poll. Exposed via --scheduler so the busy-poll cost can be
+    // A/B'd on identical hardware without a rebuild between runs.
+    // worker_thread_number is exposed via --workers: with the antagonist branch, >1 worker is
+    // needed for concurrency, but the multi-worker inter-op handoff adds ~0.5ms to the critical
+    // chain vs a single worker (regression hunt); pinning the chain (K2) recovers it.
+    holoscan::ArgList args;
+    args.add(holoscan::Arg("worker_thread_number", static_cast<int64_t>(workers)));
+    if (mode != "simple") {
+        args.add(holoscan::Arg("enable_worker_postcheck_fastpath", true));
+        args.add(holoscan::Arg("enable_queue_stealing", true));
+        args.add(holoscan::Arg("postcheck_fallback_notify_min_workers", static_cast<int64_t>(1)));
+        args.add(holoscan::Arg("postcheck_fallback_notify_interval", static_cast<int64_t>(1)));
+        args.add(holoscan::Arg("postcheck_fallback_notify_min_period_ns", static_cast<int64_t>(10000)));
+    }
+    app.scheduler(app.make_scheduler<holoscan::EventBasedScheduler>("event-based", args));
+    std::cout << "scheduler: EventBasedScheduler mode=" << mode << " workers=" << workers
+              << std::endl;
 }
 
 } // anonymous namespace
@@ -358,8 +615,43 @@ int main(int argc, char** argv)
     MetricsConfig metrics;
     holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
 
+    // Front-end selection. "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK);
+    // "v4l2" = USB webcam via Holoscan's V4L2 op (the DGX Spark baseline).
+    std::string source = "roce";
+    std::string scheduler_mode = "busypoll"; // busypoll (default) | simple  -- for A/B testing
+    int scheduler_workers = 3; // EBS worker_thread_number (--workers); 1 = single-thread chain
+
+    // Determinism knobs (Stage E), each independently toggleable at runtime via --knobs.
+    // k1 = RT priority + CPU core isolation, k2 = scheduler thread pinning,
+    // k3 = CUDA green context (SM partition), k4 = GPU-resident graph (bonus).
+    // Defaults for cores/SMs are the risk-spike-validated values for the T7000 dGPU
+    // (188 SMs; SM partitions must be multiples of 4). run_app.sh can override per host.
+    bool knob_k1 = false, knob_k2 = false, knob_k3 = false, knob_k4 = false;
+    int critical_core = 7, load_core = 9; // isolated cores for the critical vs load workers
+    int dispatcher_core = 5;              // EBS dispatcher core (env-pinned; must not be a worker)
+    int critical_sms = 16, load_sms = 168; // green-context SM split (dGPU: [16,168])
+    std::string video_device = "/dev/video0";
+    int32_t video_width = 640;
+    int32_t video_height = 480;
+    std::string video_format = "YUYV"; // fourcc; e.g. YUYV (uncompressed) or MJPG
+    double video_fps = 30.0;
+
     const struct option long_options[] = {
         { "help", no_argument, nullptr, 'h' },
+        { "source", required_argument, nullptr, 0 },
+        { "scheduler", required_argument, nullptr, 0 },
+        { "workers", required_argument, nullptr, 0 },
+        { "knobs", required_argument, nullptr, 0 },
+        { "critical-core", required_argument, nullptr, 0 },
+        { "load-core", required_argument, nullptr, 0 },
+        { "dispatcher-core", required_argument, nullptr, 0 },
+        { "critical-sms", required_argument, nullptr, 0 },
+        { "load-sms", required_argument, nullptr, 0 },
+        { "video-device", required_argument, nullptr, 0 },
+        { "video-width", required_argument, nullptr, 0 },
+        { "video-height", required_argument, nullptr, 0 },
+        { "video-format", required_argument, nullptr, 0 },
+        { "video-fps", required_argument, nullptr, 0 },
         { "hololink", required_argument, nullptr, 0 },
         { "ibv-name", required_argument, nullptr, 0 },
         { "ibv-port", required_argument, nullptr, 0 },
@@ -395,7 +687,53 @@ int main(int argc, char** argv)
         }
         const std::string name(long_options[option_index].name);
         try {
-            if (name == "hololink") {
+            if (name == "source") {
+                source = argument;
+            } else if (name == "scheduler") {
+                scheduler_mode = argument;
+            } else if (name == "workers") {
+                scheduler_workers = std::stoi(argument);
+            } else if (name == "knobs") {
+                // comma-separated knob names (case-sensitive): e.g. --knobs=k1,k3. Selects which
+                // determinism knobs configure_knobs() applies AND reports them in the .json sidecar
+                // so the dashboard lights the K1..K4 tags. Empty/"none" => all knobs off.
+                std::stringstream ss(argument);
+                std::string tok;
+                while (std::getline(ss, tok, ',')) {
+                    if (tok == "k1") {
+                        knob_k1 = true;
+                    } else if (tok == "k2") {
+                        knob_k2 = true;
+                    } else if (tok == "k3") {
+                        knob_k3 = true;
+                    } else if (tok == "k4") {
+                        knob_k4 = true;
+                    } else if (!tok.empty() && (tok != "none")) {
+                        std::cerr << "warning: unknown knob \"" << tok << "\" (expected k1..k4)"
+                                  << std::endl;
+                    }
+                }
+            } else if (name == "critical-core") {
+                critical_core = std::stoi(argument);
+            } else if (name == "load-core") {
+                load_core = std::stoi(argument);
+            } else if (name == "dispatcher-core") {
+                dispatcher_core = std::stoi(argument);
+            } else if (name == "critical-sms") {
+                critical_sms = std::stoi(argument);
+            } else if (name == "load-sms") {
+                load_sms = std::stoi(argument);
+            } else if (name == "video-device") {
+                video_device = argument;
+            } else if (name == "video-width") {
+                video_width = std::stoi(argument);
+            } else if (name == "video-height") {
+                video_height = std::stoi(argument);
+            } else if (name == "video-format") {
+                video_format = argument;
+            } else if (name == "video-fps") {
+                video_fps = std::stod(argument);
+            } else if (name == "hololink") {
                 hololink_ip = argument;
             } else if (name == "ibv-name") {
                 ibv_name = argument;
@@ -451,6 +789,7 @@ int main(int argc, char** argv)
             return EXIT_FAILURE;
         }
     }
+#ifdef HAVE_HOLOLINK
     if ((camera_mode_index < 0)
         || (camera_mode_index >= hololink::sensors::imx274_mode::IMX274_MODE_COUNT)) {
         std::cerr << "Invalid --camera-mode " << camera_mode_index << std::endl;
@@ -458,6 +797,7 @@ int main(int argc, char** argv)
     }
     const auto camera_mode
         = static_cast<hololink::sensors::imx274_mode::Mode>(camera_mode_index);
+#endif
     // The depth-map viz shows the Depth Anything output, which only exists on the load
     // branch; without --load there is nothing to display, so ignore --show-depth.
     if (show_depth && !enable_load) {
@@ -467,9 +807,45 @@ int main(int argc, char** argv)
         show_depth = false;
     }
     // Reflect load state into the knobs bitmask so the dashboard annotates it (b0=load).
-    metrics.source = 3; // roce (T7000); refine per --transport in Stage F
+    if (source == "v4l2") {
+        metrics.source = 0; // usb
+        metrics.gpu_target = 1; // GB10 is an integrated GPU
+    } else {
+        metrics.source = 3; // roce (T7000); refine per --transport in Stage F
+    }
     if (enable_load) {
         metrics.knobs |= determinism_lab::kKnobLoad;
+    }
+    if (knob_k1) {
+        metrics.knobs |= determinism_lab::kKnobK1;
+    }
+    if (knob_k2) {
+        metrics.knobs |= determinism_lab::kKnobK2;
+    }
+    if (knob_k3) {
+        metrics.knobs |= determinism_lab::kKnobK3;
+    }
+    if (knob_k4) {
+        metrics.knobs |= determinism_lab::kKnobK4;
+    }
+
+    // Assemble the runtime knob configuration for Stage E. dev_id 0 because CUDA_VISIBLE_DEVICES
+    // already selects the target GPU. have_rt_kernel gates K1 (RT) to a no-op on non-RT hosts.
+    determinism_lab::KnobConfig knobs;
+    knobs.k1_rt = knob_k1;
+    knobs.k2_threads = knob_k2;
+    knobs.k3_greenctx = knob_k3;
+    knobs.k4_resident = knob_k4;
+    knobs.critical_core = critical_core;
+    knobs.load_core = load_core;
+    knobs.dispatcher_core = dispatcher_core;
+    knobs.critical_sms = critical_sms;
+    knobs.load_sms = load_sms;
+    knobs.dev_id = 0;
+    {
+        struct utsname un {};
+        knobs.have_rt_kernel = (uname(&un) == 0)
+            && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
     }
     // Each run gets its own timestamped file (+ JSON sidecar with the config) so runs
     // never mix; the Mac dashboard tails the newest. See dashboard/server/aggregator.py.
@@ -502,6 +878,27 @@ int main(int argc, char** argv)
     try {
         holoscan::set_log_level(log_level);
 
+        // V4L2/USB baseline: no HSB, no PTP, no CUDA driver context needed (the
+        // Holoscan ops use the CUDA runtime). Same measurement tail as the HSB path.
+        if (source == "v4l2") {
+            std::cout << "critical_under_load: source=v4l2 device=" << video_device << " "
+                      << video_width << "x" << video_height << " " << video_format << " @"
+                      << video_fps << "fps frame-limit=" << frame_limit << std::endl;
+            auto application = holoscan::make_application<UsbBaselineApp>(video_device,
+                video_width, video_height, video_format, static_cast<float>(video_fps),
+                frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs);
+            // t1/t2 flow to InstrumentationOp through the app metadata dictionary.
+            application->enable_metadata(true);
+            configure_scheduler(*application, scheduler_mode, scheduler_workers);
+            // K1 (must precede run()). No-op unless k1 on; RT auto-degrades on the non-RT Spark.
+            determinism_lab::apply_dispatcher_env(knobs);
+            determinism_lab::apply_pm_qos(knobs);
+            std::cout << "Calling run" << std::endl;
+            application->run();
+            return EXIT_SUCCESS;
+        }
+
+#ifdef HAVE_HOLOLINK
         std::cout << "critical_under_load: hololink=" << hololink_ip << " ibv=" << ibv_name
                   << " expander-configuration=" << expander_configuration
                   << " camera-mode=" << camera_mode_index << " frame-limit=" << frame_limit
@@ -524,11 +921,13 @@ int main(int argc, char** argv)
 
         auto application = holoscan::make_application<CriticalUnderLoadApp>(cu_context,
             cu_device_ordinal, hololink_channel, ibv_name, ibv_port, camera, camera_mode,
-            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth);
+            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
-        application->scheduler(application->make_scheduler<holoscan::EventBasedScheduler>(
-            "event-based", holoscan::Arg("worker_thread_number", static_cast<int64_t>(3))));
+        configure_scheduler(*application, scheduler_mode, scheduler_workers);
+        // K1 (must precede run(), which activates the graph + reads the dispatcher env).
+        determinism_lab::apply_dispatcher_env(knobs);
+        determinism_lab::apply_pm_qos(knobs);
 
         // Camera setup sequence, mirroring examples/imx274_player.cpp.
         std::shared_ptr<hololink::Hololink> hololink = hololink_channel.hololink();
@@ -565,6 +964,12 @@ int main(int argc, char** argv)
         hololink->stop();
 
         CudaCheck(cuDevicePrimaryCtxRelease(cu_device));
+#else
+        std::cerr << "This build has no hololink support (built with HAVE_HOLOLINK=OFF); "
+                     "use --source v4l2."
+                  << std::endl;
+        return EXIT_FAILURE;
+#endif // HAVE_HOLOLINK
     } catch (std::exception& e) {
         std::cout << e.what() << std::endl;
         return -1;

@@ -36,6 +36,15 @@ HOSTS = {
     3: ("spark", "~/determinism-lab/results"),
 }
 
+# Per-host front-end for run_app.sh. The Spark has no HSB; it runs the USB webcam
+# via Holoscan's V4L2 op (same critical-path measurement). Others default to roce.
+HOST_SOURCE = {3: "v4l2"}
+
+# Per-host green-context (K3) SM split (critical, load). Defaults in the app target the T7000
+# dGPU (188 SMs -> [16,168]). The Spark's GB10 has 48 SMs and realizes 16-SM groups, so it needs
+# [16,32] (composable from 3x16); [8,40] is NOT realizable on GB10's grouping.
+GREENCTX_SMS = {3: (16, 32)}
+
 _lock = threading.Lock()
 DISCARD_SECONDS = 3.0  # discard each run's first seconds (frame-1 CUDA/TRT/Holoviz warmup,
 #                        GPU clock ramp, settling). Steady-state by ~1s; 3s = margin. Tunable.
@@ -43,12 +52,14 @@ START_GRACE = 60.0  # after a start/restart request, show "starting" until data 
 
 state = defaultdict(
     lambda: {
-        "compute": deque(maxlen=WINDOW),
+        "compute": deque(maxlen=WINDOW),    # t2-t1 (host compute, critical path)
+        "transport": deque(maxlen=WINDOW),  # t1-t0 (photon->host); HSB only (needs FPGA t0)
         "frames": deque(maxlen=WINDOW),
         "run_id": None,
         "config": {},
         "last_rx": 0.0,
-        "run_max": 0.0,  # historical worst-case THIS run (post-warmup)
+        "run_max": 0.0,            # historical worst-case compute THIS run (post-warmup)
+        "run_max_transport": 0.0,  # historical worst-case transport THIS run (post-warmup)
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
     }
@@ -124,10 +135,12 @@ def host_worker(host_id, alias, rdir):
             with _lock:
                 st = state[host_id]
                 st["compute"].clear()
+                st["transport"].clear()
                 st["frames"].clear()
                 st["run_id"] = cfg.get("run_id")
                 st["config"] = cfg
                 st["run_max"] = 0.0
+                st["run_max_transport"] = 0.0
                 st["run_started_at"] = None
             tail = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5",
@@ -162,6 +175,13 @@ def host_worker(host_id, alias, rdir):
                     st["frames"].append(_f)
                     if c > st["run_max"]:
                         st["run_max"] = c
+                    # Photon->host (t1-t0) only exists when the FPGA stamps t0 (HSB/RoCE path).
+                    # The USB/V4L2 baseline (Spark) has no t0, so t0==0 -> series stays empty.
+                    if t0 > 0:
+                        tr = (t1 - t0) / 1e6  # milliseconds
+                        st["transport"].append(tr)
+                        if tr > st["run_max_transport"]:
+                            st["run_max_transport"] = tr
                 st["last_rx"] = now
             buf = buf[n * rec :]
 
@@ -192,6 +212,11 @@ def snapshot():
             if s and st["run_max"] > 0:
                 s["max"] = round(st["run_max"], 1)  # historical worst-case this run (post-warmup)
 
+            transport = list(st["transport"])
+            st_t = stats(transport)
+            if st_t and st["run_max_transport"] > 0:
+                st_t["max"] = round(st["run_max_transport"], 1)
+
             out["hosts"][host_id] = {
                 "status": status,
                 "online": status == "live",  # kept for button enable/disable
@@ -203,9 +228,16 @@ def snapshot():
                 "knobs": knobs,
                 "run_id": st["run_id"],
                 "gaps": 0,
-                "stats": s,
+                "stats": s,  # back-compat alias for compute
+                "stats_compute": s,
+                "stats_transport": st_t,
                 "chart_frames": list(st["frames"])[-CHART:],
                 "chart_compute": [round(x, 3) for x in compute[-CHART:]],  # ms
+                "chart_transport": [round(x, 3) for x in transport[-CHART:]],  # ms
+                # photon->host exists only on the HSB/RoCE path (FPGA stamps t0). Key off the
+                # host's configured source so the row is stable across offline/live (an idle
+                # T7000 still "has" it; the USB/V4L2 Spark never does -> "unavailable").
+                "transport_available": HOST_SOURCE.get(host_id, "roce") != "v4l2",
             }
     return out
 
@@ -237,14 +269,26 @@ class Handler(BaseHTTPRequestHandler):
         alias, rdir = HOSTS[host_id]
         script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
         gpu = 1 if body.get("gpu") == "igpu" else 0
+        # Fast restart: a "restart" is warm (pipeline was running -> FPGA powered + PTP locked),
+        # so skip the ~30-40s FPGA reset + PTP re-convergence. A cold "start" does the full reset.
+        skip_reset = "1" if action == "restart" else ""
+        # Determinism knobs -> run_app KNOBS -> --knobs. Sanitize to the known knob tokens (this
+        # string is interpolated into the ssh command, so never forward raw client input).
+        knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
+                         if k in ("k1", "k2", "k3", "k4"))
+        env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
+               f"SKIP_RESET={skip_reset} KNOBS={knobs}")
+        if host_id in GREENCTX_SMS:
+            crit_sms, load_sms = GREENCTX_SMS[host_id]
+            env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
         with _lock:
             state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
         if action == "stop":
-            cmd = f"HOST_ID={host_id} GPU={gpu} bash {script} stop"
+            cmd = f"{env} bash {script} stop"
         else:
             flags = " ".join(f for f, on in [("--load", load), ("--show-camera", show_camera),
                                              ("--show-depth", show_depth)] if on)
-            cmd = f"HOST_ID={host_id} GPU={gpu} bash {script} start {flags}"
+            cmd = f"{env} bash {script} start {flags}"
         # fire-and-forget; the dashboard will pick up the new run file automatically
         subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -11,9 +11,14 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 if(NOT CMAKE_CUDA_ARCHITECTURES)
-  # 110 = Thor iGPU, 120 = RTX PRO 6000 (Blackwell) dGPU
+  # 110 = Thor iGPU, 120 = RTX PRO 6000 (Blackwell) dGPU, 121 = DGX Spark GB10
   set(CMAKE_CUDA_ARCHITECTURES "110;120")
 endif()
+
+# hololink (HSB/RoCE + IMX274) is the T7000/Mini front-end. The DGX Spark uses a
+# USB webcam via Holoscan's V4L2 op and has no hololink stack, so make it optional:
+# build the Spark with -DHAVE_HOLOLINK=OFF to get the V4L2-only critical path.
+option(HAVE_HOLOLINK "Build with hololink (HSB/RoCE/IMX274) support" ON)
 
 find_package(holoscan REQUIRED CONFIG PATHS "/opt/nvidia/holoscan/lib/cmake/holoscan")
 find_package(CUDAToolkit REQUIRED)
@@ -23,16 +28,21 @@ if(NOT TARGET fmt::fmt-header-only)
     PATHS "/opt/nvidia/holoscan/lib/cmake/fmt" "/usr/lib/aarch64-linux-gnu/cmake/fmt")
 endif()
 
-# The full hololink install (core + operators + sensors) lives in the python
-# dist-packages prefix inside the container; /usr/local/lib/cmake/hololink is a
-# native-only subset without the operators. Point at the full one explicitly.
-set(HOLOLINK_CMAKE_DIR "/usr/local/lib/python3.12/dist-packages/lib/cmake/hololink"
-    CACHE PATH "Directory containing HololinkConfig.cmake (full install)")
-list(APPEND CMAKE_MODULE_PATH "${HOLOLINK_CMAKE_DIR}") # provides Findibverbs.cmake
-find_package(Hololink REQUIRED CONFIG PATHS "${HOLOLINK_CMAKE_DIR}" NO_DEFAULT_PATH)
+if(HAVE_HOLOLINK)
+  # The full hololink install (core + operators + sensors) lives in the python
+  # dist-packages prefix inside the container; /usr/local/lib/cmake/hololink is a
+  # native-only subset without the operators. Point at the full one explicitly.
+  set(HOLOLINK_CMAKE_DIR "/usr/local/lib/python3.12/dist-packages/lib/cmake/hololink"
+      CACHE PATH "Directory containing HololinkConfig.cmake (full install)")
+  list(APPEND CMAKE_MODULE_PATH "${HOLOLINK_CMAKE_DIR}") # provides Findibverbs.cmake
+  find_package(Hololink REQUIRED CONFIG PATHS "${HOLOLINK_CMAKE_DIR}" NO_DEFAULT_PATH)
+endif()
 
 add_subdirectory(operators/roi_reduce)
 add_subdirectory(operators/instrumentation)
+add_subdirectory(operators/arrival_stamp)
+# gpu_load (Depth Anything antagonist sink) and depth_colorize (depth Holoviz) are
+# Holoscan-only and used by the load/viz branches on every platform (HSB and USB).
 add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
 add_subdirectory(apps/critical_under_load)

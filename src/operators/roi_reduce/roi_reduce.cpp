@@ -1,6 +1,7 @@
 #include "roi_reduce.hpp"
 
 #include <stdexcept>
+#include <string>
 
 #include <gxf/std/tensor.hpp>
 
@@ -24,6 +25,11 @@ void RoiReduceOp::setup(holoscan::OperatorSpec& spec)
     spec.output<holoscan::gxf::Entity>("output");
     spec.param(roi_width_, "roi_width", "RoiWidth", "ROI width in pixels", 128);
     spec.param(roi_height_, "roi_height", "RoiHeight", "ROI height in pixels", 128);
+    // Optional green-context-bound stream pool (K3). Default null => receive_cuda_stream()
+    // returns a stream inherited from upstream, exactly as before.
+    spec.param(cuda_stream_pool_, "cuda_stream_pool", "CudaStreamPool",
+        "Optional CUDA stream pool (green-context bound for K3 SM partitioning)",
+        std::shared_ptr<holoscan::CudaStreamPool>(nullptr));
 }
 
 void RoiReduceOp::start()
@@ -53,7 +59,10 @@ void RoiReduceOp::compute(holoscan::InputContext& op_input, holoscan::OutputCont
     // This operator's CUDA stream; upstream work is synchronized into it.
     const cudaStream_t stream = op_input.receive_cuda_stream("input");
 
-    const auto shape = tensor->shape(); // (height, width, 1) uint16
+    // Two input formats are supported so the same critical op measures both branches:
+    //   HSB path : single-channel Bayer uint16, shape (height, width, 1), 2 bytes/elem.
+    //   V4L2 path: RGBA8888 uint8,             shape (height, width, 4), 1 byte/elem.
+    const auto shape = tensor->shape(); // (height, width, channels)
     if (shape.size() < 2) {
         throw std::runtime_error("RoiReduceOp: unexpected input tensor rank");
     }
@@ -66,8 +75,17 @@ void RoiReduceOp::compute(holoscan::InputContext& op_input, holoscan::OutputCont
     float* out_mean = device_ring_ + ring_index_;
     ring_index_ = (ring_index_ + 1) % kRingSize;
 
-    launch_roi_mean(reinterpret_cast<const uint16_t*>(tensor->data()), height, width,
-        roi_width_.get(), roi_height_.get(), out_mean, stream);
+    const int64_t itemsize = static_cast<int64_t>(tensor->itemsize());
+    if (itemsize == 2) {
+        launch_roi_mean(reinterpret_cast<const uint16_t*>(tensor->data()), height, width,
+            roi_width_.get(), roi_height_.get(), out_mean, stream);
+    } else if (itemsize == 1) {
+        launch_roi_mean_rgba8(reinterpret_cast<const uint8_t*>(tensor->data()), height, width,
+            roi_width_.get(), roi_height_.get(), out_mean, stream);
+    } else {
+        throw std::runtime_error("RoiReduceOp: unsupported element size "
+            + std::to_string(itemsize) + " (expected 2=Bayer u16 or 1=RGBA u8)");
+    }
     cuda_check(cudaGetLastError(), "roi_mean kernel launch");
 
     // Wrap the result in a single-element float32 device tensor.

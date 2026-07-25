@@ -19,27 +19,57 @@
   header .sub { color: var(--muted); font-size: 12px; }
   #panes { display: grid; gap: 14px; padding: 16px;
            grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
-  .pane { background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
-          padding: 14px; }
-  .pane h2 { margin: 0 0 2px; font-size: 14px; font-weight: 600; }
+  /* Browser-style tabs: every device always visible as a clickable tab (with a live
+     status dot); clicking one swaps the viewport to that device's diagram + measurements. */
+  #tabs { display: flex; gap: 4px; padding: 8px 18px 0; margin: 0; flex-wrap: wrap; }
+  .tab { display: flex; align-items: center; gap: 8px; padding: 9px 16px 10px; cursor: pointer;
+         font-size: 13px; font-weight: 600; color: var(--muted); position: relative;
+         background: #12171e; border: 1px solid var(--edge); border-bottom: none;
+         border-radius: 9px 9px 0 0; }
+  .tab:hover { color: var(--text); }
+  /* active tab shares the pane's fill+border and overlaps its top edge by 1px, so the
+     two merge seamlessly no matter which tab is selected (pane top is flat, below). */
+  .tab.active { background: var(--panel); color: var(--text); z-index: 2; margin-bottom: -1px; }
+  .tab .tdot { font-size: 10px; }
+  .tab .tdot::before { content: "●"; }
+  .tab .tdot.live { color: var(--ok); }
+  .tab .tdot.starting, .tab .tdot.restarting { color: #d29922; }
+  .tab .tdot.stopping { color: #da3633; }
+  .tab .tdot.offline { color: #6e7681; }
+  #panes { padding: 0; }
+  .pane { display: none; background: var(--panel); border: 1px solid var(--edge);
+          border-radius: 0 0 10px 10px; padding: 14px; margin: 0 18px; }
+  .pane.active { display: block; }
+  .pane h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .panehead { display: flex; align-items: center; gap: 14px; margin: 0 0 4px; }
+  .status { font-size: 16px; font-weight: 700; letter-spacing: .01em; }
+  .status::before { content: "● "; }
+  .status.live { color: var(--ok); }
+  .status.starting, .status.restarting { color: #d29922; animation: pulse 1.1s ease-in-out infinite; }
+  .status.stopping { color: #da3633; animation: pulse 1.1s ease-in-out infinite; }
+  .status.offline { color: #6e7681; }
   .tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
   .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--edge);
          color: var(--muted); }
   .tag.on { color: var(--bg); background: var(--load); border-color: var(--load); font-weight: 600; }
   .tag.knob { color: var(--bg); background: var(--ok); border-color: var(--ok); font-weight: 600; }
-  .tag.dot { color: var(--muted); }
-  .tag.dot.live::before { content: "● "; color: var(--ok); }
-  .tag.dot.starting::before { content: "● "; color: #d29922; }
-  .tag.dot.starting { color: #d29922; }
-  .tag.dot.offline::before { content: "● "; color: #6e7681; }
   .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 10px 0 12px; }
   .stat { text-align: center; }
   .stat .v { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .stat.p99 .v { color: var(--p99); }
   .stat .k { font-size: 10px; color: var(--muted); letter-spacing: .04em; }
   .stat .k .unit { color: #6e7681; }
-  .controls { display: flex; gap: 8px; align-items: center; margin: 4px 0 10px; }
-  .flow { margin: 4px 0 14px; }
+  .controls { display: flex; flex-direction: column; gap: 5px; margin: 4px 0 10px; }
+  .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+              color: var(--muted); min-width: 120px; }
+  .startstop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 3px; }
+  .startstop .hint { margin: 0; }
+  .flow { margin: 4px 0 10px; }
+  .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
+              font-size: 12px; color: var(--text); }
+  .measured b { color: var(--crit); font-weight: 650; }
+  .measured span { color: var(--muted); }
   .flow svg { width: 100%; height: auto; display: block; }
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
   .flow .label { fill: var(--text); font: 600 11px -apple-system, sans-serif; }
@@ -51,7 +81,7 @@
   .flow .n-cam-on { stroke: #39c5cf; }
   .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
-  .flow .edge { stroke: #484f58; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+  .flow .edge { stroke: #484f58; stroke-width: 1.5; fill: none; }
   .flow .edge-crit { stroke: #2b6cb0; }
   .flow .edge-load-on { stroke: #b46026; }
   .flow .edge-load-off { stroke: #30363d; }
@@ -68,64 +98,168 @@
   .btn.stop { background: #b62324; border-color: #da3633; color: #fff; }
   .btn:disabled { opacity: .35; cursor: default; background: #21262d; color: var(--muted);
                   border-color: var(--edge); }
-  .btn.dimmed { opacity: .35; }
-  .btn.pending { animation: pulse 0.9s ease-in-out infinite; box-shadow: 0 0 0 2px currentColor inset; }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .5; } }
+  .btn.toggle.knob-on { background: var(--ok); border-color: var(--ok); color: #0d1117; }
+  .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
+  .btn.restart { background: #9e6a00; border-color: #d29922; color: #fff; }  /* pending changes */
+  .btn.restart.pending { animation: pulse 1.3s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
   .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; align-items: start; }
+  .charts > div { min-width: 0; }   /* let the uPlot column shrink below its intrinsic width */
   canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
                 border-radius: 6px; }
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
+  /* Two stacked measurement rows per device: photon->host (transport) and host compute. */
+  .mrow { border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 10px; }
+  .mrow:first-of-type { border-top: none; margin-top: 4px; }
+  .rowtitle { margin: 0 0 2px; font-size: 13px; font-weight: 700; letter-spacing: .01em;
+              display: flex; align-items: baseline; gap: 8px; }
+  .rowtitle.t { color: #d29922; }   /* photon->host accent (amber) */
+  .rowtitle.c { color: var(--crit); }  /* host compute accent (blue) */
+  .rowtitle .rowsub { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+  .mrow .measured { border-top: none; padding-top: 0; margin: 2px 0 8px; }
+  .unavail { display: none; color: var(--muted); font-size: 12px; font-style: italic;
+             background: #0b0f14; border: 1px dashed var(--edge); border-radius: 6px;
+             padding: 18px 14px; text-align: center; }
+  .mrow.no-data .mbody { display: none; }
+  .mrow.no-data .unavail { display: block; }
 </style>
 </head>
 <body>
 <header>
   <h1>Determinism Lab</h1>
-  <span class="sub">critical-path compute latency (sensor&rarr;result, ms) &mdash; live. the story is jitter: how tight the distribution stays under GPU (AI) load. (frame budget @60fps = 16.7 ms)</span>
+  <span class="sub">two latency stages per device &mdash; <b style="color:#d29922">photon&rarr;host</b> (sensor&rarr;receive) and <b style="color:#58a6ff">host compute</b> (receive&rarr;result) &mdash; live. the story is jitter: how tight each distribution stays under GPU (AI) load. (frame budget @60fps = 16.7 ms)</span>
 </header>
+<div id="tabs"></div>
 <div id="panes"></div>
-<div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock shared scale (for comparison)</label></div>
+<div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock scale (fixed across tabs, for comparison)</label></div>
 
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
 <script>
 const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
+// Per-host determinism-knob capability. rt: PREEMPT_RT kernel (K1 real-time priority). greenctx:
+// CUDA green-context SM partitioning (K3) — a DISCRETE-GPU feature, so only the T7000's RTX PRO
+// 6000 dGPU; the Mini/Spark integrated GPUs can't. Unknown hosts default to full capability.
+const HOST_CAPS = {
+  1: {rt: true,  greenctx: true},   // T7000: PREEMPT_RT + dGPU
+  2: {rt: true,  greenctx: true},   // Mini: PREEMPT_RT + Thor iGPU (green ctx works on Tegra; split TBD at Stage F)
+  3: {rt: false, greenctx: true},   // Spark: stock DGX-OS (non-RT), GB10 iGPU green ctx OK with [16,32]
+};
+const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true};
 const panes = {};   // host_id -> {el, plot, data, hist}
+const tabs = {};    // host_id -> tab element
+let activeHost = null;
+const last = {};    // host_id -> last server snapshot (drives status/stats/chart)
+// Desired config the buttons reflect, decoupled from the server. Buttons flip this
+// instantly; whether that restarts the pipeline depends on whether it's running.
+// host_id -> {load, cam, depth, pendingStart, pendingSince, runIdAtClick}
+const ui = {};
+const STATUS_LABEL = {live: "live", starting: "starting up", restarting: "restarting",
+                      stopping: "shutting down", offline: "offline"};
 let lockY = false;
 document.getElementById("lockY").addEventListener("change", e => lockY = e.target.checked);
+
+function mkPlot(containerId, label, color) {
+  const opts = {
+    width: 640, height: 220, cursor: {show: false},
+    scales: {x: {time: false}, y: {auto: true}},
+    axes: [
+      {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"}},
+      {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"},
+       label: label, labelSize: 30},
+    ],
+    series: [
+      {},
+      {label: label, stroke: color, width: 1, points: {show: false}},
+    ],
+    legend: {show: false},
+  };
+  return new uPlot(opts, [[], []], document.getElementById(containerId));
+}
+
+function mkRow(hostId, key, cls, title, sub) {
+  // key: "t" (photon->host / transport) or "c" (host compute)
+  return `
+    <div class="mrow" id="mrow-${key}-${hostId}">
+      <h3 class="rowtitle ${cls}">${title}<span class="rowsub">${sub}</span></h3>
+      <div class="measured" id="measured-${key}-${hostId}"></div>
+      <div class="mbody">
+        <div class="stats" id="stats-${key}-${hostId}"></div>
+        <div class="charts">
+          <div id="chart-${key}-${hostId}"></div>
+          <canvas class="hist" id="hist-${key}-${hostId}"></canvas>
+        </div>
+      </div>
+      <div class="unavail" id="unavail-${key}-${hostId}"></div>
+    </div>`;
+}
 
 function mkPane(hostId) {
   const el = document.createElement("div");
   el.className = "pane";
   el.innerHTML = `
-    <h2>${HOST_NAMES[hostId] || ("host " + hostId)}</h2>
+    <div class="panehead">
+      <h2>${HOST_NAMES[hostId] || ("host " + hostId)}</h2>
+      <span class="status" id="status-${hostId}"></span>
+    </div>
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
     <div class="flow" id="flow-${hostId}"></div>
-    <div class="stats" id="stats-${hostId}"></div>
-    <div class="charts">
-      <div id="chart-${hostId}"></div>
-      <canvas class="hist" id="hist-${hostId}"></canvas>
-    </div>`;
+    ${mkRow(hostId, "t", "t", "Photon &rarr; Host", "sensor readout + HSB&rarr;RoCE&rarr;host transport")}
+    ${mkRow(hostId, "c", "c", "Host Compute", "critical-path compute on the host")}`;
   document.getElementById("panes").appendChild(el);
 
-  const opts = {
-    width: 640, height: 220, cursor: {show: false},
-    scales: {x: {time: false}, y: {auto: !lockY}},
-    axes: [
-      {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"}},
-      {stroke: "#8b949e", grid: {stroke: "#21262d"}, ticks: {stroke: "#30363d"},
-       label: "compute latency (ms)", labelSize: 30},
-    ],
-    series: [
-      {},
-      {label: "compute µs", stroke: "#58a6ff", width: 1, points: {show: false}},
-    ],
-    legend: {show: false},
+  const plotT = mkPlot(`chart-t-${hostId}`, "photon→host (ms)", "#d29922");
+  const plotC = mkPlot(`chart-c-${hostId}`, "compute (ms)", "#58a6ff");
+  panes[hostId] = {
+    el, plotT, plotC,
+    histT: document.getElementById(`hist-t-${hostId}`),
+    histC: document.getElementById(`hist-c-${hostId}`),
   };
-  const plot = new uPlot(opts, [[], []], document.getElementById(`chart-${hostId}`));
-  panes[hostId] = {el, plot, hist: document.getElementById(`hist-${hostId}`)};
 }
 
-function drawHist(canvas, vals, p99) {
+function mkTab(hostId) {
+  const t = document.createElement("button");
+  t.className = "tab";
+  t.innerHTML = `<span class="tdot offline" id="tab-dot-${hostId}"></span>` +
+    (HOST_NAMES[hostId] || ("host " + hostId));
+  t.onclick = () => setActive(hostId);
+  document.getElementById("tabs").appendChild(t);
+  tabs[hostId] = t;
+}
+
+// Resize both plots to their live container width and repaint both hists. uPlot needs an
+// explicit pixel width (it won't follow the container), and the hist canvas only recomputes
+// its backing size when drawn — so both must be re-fit on tab-switch and on window resize.
+// Only the visible pane has non-zero container widths, so we only fit the active host.
+function fitPane(hostId) {
+  const p = panes[hostId], h = last[hostId];
+  if (!p) return;
+  for (const [key, plot] of [["t", p.plotT], ["c", p.plotC]]) {
+    const cont = document.getElementById(`chart-${key}-${hostId}`);
+    if (cont && cont.clientWidth > 0) plot.setSize({width: cont.clientWidth, height: plot.height});
+  }
+  if (h) {
+    drawHist(p.histT, h.chart_transport || [], (h.stats_transport || {}).p99 || 0, "#d29922");
+    drawHist(p.histC, h.chart_compute || [], (h.stats_compute || {}).p99 || 0, "#58a6ff");
+  }
+}
+
+function setActive(hostId) {
+  activeHost = hostId;
+  for (const id in panes) panes[id].el.classList.toggle("active", +id === hostId);
+  for (const id in tabs) tabs[id].classList.toggle("active", +id === hostId);
+  // The charts/hists were last sized/drawn while hidden (0-width); re-fit at real size.
+  fitPane(hostId);
+}
+
+let _resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(_resizeTimer);
+  _resizeTimer = setTimeout(() => { if (activeHost !== null) fitPane(activeHost); }, 120);
+});
+
+function drawHist(canvas, vals, p99, color) {
+  color = color || "#58a6ff";
   const ctx = canvas.getContext("2d");
   const W = canvas.width = canvas.clientWidth, H = canvas.height = canvas.clientHeight;
   ctx.clearRect(0, 0, W, H);
@@ -136,7 +270,7 @@ function drawHist(canvas, vals, p99) {
   for (const v of vals) bins[Math.min(BINS - 1, Math.floor((v - lo) / span * BINS))]++;
   const bmax = Math.max(...bins);
   const bw = W / BINS;
-  ctx.fillStyle = "#58a6ff";
+  ctx.fillStyle = color;
   for (let i = 0; i < BINS; i++) {
     const h = (bins[i] / bmax) * (H - 24);
     ctx.fillRect(i * bw + 1, H - 16 - h, bw - 1.5, h);
@@ -154,60 +288,71 @@ function drawHist(canvas, vals, p99) {
 function render(msg) {
   for (const [hid, h] of Object.entries(msg.hosts)) {
     const hostId = +hid;
-    if (!panes[hostId]) mkPane(hostId);
+    if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); }
+    if (activeHost === null) setActive(hostId);
     const p = panes[hostId];
-
-    // tags — 3-state status: live / starting up / offline
-    const STATUS_LABEL = {live: "live", starting: "starting up", offline: "offline"};
-    const status = h.status || (h.online ? "live" : "offline");
-    const tags = [`<span class="tag dot ${status}">${STATUS_LABEL[status]}</span>`,
-      `<span class="tag">${h.source} → ${h.gpu}</span>`];
-    for (const k of ["k1", "k2", "k3", "k4"])
-      if (h.knobs.includes(k)) tags.push(`<span class="tag knob">${k.toUpperCase()}</span>`);
-    if (h.gaps) tags.push(`<span class="tag">${h.gaps} pkt gaps</span>`);
-    document.getElementById(`tags-${hostId}`).innerHTML = tags.join("");
-
-    // controls — re-render only on state change so buttons stay clickable. The three
-    // toggles each flip one workload (Depth Anything / camera Holoviz / depth Holoviz) and
-    // restart; Start/Stop control the pipeline and gray out by status.
-    const loadOn = h.knobs.includes("load");
-    const camOn = !!h.show_camera;
-    const depthOn = !!h.show_depth;
-    const ctlKey = `${loadOn}|${camOn}|${depthOn}|${status}`;
-    if (p.lastCtlKey !== ctlKey) {
-      p.lastCtlKey = ctlKey;
-      const busy = status === "live" || status === "starting";
-      const off = status === "offline";
-      document.getElementById(`controls-${hostId}`).innerHTML =
-        `<button class="btn toggle ${loadOn ? "load-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${!loadOn},${camOn},${depthOn})">AI Workload: ${loadOn ? "ON" : "OFF"}</button>` +
-        `<button class="btn toggle ${camOn ? "cam-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${loadOn},${!camOn},${depthOn})">Camera view: ${camOn ? "ON" : "OFF"}</button>` +
-        `<button class="btn toggle ${depthOn ? "depth-on" : ""}" onclick="clk(this);ctl(${hostId},'restart',${loadOn},${camOn},${!depthOn})">Depth map: ${depthOn ? "ON" : "OFF"}</button>` +
-        `<button class="btn start" onclick="clk(this);ctl(${hostId},'start',${loadOn},${camOn},${depthOn})" ${busy ? "disabled" : ""}>Start</button>` +
-        `<button class="btn stop" onclick="clk(this);ctl(${hostId},'stop',false,false,false)" ${off ? "disabled" : ""}>Stop</button>`;
+    last[hostId] = h;
+    if (!ui[hostId]) {
+      // first sight: seed the desired config from whatever's actually running. `desired` is what
+      // the buttons show (sticky); `applied` is what the running pipeline was last (re)started
+      // with. Buttons never restart on click — they only mutate `desired`; the Start/Restart
+      // button is what actually applies `desired`. dirty = desired != applied (see isDirty).
+      const seed = {
+        load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
+        distributed: false,                       // V2 (UCXX) — not implemented yet
+        k12: h.knobs.includes("k1") && h.knobs.includes("k2"),  // merged RT + core/thread pinning
+        greenctx: h.knobs.includes("k3"),
+      };
+      ui[hostId] = {
+        desired: { ...seed }, applied: { ...seed },
+        pendingStart: false, pendingSince: 0, runIdAtClick: null,
+        pendingStop: false, stopSince: 0,
+      };
     }
 
-    // operator flow diagram — redraw only when the pipeline shape changes
-    const flowKey = `${loadOn}|${camOn}|${depthOn}|${h.source}|${h.gpu}|${h.camera_mode}`;
-    if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h); }
+    // tags + controls render from the desired state (see refresh)
+    refresh(hostId);
 
-    // stats — values are MICROSECONDS; label unit explicitly (no CSS uppercase, which
-    // mangles "µs" into "ΜS"/"MS")
-    const s = h.stats || {};
-    // p50/mean/p99/std over the rolling window; MAX is the per-run worst-case (warmup excluded).
-    const cells = [
-      ["p50", "P50", s.p50, "ms"], ["mean", "MEAN", s.mean, "ms"], ["p99", "P99", s.p99, "ms"],
-      ["max", "MAX ⟨run⟩", s.max, "ms"], ["std", "STD", s.std, "ms"], ["n", "SAMPLES", s.n, ""],
-    ];
-    document.getElementById(`stats-${hostId}`).innerHTML = cells.map(([cls, name, v, unit]) =>
-      `<div class="stat ${cls}"><div class="v">${v ?? "–"}</div>` +
-      `<div class="k">${name}${unit ? ` <span class="unit">${unit}</span>` : ""}</div></div>`).join("");
+    // operator flow diagram reflects the DESIRED config so it previews what Start will run;
+    // once live, desired == running so it also mirrors reality. Source/GPU come from server.
+    const u = ui[hostId], d = u.desired;
+    const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`;
+    if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
-    // chart
-    const xs = h.chart_frames.map((_, i) => i);
-    p.plot.setData([xs, h.chart_compute]);
-    if (lockY) p.plot.setScale("y", {min: 0, max: 15});  // ms, shared scale for comparison
-    drawHist(p.hist, h.chart_compute, s.p99 || 0);
+    // Two measurement rows: photon->host (transport) + host compute.
+    fillRow(hostId, "c", h.stats_compute || h.stats || {}, h.chart_compute || [],
+            p.plotC, p.histC, "#58a6ff", lockY);
+    if (h.transport_available) {
+      p.el.querySelector(`#mrow-t-${hostId}`).classList.remove("no-data");
+      fillRow(hostId, "t", h.stats_transport || {}, h.chart_transport || [],
+              p.plotT, p.histT, "#d29922", false);  // transport auto-scales (~80 ms >> 15)
+    } else {
+      const row = p.el.querySelector(`#mrow-t-${hostId}`);
+      row.classList.add("no-data");
+      document.getElementById(`unavail-t-${hostId}`).textContent =
+        "Photon→host latency is unavailable on this device — the USB webcam path has no " +
+        "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) hosts expose it.";
+    }
   }
+}
+
+// stat cells shared by both rows (values are milliseconds).
+function statCells(s) {
+  const cells = [
+    ["p50", "P50", s.p50, "ms"], ["mean", "MEAN", s.mean, "ms"], ["p99", "P99", s.p99, "ms"],
+    ["max", "MAX ⟨run⟩", s.max, "ms"], ["std", "STD", s.std, "ms"], ["n", "SAMPLES", s.n, ""],
+  ];
+  return cells.map(([cls, name, v, unit]) =>
+    `<div class="stat ${cls}"><div class="v">${v ?? "–"}</div>` +
+    `<div class="k">${name}${unit ? ` <span class="unit">${unit}</span>` : ""}</div></div>`).join("");
+}
+
+function fillRow(hostId, key, s, chart, plot, hist, color, lockScale) {
+  document.getElementById(`stats-${key}-${hostId}`).innerHTML = statCells(s);
+  const xs = chart.map((_, i) => i);
+  plot.setData([xs, chart]);
+  if (lockScale) plot.setScale("y", {min: 0, max: 15});  // ms, shared scale for comparison
+  drawHist(hist, chart, s.p99 || 0, color);
 }
 
 function fnode(x, y, w, h, cls, label, sub) {
@@ -217,10 +362,10 @@ function fnode(x, y, w, h, cls, label, sub) {
     (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
 }
 
-function drawFlow(hostId, h) {
-  const loadOn = h.knobs.includes("load");
-  const camOn = !!h.show_camera;
-  const depthOn = !!h.show_depth;
+function drawFlow(hostId, h, u) {
+  const loadOn = u.load;
+  const camOn = u.cam;
+  const depthOn = u.depth;
   const lc = loadOn ? "n-load-on" : "n-load-off";
   const le = loadOn ? "edge-load-on" : "edge-load-off";
   const camCls = camOn ? "n-cam-on" : "n-load-off";
@@ -229,14 +374,22 @@ function drawFlow(hostId, h) {
   const gpu = (h.gpu || "?").toUpperCase();
   const CAM_MODE = {0: "IMX274 · 4K@60fps", 1: "IMX274 · 1080p@60fps", 2: "IMX274 · 4K@60fps"};
   const cam = CAM_MODE[h.camera_mode] || "IMX274 · 4K@60fps";
+  // The three leading nodes differ by source: HSB (IMX274->RoCE->CSI/Bayer) vs USB webcam
+  // (C615->V4L2 capture->FormatConverter). The critical + AI tail is identical either way.
+  const isUsb = (h.source || "").toLowerCase() === "usb";
+  const camLabel = isUsb ? ["USB Webcam", "C615 · 1080p@30"] : ["HSB Camera", cam];
+  const rxLabel = isUsb ? ["V4L2 capture", "USB → " + gpu] : [src + " receiver", src + " → " + gpu];
+  const prepLabel = isUsb ? ["FormatConverter", "→ RGBA"] : ["CSI→Bayer", "unpack raw"];
+  const preLabel = isUsb ? ["Preprocess", "→ 518² fp32"] : ["Preprocess ×3", "→ 518² fp32"];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
   const depthEdge = depthOn ? "edge-depth-on" : le;
   const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" x="436" y="12" fill="#58a6ff">critical path (measured)</text>
+    <text class="band" x="436" y="12" fill="#58a6ff">critical path</text>
     <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" x="436" y="104" fill="${loadOn ? "#f0883e" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     <path class="edge" d="M136,87 L152,87"/>
     <path class="edge" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
@@ -245,34 +398,183 @@ function drawFlow(hostId, h) {
     <path class="edge edge-crit" d="M532,40 L560,40"/>
     <path class="edge ${le}" d="M556,132 L584,132"/>
     <path class="edge ${depthEdge}" d="M722,132 L746,132"/>
-    ${fnode(8, 66, 128, 42, "n-shared", "HSB Camera", cam)}
-    ${fnode(152, 66, 120, 42, "n-shared", src + " receiver", src + " → " + gpu)}
-    ${fnode(288, 66, 92, 42, "n-shared", "CSI→Bayer", "unpack raw")}
+    ${fnode(8, 66, 128, 42, "n-shared", camLabel[0], camLabel[1])}
+    ${fnode(152, 66, 120, 42, "n-shared", rxLabel[0], rxLabel[1])}
+    ${fnode(288, 66, 92, 42, "n-shared", prepLabel[0], prepLabel[1])}
     ${fnode(436, 19, 96, 42, "n-critical", "ROI reduce", "128² mean")}
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
     ${fnode(712, 19, 148, 42, camCls, "Holoviz", "camera feed")}
-    ${fnode(436, 111, 120, 42, lc, "Preprocess ×3", "→ 518² fp32")}
+    ${fnode(436, 111, 120, 42, lc, preLabel[0], preLabel[1])}
     ${fnode(584, 111, 138, 42, lc, "Depth Anything", "ViT-S TRT")}
     ${fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")}
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
+
+  // Row 2 (host compute): source-aware "what's measured" caption.
+  const pipe = isUsb ? "V4L2 → FormatConverter → ROI reduce → Benchmark"
+                     : "CSI→Bayer → ROI reduce → Benchmark";
+  document.getElementById(`measured-c-${hostId}`).innerHTML =
+    `What's measured — from the <b>frame arriving on the host</b> to the <b>critical-path result ready</b>. ` +
+    `<span>${pipe}.</span>`;
+
+  // Row 1 (photon->host): transport. Only meaningful for the HSB/RoCE path.
+  document.getElementById(`measured-t-${hostId}`).innerHTML = isUsb
+    ? `What's measured — <b>sensor → host</b> latency <span>(not available on the USB path — no hardware timestamp).</span>`
+    : `What's measured — from the FPGA's PTP stamp of the <b>first sensor data out</b> ` +
+      `(frame-readout start) to <b>host receive</b>. ` +
+      `<span>Sensor readout (~1 frame) + HSB→RoCE→host transport/buffering.</span>`;
 }
 
-// Immediate visual feedback on click — the real state update (via SSE) lags the ~20-40 s
-// pipeline restart, so make the click feel instant: pulse the clicked button, dim the rest.
-// render() re-renders the control bar fresh once the real state changes, clearing this.
-function clk(btn) {
-  btn.parentElement.querySelectorAll(".btn").forEach(b => b.classList.add("dimmed"));
-  btn.classList.remove("dimmed");
-  btn.classList.add("pending");
+// What status to SHOW. The real pipeline restart lags ~20-40 s; when we've just asked for a
+// start/restart we optimistically show "starting up" (flashing) until a NEW run goes live,
+// so the click feels instant. Falls back to the server status otherwise (and after a timeout,
+// so a start that never comes up doesn't flash forever).
+function displayStatus(hostId, h) {
+  const u = ui[hostId];
+  if (u.pendingStop) {
+    if (h.status === "offline") { u.pendingStop = false; return "offline"; }
+    if (Date.now() - u.stopSince > 30000) { u.pendingStop = false; return h.status; }
+    return "stopping";
+  }
+  if (u.pendingStart) {
+    if (h.status === "live" && h.run_id != null && h.run_id !== u.runIdAtClick) {
+      u.pendingStart = false;
+      return "live";
+    }
+    if (Date.now() - u.pendingSince > 90000) { u.pendingStart = false; return h.status; }
+    return u.pendingIsRestart ? "restarting" : "starting";
+  }
+  return h.status;
 }
 
-function ctl(hostId, action, load, cam, depth) {
+// Render tags + controls from the DESIRED state. Rebuilt only when something changes, so the
+// flashing "starting up" tag keeps animating (re-setting innerHTML would restart the CSS anim).
+function refresh(hostId) {
+  const h = last[hostId], p = panes[hostId], u = ui[hostId];
+  if (!h || !p) return;
+  const ds = displayStatus(hostId, h);
+  const running = ds === "live" || ds === "starting" || ds === "restarting";
+
+  // big status next to the title — rebuilt only on change so the flashing animation persists
+  if (p.lastStatus !== ds) {
+    p.lastStatus = ds;
+    document.getElementById(`status-${hostId}`).outerHTML =
+      `<span class="status ${ds}" id="status-${hostId}">${STATUS_LABEL[ds]}</span>`;
+    const td = document.getElementById(`tab-dot-${hostId}`);  // mirror onto the tab's status dot
+    if (td) td.className = `tdot ${ds}`;
+  }
+
+  // Knob state is shown by the knob buttons themselves, so no per-knob tags here (only the
+  // occasional packet-gap indicator).
+  const tagKey = `${h.gaps}`;
+  if (p.lastTagKey !== tagKey) {
+    p.lastTagKey = tagKey;
+    document.getElementById(`tags-${hostId}`).innerHTML =
+      h.gaps ? `<span class="tag">${h.gaps} pkt gaps</span>` : "";
+  }
+
+  // Sticky config: buttons mutate `desired` only. The primary action is Start when offline and
+  // Restart when running; Restart is enabled only when there are unapplied changes (dirty).
+  const d = u.desired;
+  const cap = caps(hostId);
+  if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this host -> never enable/send k3
+  const dirty = isDirty(u);
+  const primaryLabel = running ? "Restart" : "Start";
+  const primaryEnabled = running ? dirty : true;
+  const primaryCls = running ? (dirty ? "btn restart pending" : "btn restart") : "btn start";
+  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.k12}|${d.greenctx}|${ds}|${dirty}`;
+  if (p.lastCtlKey !== ctlKey) {
+    p.lastCtlKey = ctlKey;
+    const tog = (which, label, on, cls, opt = {}) =>
+      `<button class="btn toggle ${on ? cls : ""}${opt.disabled ? " ph" : ""}" ` +
+      `${opt.disabled ? "disabled" : ""} ${opt.title ? `title="${opt.title}"` : ""} ` +
+      `onclick="toggle(${hostId},'${which}')">` +
+      `${label}: ${opt.disabled ? "N/A" : (on ? "ON" : "OFF")}</button>`;
+    document.getElementById(`controls-${hostId}`).innerHTML =
+      `<div class="cfgrow"><span class="rowlabel">App Config</span>` +
+        tog("load", "AI Workload", d.load, "load-on") +
+        tog("cam", "Camera view", d.cam, "cam-on") +
+        tog("depth", "Depth map", d.depth, "depth-on") +
+        `<button class="btn ph toggle" disabled title="Coming soon (V2): run the critical and ` +
+        `Depth Anything branches as separate apps over UCXX / CUDA-IPC">Distributed Apps: OFF</button>` +
+      `</div>` +
+      `<div class="cfgrow"><span class="rowlabel">Determinism Knobs</span>` +
+        tog("k12", cap.rt ? "Real-Time CPU · cores · scheduler · dispatcher · workers"
+                          : "CPU Pinning · cores · workers · C-state lock", d.k12, "knob-on",
+            cap.rt ? {} : {title: "No PREEMPT_RT kernel on this host — pins the critical/load ops " +
+                           "to isolated cores at DEFAULT priority + PM-QoS C-state lock, but no " +
+                           "SCHED_FIFO real-time priority and no RT dispatcher pinning."}) +
+        tog("greenctx", "CUDA Green Context", d.greenctx, "knob-on",
+            cap.greenctx ? {} : {disabled: true, title: "SM partitioning is a discrete-GPU " +
+                           "feature — not available on this host's integrated GPU."}) +
+      `</div>` +
+      `<div class="startstop">` +
+        `<button class="${primaryCls}" onclick="apply(${hostId})" ${primaryEnabled ? "" : "disabled"}>${primaryLabel}</button>` +
+        `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>` +
+        (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``) +
+      `</div>`;
+  }
+}
+
+// dirty = the buttons show a config that isn't what the running pipeline was last started with.
+function isDirty(u) {
+  const d = u.desired, a = u.applied;
+  return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
+      || d.distributed !== a.distributed || d.k12 !== a.k12 || d.greenctx !== a.greenctx;
+}
+
+// A toggle flips the desired bit instantly. Depth map implies AI Workload; turning AI Workload
+// off also drops Depth map (depth comes from the AI branch). If the pipeline is already running,
+// apply live via a restart; if it's offline, just stage the choice until the user hits Start.
+// A toggle flips the desired bit ONLY — it never restarts the pipeline (uniform whether the
+// pipeline is running or not). The change is applied later via Start/Restart. Depth map implies
+// AI Workload; turning AI Workload off also drops Depth map (depth comes from the AI branch).
+function toggle(hostId, which) {
+  const d = ui[hostId].desired;
+  if (which === "load")     { d.load = !d.load; if (!d.load) d.depth = false; }
+  if (which === "cam")      { d.cam = !d.cam; }
+  if (which === "depth")    { d.depth = !d.depth; if (d.depth) d.load = true; }
+  if (which === "k12")      { d.k12 = !d.k12; }
+  if (which === "greenctx") { d.greenctx = !d.greenctx; }
+  // "distributed" is a disabled placeholder (V2, not implemented) — no toggle.
+  refresh(hostId);
+}
+
+// Apply the desired config: Start when offline, Restart when running. Sets applied = desired so
+// the config is no longer "dirty". load/cam/depth + the determinism knobs (K1+K2, Green Context)
+// are all sent; "Distributed Apps" (V2) is the only control not wired yet.
+function apply(hostId) {
+  const u = ui[hostId], h = last[hostId] || {};
+  const running = ["live", "starting", "restarting"].includes(displayStatus(hostId, h));
+  u.pendingStop = false;
+  u.pendingStart = true; u.pendingIsRestart = running;
+  u.pendingSince = Date.now(); u.runIdAtClick = h.run_id ?? null;
+  u.applied = { ...u.desired };
+  ctl(hostId, running ? "restart" : "start", u.desired);
+  refresh(hostId);
+}
+
+function stop(hostId) {
+  const u = ui[hostId];
+  u.pendingStart = false;
+  u.pendingStop = true; u.stopSince = Date.now();
+  ctl(hostId, "stop", u.desired);
+  refresh(hostId);
+}
+
+function ctl(hostId, action, d) {
+  // Determinism knobs: the merged "Real-Time CPU" button is K1+K2; Green Context is K3. Sent as
+  // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. ("distributed" is V2,
+  // not implemented yet; carried for forward-compat and ignored by the backend.)
+  const ks = [];
+  if (d.k12) ks.push("k1", "k2");
+  if (d.greenctx) ks.push("k3");
   fetch("/control", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({host_id: hostId, action, load,
-                          show_camera: cam, show_depth: depth}),
+    body: JSON.stringify({host_id: hostId, action, load: !!d.load,
+                          show_camera: !!d.cam, show_depth: !!d.depth,
+                          knobs: ks.join(","), distributed: !!d.distributed}),
   }).catch(() => {});
 }
 

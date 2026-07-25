@@ -1,0 +1,86 @@
+/*
+ * Determinism Lab — Stage E knobs.
+ *
+ * The four determinism knobs are a *configuration layer* over the same pipeline (not separate
+ * pipelines): each attaches resources / scheduling policy to the existing operators.
+ *
+ *   K1  RT priority (SCHED_FIFO) + CPU core isolation for the critical branch
+ *   K2  dedicated, core-pinned Holoscan worker thread per branch (critical vs load)
+ *   K3  CUDA green context: reserve an SM partition per branch so the antagonist cannot
+ *       occupy the critical branch's SMs
+ *   K4  GPU-resident graph (bonus; wired separately)
+ *
+ * Each knob is independently toggleable at runtime (--knobs) and reported in the metrics
+ * sidecar. On a platform that cannot support a knob (e.g. K1 on a non-RT kernel, K3 where the
+ * CUDA driver/arch lacks green contexts) the knob degrades to a logged no-op rather than an
+ * error, so the same binary runs everywhere. Recipe + gotchas validated by the risk spike
+ * (results/spike-notes.md).
+ */
+
+#ifndef DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_KNOBS_HPP
+#define DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_KNOBS_HPP
+
+#include <memory>
+#include <vector>
+
+#include <holoscan/holoscan.hpp>
+#include <holoscan/core/resources/gxf/cuda_stream_pool.hpp>
+
+namespace determinism_lab {
+
+// Runtime configuration of the determinism knobs. Cores/SM-splits default to the risk-spike
+// values for the T7000 dGPU (RTX PRO 6000, 188 SMs); run_app.sh overrides per host.
+struct KnobConfig {
+    bool k1_rt = false;       // RT priority + CPU core isolation
+    bool k2_threads = false;  // dedicated pinned worker thread per branch
+    bool k3_greenctx = false; // CUDA green context (SM partition per branch)
+    bool k4_resident = false; // GPU-resident graph (bonus)
+
+    int critical_core = 7;    // isolated core for the critical worker(s)
+    int load_core = 9;        // isolated core for the load worker(s)
+    int dispatcher_core = 5;  // EBS dispatcher core (env-pinned; not a worker core)
+    int critical_sms = 16;    // green-context SM split (dGPU 188 SMs: [16, 168])
+    int load_sms = 168;
+    int dev_id = 0;           // CUDA device ordinal for the green context
+
+    bool have_rt_kernel = true; // false on non-RT hosts (Spark) -> K1 becomes a no-op
+
+    bool any_pinning() const { return k1_rt || k2_threads; }
+};
+
+// K3 result: green-context-bound stream pools for the two branches. Both fields are null when
+// K3 is off or unsupported; callers then attach nothing and ops keep their default streams.
+struct GreenContextStreamPools {
+    std::shared_ptr<holoscan::CudaStreamPool> critical;
+    std::shared_ptr<holoscan::CudaStreamPool> load;
+    bool active = false;
+};
+
+// K3: build the green-context partitions + per-branch stream pools. Call inside compose()
+// BEFORE make_operator so the pools can be passed as Arg("cuda_stream_pool", ...). Guards on
+// CUDA driver >= 12.4 and (critical_sms + load_sms) <= device SM count.
+GreenContextStreamPools make_green_context_pools(holoscan::Fragment& frag, const KnobConfig& cfg);
+
+// K1 + K2: create dedicated thread pools and (RT-)pin the two branches' operators. Call inside
+// compose() AFTER add_flow, once every operator exists.
+//   K2 only : each branch on its own pinned worker at default priority (add()).
+//   K1      : the critical branch's workers run SCHED_FIFO @ high priority on the isolated core
+//             (add_realtime()); the load branch stays default priority on its own core.
+// No-op when neither knob is set (ops run on the EBS worker pool as before).
+void apply_thread_pinning(holoscan::Fragment& frag, const KnobConfig& cfg,
+    const std::vector<std::shared_ptr<holoscan::Operator>>& critical_ops,
+    const std::vector<std::shared_ptr<holoscan::Operator>>& load_ops);
+
+// K1: pin the EventBasedScheduler dispatcher via GXF env vars. MUST be called before app.run()
+// (the env is read at graph activation). Without it a time-sharing dispatcher can wake the RT
+// worker and launder jitter into it (risk-spike finding). No-op unless K1 + RT kernel.
+void apply_dispatcher_env(const KnobConfig& cfg);
+
+// K1 supplementary: hold /dev/cpu_dma_latency = 0 open for the process lifetime so cpuidle stays
+// out of deep C-states (cc7 exit latency ~10 ms on these cores; risk-spike finding). No-op
+// unless K1. The fd is intentionally leaked (closing it releases the PM-QoS request).
+void apply_pm_qos(const KnobConfig& cfg);
+
+}  // namespace determinism_lab
+
+#endif  // DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_KNOBS_HPP

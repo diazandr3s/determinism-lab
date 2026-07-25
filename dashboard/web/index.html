@@ -10,9 +10,9 @@
     --bg: #0d1117; --panel: #161b22; --edge: #30363d; --text: #e6edf3;
     --muted: #8b949e; --p99: #f778ba; --ok: #3fb950;
     /* One colour per pipeline stage, used identically in the diagram, the charts and the text:
-       blue = critical compute, yellow = photon->arrival (transport), red = AI workload. */
+       blue = critical compute, yellow = photon->memory (transport), red = AI workload. */
     --crit: #58a6ff;   /* critical compute  */
-    --tran: #d29922;   /* photon -> arrival */
+    --tran: #d29922;   /* photon -> memory */
     --load: #f85149;   /* AI workload    */
   }
   * { box-sizing: border-box; }
@@ -47,7 +47,11 @@
   .pane.active { display: block; }
   .pane h2 { margin: 0; font-size: 14px; font-weight: 600; }
   .panehead { display: flex; align-items: center; gap: 14px; margin: 0 0 4px; }
-  .status { font-size: 16px; font-weight: 700; letter-spacing: .01em; }
+  /* Pill so the width does not jump between "idle" and "shutting down"; matches the readout
+     chip beside it. min-width fits the longest label with the text centred. */
+  .status { font-size: 13px; font-weight: 700; letter-spacing: .01em; border-radius: 999px;
+            padding: 5px 14px; min-width: 132px; text-align: center; background: #12171e;
+            border: 1px solid currentColor; }
   .status::before { content: "● "; }
   .status.live { color: var(--ok); }
   .status.starting, .status.restarting { color: #d29922; animation: pulse 1.1s ease-in-out infinite; }
@@ -88,7 +92,7 @@
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
   .measured b { color: var(--crit); font-weight: 650; }
-  .measured.m-t b { color: var(--tran); }   /* photon->arrival caption keys off the same yellow */
+  .measured.m-t b { color: var(--tran); }   /* photon->memory caption keys off the same yellow */
   .measured span { color: var(--muted); }
   .flow svg { width: 100%; height: auto; display: block; }
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
@@ -96,14 +100,14 @@
      resolved in screen pixels and would stay fixed while the diagram scales with its viewBox. */
   .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif; }
   .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; }
-  .flow .n-shared { stroke: var(--tran); }   /* sensor -> arrival stage */
+  .flow .n-shared { stroke: var(--tran); }   /* sensor -> memory stage */
   .flow .n-critical { stroke: var(--crit); }
   .flow .n-load-on { stroke: var(--load); }
   .flow .n-load-off { stroke: #373e47; }
   .flow .n-cam-on { stroke: #39c5cf; }
   .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
-  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->arrival stage */
+  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->memory stage */
   .flow .edge-crit { stroke: #2b6cb0; }
   .flow .edge-load-on { stroke: #a02622; }
   .flow .edge-load-off { stroke: #30363d; }
@@ -129,11 +133,13 @@
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
-  /* Live GPU duty-cycle readout, in the AI colour since that is what drives it. */
-  .gpuload { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
-             color: var(--load); border: 1px solid #5b2321; background: #24100f;
-             border-radius: 999px; padding: 4px 10px; white-space: nowrap; }
-  .gpuload.hot { background: var(--load); color: #0d1117; border-color: var(--load); }
+  /* Live GPU duty-cycle readout. Deliberately NOT red: this is information, not an error.
+     Neutral at rest, amber once the GPU is genuinely busy (notable, still not a fault). */
+  .gpuload { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
+             color: var(--text); border: 1px solid var(--edge); background: #1c2128;
+             border-radius: 999px; padding: 5px 12px; white-space: nowrap; }
+  .gpuload .lbl { color: var(--muted); font-weight: 600; }
+  .gpuload.hot { border-color: var(--tran); color: var(--tran); background: #241d0f; }
   /* Light switch, for controls that take effect IMMEDIATELY (no Restart needed) — visually
      distinct from the staged ON/OFF buttons. Uses ::before for the knob so ::after stays free
      for the .tip hover panel. */
@@ -175,12 +181,12 @@
   canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
                 border-radius: 6px; }
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
-  /* Two stacked measurement rows per device: photon->arrival (transport) and critical compute. */
+  /* Two stacked measurement rows per device: photon->memory (transport) and critical compute. */
   .mrow { border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 10px; }
   .mrow:first-of-type { border-top: none; margin-top: 4px; }
   .rowtitle { margin: 0 0 2px; font-size: 13px; font-weight: 700; letter-spacing: .01em;
               display: flex; align-items: baseline; gap: 8px; }
-  .rowtitle.t { color: var(--tran); }   /* photon->arrival accent */
+  .rowtitle.t { color: var(--tran); }   /* photon->memory accent */
   .rowtitle.c { color: var(--crit); }  /* critical compute accent (blue) */
   .rowtitle .rowsub { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
   .mrow .measured { border-top: none; padding-top: 0; margin: 2px 0 8px; }
@@ -270,7 +276,7 @@ function mkPlot(containerId, label, color) {
 }
 
 function mkRow(hostId, key, cls, title, sub) {
-  // key: "t" (photon->arrival / transport) or "c" (critical compute)
+  // key: "t" (photon->memory / transport) or "c" (critical compute)
   // The full "what's measured" explanation lives in a hover panel on the title rather than as
   // permanent body text — it is reference material, not something to read every time.
   return `
@@ -292,15 +298,17 @@ function mkPane(hostId) {
   el.className = "pane";
   el.innerHTML = `
     <div class="panehead">
-      <h2>${HOST_NAMES[hostId] || ("host " + hostId)}</h2>
+      <!-- the tab already names the machine, so this only labels what follows -->
+      <h2>Status:</h2>
       <span class="status" id="status-${hostId}"></span>
+      <span id="gpuload-${hostId}"></span>
       <span class="actions" id="actions-${hostId}"></span>
     </div>
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
     <div class="flow" id="flow-${hostId}"></div>
     ${mkRow(hostId, "c", "c", "Critical Compute", "compute on the critical path")}
-    ${mkRow(hostId, "t", "t", "Photon &rarr; Arrival", "sensor readout + transport")}`;
+    ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}`;
   document.getElementById("panes").appendChild(el);
 
   const plotT = mkPlot(`chart-t-${hostId}`, "photon→host (ms)", "#d29922");
@@ -420,7 +428,7 @@ function render(msg) {
                   + `|${d.kernel}|${d.bodies}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
-    // Two measurement rows: photon->arrival (transport) + critical compute.
+    // Two measurement rows: photon->memory (transport) + critical compute.
     fillRow(hostId, "c", h.stats_compute || h.stats || {}, h.chart_compute || [],
             p.plotC, p.histC, "#58a6ff", lockY);
     if (h.transport_available) {
@@ -431,7 +439,7 @@ function render(msg) {
       const row = p.el.querySelector(`#mrow-t-${hostId}`);
       row.classList.add("no-data");
       document.getElementById(`unavail-t-${hostId}`).textContent =
-        "Photon→arrival latency is unavailable on this machine — the USB webcam path has no " +
+        "Photon→memory latency is unavailable on this machine — the USB webcam path has no " +
         "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) machines expose it.";
     }
   }
@@ -491,7 +499,7 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; arrival</text>
+    <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
     <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">critical compute</text>
     <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
@@ -529,8 +537,8 @@ function drawFlow(hostId, h, u) {
   const titleC = document.getElementById(`rowtitle-c-${hostId}`);
   if (titleC) {
     titleC.dataset.tip =
-      `What's measured: from the frame ARRIVING on this machine to the critical-path result ` +
-      `being ready.\n` +
+      `What's measured: from the frame LANDING IN MEMORY to the critical-path result being ready ` +
+      `— i.e. it starts exactly where Photon → Memory ends.\n` +
       `${pipe}.\n` +
       `This is the deterministic stage the knobs act on — the one that must hold its deadline ` +
       `every frame.`;
@@ -541,12 +549,12 @@ function drawFlow(hostId, h, u) {
   const titleT = document.getElementById(`rowtitle-t-${hostId}`);
   if (titleT) {
     titleT.dataset.tip = isUsb
-      ? `What's measured: sensor-to-arrival latency — NOT available on the USB path.\n` +
+      ? `What's measured: sensor-to-memory latency — NOT available on the USB path.\n` +
         `The webcam provides no hardware timestamp, so there is no sensor-side reference clock ` +
         `to measure against.\n` +
         `USB webcam → V4L2 capture.`
       : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
-        `(frame-readout start) to the frame ARRIVING on this machine.\n` +
+        `(frame-readout start) to the frame RESIDENT IN MEMORY on this machine.\n` +
         `HSB camera → RoCE receiver: sensor readout (~1 frame) + transport/buffering.\n` +
         `Measured on this bench: ~15.8 ms readout + ~68 ms buffering inside the HSB FPGA egress.`;
   }
@@ -624,8 +632,7 @@ function refresh(hostId) {
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.backbone}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
-               + `|${(h.gpu_load || {}).util}|${(h.gpu_load || {}).power}`;
+               + `|${d.kernel}|${d.backbone}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
@@ -708,11 +715,7 @@ function refresh(hostId) {
         `A larger encoder would also raise GPU utilisation, partly addressing the 10% duty cycle.">` +
           BACKBONES.map(([v, l]) =>
             `<option value="${v}"${d.backbone === v ? " selected" : ""}>Backbone: ${l}</option>`).join("") +
-        `</select>`,
-        // Live duty-cycle readout for the measurement GPU. utilization.gpu is the fraction of
-        // time any kernel is resident, so this is the number that says whether the AI workload
-        // is actually loading the GPU (it sat at ~10% while "ON").
-        gpuLoadHtml(h)) +
+        `</select>`) +
       `</div>` +
 
       // ================= right column: determinism knobs =================
@@ -772,6 +775,15 @@ function refresh(hostId) {
       `</div>`;
   }
 
+  // Live GPU readout sits beside the status pill: both describe the machine right now, as
+  // opposed to the staged pipeline config below.
+  const gl = h.gpu_load || {};
+  const glKey = `${gl.util}|${gl.power}`;
+  if (p.lastGlKey !== glKey) {
+    p.lastGlKey = glKey;
+    document.getElementById(`gpuload-${hostId}`).innerHTML = gpuLoadHtml(h);
+  }
+
   // Start/Restart + Stop live up next to the status, not down in the config block — the rows
   // were getting crowded and the run controls are a different kind of action.
   const actKey = `${ds}|${dirty}`;
@@ -801,7 +813,7 @@ function gpuLoadHtml(h) {
     `the camera fan-out, so it runs at frame rate: raising its input resolution makes each ` +
     `inference fill more of the 16.7 ms budget, which is what pushes this number up.&#10;` +
     `Power is shown against the board's cap as an independent read on real work done.">` +
-    `GPU ${g.util}%` +
+    `<span class="lbl">GPU</span> ${g.util}%` +
     (g.power === undefined ? ``
       : g.power_max === undefined ? ` · ${g.power} W`   // GB10 exposes no power cap
       : ` · ${g.power}/${g.power_max} W`) +

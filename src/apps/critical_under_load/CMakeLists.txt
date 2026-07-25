@@ -13,7 +13,7 @@ target_link_libraries(critical_under_load
     holoscan::ops::inference
     holoscan::ops::holoviz
     roi_reduce
-    nbody_reflex
+    nbody
     instrumentation
     arrival_stamp
     gpu_load

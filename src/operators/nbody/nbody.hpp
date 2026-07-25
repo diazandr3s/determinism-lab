@@ -1,7 +1,7 @@
 /*
- * NBodyReflexOp: a *tunable heavy* critical-path kernel for the Determinism Lab.
+ * NBodyOp: a *tunable heavy* critical-path kernel for the Determinism Lab.
  *
- * Stands in for a compute-hungry safety reflex (e.g. trajectory prediction over N tracked
+ * Stands in for a compute-hungry safety-critical computation (e.g. trajectory prediction over N tracked
  * obstacles). Per frame it runs one all-pairs N-body step; work is exactly N^2 interactions
  * with no data-dependent branching, so its own runtime is deterministic and `--bodies N` is a
  * clean dial from "trivial" to "misses the frame budget".
@@ -15,8 +15,8 @@
  * workloads and their latencies are directly comparable.
  */
 
-#ifndef DETERMINISM_LAB_OPERATORS_NBODY_REFLEX_HPP
-#define DETERMINISM_LAB_OPERATORS_NBODY_REFLEX_HPP
+#ifndef DETERMINISM_LAB_OPERATORS_NBODY_HPP
+#define DETERMINISM_LAB_OPERATORS_NBODY_HPP
 
 #include <cstdint>
 
@@ -34,11 +34,11 @@ void launch_nbody_step(const float4* pos_in, float4* pos_out, float4* vel, int n
 void launch_nbody_reduce(
     const float4* pos, const float4* vel, int n_padded, float* out, cudaStream_t stream);
 
-class NBodyReflexOp : public holoscan::Operator {
+class NBodyOp : public holoscan::Operator {
 public:
-    HOLOSCAN_OPERATOR_FORWARD_ARGS(NBodyReflexOp)
+    HOLOSCAN_OPERATOR_FORWARD_ARGS(NBodyOp)
 
-    NBodyReflexOp() = default;
+    NBodyOp() = default;
 
     void setup(holoscan::OperatorSpec& spec) override;
     void start() override;
@@ -69,4 +69,4 @@ private:
 
 } // namespace determinism_lab
 
-#endif // DETERMINISM_LAB_OPERATORS_NBODY_REFLEX_HPP
+#endif // DETERMINISM_LAB_OPERATORS_NBODY_HPP

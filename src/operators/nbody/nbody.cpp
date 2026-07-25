@@ -1,4 +1,4 @@
-#include "nbody_reflex.hpp"
+#include "nbody.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -23,7 +23,7 @@ namespace {
 
 } // anonymous namespace
 
-void NBodyReflexOp::setup(holoscan::OperatorSpec& spec)
+void NBodyOp::setup(holoscan::OperatorSpec& spec)
 {
     spec.input<holoscan::TensorMap>("input");
     spec.output<holoscan::gxf::Entity>("output");
@@ -36,7 +36,7 @@ void NBodyReflexOp::setup(holoscan::OperatorSpec& spec)
         std::shared_ptr<holoscan::CudaStreamPool>(nullptr));
 }
 
-void NBodyReflexOp::start()
+void NBodyOp::start()
 {
     const int block = nbody_block_size();
     n_ = bodies_.get();
@@ -62,11 +62,11 @@ void NBodyReflexOp::start()
     // N^2 interactions/frame at ~20 FLOP each -- log it so the run's GPU cost is on the record.
     const double gflop = 20.0 * static_cast<double>(n_padded_) * static_cast<double>(n_padded_)
         / 1.0e9;
-    HOLOSCAN_LOG_INFO("NBodyReflexOp: {} bodies (padded {}) => {:.1f} GFLOP per frame", n_,
+    HOLOSCAN_LOG_INFO("NBodyOp: {} bodies (padded {}) => {:.1f} GFLOP per frame", n_,
         n_padded_, gflop);
 }
 
-void NBodyReflexOp::stop()
+void NBodyOp::stop()
 {
     for (auto*& p : pos_) {
         if (p) {
@@ -88,12 +88,12 @@ void NBodyReflexOp::stop()
     }
 }
 
-void NBodyReflexOp::compute(holoscan::InputContext& op_input, holoscan::OutputContext& op_output,
+void NBodyOp::compute(holoscan::InputContext& op_input, holoscan::OutputContext& op_output,
     holoscan::ExecutionContext& context)
 {
     auto maybe_tensor_map = op_input.receive<holoscan::TensorMap>("input");
     if (!maybe_tensor_map || maybe_tensor_map->empty()) {
-        throw std::runtime_error("NBodyReflexOp: no input tensor received");
+        throw std::runtime_error("NBodyOp: no input tensor received");
     }
     const auto& tensor = maybe_tensor_map->begin()->second;
 
@@ -101,12 +101,12 @@ void NBodyReflexOp::compute(holoscan::InputContext& op_input, holoscan::OutputCo
 
     const auto shape = tensor->shape();
     if (shape.size() < 2) {
-        throw std::runtime_error("NBodyReflexOp: unexpected input tensor rank");
+        throw std::runtime_error("NBodyOp: unexpected input tensor rank");
     }
     const int height = static_cast<int>(shape[0]);
     const int width = static_cast<int>(shape[1]);
     if ((height < roi_height_.get()) || (width < roi_width_.get())) {
-        throw std::runtime_error("NBodyReflexOp: image smaller than ROI");
+        throw std::runtime_error("NBodyOp: image smaller than ROI");
     }
 
     // 1) Seed from the sensor: same ROI reduction as RoiReduceOp, straight into a device float
@@ -119,7 +119,7 @@ void NBodyReflexOp::compute(holoscan::InputContext& op_input, holoscan::OutputCo
         launch_roi_mean_rgba8(reinterpret_cast<const uint8_t*>(tensor->data()), height, width,
             roi_width_.get(), roi_height_.get(), frame_seed_, stream);
     } else {
-        throw std::runtime_error("NBodyReflexOp: unsupported element size "
+        throw std::runtime_error("NBodyOp: unsupported element size "
             + std::to_string(itemsize) + " (expected 2=Bayer u16 or 1=RGBA u8)");
     }
 
@@ -138,11 +138,11 @@ void NBodyReflexOp::compute(holoscan::InputContext& op_input, holoscan::OutputCo
 
     auto out_message = nvidia::gxf::Entity::New(context.context());
     if (!out_message) {
-        throw std::runtime_error("NBodyReflexOp: failed to create output entity");
+        throw std::runtime_error("NBodyOp: failed to create output entity");
     }
-    auto gxf_tensor = out_message.value().add<nvidia::gxf::Tensor>("reflex_result");
+    auto gxf_tensor = out_message.value().add<nvidia::gxf::Tensor>("nbody_result");
     if (!gxf_tensor) {
-        throw std::runtime_error("NBodyReflexOp: failed to add output tensor");
+        throw std::runtime_error("NBodyOp: failed to add output tensor");
     }
     const nvidia::gxf::Shape out_shape { 1 };
     const auto element_type = nvidia::gxf::PrimitiveType::kFloat32;
@@ -150,7 +150,7 @@ void NBodyReflexOp::compute(holoscan::InputContext& op_input, holoscan::OutputCo
     if (!gxf_tensor.value()->wrapMemory(out_shape, element_type, element_size,
             nvidia::gxf::ComputeTrivialStrides(out_shape, element_size),
             nvidia::gxf::MemoryStorageType::kDevice, out, [](void*) { return nvidia::gxf::Success; })) {
-        throw std::runtime_error("NBodyReflexOp: failed to wrap output memory");
+        throw std::runtime_error("NBodyOp: failed to wrap output memory");
     }
 
     op_output.set_cuda_stream(stream, "output");

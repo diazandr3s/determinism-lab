@@ -67,7 +67,7 @@ case "$ACTION" in
     # Determinism knobs (Stage E): KNOBS is a comma list (k1,k2,k3,k4; empty = all off).
     # Optional per-host tuning of cores / green-context SM split via env (defaults in the app
     # target the T7000 dGPU). The container already runs --privileged (needed for SCHED_FIFO).
-    # Critical ("reflex") kernel: off | roi (128^2 mean) | nbody (N^2, BODIES is the dial).
+    # Critical kernel: off | roi (128^2 mean) | nbody (N^2, BODIES is the dial).
     [ -n "${KERNEL:-}" ]          && APP_FLAGS+=(--critical-kernel "$KERNEL")
     [ -n "${BODIES:-}" ]          && APP_FLAGS+=(--bodies "$BODIES")
 

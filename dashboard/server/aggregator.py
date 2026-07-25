@@ -330,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
         # string is interpolated into the ssh command, so never forward raw client input).
         knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
                          if k in ("k1", "k2", "k3", "k4"))
-        # Critical ("reflex") kernel selection + its tuning dial.
+        # Critical kernel selection + its tuning dial.
         kernel = str(body.get("kernel", "roi"))
         if kernel not in ("off", "roi", "nbody"):
             kernel = "roi"

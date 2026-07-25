@@ -107,6 +107,22 @@
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
+  /* Instant tooltips: native title= waits ~1s, which is too slow when the point of the tooltip
+     is to tell you exactly what a knob sets. These appear immediately on hover. */
+  .tip { position: relative; }
+  .tip::after {
+    content: attr(data-tip); position: absolute; left: 0; top: calc(100% + 6px); z-index: 60;
+    width: 360px; padding: 9px 11px; background: #05080c; border: 1px solid #444c56;
+    border-radius: 7px; color: var(--text); font: 400 11px/1.5 -apple-system, sans-serif;
+    letter-spacing: 0; text-transform: none; text-align: left; white-space: pre-line;
+    box-shadow: 0 6px 20px rgba(0,0,0,.6); opacity: 0; visibility: hidden;
+  }
+  .tip:hover::after { opacity: 1; visibility: visible; }
+  /* Section divider introducing the determinism-knob rows. */
+  .knobsep { display: flex; align-items: center; gap: 10px; margin: 10px 0 3px;
+             font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+             color: var(--ok); }
+  .knobsep::after { content: ""; height: 1px; background: var(--edge); flex: 1; }
   .btn.restart { background: #9e6a00; border-color: #d29922; color: #fff; }  /* pending changes */
   .btn.restart.pending { animation: pulse 1.3s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
@@ -146,13 +162,16 @@ const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
 // Per-host determinism-knob capability. rt: PREEMPT_RT kernel (K1 real-time priority). greenctx:
 // CUDA green-context SM partitioning (K3) — a DISCRETE-GPU feature, so only the T7000's RTX PRO
 // 6000 dGPU; the Mini/Spark integrated GPUs can't. Unknown hosts default to full capability.
+// rt: PREEMPT_RT kernel (the RTOS knob). greenctx: CUDA green-context SM partitioning (works on
+// discrete AND Tegra iGPUs — verified). igpu: has a SEPARATE iGPU to move graphics onto, so the
+// compute GPU can stay clean; only true where there are two GPUs (T7000 = dGPU + Thor iGPU).
 const HOST_CAPS = {
-  1: {rt: true,  greenctx: true},   // T7000: PREEMPT_RT + dGPU
-  2: {rt: true,  greenctx: true},   // Mini: PREEMPT_RT + Thor iGPU (green ctx works on Tegra; split TBD at Stage F)
-  3: {rt: false, greenctx: true},   // Spark: stock DGX-OS (non-RT), GB10 iGPU green ctx OK with [16,32]
+  1: {rt: true,  greenctx: true,  igpu: true},   // T7000: PREEMPT_RT, dGPU + Thor iGPU
+  2: {rt: true,  greenctx: true,  igpu: false},  // Mini: PREEMPT_RT, iGPU only — nothing to offload to
+  3: {rt: false, greenctx: true,  igpu: false},  // Spark: stock DGX-OS (non-RT), GB10 iGPU only
 };
 const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true};
-// Critical ("reflex") kernel options — what actually runs between frame-received and
+// Critical kernel options — what actually runs between frame-received and
 // result-ready. The measurement is identical for all of them, so they are directly comparable.
 const KERNELS = [
   ["off",   "Critical: Off (no compute)"],
@@ -163,6 +182,15 @@ const KERNELS = [
 // deliberately overruns the 16.7 ms frame budget so "missing the deadline" is demonstrable.
 const BODIES_MIN = 16384, BODIES_MAX = 262144, BODIES_STEP = 16384;
 const fmtK = n => `${Math.round(n / 1024)}k`;
+// Depth Anything V2 encoder sizes (placeholder — not wired to the backend yet). Only Small is
+// Apache-2.0; Base/Large are CC-BY-NC-4.0 and need license clearance for an enablement asset.
+const BACKBONES = [
+  ["small", "Small (ViT-S, Apache-2.0)"],
+  ["base",  "Base (ViT-B, CC-BY-NC)"],
+  ["large", "Large (ViT-L, CC-BY-NC)"],
+];
+// Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
+const CORES = {critical: 7, load: 9, dispatcher: 5};
 const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
@@ -318,9 +346,12 @@ function render(msg) {
       const seed = {
         load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
         distributed: false,                       // V2 (UCXX) — not implemented yet
-        k12: h.knobs.includes("k1") && h.knobs.includes("k2"),  // merged RT + core/thread pinning
-        greenctx: h.knobs.includes("k3"),
-        kernel: h.kernel || "roi",                // critical ("reflex") kernel: off|roi|nbody
+        rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
+        pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
+        greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
+        backbone: "small",                // Depth Anything encoder size (placeholder)
+        igpu: false,                      // route graphics to the iGPU (placeholder)
+        kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
       };
       ui[hostId] = {
@@ -404,7 +435,7 @@ function drawFlow(hostId, h, u) {
   const preLabel = isUsb ? ["Preprocess", "→ 518² fp32"] : ["Preprocess ×3", "→ 518² fp32"];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
   const depthEdge = depthOn ? "edge-depth-on" : le;
-  // The critical node reflects the selected reflex kernel (and its dial, for N-body).
+  // The critical node reflects the selected critical kernel (and its dial, for N-body).
   const kernelNode = u.kernel === "nbody" ? ["N-Body", `${fmtK(u.bodies)} bodies`]
                    : u.kernel === "off"   ? ["(no compute)", "pipeline only"]
                    :                        ["ROI reduce", "128² mean"];
@@ -493,13 +524,11 @@ function refresh(hostId) {
     if (td) td.className = `tdot ${ds}`;
   }
 
-  // Knob state is shown by the knob buttons themselves, so no per-knob tags here (only the
-  // occasional packet-gap indicator).
-  const tagKey = `${h.gaps}`;
-  if (p.lastTagKey !== tagKey) {
-    p.lastTagKey = tagKey;
-    document.getElementById(`tags-${hostId}`).innerHTML =
-      h.gaps ? `<span class="tag">${h.gaps} pkt gaps</span>` : "";
+  // No status tags: the buttons already show every setting, and a raw dropped-frame counter
+  // next to the title was more confusing than useful.
+  if (p.lastTagKey !== "") {
+    p.lastTagKey = "";
+    document.getElementById(`tags-${hostId}`).innerHTML = "";
   }
 
   // Sticky config: buttons mutate `desired` only. The primary action is Start when offline and
@@ -507,6 +536,7 @@ function refresh(hostId) {
   const d = u.desired;
   const cap = caps(hostId);
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this host -> never enable/send k3
+  if (!cap.rt) d.rtos = false;            // no PREEMPT_RT kernel -> never enable/send k1
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
   const primaryLabel = running ? "Restart" : "Start";
@@ -517,55 +547,130 @@ function refresh(hostId) {
   const gfxOff = h.graphics_enabled === false;
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
-  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.k12}|${d.greenctx}`
-               + `|${d.kernel}|${ds}|${dirty}|${gfxOff}`;
+  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.rtos}|${d.pin}|${d.greenctx}`
+               + `|${d.kernel}|${d.backbone}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
+    // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
     const tog = (which, label, on, cls, opt = {}) =>
-      `<button class="btn toggle ${on ? cls : ""}${opt.disabled ? " ph" : ""}" ` +
-      `${opt.disabled ? "disabled" : ""} ${opt.title ? `title="${opt.title}"` : ""} ` +
+      `<button class="btn toggle tip ${on ? cls : ""}${opt.disabled ? " ph" : ""}" ` +
+      `${opt.disabled ? "disabled" : ""} ${opt.tip ? `data-tip="${opt.tip}"` : ""} ` +
       `onclick="toggle(${hostId},'${which}')">` +
       `${label}: ${opt.disabled ? "N/A" : (on ? "ON" : "OFF")}</button>`;
     const vizOpt = gfxOff
-      ? {disabled: true, title: "Graphics are disabled on this host — no display server to " +
-                                "present to. Re-enable graphics to use the viewers."}
+      ? {disabled: true, tip: "Graphics are OFF on this host, so there is no display server to " +
+                              "present to. Turn Graphics ON to use the viewers."}
       : {};
+    const row = (label, ...items) =>
+      `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
+
     document.getElementById(`controls-${hostId}`).innerHTML =
-      `<div class="cfgrow"><span class="rowlabel">App Config</span>` +
-        `<button class="btn toggle ${gfxOff ? "knob-on" : ""}" onclick="toggleGraphics(${hostId})" ` +
-        `title="Stops the desktop (gdm: Xorg + gnome-shell + any NoMachine session) on this host. ` +
-        `Those render on the SAME GPU we measure on and are the dominant cause of latency spikes. ` +
-        `Applies immediately; disconnects any remote desktop session.">` +
-        `Disable Graphics: ${gfxOff ? "ON" : "OFF"}</button>` +
-        `<select class="sel" onchange="setKernel(${hostId}, this.value)" ` +
-        `title="Which compute runs on the critical path between frame-received and result-ready">` +
+      // ---------------- app configuration ----------------
+      row("Graphics",
+        `<button class="btn toggle tip ${gfxOff ? "" : "cam-on"}" ` +
+        `onclick="toggleGraphics(${hostId})" data-tip="` +
+        `Runs/stops the desktop (gdm → Xorg + gnome-shell + any NoMachine session) on this host.&#10;` +
+        `Those render on the SAME GPU we measure on: with Graphics ON we measured compute spikes ` +
+        `to 70 ms under AI load; with it OFF, max 3.15 ms and zero spikes over 5 ms.&#10;` +
+        `Applies immediately. Turning it OFF disconnects any remote desktop session.">` +
+        `Graphics: ${gfxOff ? "OFF" : "ON"}</button>`,
+        tog("cam", "Camera", d.cam, "cam-on", vizOpt),
+        tog("depth", "Depth Map", d.depth, "depth-on", vizOpt)) +
+
+      row("Critical Workload",
+        `<select class="sel tip" onchange="setKernel(${hostId}, this.value)" data-tip="` +
+        `What runs on the critical path between frame-received and result-ready. The measurement ` +
+        `is identical for all three, so they are directly comparable.&#10;` +
+        `Off — no compute (bare pipeline floor).&#10;` +
+        `ROI Mean — 128² reduction, GPU-trivial (~1.2 ms total).&#10;` +
+        `N-Body — all-pairs N² physics step, seeded from the camera frame; the tunable heavy option.">` +
           KERNELS.map(([v, l]) =>
-            `<option value="${v}"${d.kernel === v ? " selected" : ""}>${l}</option>`).join("") +
-        `</select>` +
-        (d.kernel === "nbody"
-          ? `<span class="slider" title="Work scales as N² — latency roughly quadruples when you ` +
-            `double N">bodies <input type="range" min="${BODIES_MIN}" max="${BODIES_MAX}" ` +
+            `<option value="${v}"${d.kernel === v ? " selected" : ""}>Workload: ${l}</option>`).join("") +
+        `</select>`,
+        d.kernel === "nbody"
+          ? `<span class="slider tip" data-tip="` +
+            `Body count. Work is N² interactions, so latency roughly QUADRUPLES when you double N.&#10;` +
+            `Measured on the T7000 dGPU (no load): 16k≈1.6 ms · 32k≈1.9 · 64k≈3.8 · 128k≈9.8 ms.&#10;` +
+            `Past ~160k the 16.7 ms frame budget is exceeded and latency collapses (196k≈102 ms) ` +
+            `with frames dropped — that over-budget region is deliberately reachable.">` +
+            `bodies <input type="range" min="${BODIES_MIN}" max="${BODIES_MAX}" ` +
             `step="${BODIES_STEP}" value="${d.bodies}" ` +
             `oninput="setBodies(${hostId}, this.value, false)" ` +
             `onchange="setBodies(${hostId}, this.value, true)">` +
             `<b id="bodies-lbl-${hostId}">${fmtK(d.bodies)}</b></span>`
           : "") +
-        tog("cam", "Camera view", d.cam, "cam-on", vizOpt) +
-        tog("depth", "Depth map", d.depth, "depth-on", vizOpt) +
-        `<button class="btn ph toggle" disabled title="Coming soon (V2): run the critical and ` +
-        `Depth Anything branches as separate apps over UCXX / CUDA-IPC">Distributed Apps: OFF</button>` +
-        tog("load", "AI Workload", d.load, "load-on") +
-      `</div>` +
-      `<div class="cfgrow"><span class="rowlabel">Determinism Knobs</span>` +
-        tog("k12", cap.rt ? "Real-Time CPU · cores · scheduler · dispatcher · workers"
-                          : "CPU Pinning · cores · workers · C-state lock", d.k12, "knob-on",
-            cap.rt ? {} : {title: "No PREEMPT_RT kernel on this host — pins the critical/load ops " +
-                           "to isolated cores at DEFAULT priority + PM-QoS C-state lock, but no " +
-                           "SCHED_FIFO real-time priority and no RT dispatcher pinning."}) +
+
+      row("AI Workload",
+        tog("load", "AI", d.load, "load-on", {tip:
+          "Runs Depth Anything V2 on the same GPU as the critical path — the antagonist whose " +
+          "contention the determinism knobs are meant to contain.&#10;" +
+          "MEASURED CAVEAT: it is currently fed from the camera fan-out, so it is frame-rate " +
+          "limited to 60 inferences/s and only reaches ~10% GPU utilisation (109 W of 300 W). " +
+          "Until that is fixed it creates far less contention than intended."}),
+        `<select class="sel tip ph" disabled data-tip="` +
+        `Depth Anything V2 encoder size — not wired up yet.&#10;` +
+        `Small (ViT-S, 25M) is Apache-2.0 and is what ships today.&#10;` +
+        `Base (97M) and Large (335M) are CC-BY-NC-4.0 — NON-COMMERCIAL, so they need license ` +
+        `clearance before going into a field-enablement asset.&#10;` +
+        `A larger encoder would also raise GPU utilisation, partly addressing the 10% duty cycle.">` +
+          BACKBONES.map(([v, l]) =>
+            `<option value="${v}"${d.backbone === v ? " selected" : ""}>Backbone: ${l}</option>`).join("") +
+        `</select>`) +
+
+      // ---------------- determinism knobs ----------------
+      `<div class="knobsep"><span>Determinism Knobs</span></div>` +
+
+      row("Distributed Apps",
+        `<button class="btn toggle ph tip" disabled data-tip="` +
+        `Not implemented yet (V2). Splits the single graph into SEPARATE apps that talk over ` +
+        `UCXX — which falls back to CUDA IPC on a single machine, so frames are handed over by ` +
+        `pointer rather than copied.&#10;` +
+        `Planned split: (1) critical branch, (2) camera Holoviz view, (3) Depth Anything.&#10;` +
+        `Why it is a determinism knob: the AI workload gets its own process and its own CUDA ` +
+        `context, so it can no longer contend with the critical path inside a shared context.">` +
+        `Distributed: N/A</button>`) +
+
+      row("Host",
+        tog("rtos", "RTOS", d.rtos, "knob-on", cap.rt ? {tip:
+          "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
+          "• critical operators run SCHED_FIFO at priority 80&#10;" +
+          "• the Holoscan EBS dispatcher runs SCHED_FIFO prio 80 on core " +
+          "(GXF_EBS_DISPATCHER_SCHED_POLICY / _PRIORITY / _CPU_CORE)&#10;" +
+          "• PM-QoS /dev/cpu_dma_latency = 0 — inhibits deep C-states (cc7 exit latency is ~10 ms " +
+          "on these cores)&#10;" +
+          "Priority only — it sets no CPU affinity. Use with Pin Cores & Threads: on its own, the " +
+          "AI branch stays on the shared workers and can still collide (measured: a 40 ms outlier)."}
+          : {disabled: true, tip:
+          "No PREEMPT_RT kernel on this host (stock DGX-OS), so SCHED_FIFO real-time priority is " +
+          "unavailable. This is the point of the Spark as a counter-example: the same hardware " +
+          "story without the real-time OS. Pin Cores & Threads still works here."}),
+        tog("pin", "Pin Cores & Threads", d.pin, "knob-on", {tip:
+          "Dedicated Holoscan worker threads with CPU affinity:&#10;" +
+          "• critical branch → its own thread pool, pinned to core " + CORES.critical + "&#10;" +
+          "• AI branch → a separate thread pool, pinned to core " + CORES.load + "&#10;" +
+          "• EBS dispatcher → core " + CORES.dispatcher + "&#10;" +
+          "Keeps the AI branch's operators off the critical branch's worker thread, so they " +
+          "cannot delay it at the dispatch level. Default priority — no RT policy of its own."})) +
+
+      row("GPU",
         tog("greenctx", "CUDA Green Context", d.greenctx, "knob-on",
-            cap.greenctx ? {} : {disabled: true, title: "SM partitioning is a discrete-GPU " +
-                           "feature — not available on this host's integrated GPU."}) +
-      `</div>` +
+          cap.greenctx ? {tip:
+          "Partitions the GPU's SMs so the AI branch physically cannot occupy the critical " +
+          "branch's share.&#10;" +
+          "T7000 dGPU: 16 SMs critical / 168 AI (of 188). Spark GB10: 16 / 32 (of 48).&#10;" +
+          "The trade: the critical kernel is capped at its partition even when the GPU is idle — " +
+          "you give up peak speed for a guaranteed floor. Only visible with a critical kernel " +
+          "heavy enough to use the SMs (i.e. N-Body, not ROI Mean)."}
+          : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
+        tog("igpu", "iGPU Graphics", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:
+          "Not implemented yet. Routes the desktop and the Holoviz windows to the Thor iGPU so " +
+          "the dGPU stays compute-only.&#10;" +
+          "This is the proper fix for the graphics spikes: today you must choose between seeing " +
+          "the camera/depth views and getting a clean measurement. With graphics on the iGPU you " +
+          "get both."}
+          : {disabled: true, tip:
+          "This host has a single GPU, so there is no second GPU to move graphics onto. Only the " +
+          "T7000 (dGPU + Thor iGPU) can separate rendering from compute."})) +
       `<div class="startstop">` +
         `<button class="${primaryCls}" onclick="apply(${hostId})" ${primaryEnabled ? "" : "disabled"}>${primaryLabel}</button>` +
         `<button class="btn stop" onclick="stop(${hostId})" ${ds === "offline" ? "disabled" : ""}>Stop</button>` +
@@ -578,8 +683,8 @@ function refresh(hostId) {
 function isDirty(u) {
   const d = u.desired, a = u.applied;
   return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
-      || d.distributed !== a.distributed || d.k12 !== a.k12 || d.greenctx !== a.greenctx
-      || d.kernel !== a.kernel || d.bodies !== a.bodies;
+      || d.distributed !== a.distributed || d.rtos !== a.rtos || d.pin !== a.pin
+      || d.greenctx !== a.greenctx || d.kernel !== a.kernel || d.bodies !== a.bodies;
 }
 
 // Critical-kernel selection + its dial. Both are sticky config: they stage into `desired` and
@@ -624,8 +729,10 @@ function toggle(hostId, which) {
   if (which === "load")     { d.load = !d.load; if (!d.load) d.depth = false; }
   if (which === "cam")      { d.cam = !d.cam; }
   if (which === "depth")    { d.depth = !d.depth; if (d.depth) d.load = true; }
-  if (which === "k12")      { d.k12 = !d.k12; }
+  if (which === "rtos")     { d.rtos = !d.rtos; }
+  if (which === "pin")      { d.pin = !d.pin; }
   if (which === "greenctx") { d.greenctx = !d.greenctx; }
+  // "igpu" and "backbone" are disabled placeholders — not toggleable yet.
   // "distributed" is a disabled placeholder (V2, not implemented) — no toggle.
   refresh(hostId);
 }
@@ -657,8 +764,9 @@ function ctl(hostId, action, d) {
   // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. ("distributed" is V2,
   // not implemented yet; carried for forward-compat and ignored by the backend.)
   const ks = [];
-  if (d.k12) ks.push("k1", "k2");
-  if (d.greenctx) ks.push("k3");
+  if (d.rtos) ks.push("k1");      // RT scheduling policy
+  if (d.pin) ks.push("k2");       // dedicated worker threads + core affinity
+  if (d.greenctx) ks.push("k3");  // green-context SM partition
   fetch("/control", {
     method: "POST",
     headers: {"Content-Type": "application/json"},

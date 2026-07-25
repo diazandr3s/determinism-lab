@@ -52,7 +52,7 @@
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
-#include "operators/nbody_reflex/nbody_reflex.hpp"
+#include "operators/nbody/nbody.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
 
 namespace {
@@ -68,11 +68,11 @@ struct MetricsConfig {
     bool result_sync = true; // block on D2H so t2=result-on-host (--no-result-sync to skip)
 };
 
-// Which critical-path ("reflex") kernel runs between receive and measure, plus its tuning dial.
+// Which critical-path kernel runs between receive and measure, plus its tuning dial.
 // The measurement (t1 -> t2) is identical for every option, so they are directly comparable:
 //   off   = no critical compute at all (pure pipeline floor)
-//   roi   = 128^2 ROI mean (trivial; the original lightweight reflex)
-//   nbody = all-pairs N-body step, N^2 work (the tunable heavy reflex)
+//   roi   = 128^2 ROI mean (trivial; the original lightweight kernel)
+//   nbody = all-pairs N-body step, N^2 work (the tunable heavy kernel)
 struct WorkloadConfig {
     std::string kernel = "roi"; // off | roi | nbody
     int32_t bodies = 65536; // nbody only
@@ -80,14 +80,14 @@ struct WorkloadConfig {
 
 // Build the selected critical kernel, or nullptr for "off". Both options take the frame as
 // input and emit a single float, so the downstream instrumentation is identical either way.
-std::shared_ptr<holoscan::Operator> make_reflex_op(
+std::shared_ptr<holoscan::Operator> make_critical_op(
     holoscan::Fragment& frag, const WorkloadConfig& w, const holoscan::ArgList& stream_args)
 {
     if (w.kernel == "off") {
         return nullptr;
     }
     if (w.kernel == "nbody") {
-        return frag.make_operator<determinism_lab::NBodyReflexOp>("nbody_reflex",
+        return frag.make_operator<determinism_lab::NBodyOp>("nbody",
             holoscan::Arg("bodies", w.bodies), holoscan::Arg("roi_width", 128),
             holoscan::Arg("roi_height", 128), stream_args);
     }
@@ -160,7 +160,7 @@ public:
             Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_pool")), crit_stream);
 
         // Selectable critical kernel (off / ROI mean / N-body).
-        auto reflex = make_reflex_op(*this, workload_, crit_stream);
+        auto critical_op = make_critical_op(*this, workload_, crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>(
@@ -170,9 +170,9 @@ public:
 
         add_flow(source, stamp, { { "signal", "input" } });
         add_flow(stamp, format_converter, { { "output", "source_video" } });
-        if (reflex) {
-            add_flow(format_converter, reflex, { { "tensor", "input" } });
-            add_flow(reflex, instrumentation, { { "output", "input" } });
+        if (critical_op) {
+            add_flow(format_converter, critical_op, { { "tensor", "input" } });
+            add_flow(critical_op, instrumentation, { { "output", "input" } });
         } else {
             // "off": measure the bare pipeline with no critical compute at all.
             add_flow(format_converter, instrumentation, { { "tensor", "input" } });
@@ -181,8 +181,8 @@ public:
         std::vector<std::shared_ptr<Operator>> critical_ops {
             source, stamp, format_converter, instrumentation,
         };
-        if (reflex) {
-            critical_ops.push_back(reflex);
+        if (critical_op) {
+            critical_ops.push_back(critical_op);
         }
         std::vector<std::shared_ptr<Operator>> load_ops;
 
@@ -346,7 +346,7 @@ public:
             Arg("device_stop", std::function<void()>([this] { camera_->stop(); })));
 
         // Selectable critical kernel (off / ROI mean / N-body).
-        auto reflex_operator = make_reflex_op(*this, workload_, crit_stream);
+        auto critical_op = make_critical_op(*this, workload_, crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
         auto instrumentation_operator = make_operator<determinism_lab::InstrumentationOp>(
@@ -355,9 +355,9 @@ public:
             Arg("result_sync", metrics_.result_sync));
 
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
-        if (reflex_operator) {
-            add_flow(csi_to_bayer_operator, reflex_operator, { { "output", "input" } });
-            add_flow(reflex_operator, instrumentation_operator, { { "output", "input" } });
+        if (critical_op) {
+            add_flow(csi_to_bayer_operator, critical_op, { { "output", "input" } });
+            add_flow(critical_op, instrumentation_operator, { { "output", "input" } });
         } else {
             // "off": measure the bare pipeline with no critical compute at all.
             add_flow(csi_to_bayer_operator, instrumentation_operator, { { "output", "input" } });
@@ -368,8 +368,8 @@ public:
         std::vector<std::shared_ptr<Operator>> critical_ops {
             receiver_operator, csi_to_bayer_operator, instrumentation_operator,
         };
-        if (reflex_operator) {
-            critical_ops.push_back(reflex_operator);
+        if (critical_op) {
+            critical_ops.push_back(critical_op);
         }
         std::vector<std::shared_ptr<Operator>> load_ops;
 

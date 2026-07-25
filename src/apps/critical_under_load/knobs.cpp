@@ -109,37 +109,47 @@ void apply_thread_pinning(holoscan::Fragment& frag, const KnobConfig& cfg,
     if (!cfg.any_pinning() || critical_ops.empty()) {
         return;
     }
+    // K1 and K2 are deliberately ORTHOGONAL so each can be demonstrated on its own:
+    //   K1 (RTOS)            = real-time scheduling POLICY (SCHED_FIFO prio 80). No CPU affinity.
+    //   K2 (Pin cores/threads) = dedicated per-branch worker threads + CPU affinity. Default prio.
+    // K1 alone is genuinely interesting to show: the critical ops get RT priority but the AI
+    // branch stays on the shared scheduler workers, so it can still collide with them (this is
+    // what produced a 40 ms outlier in the measured knob matrix). K2 is what separates them.
     const bool rt = cfg.k1_rt && cfg.have_rt_kernel;
+    const bool pin = cfg.k2_threads;
     if (cfg.k1_rt && !cfg.have_rt_kernel) {
-        HOLOSCAN_LOG_WARN("K1 (RT priority) requested but no PREEMPT_RT kernel here; pinning "
-                          "the critical branch at default priority instead.");
+        HOLOSCAN_LOG_WARN("K1 (RTOS) requested but no PREEMPT_RT kernel here; running the "
+                          "critical branch at default priority instead.");
     }
 
-    // Critical branch: its own pinned worker(s) on the isolated critical core.
+    const std::vector<uint32_t> critical_cores = pin
+        ? std::vector<uint32_t> { static_cast<uint32_t>(cfg.critical_core) }
+        : std::vector<uint32_t> {};
+
     auto pool_critical = frag.make_thread_pool("pool_critical",
         static_cast<int64_t>(critical_ops.size()));
-    const std::vector<uint32_t> critical_cores { static_cast<uint32_t>(cfg.critical_core) };
     if (rt) {
         // SCHED_FIFO @ high priority — one call per op (add_realtime takes a single operator).
         for (const auto& op : critical_ops) {
             pool_critical->add_realtime(op, holoscan::SchedulingPolicy::kFirstInFirstOut,
-                /*pin_operator=*/true, critical_cores, /*sched_priority=*/80);
+                /*pin_operator=*/pin, critical_cores, /*sched_priority=*/80);
         }
-        HOLOSCAN_LOG_INFO("K1: critical branch SCHED_FIFO prio 80 pinned to core {}.",
-            cfg.critical_core);
+        HOLOSCAN_LOG_INFO("K1 (RTOS): critical branch SCHED_FIFO prio 80{}.",
+            pin ? fmt::format(" + pinned to core {}", cfg.critical_core) : " (no CPU affinity)");
     } else {
-        pool_critical->add(critical_ops, /*pin_operator=*/true, critical_cores);
-        HOLOSCAN_LOG_INFO("K2: critical branch pinned to core {} (default priority).",
-            cfg.critical_core);
+        pool_critical->add(critical_ops, /*pin_operator=*/pin, critical_cores);
+        HOLOSCAN_LOG_INFO("K2: critical branch on a dedicated worker{} (default priority).",
+            pin ? fmt::format(" pinned to core {}", cfg.critical_core) : "");
     }
 
-    // Load branch: its own pinned worker on a separate core, always default priority (the
-    // antagonist must never run RT; K2's whole point is keeping it off the critical worker).
-    if (!load_ops.empty()) {
+    // Load branch gets its own pinned worker ONLY under K2 — that separation is exactly what K2
+    // means. It never runs RT: the antagonist must not compete at real-time priority.
+    if (pin && !load_ops.empty()) {
         auto pool_load = frag.make_thread_pool("pool_load", static_cast<int64_t>(load_ops.size()));
         pool_load->add(load_ops, /*pin_operator=*/true,
             std::vector<uint32_t>{ static_cast<uint32_t>(cfg.load_core) });
-        HOLOSCAN_LOG_INFO("K2: load branch pinned to core {}.", cfg.load_core);
+        HOLOSCAN_LOG_INFO("K2: AI branch pinned to core {} (off the critical worker).",
+            cfg.load_core);
     }
 }
 

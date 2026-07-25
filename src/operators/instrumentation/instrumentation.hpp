@@ -63,6 +63,11 @@ private:
     holoscan::Parameter<int64_t> record_capacity_;
     holoscan::Parameter<int64_t> print_every_;
     holoscan::Parameter<std::string> metrics_file_; // per-run .bin path (empty => no stream)
+    // When true (default): block on cudaStreamSynchronize so t2 = "ROI result resident on host".
+    // When false: skip the sync and stamp t2 right after launching the D2H copy = "critical op
+    // finished dispatching" (tighter, but the GPU result isn't guaranteed landed). A/B knob for
+    // the 0.7ms-baseline regression hunt.
+    holoscan::Parameter<bool> result_sync_;
 
     // stdout stats
     std::vector<FrameRecord> records_; // preallocated in start()

@@ -62,6 +62,9 @@ state = defaultdict(
         "run_max_transport": 0.0,  # historical worst-case transport THIS run (post-warmup)
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
+        "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
+        "last_frame": None,  # last sensor frame index seen (for drop detection)
+        "gap_count": 0,      # frames the pipeline never delivered = it could not keep up
     }
 )
 
@@ -105,6 +108,21 @@ def latest_run(alias, rdir, host_id):
     return out, cfg
 
 
+def graphics_active(alias):
+    """Is the desktop (gdm -> Xorg/gnome-shell/NoMachine) running on this host? Those render on
+    the measurement GPU and are the dominant source of latency spikes, so the dashboard exposes
+    it as a first-class control."""
+    try:
+        out = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias,
+             "systemctl is-active gdm 2>/dev/null || true"],
+            capture_output=True, text=True, timeout=12,
+        ).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return out == "active" if out else None
+
+
 def run_poller(host_id, alias, rdir, switch):
     """Blocking-ssh run-detection, on its own thread so the tail READER never stalls
     (previously the ssh ls/cat calls froze the chart ~0.5 s every few seconds)."""
@@ -114,6 +132,9 @@ def run_poller(host_id, alias, rdir, switch):
         if newest and newest != cur:
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
+        g = graphics_active(alias)
+        with _lock:
+            state[host_id]["graphics"] = g
         time.sleep(5)
 
 
@@ -142,6 +163,8 @@ def host_worker(host_id, alias, rdir):
                 st["run_max"] = 0.0
                 st["run_max_transport"] = 0.0
                 st["run_started_at"] = None
+                st["last_frame"] = None
+                st["gap_count"] = 0
             tail = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5",
                  alias, f"tail -f -c +1 {newest}"],
@@ -168,6 +191,12 @@ def host_worker(host_id, alias, rdir):
                 warming = (now - st["run_started_at"]) < DISCARD_SECONDS
                 for i in range(n):
                     _f, t0, t1, t2, _aux = metrics_wire._RECORD.unpack_from(buf, i * rec)
+                    # Sensor frame indices are consecutive; a jump means frames the pipeline
+                    # never processed -- i.e. the critical path could not keep up with the
+                    # camera. Surfaced in the UI so an over-heavy kernel is obvious.
+                    if st["last_frame"] is not None and _f > st["last_frame"] + 1:
+                        st["gap_count"] += int(_f - st["last_frame"] - 1)
+                    st["last_frame"] = _f
                     if warming:
                         continue  # discard this run's warmup/settling window entirely
                     c = (t2 - t1) / 1e6  # milliseconds
@@ -227,7 +256,10 @@ def snapshot():
                 "show_depth": bool(cfg.get("show_depth", False)),
                 "knobs": knobs,
                 "run_id": st["run_id"],
-                "gaps": 0,
+                "gaps": st["gap_count"],
+                "graphics_enabled": st["graphics"],
+                "kernel": cfg.get("kernel", "roi"),
+                "bodies": cfg.get("bodies", 65536),
                 "stats": s,  # back-compat alias for compute
                 "stats_compute": s,
                 "stats_transport": st_t,
@@ -257,7 +289,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         host_id = int(body.get("host_id", 1))
-        action = body.get("action", "")  # "start" | "restart" | "stop"
+        action = body.get("action", "")  # "start" | "restart" | "stop" | "graphics"
+
+        # Graphics toggle: stop/start the desktop (gdm) on the measurement host. Xorg +
+        # gnome-shell + any NoMachine session render on the SAME GPU we measure on, and their
+        # bursts are the dominant cause of latency spikes -- so turning them off is a
+        # first-class part of the demo, not a workaround. Takes effect immediately (no restart).
+        if action == "graphics":
+            if host_id not in HOSTS:
+                self.send_error(400)
+                return
+            alias, _ = HOSTS[host_id]
+            want_on = bool(body.get("enabled", True))
+            cmd = ("sudo systemctl start gdm" if want_on else "sudo systemctl stop gdm")
+            subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with _lock:
+                state[host_id]["graphics"] = want_on  # optimistic; poller confirms within 5s
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+
         load = bool(body.get("load", False))
         show_camera = bool(body.get("show_camera", False))
         show_depth = bool(body.get("show_depth", False))
@@ -276,8 +330,16 @@ class Handler(BaseHTTPRequestHandler):
         # string is interpolated into the ssh command, so never forward raw client input).
         knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
                          if k in ("k1", "k2", "k3", "k4"))
+        # Critical ("reflex") kernel selection + its tuning dial.
+        kernel = str(body.get("kernel", "roi"))
+        if kernel not in ("off", "roi", "nbody"):
+            kernel = "roi"
+        try:
+            bodies = max(4096, min(524288, int(body.get("bodies", 65536))))
+        except (TypeError, ValueError):
+            bodies = 65536
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
-               f"SKIP_RESET={skip_reset} KNOBS={knobs}")
+               f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies}")
         if host_id in GREENCTX_SMS:
             crit_sms, load_sms = GREENCTX_SMS[host_id]
             env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"

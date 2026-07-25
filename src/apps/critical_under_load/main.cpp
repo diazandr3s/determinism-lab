@@ -52,6 +52,7 @@
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
+#include "operators/nbody_reflex/nbody_reflex.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
 
 namespace {
@@ -64,7 +65,35 @@ struct MetricsConfig {
     int64_t source = 3; // 0=usb 1=linux 2=coe 3=roce
     int64_t gpu_target = 2; // 0=n/a 1=igpu 2=dgpu
     int64_t knobs = 0; // KnobBit bitmask
+    bool result_sync = true; // block on D2H so t2=result-on-host (--no-result-sync to skip)
 };
+
+// Which critical-path ("reflex") kernel runs between receive and measure, plus its tuning dial.
+// The measurement (t1 -> t2) is identical for every option, so they are directly comparable:
+//   off   = no critical compute at all (pure pipeline floor)
+//   roi   = 128^2 ROI mean (trivial; the original lightweight reflex)
+//   nbody = all-pairs N-body step, N^2 work (the tunable heavy reflex)
+struct WorkloadConfig {
+    std::string kernel = "roi"; // off | roi | nbody
+    int32_t bodies = 65536; // nbody only
+};
+
+// Build the selected critical kernel, or nullptr for "off". Both options take the frame as
+// input and emit a single float, so the downstream instrumentation is identical either way.
+std::shared_ptr<holoscan::Operator> make_reflex_op(
+    holoscan::Fragment& frag, const WorkloadConfig& w, const holoscan::ArgList& stream_args)
+{
+    if (w.kernel == "off") {
+        return nullptr;
+    }
+    if (w.kernel == "nbody") {
+        return frag.make_operator<determinism_lab::NBodyReflexOp>("nbody_reflex",
+            holoscan::Arg("bodies", w.bodies), holoscan::Arg("roi_width", 128),
+            holoscan::Arg("roi_height", 128), stream_args);
+    }
+    return frag.make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
+        holoscan::Arg("roi_width", 128), holoscan::Arg("roi_height", 128), stream_args);
+}
 
 // USB/V4L2 baseline (DGX Spark, or any host via --source v4l2). Reuses the exact
 // measurement tail of the HSB critical path:
@@ -76,7 +105,7 @@ public:
     UsbBaselineApp(std::string video_device, int32_t width, int32_t height,
         std::string pixel_format, float frame_rate, int64_t frame_limit, bool enable_load,
         const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
-        bool show_depth, const determinism_lab::KnobConfig& knobs)
+        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload)
         : video_device_(std::move(video_device))
         , width_(width)
         , height_(height)
@@ -89,6 +118,7 @@ public:
         , show_camera_(show_camera)
         , show_depth_(show_depth)
         , knobs_(knobs)
+        , workload_(workload)
     {
     }
     UsbBaselineApp() = delete;
@@ -129,22 +159,31 @@ public:
             Arg("out_tensor_name", std::string("frame")),
             Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_pool")), crit_stream);
 
-        auto roi_reduce = make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
-            Arg("roi_width", 128), Arg("roi_height", 128), crit_stream);
+        // Selectable critical kernel (off / ROI mean / N-body).
+        auto reflex = make_reflex_op(*this, workload_, crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>(
             "instrumentation", Arg("record_capacity", record_capacity),
-            Arg("print_every", int64_t { 30 }), Arg("metrics_file", metrics_.metrics_file));
+            Arg("print_every", int64_t { 30 }), Arg("metrics_file", metrics_.metrics_file),
+            Arg("result_sync", metrics_.result_sync));
 
         add_flow(source, stamp, { { "signal", "input" } });
         add_flow(stamp, format_converter, { { "output", "source_video" } });
-        add_flow(format_converter, roi_reduce, { { "tensor", "input" } });
-        add_flow(roi_reduce, instrumentation, { { "output", "input" } });
+        if (reflex) {
+            add_flow(format_converter, reflex, { { "tensor", "input" } });
+            add_flow(reflex, instrumentation, { { "output", "input" } });
+        } else {
+            // "off": measure the bare pipeline with no critical compute at all.
+            add_flow(format_converter, instrumentation, { { "tensor", "input" } });
+        }
 
         std::vector<std::shared_ptr<Operator>> critical_ops {
-            source, stamp, format_converter, roi_reduce, instrumentation,
+            source, stamp, format_converter, instrumentation,
         };
+        if (reflex) {
+            critical_ops.push_back(reflex);
+        }
         std::vector<std::shared_ptr<Operator>> load_ops;
 
         // Optional camera-view Holoviz: a second consumer of the RGBA frame off the arrival
@@ -234,6 +273,7 @@ private:
     const bool show_camera_ = false;
     const bool show_depth_ = false;
     const determinism_lab::KnobConfig knobs_;
+    const WorkloadConfig workload_;
 };
 
 #ifdef HAVE_HOLOLINK
@@ -244,7 +284,7 @@ public:
         std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera,
         hololink::sensors::imx274_mode::Mode camera_mode, int64_t frame_limit, bool enable_load,
         const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
-        bool show_depth, const determinism_lab::KnobConfig& knobs)
+        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload)
         : cuda_context_(cuda_context)
         , cuda_device_ordinal_(cuda_device_ordinal)
         , hololink_channel_(hololink_channel)
@@ -259,6 +299,7 @@ public:
         , show_camera_(show_camera)
         , show_depth_(show_depth)
         , knobs_(knobs)
+        , workload_(workload)
     {
     }
     CriticalUnderLoadApp() = delete;
@@ -304,23 +345,32 @@ public:
             Arg("device_start", std::function<void()>([this] { camera_->start(); })),
             Arg("device_stop", std::function<void()>([this] { camera_->stop(); })));
 
-        auto roi_reduce_operator = make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
-            Arg("roi_width", 128), Arg("roi_height", 128), crit_stream);
+        // Selectable critical kernel (off / ROI mean / N-body).
+        auto reflex_operator = make_reflex_op(*this, workload_, crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
         auto instrumentation_operator = make_operator<determinism_lab::InstrumentationOp>(
             "instrumentation", Arg("record_capacity", record_capacity),
-            Arg("print_every", int64_t { 60 }), Arg("metrics_file", metrics_.metrics_file));
+            Arg("print_every", int64_t { 60 }), Arg("metrics_file", metrics_.metrics_file),
+            Arg("result_sync", metrics_.result_sync));
 
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
-        add_flow(csi_to_bayer_operator, roi_reduce_operator, { { "output", "input" } });
-        add_flow(roi_reduce_operator, instrumentation_operator, { { "output", "input" } });
+        if (reflex_operator) {
+            add_flow(csi_to_bayer_operator, reflex_operator, { { "output", "input" } });
+            add_flow(reflex_operator, instrumentation_operator, { { "output", "input" } });
+        } else {
+            // "off": measure the bare pipeline with no critical compute at all.
+            add_flow(csi_to_bayer_operator, instrumentation_operator, { { "output", "input" } });
+        }
 
         // Critical branch operators (K1/K2 pin these to their own worker/core). The camera-view
         // Holoviz fan-out (below) is deliberately excluded — it is a separate rendering load.
         std::vector<std::shared_ptr<Operator>> critical_ops {
-            receiver_operator, csi_to_bayer_operator, roi_reduce_operator, instrumentation_operator,
+            receiver_operator, csi_to_bayer_operator, instrumentation_operator,
         };
+        if (reflex_operator) {
+            critical_ops.push_back(reflex_operator);
+        }
         std::vector<std::shared_ptr<Operator>> load_ops;
 
         const auto bayer_format_viz = camera_->get_bayer_format();
@@ -499,6 +549,7 @@ private:
     const bool show_camera_ = false;
     const bool show_depth_ = false;
     const determinism_lab::KnobConfig knobs_;
+    const WorkloadConfig workload_;
 };
 
 // ptp_synchronize() only waits for FPGA_PTP_SYNC_STAT (sync messages seen);
@@ -620,6 +671,7 @@ int main(int argc, char** argv)
     std::string source = "roce";
     std::string scheduler_mode = "busypoll"; // busypoll (default) | simple  -- for A/B testing
     int scheduler_workers = 3; // EBS worker_thread_number (--workers); 1 = single-thread chain
+    WorkloadConfig workload; // --critical-kernel / --bodies
 
     // Determinism knobs (Stage E), each independently toggleable at runtime via --knobs.
     // k1 = RT priority + CPU core isolation, k2 = scheduler thread pinning,
@@ -641,6 +693,9 @@ int main(int argc, char** argv)
         { "source", required_argument, nullptr, 0 },
         { "scheduler", required_argument, nullptr, 0 },
         { "workers", required_argument, nullptr, 0 },
+        { "critical-kernel", required_argument, nullptr, 0 },
+        { "bodies", required_argument, nullptr, 0 },
+        { "no-result-sync", no_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "critical-core", required_argument, nullptr, 0 },
         { "load-core", required_argument, nullptr, 0 },
@@ -693,6 +748,17 @@ int main(int argc, char** argv)
                 scheduler_mode = argument;
             } else if (name == "workers") {
                 scheduler_workers = std::stoi(argument);
+            } else if (name == "critical-kernel") {
+                if ((argument != "off") && (argument != "roi") && (argument != "nbody")) {
+                    std::cerr << "Invalid --critical-kernel " << argument
+                              << " (expected off|roi|nbody)" << std::endl;
+                    return EXIT_FAILURE;
+                }
+                workload.kernel = argument;
+            } else if (name == "bodies") {
+                workload.bodies = std::stoi(argument);
+            } else if (name == "no-result-sync") {
+                metrics.result_sync = false;
             } else if (name == "knobs") {
                 // comma-separated knob names (case-sensitive): e.g. --knobs=k1,k3. Selects which
                 // determinism knobs configure_knobs() applies AND reports them in the .json sidecar
@@ -863,13 +929,15 @@ int main(int argc, char** argv)
             std::fprintf(j,
                 "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
                 "\"gpu_target\":%lld,\"knobs\":%lld,\"load\":%s,\"show_camera\":%s,"
-                "\"show_depth\":%s,\"camera_mode\":%d,\"frame_limit\":%lld}\n",
+                "\"show_depth\":%s,\"camera_mode\":%d,\"frame_limit\":%lld,"
+                "\"kernel\":\"%s\",\"bodies\":%d}\n",
                 run_id.c_str(), static_cast<long long>(now_t),
                 static_cast<long long>(metrics.host_id), static_cast<long long>(metrics.source),
                 static_cast<long long>(metrics.gpu_target), static_cast<long long>(metrics.knobs),
                 enable_load ? "true" : "false", show_camera ? "true" : "false",
                 show_depth ? "true" : "false", camera_mode_index,
-                static_cast<long long>(frame_limit));
+                static_cast<long long>(frame_limit), workload.kernel.c_str(),
+                static_cast<int>(workload.bodies));
             std::fclose(j);
         }
         std::cout << "metrics run: " << metrics.metrics_file << std::endl;
@@ -886,7 +954,7 @@ int main(int argc, char** argv)
                       << video_fps << "fps frame-limit=" << frame_limit << std::endl;
             auto application = holoscan::make_application<UsbBaselineApp>(video_device,
                 video_width, video_height, video_format, static_cast<float>(video_fps),
-                frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs);
+                frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs, workload);
             // t1/t2 flow to InstrumentationOp through the app metadata dictionary.
             application->enable_metadata(true);
             configure_scheduler(*application, scheduler_mode, scheduler_workers);
@@ -921,7 +989,7 @@ int main(int argc, char** argv)
 
         auto application = holoscan::make_application<CriticalUnderLoadApp>(cu_context,
             cu_device_ordinal, hololink_channel, ibv_name, ibv_port, camera, camera_mode,
-            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs);
+            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs, workload);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
         configure_scheduler(*application, scheduler_mode, scheduler_workers);

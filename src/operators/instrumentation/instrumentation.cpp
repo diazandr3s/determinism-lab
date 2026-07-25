@@ -66,6 +66,8 @@ void InstrumentationOp::setup(holoscan::OperatorSpec& spec)
         int64_t { 60 });
     spec.param(metrics_file_, "metrics_file", "MetricsFile",
         "Per-run .bin path for the metrics stream (empty = disabled)", std::string {});
+    spec.param(result_sync_, "result_sync", "ResultSync",
+        "Block on the D2H sync so t2 = result-on-host (true), or skip it (false)", true);
 }
 
 void InstrumentationOp::start()
@@ -158,7 +160,11 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     clock_gettime(CLOCK_REALTIME, &bsync_ts);
     const int64_t t_before_sync_ns
         = int64_t(bsync_ts.tv_sec) * kNsPerSecond + int64_t(bsync_ts.tv_nsec);
-    cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    // A/B: with result_sync (default) t2 waits for the D2H (result resident on host); without it
+    // t2 is stamped right after launching the async copy (critical op dispatch done).
+    if (result_sync_.get()) {
+        cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    }
 
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);

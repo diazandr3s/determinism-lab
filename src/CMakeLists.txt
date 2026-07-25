@@ -39,6 +39,7 @@ if(HAVE_HOLOLINK)
 endif()
 
 add_subdirectory(operators/roi_reduce)
+add_subdirectory(operators/nbody_reflex)
 add_subdirectory(operators/instrumentation)
 add_subdirectory(operators/arrival_stamp)
 # gpu_load (Depth Anything antagonist sink) and depth_colorize (depth Holoviz) are

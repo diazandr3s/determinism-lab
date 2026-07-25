@@ -99,6 +99,13 @@
   .btn:disabled { opacity: .35; cursor: default; background: #21262d; color: var(--muted);
                   border-color: var(--edge); }
   .btn.toggle.knob-on { background: var(--ok); border-color: var(--ok); color: #0d1117; }
+  .sel { font-size: 12px; font-weight: 600; padding: 7px 10px; border-radius: 7px; cursor: pointer;
+         border: 1px solid var(--edge); background: #21262d; color: var(--text); }
+  .sel:hover { border-color: #58a6ff; }
+  .slider { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted);
+            padding: 0 4px; }
+  .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
+  .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
   .btn.restart { background: #9e6a00; border-color: #d29922; color: #fff; }  /* pending changes */
   .btn.restart.pending { animation: pulse 1.3s ease-in-out infinite; }
@@ -145,6 +152,17 @@ const HOST_CAPS = {
   3: {rt: false, greenctx: true},   // Spark: stock DGX-OS (non-RT), GB10 iGPU green ctx OK with [16,32]
 };
 const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true};
+// Critical ("reflex") kernel options — what actually runs between frame-received and
+// result-ready. The measurement is identical for all of them, so they are directly comparable.
+const KERNELS = [
+  ["off",   "Critical: Off (no compute)"],
+  ["roi",   "Critical: ROI Mean (light)"],
+  ["nbody", "Critical: N-Body (heavy)"],
+];
+// N-body dial. Work is N² interactions, so latency scales quadratically: the top of the range
+// deliberately overruns the 16.7 ms frame budget so "missing the deadline" is demonstrable.
+const BODIES_MIN = 16384, BODIES_MAX = 262144, BODIES_STEP = 16384;
+const fmtK = n => `${Math.round(n / 1024)}k`;
 const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
@@ -302,6 +320,8 @@ function render(msg) {
         distributed: false,                       // V2 (UCXX) — not implemented yet
         k12: h.knobs.includes("k1") && h.knobs.includes("k2"),  // merged RT + core/thread pinning
         greenctx: h.knobs.includes("k3"),
+        kernel: h.kernel || "roi",                // critical ("reflex") kernel: off|roi|nbody
+        bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
       };
       ui[hostId] = {
         desired: { ...seed }, applied: { ...seed },
@@ -316,7 +336,8 @@ function render(msg) {
     // operator flow diagram reflects the DESIRED config so it previews what Start will run;
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.
     const u = ui[hostId], d = u.desired;
-    const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`;
+    const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
+                  + `|${d.kernel}|${d.bodies}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
     // Two measurement rows: photon->host (transport) + host compute.
@@ -383,6 +404,10 @@ function drawFlow(hostId, h, u) {
   const preLabel = isUsb ? ["Preprocess", "→ 518² fp32"] : ["Preprocess ×3", "→ 518² fp32"];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
   const depthEdge = depthOn ? "edge-depth-on" : le;
+  // The critical node reflects the selected reflex kernel (and its dial, for N-body).
+  const kernelNode = u.kernel === "nbody" ? ["N-Body", `${fmtK(u.bodies)} bodies`]
+                   : u.kernel === "off"   ? ["(no compute)", "pipeline only"]
+                   :                        ["ROI reduce", "128² mean"];
   const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
@@ -401,7 +426,8 @@ function drawFlow(hostId, h, u) {
     ${fnode(8, 66, 128, 42, "n-shared", camLabel[0], camLabel[1])}
     ${fnode(152, 66, 120, 42, "n-shared", rxLabel[0], rxLabel[1])}
     ${fnode(288, 66, 92, 42, "n-shared", prepLabel[0], prepLabel[1])}
-    ${fnode(436, 19, 96, 42, "n-critical", "ROI reduce", "128² mean")}
+    ${fnode(436, 19, 96, 42, u.kernel === "off" ? "n-load-off" : "n-critical",
+            kernelNode[0], kernelNode[1])}
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
     ${fnode(712, 19, 148, 42, camCls, "Holoviz", "camera feed")}
     ${fnode(436, 111, 120, 42, lc, preLabel[0], preLabel[1])}
@@ -411,8 +437,11 @@ function drawFlow(hostId, h, u) {
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 
   // Row 2 (host compute): source-aware "what's measured" caption.
-  const pipe = isUsb ? "V4L2 → FormatConverter → ROI reduce → Benchmark"
-                     : "CSI→Bayer → ROI reduce → Benchmark";
+  const kname = u.kernel === "nbody" ? `N-Body (${fmtK(u.bodies)})`
+              : u.kernel === "off"   ? "no compute"
+              :                        "ROI reduce";
+  const pipe = isUsb ? `V4L2 → FormatConverter → ${kname} → Benchmark`
+                     : `CSI→Bayer → ${kname} → Benchmark`;
   document.getElementById(`measured-c-${hostId}`).innerHTML =
     `What's measured — from the <b>frame arriving on the host</b> to the <b>critical-path result ready</b>. ` +
     `<span>${pipe}.</span>`;
@@ -478,11 +507,18 @@ function refresh(hostId) {
   const d = u.desired;
   const cap = caps(hostId);
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this host -> never enable/send k3
+  if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
   const primaryLabel = running ? "Restart" : "Start";
   const primaryEnabled = running ? dirty : true;
   const primaryCls = running ? (dirty ? "btn restart pending" : "btn restart") : "btn start";
-  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.k12}|${d.greenctx}|${ds}|${dirty}`;
+  // Graphics state comes from the server (it is a host-level fact, not a staged config), and
+  // toggling it takes effect immediately rather than on Restart.
+  const gfxOff = h.graphics_enabled === false;
+  // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
+  // the slider. setBodies() updates the label live and refreshes only on release.
+  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.k12}|${d.greenctx}`
+               + `|${d.kernel}|${ds}|${dirty}|${gfxOff}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     const tog = (which, label, on, cls, opt = {}) =>
@@ -490,13 +526,35 @@ function refresh(hostId) {
       `${opt.disabled ? "disabled" : ""} ${opt.title ? `title="${opt.title}"` : ""} ` +
       `onclick="toggle(${hostId},'${which}')">` +
       `${label}: ${opt.disabled ? "N/A" : (on ? "ON" : "OFF")}</button>`;
+    const vizOpt = gfxOff
+      ? {disabled: true, title: "Graphics are disabled on this host — no display server to " +
+                                "present to. Re-enable graphics to use the viewers."}
+      : {};
     document.getElementById(`controls-${hostId}`).innerHTML =
       `<div class="cfgrow"><span class="rowlabel">App Config</span>` +
-        tog("load", "AI Workload", d.load, "load-on") +
-        tog("cam", "Camera view", d.cam, "cam-on") +
-        tog("depth", "Depth map", d.depth, "depth-on") +
+        `<button class="btn toggle ${gfxOff ? "knob-on" : ""}" onclick="toggleGraphics(${hostId})" ` +
+        `title="Stops the desktop (gdm: Xorg + gnome-shell + any NoMachine session) on this host. ` +
+        `Those render on the SAME GPU we measure on and are the dominant cause of latency spikes. ` +
+        `Applies immediately; disconnects any remote desktop session.">` +
+        `Disable Graphics: ${gfxOff ? "ON" : "OFF"}</button>` +
+        `<select class="sel" onchange="setKernel(${hostId}, this.value)" ` +
+        `title="Which compute runs on the critical path between frame-received and result-ready">` +
+          KERNELS.map(([v, l]) =>
+            `<option value="${v}"${d.kernel === v ? " selected" : ""}>${l}</option>`).join("") +
+        `</select>` +
+        (d.kernel === "nbody"
+          ? `<span class="slider" title="Work scales as N² — latency roughly quadruples when you ` +
+            `double N">bodies <input type="range" min="${BODIES_MIN}" max="${BODIES_MAX}" ` +
+            `step="${BODIES_STEP}" value="${d.bodies}" ` +
+            `oninput="setBodies(${hostId}, this.value, false)" ` +
+            `onchange="setBodies(${hostId}, this.value, true)">` +
+            `<b id="bodies-lbl-${hostId}">${fmtK(d.bodies)}</b></span>`
+          : "") +
+        tog("cam", "Camera view", d.cam, "cam-on", vizOpt) +
+        tog("depth", "Depth map", d.depth, "depth-on", vizOpt) +
         `<button class="btn ph toggle" disabled title="Coming soon (V2): run the critical and ` +
         `Depth Anything branches as separate apps over UCXX / CUDA-IPC">Distributed Apps: OFF</button>` +
+        tog("load", "AI Workload", d.load, "load-on") +
       `</div>` +
       `<div class="cfgrow"><span class="rowlabel">Determinism Knobs</span>` +
         tog("k12", cap.rt ? "Real-Time CPU · cores · scheduler · dispatcher · workers"
@@ -520,7 +578,39 @@ function refresh(hostId) {
 function isDirty(u) {
   const d = u.desired, a = u.applied;
   return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
-      || d.distributed !== a.distributed || d.k12 !== a.k12 || d.greenctx !== a.greenctx;
+      || d.distributed !== a.distributed || d.k12 !== a.k12 || d.greenctx !== a.greenctx
+      || d.kernel !== a.kernel || d.bodies !== a.bodies;
+}
+
+// Critical-kernel selection + its dial. Both are sticky config: they stage into `desired` and
+// apply on Start/Restart, like every other pipeline setting.
+function setKernel(hostId, value) {
+  ui[hostId].desired.kernel = value;
+  refresh(hostId);
+}
+
+// live=false while dragging (update the label only, so the slider keeps focus); live=true on
+// release, which re-renders and lights up Restart.
+function setBodies(hostId, value, commit) {
+  ui[hostId].desired.bodies = +value;
+  const lbl = document.getElementById(`bodies-lbl-${hostId}`);
+  if (lbl) lbl.textContent = fmtK(+value);
+  if (commit) refresh(hostId);
+}
+
+// Graphics is a host-level state, not staged config: stopping gdm takes effect immediately and
+// frees the measurement GPU. Turning it off also drops the viewers (nothing to present to).
+function toggleGraphics(hostId) {
+  const h = last[hostId] || {}, u = ui[hostId];
+  const enable = h.graphics_enabled === false;  // currently off -> turn back on
+  if (!enable) { u.desired.cam = false; u.desired.depth = false; }
+  fetch("/control", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({host_id: hostId, action: "graphics", enabled: enable}),
+  }).catch(() => {});
+  if (last[hostId]) last[hostId].graphics_enabled = enable;  // optimistic; poller confirms
+  refresh(hostId);
 }
 
 // A toggle flips the desired bit instantly. Depth map implies AI Workload; turning AI Workload
@@ -574,7 +664,8 @@ function ctl(hostId, action, d) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({host_id: hostId, action, load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
-                          knobs: ks.join(","), distributed: !!d.distributed}),
+                          knobs: ks.join(","), distributed: !!d.distributed,
+                          kernel: d.kernel || "roi", bodies: d.bodies || 65536}),
   }).catch(() => {});
 }
 

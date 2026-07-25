@@ -4,10 +4,18 @@
 # engine at runtime): the fast-restart knob choreography (Stage E) cannot pay a TRT
 # build on every toggle, so we build once per GPU target and persist the .engine.
 #
-# DYNAMIC SHAPES (default): the AI branch is the antagonist, and its input resolution is the
-# dial that decides how much of each 16.7 ms frame period it occupies. One engine built with an
-# optimization profile covers the whole range, so changing resolution is a restart, not a rebuild.
-# TRT tunes kernels around --opt-size, so set that where the demo normally runs.
+# RESOLUTION DIAL: the AI branch runs at frame rate, so its input resolution decides how much of
+# each 16.7 ms frame period it occupies -- that is the antagonist's intensity dial. We build ONE
+# STATIC ENGINE PER SIZE and select at launch.
+#
+# Why not a single dynamic-shape engine (which was tried first): DINOv2 derives its positional
+# embedding from the input dims, and torch tracing CONSTANT-FOLDS that. The exported ONNX
+# declares dynamic axes -- input shape reads [1,3,'height','width'] -- but running it at any
+# other size fails in the pos-embed Add:
+#     "broadcast 1370 by 2705"   = (518/14)^2+1 tokens vs (728/14)^2+1 baked in
+# Making it truly dynamic needs surgery on interpolate_pos_encoding inside a vendored
+# dependency, which would have to be redone on every upstream bump. Per-size engines cost a
+# one-off build and are exact at every size, with no dynamic-shape performance penalty.
 #
 # Run INSIDE the hololink-demo:2.7.0 container on the target host (needs the GPU:
 # engines are arch-specific — build on the box that will run it).
@@ -20,32 +28,28 @@ set -euo pipefail
 TARGET=dgpu           # dgpu (RTX PRO 6000) or igpu (Thor) — affects only the output name
 MODEL=vits            # ViT-S: the only Apache-2.0 weights variant
 OUT_DIR=/work/models
-DYNAMIC=1             # 0 => single static shape at --opt-size (fallback if dynamic export fails)
 # Sizes must be multiples of 14 (ViT patch size). 518 = the model's native size.
-MIN_SIZE=518
-OPT_SIZE=728          # where TRT tunes: the resolution we expect to demo at
-MAX_SIZE=1036
+SIZES=518,728,1036
 while [ $# -gt 0 ]; do
   case "$1" in
     --gpu-target) TARGET="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --min-size) MIN_SIZE="$2"; shift 2 ;;
-    --opt-size) OPT_SIZE="$2"; shift 2 ;;
-    --max-size) MAX_SIZE="$2"; shift 2 ;;
-    --static) DYNAMIC=0; shift ;;
+    --sizes) SIZES="$2"; shift 2 ;;
     *) echo "unknown arg $1" >&2; exit 1 ;;
   esac
 done
-for s in "$MIN_SIZE" "$OPT_SIZE" "$MAX_SIZE"; do
+IFS=',' read -r -a SIZE_LIST <<< "$SIZES"
+for s in "${SIZE_LIST[@]}"; do
   if [ $((s % 14)) -ne 0 ]; then
     echo "error: size $s is not a multiple of the ViT patch size (14)" >&2; exit 1
   fi
 done
+echo "building ${#SIZE_LIST[@]} engine(s) for sizes: ${SIZES}"
 mkdir -p "$OUT_DIR"
 WORK=$(mktemp -d)
 cd "$WORK"
 
-echo "== [1/5] fetch Depth Anything V2 (${MODEL}) + exporter"
+echo "== [1/3] fetch Depth Anything V2 (${MODEL}) + exporter"
 # The FULL depth_anything_v2 package (with the dinov2 backbone) is only in the official
 # DepthAnything repo; the tensorrt repo ships a stripped copy + the export_v2.py exporter.
 pip install -q onnx==1.19.1 onnx-graphsurgeon==0.5.8 onnxscript opencv-python-headless torch torchvision onnxruntime
@@ -57,76 +61,32 @@ mkdir -p checkpoints
 curl -L -o checkpoints/depth_anything_v2_${MODEL}.pth \
   "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_${MODEL}.pth?download=true"
 
-if [ "$DYNAMIC" = 1 ]; then
-  echo "== [2/5] patch exporter for dynamic H/W (upstream exports fixed ${MIN_SIZE}^2)"
-  # Upstream calls torch.onnx.export with no dynamic_axes, so H/W are baked in. Declare them
-  # dynamic and raise the opset (11 cannot express dynamic Resize scales properly).
-  python3 - <<'PATCH'
-import re, pathlib
-p = pathlib.Path("export_v2.py")
-s = p.read_text()
-assert "dynamic_axes" not in s, "exporter already handles dynamic axes; re-check this patch"
-s = s.replace(
-    'torch.onnx.export(depth_anything, dummy_input, onnx_path, opset_version=11,'
-    ' input_names=["input"], output_names=["output"], verbose=True)',
-    'dyn = {"input": {2: "height", 3: "width"}}\n    '
-    'dyn["output"] = ({1: "height", 2: "width"} if example_output.dim() == 3'
-    ' else {2: "height", 3: "width"})\n    '
-    'torch.onnx.export(depth_anything, dummy_input, onnx_path, opset_version=17,'
-    ' input_names=["input"], output_names=["output"], verbose=False, dynamic_axes=dyn)')
-assert "dynamic_axes=dyn" in s, "export call not found — upstream exporter changed"
-p.write_text(s)
-print("exporter patched: dynamic H/W, opset 17")
-PATCH
-fi
-
-echo "== [3/5] export ONNX (traced at ${OPT_SIZE}x${OPT_SIZE})"
-PYTHONPATH="$PWD" python3 export_v2.py --encoder ${MODEL} --input-size ${OPT_SIZE}
-
-if [ "$DYNAMIC" = 1 ]; then
-  echo "== [3b/5] VERIFY the graph really accepts other sizes (tracing can constant-fold shapes)"
-  # Declaring dynamic_axes is not enough: DINOv2 derives its patch grid from the input dims, and
-  # tracing may bake those in. Run the exported graph at min and max to prove it generalises.
-  python3 - "$MODEL" "$MIN_SIZE" "$MAX_SIZE" <<'VERIFY'
-import sys, numpy as np, onnxruntime as ort
-model, lo, hi = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-sess = ort.InferenceSession(f"depth_anything_v2_{model}.onnx", providers=["CPUExecutionProvider"])
-name = sess.get_inputs()[0].name
-print("declared input shape:", sess.get_inputs()[0].shape)
-for s in (lo, hi):
-    out = sess.run(None, {name: np.zeros((1, 3, s, s), np.float32)})[0]
-    print(f"  {s}x{s} -> output {out.shape}  OK")
-print("dynamic shapes VERIFIED")
-VERIFY
-fi
-
-echo "== [4/5] graph_surgeon for HSDK InferenceOp compatibility"
+echo "== [2/3] fetch graph_surgeon (HSDK InferenceOp compatibility)"
 curl -sLO https://raw.githubusercontent.com/nvidia-holoscan/holoscan-sdk/refs/heads/main/scripts/graph_surgeon.py
-python3 ./graph_surgeon.py depth_anything_v2_${MODEL}.onnx depth_anything_v2_${MODEL}.onnx
-cp depth_anything_v2_${MODEL}.onnx "${OUT_DIR}/depth_anything_v2_${MODEL}.onnx"
 
-echo "== [5/5] build fp16 TensorRT engine (persisted, arch-specific)"
-ENGINE="${OUT_DIR}/depth_anything_v2_${MODEL}_${TARGET}.engine"
-SHAPE_ARGS=()
-if [ "$DYNAMIC" = 1 ]; then
-  SHAPE_ARGS=(--minShapes="input:1x3x${MIN_SIZE}x${MIN_SIZE}"
-              --optShapes="input:1x3x${OPT_SIZE}x${OPT_SIZE}"
-              --maxShapes="input:1x3x${MAX_SIZE}x${MAX_SIZE}")
-  echo "   profile: min ${MIN_SIZE} / opt ${OPT_SIZE} / max ${MAX_SIZE}"
-fi
-trtexec --onnx="${OUT_DIR}/depth_anything_v2_${MODEL}.onnx" \
-        --saveEngine="${ENGINE}" \
-        "${SHAPE_ARGS[@]}" \
-        --fp16 --skipInference
-echo "engine: ${ENGINE}"
-ls -la "${ENGINE}"
+echo "== [3/3] export + build one fp16 engine per size"
+for SIZE in "${SIZE_LIST[@]}"; do
+  echo "-- ${SIZE}x${SIZE} --------------------------------------------------"
+  # export_v2.py bakes the traced size into the graph (see the header note), so each size needs
+  # its own export as well as its own engine.
+  PYTHONPATH="$PWD" python3 export_v2.py --encoder ${MODEL} --input-size ${SIZE} >/dev/null
+  ONNX="${OUT_DIR}/depth_anything_v2_${MODEL}_${SIZE}.onnx"
+  python3 ./graph_surgeon.py depth_anything_v2_${MODEL}.onnx "${ONNX}" >/dev/null
 
-if [ "$DYNAMIC" = 1 ]; then
-  echo "== timing the engine across the profile (this is the antagonist's intensity dial) =="
-  for s in "$MIN_SIZE" "$OPT_SIZE" "$MAX_SIZE"; do
-    ms=$(trtexec --loadEngine="${ENGINE}" --shapes="input:1x3x${s}x${s}" --iterations=30 2>/dev/null \
-         | grep -oE "median: [0-9.]+ ms" | head -1 | grep -oE "[0-9.]+")
-    echo "   ${s}x${s}: ${ms:-?} ms/inference   (16.7 ms frame budget)"
-  done
-fi
+  ENGINE="${OUT_DIR}/depth_anything_v2_${MODEL}_${TARGET}_${SIZE}.engine"
+  trtexec --onnx="${ONNX}" --saveEngine="${ENGINE}" --fp16 --skipInference >/dev/null 2>&1
+  if [ ! -f "${ENGINE}" ]; then
+    echo "   FAILED to build engine for ${SIZE}" >&2; continue
+  fi
+  # Median inference time = how much of the 16.7 ms frame budget this resolution consumes,
+  # i.e. the AI branch's duty cycle at 60 fps.
+  ms=$(trtexec --loadEngine="${ENGINE}" --iterations=50 2>/dev/null \
+       | grep -oE "median: [0-9.]+ ms" | head -1 | grep -oE "[0-9.]+")
+  duty=$(python3 -c "print(f'{100*${ms:-0}/16.7:.0f}')" 2>/dev/null || echo "?")
+  printf "   engine: %s\n   %sx%s: %s ms/inference -> ~%s%% of the 16.7 ms frame budget\n" \
+         "$(basename "${ENGINE}")" "${SIZE}" "${SIZE}" "${ms:-?}" "${duty}"
+done
+
+echo "== built engines =="
+ls -la "${OUT_DIR}"/depth_anything_v2_${MODEL}_${TARGET}_*.engine 2>/dev/null || true
 rm -rf "$WORK"

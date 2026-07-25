@@ -49,8 +49,8 @@
   .panehead { display: flex; align-items: center; gap: 14px; margin: 0 0 4px; }
   /* Pill so the width does not jump between "idle" and "shutting down"; matches the readout
      chip beside it. min-width fits the longest label with the text centred. */
-  .status { font-size: 13px; font-weight: 700; letter-spacing: .01em; border-radius: 999px;
-            padding: 5px 14px; min-width: 132px; text-align: center; background: #12171e;
+  .status { font-size: 12px; font-weight: 700; letter-spacing: .01em; border-radius: 999px;
+            padding: 5px 12px; min-width: 132px; text-align: center; background: #12171e;
             border: 1px solid currentColor; }
   .status::before { content: "● "; }
   .status.live { color: var(--ok); }
@@ -77,11 +77,19 @@
      right, split by a vertical rule (this also fills the empty right-hand space). */
   .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start;
               margin: 4px 0 10px; }
-  .ctlcol { display: flex; flex-direction: column; gap: 5px; flex: 1 1 400px; min-width: 0; }
-  .ctlcol.knobs { border-left: 1px solid var(--edge); padding-left: 16px; }
-  .colhead { font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
-             color: var(--muted); margin-bottom: 1px; }
-  .ctlcol.knobs .colhead { color: var(--ok); }
+  /* Collapsed by default: the controls are reference surface, not something to wade through
+     every time. Native <details> so it stays keyboard-accessible. */
+  .ctlsec { flex: 1 1 400px; min-width: 0; }
+  .ctlsec.knobs { border-left: 1px solid var(--edge); padding-left: 16px; }
+  .ctlsec > summary { cursor: pointer; list-style: none; user-select: none; padding: 3px 0;
+                      font-size: 10px; font-weight: 700; letter-spacing: .08em;
+                      text-transform: uppercase; color: var(--muted); }
+  .ctlsec > summary::-webkit-details-marker { display: none; }   /* Safari's default triangle */
+  .ctlsec > summary::before { content: "▸  "; }
+  .ctlsec[open] > summary::before { content: "▾  "; }
+  .ctlsec > summary:hover { color: var(--text); }
+  .ctlsec.knobs > summary { color: var(--ok); }
+  .ctlrows { display: flex; flex-direction: column; gap: 5px; padding-top: 5px; }
   .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
               color: var(--muted); min-width: 118px; }
@@ -413,6 +421,9 @@ function render(msg) {
       };
       ui[hostId] = {
         desired: { ...seed }, applied: { ...seed },
+        // Which control sections the user has expanded. Kept here (not in the DOM) so it
+        // survives the innerHTML rebuild that any config change triggers.
+        sections: {cfg: false, knobs: false},
         pendingStart: false, pendingSince: 0, runIdAtClick: null,
         pendingStop: false, stopSince: 0,
       };
@@ -629,6 +640,7 @@ function refresh(hostId) {
   // Graphics state comes from the server (it is a host-level fact, not a staged config), and
   // toggling it takes effect immediately rather than on Restart.
   const gfxOff = h.graphics_enabled === false;
+  const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.rtos}|${d.pin}|${d.greenctx}`
@@ -657,7 +669,9 @@ function refresh(hostId) {
 
     document.getElementById(`controls-${hostId}`).innerHTML =
       // ================= left column: pipeline configuration =================
-      `<div class="ctlcol"><div class="colhead">Configuration</div>` +
+      `<details class="ctlsec"${sec.cfg ? " open" : ""} ` +
+      `ontoggle="setSection(${hostId},'cfg',this.open)">` +
+      `<summary>App Configuration</summary><div class="ctlrows">` +
       row("Graphics",
         // Light switch, not a staged button: this one applies immediately.
         `<button class="swi tip ${gfxOff ? "" : "on"}" ${ds === "unreachable" ? "disabled" : ""} ` +
@@ -716,10 +730,12 @@ function refresh(hostId) {
           BACKBONES.map(([v, l]) =>
             `<option value="${v}"${d.backbone === v ? " selected" : ""}>Backbone: ${l}</option>`).join("") +
         `</select>`) +
-      `</div>` +
+      `</div></details>` +
 
       // ================= right column: determinism knobs =================
-      `<div class="ctlcol knobs"><div class="colhead">Determinism Knobs</div>` +
+      `<details class="ctlsec knobs"${sec.knobs ? " open" : ""} ` +
+      `ontoggle="setSection(${hostId},'knobs',this.open)">` +
+      `<summary>Determinism Knobs</summary><div class="ctlrows">` +
       row("Distributed Apps",
         `<button class="btn toggle ph tip" disabled data-tip="` +
         `Not implemented yet (V2). Splits the single graph into SEPARATE apps that talk over ` +
@@ -772,7 +788,7 @@ function refresh(hostId) {
           : {disabled: true, tip:
           "This machine has a single GPU, so there is no second GPU to move graphics onto. Only the " +
           "T7000 (dGPU + Thor iGPU) can separate rendering from compute."})) +
-      `</div>`;
+      `</div></details>`;
   }
 
   // Live GPU readout sits beside the status pill: both describe the machine right now, as
@@ -826,6 +842,13 @@ function isDirty(u) {
   return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
       || d.distributed !== a.distributed || d.rtos !== a.rtos || d.pin !== a.pin
       || d.greenctx !== a.greenctx || d.kernel !== a.kernel || d.bodies !== a.bodies;
+}
+
+// Remember which control sections are expanded. Deliberately does NOT call refresh(): the
+// <details> element has already toggled itself, and re-rendering here would fight it.
+function setSection(hostId, key, open) {
+  const u = ui[hostId];
+  if (u) (u.sections || (u.sections = {}))[key] = open;
 }
 
 // Critical-kernel selection + its dial. Both are sticky config: they stage into `desired` and

@@ -129,6 +129,11 @@
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
+  /* Live GPU duty-cycle readout, in the AI colour since that is what drives it. */
+  .gpuload { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+             color: var(--load); border: 1px solid #5b2321; background: #24100f;
+             border-radius: 999px; padding: 4px 10px; white-space: nowrap; }
+  .gpuload.hot { background: var(--load); color: #0d1117; border-color: var(--load); }
   /* Light switch, for controls that take effect IMMEDIATELY (no Restart needed) — visually
      distinct from the staged ON/OFF buttons. Uses ::before for the knob so ::after stays free
      for the .tip hover panel. */
@@ -609,7 +614,8 @@ function refresh(hostId) {
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.backbone}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
+               + `|${d.kernel}|${d.backbone}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
+               + `|${(h.gpu_load || {}).util}|${(h.gpu_load || {}).power}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
@@ -692,7 +698,11 @@ function refresh(hostId) {
         `A larger encoder would also raise GPU utilisation, partly addressing the 10% duty cycle.">` +
           BACKBONES.map(([v, l]) =>
             `<option value="${v}"${d.backbone === v ? " selected" : ""}>Backbone: ${l}</option>`).join("") +
-        `</select>`) +
+        `</select>`,
+        // Live duty-cycle readout for the measurement GPU. utilization.gpu is the fraction of
+        // time any kernel is resident, so this is the number that says whether the AI workload
+        // is actually loading the GPU (it sat at ~10% while "ON").
+        gpuLoadHtml(h)) +
       `</div>` +
 
       // ================= right column: determinism knobs =================
@@ -766,6 +776,26 @@ function refresh(hostId) {
       `<button class="btn stop" onclick="stop(${hostId})" ` +
       `${ds === "offline" || ds === "unreachable" ? "disabled" : ""}>Stop</button>`;
   }
+}
+
+// Live GPU duty cycle for the measurement GPU, sampled by the aggregator every 5 s. This is the
+// direct answer to "is the AI workload actually loading the GPU?" — it is how we found that the
+// antagonist only reaches ~10% because it is frame-rate limited.
+function gpuLoadHtml(h) {
+  const g = h.gpu_load || {};
+  if (g.util === undefined) return "";
+  const heavy = g.util >= 60;
+  return `<span class="gpuload tip${heavy ? " hot" : ""}" data-tip="` +
+    `Live duty cycle of the GPU the pipeline runs on (sampled every 5 s).&#10;` +
+    `utilization.gpu = the fraction of time ANY kernel is resident. The AI workload is fed from ` +
+    `the camera fan-out, so it runs at frame rate: raising its input resolution makes each ` +
+    `inference fill more of the 16.7 ms budget, which is what pushes this number up.&#10;` +
+    `Power is shown against the board's cap as an independent read on real work done.">` +
+    `GPU ${g.util}%` +
+    (g.power === undefined ? ``
+      : g.power_max === undefined ? ` · ${g.power} W`   // GB10 exposes no power cap
+      : ` · ${g.power}/${g.power_max} W`) +
+    `</span>`;
 }
 
 // dirty = the buttons show a config that isn't what the running pipeline was last started with.

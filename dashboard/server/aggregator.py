@@ -45,6 +45,10 @@ HOST_SOURCE = {3: "v4l2"}
 # [16,32] (composable from 3x16); [8,40] is NOT realizable on GB10's grouping.
 GREENCTX_SMS = {3: (16, 32)}
 
+# nvidia-smi index of the GPU the app actually runs on. NOTE this is NOT the CUDA ordinal:
+# on the T7000, CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
+NVSMI_INDEX = {1: 1, 2: 0, 3: 0}
+
 _lock = threading.Lock()
 DISCARD_SECONDS = 3.0  # discard each run's first seconds (frame-1 CUDA/TRT/Holoviz warmup,
 #                        GPU clock ramp, settling). Steady-state by ~1s; 3s = margin. Tunable.
@@ -65,6 +69,7 @@ state = defaultdict(
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
         "last_frame": None,  # last sensor frame index seen (for drop detection)
         "gap_count": 0,      # frames the pipeline never delivered = it could not keep up
+        "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
     }
 )
 
@@ -108,19 +113,52 @@ def latest_run(alias, rdir, host_id):
     return out, cfg
 
 
-def graphics_active(alias):
-    """Is the desktop (gdm -> Xorg/gnome-shell/NoMachine) running on this host? Those render on
-    the measurement GPU and are the dominant source of latency spikes, so the dashboard exposes
-    it as a first-class control."""
+def host_probe(alias, nvsmi_index):
+    """One ssh round-trip for the two host facts the dashboard needs:
+
+    - is the desktop (gdm -> Xorg/gnome-shell/NoMachine) running? It renders on the measurement
+      GPU and is the dominant source of latency spikes, so it is a first-class control.
+    - how loaded is the measurement GPU? utilization.gpu is the fraction of time ANY kernel is
+      resident, i.e. the AI branch's duty cycle -- the number that revealed the antagonist only
+      reaches ~10%. Power vs its cap gives a second, independent read on how hard it is working.
+
+    Returns (graphics_on|None, gpu_dict). graphics_on is None only when the ssh itself failed,
+    which the caller treats as "host unreachable".
+    """
+    cmd = ("systemctl is-active gdm 2>/dev/null || true; "
+           f"nvidia-smi -i {nvsmi_index} "
+           "--query-gpu=utilization.gpu,power.draw,power.max_limit "
+           "--format=csv,noheader,nounits 2>/dev/null || true")
     try:
         out = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias,
-             "systemctl is-active gdm 2>/dev/null || true"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
             capture_output=True, text=True, timeout=12,
-        ).stdout.strip()
+        ).stdout.strip().splitlines()
     except (subprocess.SubprocessError, OSError):
-        return None
-    return out == "active" if out else None
+        return None, {}
+    if not out:
+        return None, {}
+    graphics = out[0].strip() == "active"
+    gpu = {}
+    if len(out) > 1 and out[1].strip():
+        # Parse field by field: support varies per GPU (the GB10 reports utilization and power
+        # but "[N/A]" for power.max_limit), and one missing field must not discard the rest.
+        parts = [p.strip() for p in out[1].split(",")]
+
+        def num(i):
+            try:
+                return float(parts[i])
+            except (ValueError, IndexError):
+                return None
+
+        util, power, power_max = num(0), num(1), num(2)
+        if util is not None:
+            gpu = {"util": int(util)}
+            if power is not None:
+                gpu["power"] = round(power)
+            if power_max is not None:
+                gpu["power_max"] = round(power_max)
+    return graphics, gpu
 
 
 def run_poller(host_id, alias, rdir, switch):
@@ -132,9 +170,10 @@ def run_poller(host_id, alias, rdir, switch):
         if newest and newest != cur:
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
-        g = graphics_active(alias)
+        g, gpu = host_probe(alias, NVSMI_INDEX.get(host_id, 0))
         with _lock:
             state[host_id]["graphics"] = g
+            state[host_id]["gpu"] = gpu
         time.sleep(5)
 
 
@@ -262,6 +301,7 @@ def snapshot():
                 # the ssh itself failed, i.e. the host is unreachable (distinct from "reachable
                 # but the measurement app is not running").
                 "reachable": st["graphics"] is not None,
+                "gpu_load": st["gpu"],
                 "kernel": cfg.get("kernel", "roi"),
                 "bodies": cfg.get("bodies", 65536),
                 "stats": s,  # back-compat alias for compute

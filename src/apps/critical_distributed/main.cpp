@@ -31,8 +31,11 @@
 
 #include <getopt.h>
 
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <thread>
 #include <memory>
 #include <string>
 
@@ -58,8 +61,34 @@
 
 namespace {
 
+// FPGA_PTP_SYNC_STAT only reports that sync messages are seen; the FPGA servo keeps converging
+// for tens of seconds after a reset. Poll offset-from-master so t0 and the machine clock really
+// share a time domain before we measure. (Same logic as the single-app build; duplicated rather
+// than shared because the two apps have no common header yet -- worth factoring out.)
+bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
+    int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
+{
+    const auto deadline
+        = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_s);
+    int consecutive = 0;
+    while (consecutive < required_consecutive) {
+        const auto offset_ns
+            = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
+        consecutive = (std::abs(offset_ns) < threshold_ns) ? consecutive + 1 : 0;
+        if (std::chrono::steady_clock::now() > deadline) {
+            std::cerr << "PTP offset-from-master did not converge below " << threshold_ns
+                      << " ns within " << timeout_s << " s (last: " << offset_ns
+                      << " ns); photon->memory numbers will be offset." << std::endl;
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return true;
+}
+
 struct Config {
     std::string hololink_ip = "192.168.0.3";
+    bool skip_reset = false; // warm restart: FPGA still powered and PTP still locked
     std::string ibv_name = "roceP4p3s0f1";
     uint32_t ibv_port = 1;
     int32_t expander_configuration = 1;
@@ -67,8 +96,8 @@ struct Config {
     int camera_mode_index = 0;
     std::string kernel = "roi"; // off | roi | nbody
     int32_t bodies = 65536;
-    std::string engine_path = "/work/models/depth_anything_v2_vits_dgpu_518.engine";
-    int32_t ai_input_size = 518;
+    std::string engine_path = "/work/models/da3_DA3-SMALL_dgpu.engine";
+    int32_t ai_input_size = 504;   // DA3 native process-res; one dynamic engine covers the range
     std::string metrics_file;
     int64_t host_id = 1;
 };
@@ -103,6 +132,29 @@ public:
         const auto mode
             = static_cast<hololink::sensors::imx274_mode::Mode>(cfg_.camera_mode_index);
         camera_->set_mode(mode);
+
+        // Camera + PTP bring-up lives HERE rather than in main(), because in a distributed app
+        // main() runs in every process (driver and both workers) while this fragment is only
+        // constructed on the worker that actually owns the camera.
+        auto hololink = hololink_channel_->hololink();
+        hololink->start();
+        if (!cfg_.skip_reset) {
+            hololink->reset(); // resets the FPGA, which DROPS the PTP lock
+            std::cout << "Waiting for PTP sync." << std::endl;
+            if (!hololink->ptp_synchronize()) {
+                throw std::runtime_error(
+                    "Failed to synchronize PTP; is ptp4l running on this machine?");
+            }
+            std::cout << "PTP sync messages seen; waiting for offset convergence." << std::endl;
+            wait_for_ptp_convergence(hololink);
+            std::cout << "PTP converged." << std::endl;
+        } else {
+            std::cout << "Skipping reset (warm restart); assuming PTP already converged."
+                      << std::endl;
+        }
+        camera_->setup_clock();
+        camera_->configure(mode);
+        camera_->set_digital_gain_reg(4);
 
         auto condition = cfg_.frame_limit
             ? std::static_pointer_cast<Condition>(
@@ -257,6 +309,7 @@ int main(int argc, char** argv)
     Config cfg;
     const struct option opts[] = {
         { "hololink", required_argument, nullptr, 0 },
+        { "skip-reset", no_argument, nullptr, 0 },
         { "ibv-name", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
         { "bodies", required_argument, nullptr, 0 },
@@ -277,6 +330,8 @@ int main(int argc, char** argv)
         const std::string arg(optarg ? optarg : "");
         if (name == "hololink") {
             cfg.hololink_ip = arg;
+        } else if (name == "skip-reset") {
+            cfg.skip_reset = true;
         } else if (name == "ibv-name") {
             cfg.ibv_name = arg;
         } else if (name == "critical-kernel") {
@@ -304,12 +359,6 @@ int main(int argc, char** argv)
 
 /*
  * OPEN QUESTIONS — resolve before trusting numbers from this build:
- *
- * 1. PTP / camera bring-up. The single-app build does hololink->reset() + ptp_synchronize() +
- *    wait_for_ptp_convergence() in main() before run(). Here the camera lives inside
- *    CriticalFragment, which is only constructed on the worker that hosts it, so that sequence
- *    needs to move into the fragment (or into the receiver operator's start()). Until then t0
- *    will not be trustworthy on a cold start.
  *
  * 2. Does the UCX fan-out perturb the critical path? The tee is off csi_to_bayer inside the
  *    critical fragment, so serialisation/transmit runs on THAT fragment's scheduler. If it costs

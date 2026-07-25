@@ -10,9 +10,9 @@
     --bg: #0d1117; --panel: #161b22; --edge: #30363d; --text: #e6edf3;
     --muted: #8b949e; --p99: #f778ba; --ok: #3fb950;
     /* One colour per pipeline stage, used identically in the diagram, the charts and the text:
-       blue = host compute (critical), yellow = photon->host (transport), red = AI workload. */
-    --crit: #58a6ff;   /* host compute  */
-    --tran: #d29922;   /* photon -> host */
+       blue = critical compute, yellow = photon->arrival (transport), red = AI workload. */
+    --crit: #58a6ff;   /* critical compute  */
+    --tran: #d29922;   /* photon -> arrival */
     --load: #f85149;   /* AI workload    */
   }
   * { box-sizing: border-box; }
@@ -52,7 +52,7 @@
   .status.live { color: var(--ok); }
   .status.starting, .status.restarting { color: #d29922; animation: pulse 1.1s ease-in-out infinite; }
   .status.stopping { color: #da3633; animation: pulse 1.1s ease-in-out infinite; }
-  /* idle = host is up, measurement app just is not running. Yellow, not grey: grey reads as
+  /* idle = machine is up, measurement app just is not running. Yellow, not grey: grey reads as
      "this machine is off", which is what "unreachable" means. */
   .status.offline { color: var(--tran); }
   .status.unreachable { color: #da3633; }
@@ -88,7 +88,7 @@
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
   .measured b { color: var(--crit); font-weight: 650; }
-  .measured.m-t b { color: var(--tran); }   /* photon->host caption keys off the same yellow */
+  .measured.m-t b { color: var(--tran); }   /* photon->arrival caption keys off the same yellow */
   .measured span { color: var(--muted); }
   .flow svg { width: 100%; height: auto; display: block; }
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
@@ -96,14 +96,14 @@
      resolved in screen pixels and would stay fixed while the diagram scales with its viewBox. */
   .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif; }
   .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; }
-  .flow .n-shared { stroke: var(--tran); }   /* sensor -> host = the photon->host stage */
+  .flow .n-shared { stroke: var(--tran); }   /* sensor -> arrival stage */
   .flow .n-critical { stroke: var(--crit); }
   .flow .n-load-on { stroke: var(--load); }
   .flow .n-load-off { stroke: #373e47; }
   .flow .n-cam-on { stroke: #39c5cf; }
   .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
-  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->host stage */
+  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->arrival stage */
   .flow .edge-crit { stroke: #2b6cb0; }
   .flow .edge-load-on { stroke: #a02622; }
   .flow .edge-load-off { stroke: #30363d; }
@@ -175,13 +175,13 @@
   canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
                 border-radius: 6px; }
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
-  /* Two stacked measurement rows per device: photon->host (transport) and host compute. */
+  /* Two stacked measurement rows per device: photon->arrival (transport) and critical compute. */
   .mrow { border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 10px; }
   .mrow:first-of-type { border-top: none; margin-top: 4px; }
   .rowtitle { margin: 0 0 2px; font-size: 13px; font-weight: 700; letter-spacing: .01em;
               display: flex; align-items: baseline; gap: 8px; }
-  .rowtitle.t { color: var(--tran); }   /* photon->host accent */
-  .rowtitle.c { color: var(--crit); }  /* host compute accent (blue) */
+  .rowtitle.t { color: var(--tran); }   /* photon->arrival accent */
+  .rowtitle.c { color: var(--crit); }  /* critical compute accent (blue) */
   .rowtitle .rowsub { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
   .mrow .measured { border-top: none; padding-top: 0; margin: 2px 0 8px; }
   .unavail { display: none; color: var(--muted); font-size: 12px; font-style: italic;
@@ -244,7 +244,7 @@ const last = {};    // host_id -> last server snapshot (drives status/stats/char
 // instantly; whether that restarts the pipeline depends on whether it's running.
 // host_id -> {load, cam, depth, pendingStart, pendingSince, runIdAtClick}
 const ui = {};
-// "idle" (not "offline") because the status describes the measurement APP, not the host — the
+// "idle" (not "offline") because the status describes the measurement APP, not the machine — the
 // host is up and its graphics switch still works. "unreachable" is the genuinely-offline case.
 const STATUS_LABEL = {live: "live", starting: "starting up", restarting: "restarting",
                       stopping: "shutting down", offline: "idle", unreachable: "unreachable"};
@@ -270,11 +270,12 @@ function mkPlot(containerId, label, color) {
 }
 
 function mkRow(hostId, key, cls, title, sub) {
-  // key: "t" (photon->host / transport) or "c" (host compute)
+  // key: "t" (photon->arrival / transport) or "c" (critical compute)
+  // The full "what's measured" explanation lives in a hover panel on the title rather than as
+  // permanent body text — it is reference material, not something to read every time.
   return `
     <div class="mrow" id="mrow-${key}-${hostId}">
-      <h3 class="rowtitle ${cls}">${title}<span class="rowsub" id="rowsub-${key}-${hostId}">${sub}</span></h3>
-      <div class="measured m-${key}" id="measured-${key}-${hostId}"></div>
+      <h3 class="rowtitle tip ${cls}" id="rowtitle-${key}-${hostId}">${title}<span class="rowsub" id="rowsub-${key}-${hostId}">${sub}</span></h3>
       <div class="mbody">
         <div class="stats" id="stats-${key}-${hostId}"></div>
         <div class="charts">
@@ -298,8 +299,8 @@ function mkPane(hostId) {
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
     <div class="flow" id="flow-${hostId}"></div>
-    ${mkRow(hostId, "c", "c", "Host Compute", "critical-path compute on the host")}
-    ${mkRow(hostId, "t", "t", "Photon &rarr; Host", "sensor readout + HSB&rarr;RoCE&rarr;host transport")}`;
+    ${mkRow(hostId, "c", "c", "Critical Compute", "compute on the critical path")}
+    ${mkRow(hostId, "t", "t", "Photon &rarr; Arrival", "sensor readout + transport")}`;
   document.getElementById("panes").appendChild(el);
 
   const plotT = mkPlot(`chart-t-${hostId}`, "photon→host (ms)", "#d29922");
@@ -419,7 +420,7 @@ function render(msg) {
                   + `|${d.kernel}|${d.bodies}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
-    // Two measurement rows: photon->host (transport) + host compute.
+    // Two measurement rows: photon->arrival (transport) + critical compute.
     fillRow(hostId, "c", h.stats_compute || h.stats || {}, h.chart_compute || [],
             p.plotC, p.histC, "#58a6ff", lockY);
     if (h.transport_available) {
@@ -430,8 +431,8 @@ function render(msg) {
       const row = p.el.querySelector(`#mrow-t-${hostId}`);
       row.classList.add("no-data");
       document.getElementById(`unavail-t-${hostId}`).textContent =
-        "Photon→host latency is unavailable on this device — the USB webcam path has no " +
-        "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) hosts expose it.";
+        "Photon→arrival latency is unavailable on this machine — the USB webcam path has no " +
+        "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) machines expose it.";
     }
   }
 }
@@ -490,13 +491,13 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; host</text>
-    <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">host compute</text>
+    <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; arrival</text>
+    <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">critical compute</text>
     <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     <path class="edge" d="M136,87 L152,87"/>
-    <!-- receive stamp (t1) happens at the capture node, so everything downstream is host compute -->
+    <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->
     <path class="edge edge-crit" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
     <path class="edge ${le}" d="M380,87 C408,87 414,132 436,132"/>
@@ -517,36 +518,45 @@ function drawFlow(hostId, h, u) {
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 
-  // Row 2 (host compute): source-aware "what's measured" caption.
+  // Row 2 (critical compute): source-aware "what's measured" caption.
   const kname = u.kernel === "nbody" ? `N-Body (${fmtK(u.bodies)})`
               : u.kernel === "off"   ? "no compute"
               :                        "ROI reduce";
-  // These MUST list exactly the blue nodes in the diagram: the receive stamp (t1) happens at the
-  // capture node, so the capture op itself is NOT part of host compute — everything after it is.
+  // These MUST list exactly the blue nodes in the diagram: the arrival stamp (t1) happens at the
+  // capture node, so the capture op itself is NOT critical compute — everything after it is.
   const pipe = isUsb ? `FormatConverter → ${kname} → Benchmark`
                      : `CSI→Bayer → ${kname} → Benchmark`;
-  document.getElementById(`measured-c-${hostId}`).innerHTML =
-    `What's measured — from the <b>frame arriving on the host</b> to the <b>critical-path result ready</b>. ` +
-    `<span>${pipe}.</span>`;
+  const titleC = document.getElementById(`rowtitle-c-${hostId}`);
+  if (titleC) {
+    titleC.dataset.tip =
+      `What's measured: from the frame ARRIVING on this machine to the critical-path result ` +
+      `being ready.\n` +
+      `${pipe}.\n` +
+      `This is the deterministic stage the knobs act on — the one that must hold its deadline ` +
+      `every frame.`;
+  }
 
-  // Photon->host: the yellow nodes. Absolute latency needs the FPGA's PTP stamp, which only the
-  // HSB path has; the USB webcam gives no hardware timestamp at all.
-  document.getElementById(`measured-t-${hostId}`).innerHTML = isUsb
-    ? `What's measured — <b>sensor → host</b> latency ` +
-      `<span>(not available on the USB path: the webcam provides no hardware timestamp, so there ` +
-      `is no sensor-side reference clock. USB webcam → V4L2 capture.)</span>`
-    : `What's measured — from the FPGA's PTP stamp of the <b>first sensor data out</b> ` +
-      `(frame-readout start) to <b>host receive</b>. ` +
-      `<span>HSB camera → RoCE receiver: sensor readout (~1 frame) + transport/buffering.</span>`;
+  // Photon -> arrival: the yellow nodes. Absolute latency needs the FPGA's PTP stamp, which only
+  // the HSB path has; the USB webcam gives no hardware timestamp at all.
+  const titleT = document.getElementById(`rowtitle-t-${hostId}`);
+  if (titleT) {
+    titleT.dataset.tip = isUsb
+      ? `What's measured: sensor-to-arrival latency — NOT available on the USB path.\n` +
+        `The webcam provides no hardware timestamp, so there is no sensor-side reference clock ` +
+        `to measure against.\n` +
+        `USB webcam → V4L2 capture.`
+      : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
+        `(frame-readout start) to the frame ARRIVING on this machine.\n` +
+        `HSB camera → RoCE receiver: sensor readout (~1 frame) + transport/buffering.\n` +
+        `Measured on this bench: ~15.8 ms readout + ~68 ms buffering inside the HSB FPGA egress.`;
+  }
 
   // Row subtitles are source-specific too (the USB path has no HSB or RoCE in it).
   const subT = document.getElementById(`rowsub-t-${hostId}`);
   if (subT) {
     subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
-                             : "sensor readout + HSB→RoCE→host transport";
+                             : "sensor readout + HSB→RoCE transport";
   }
-  const subC = document.getElementById(`rowsub-c-${hostId}`);
-  if (subC) subC.textContent = "critical-path compute on the host";
 }
 
 // What status to SHOW. The real pipeline restart lags ~20-40 s; when we've just asked for a
@@ -601,7 +611,7 @@ function refresh(hostId) {
   // Restart when running; Restart is enabled only when there are unapplied changes (dirty).
   const d = u.desired;
   const cap = caps(hostId);
-  if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this host -> never enable/send k3
+  if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this machine -> never enable/send k3
   if (!cap.rt) d.rtos = false;            // no PREEMPT_RT kernel -> never enable/send k1
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
@@ -626,12 +636,12 @@ function refresh(hostId) {
       `${opt.disabled ? "disabled" : ""} ${opt.tip ? `data-tip="${opt.tip}"` : ""} ` +
       `onclick="toggle(${hostId},'${which}')">` +
       // No ON/OFF suffix: the colour already says it. Disabled controls keep "N/A" because
-      // "unavailable on this host" is not something colour alone conveys.
+      // "unavailable on this machine" is not something colour alone conveys.
       `${label}${opt.disabled ? ": N/A" : ""}</button>`;
     const vizTip = (what) => gfxOff
-      ? {disabled: true, tip: "Graphics are OFF on this host, so there is no display server to " +
+      ? {disabled: true, tip: "Graphics are OFF on this machine, so there is no display server to " +
                               "present to. Turn Graphics ON to use the viewers."}
-      : {tip: `Opens a Holoviz window on the host showing ${what}.&#10;` +
+      : {tip: `Opens a Holoviz window on the machine showing ${what}.&#10;` +
               `Note this is itself a graphics load on the measurement GPU — useful to see, but ` +
               `it perturbs the numbers, which is exactly what the iGPU Graphics knob is meant ` +
               `to solve.`};
@@ -646,9 +656,9 @@ function refresh(hostId) {
         `<button class="swi tip ${gfxOff ? "" : "on"}" ${ds === "unreachable" ? "disabled" : ""} ` +
         `onclick="toggleGraphics(${hostId})" data-tip="` +
         (ds === "unreachable"
-          ? `Host is unreachable over SSH, so its graphics cannot be controlled.`
+          ? `Machine is unreachable over SSH, so its graphics cannot be controlled.`
           : `Runs/stops the desktop (gdm → Xorg + gnome-shell + any NoMachine session) on this ` +
-            `host.&#10;` +
+            `machine.&#10;` +
             `Those render on the SAME GPU we measure on: with graphics running we measured ` +
             `compute spikes to 70 ms under AI load; with them stopped, max 3.15 ms and zero ` +
             `spikes over 5 ms.&#10;` +
@@ -717,7 +727,7 @@ function refresh(hostId) {
         `context, so it can no longer contend with the critical path inside a shared context.">` +
         `Distributed: N/A</button>`) +
 
-      row("Host",
+      row("CPU",
         tog("rtos", "PREEMPT_RT", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
           "• critical operators run SCHED_FIFO at priority 80&#10;" +
@@ -728,7 +738,7 @@ function refresh(hostId) {
           "Priority only — it sets no CPU affinity. Use with Pin Cores & Threads: on its own, the " +
           "AI branch stays on the shared workers and can still collide (measured: a 40 ms outlier)."}
           : {disabled: true, tip:
-          "No PREEMPT_RT kernel on this host (stock DGX-OS), so SCHED_FIFO real-time priority is " +
+          "No PREEMPT_RT kernel on this machine (stock DGX-OS), so SCHED_FIFO real-time priority is " +
           "unavailable. This is the point of the Spark as a counter-example: the same hardware " +
           "story without the real-time OS. Pin Cores & Threads still works here."}),
         tog("pin", "Pin Cores & Threads", d.pin, "knob-on", {tip:
@@ -757,7 +767,7 @@ function refresh(hostId) {
           "the camera/depth views and getting a clean measurement. With graphics on the iGPU you " +
           "get both."}
           : {disabled: true, tip:
-          "This host has a single GPU, so there is no second GPU to move graphics onto. Only the " +
+          "This machine has a single GPU, so there is no second GPU to move graphics onto. Only the " +
           "T7000 (dGPU + Thor iGPU) can separate rendering from compute."})) +
       `</div>`;
   }

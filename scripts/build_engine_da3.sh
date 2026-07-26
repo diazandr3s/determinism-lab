@@ -102,13 +102,28 @@ for o in outs:
 if len(ins) != 1:
     print(f"   NOTE: {len(ins)} inputs — the InferenceOp config will need all of them")
 name = ins[0].name
+# Build the probe tensor from the DECLARED shape rather than assuming NCHW: graph_surgeon
+# rewrites the model to Holoscan's NHWC layout (and renames the input), so a hard-coded
+# (1,3,s,s) probe reports a false failure on a perfectly good graph.
+decl = ins[0].shape
+def probe_shape(side):
+    out = []
+    for i, d in enumerate(decl):
+        if isinstance(d, int):
+            out.append(d)              # fixed dim (e.g. the channel count)
+        elif i == 0:
+            out.append(1)              # batch
+        else:
+            out.append(side)           # symbolic height/width
+    return tuple(out)
 ok = True
 for s in (lo, opt, hi):
+    shp = probe_shape(s)
     try:
-        out = sess.run(None, {name: np.zeros((1, 3, s, s), np.float32)})[0]
-        print(f"   {s}x{s} -> {out.shape}  OK")
+        out = sess.run(None, {name: np.zeros(shp, np.float32)})[0]
+        print(f"   {s}x{s} (fed {shp}) -> {out.shape}  OK")
     except Exception as e:
-        print(f"   {s}x{s} FAILED: {str(e)[:160]}")
+        print(f"   {s}x{s} (fed {shp}) FAILED: {str(e)[:150]}")
         ok = False
 print("DYNAMIC_VERIFIED" if ok else "DYNAMIC_BROKEN")
 sys.exit(0 if ok else 1)
@@ -119,13 +134,20 @@ VERIFY
   fi
 
   IN_NAME=$(python3 -c "import onnxruntime as ort,sys; print(ort.InferenceSession(sys.argv[1], providers=['CPUExecutionProvider']).get_inputs()[0].name)" "${ONNX}")
+  # NHWC after graph_surgeon, NCHW straight from the exporter -- ask the graph, do not assume.
+  LAYOUT=$(python3 -c "
+import onnxruntime as ort, sys
+sh = ort.InferenceSession(sys.argv[1], providers=['CPUExecutionProvider']).get_inputs()[0].shape
+print('nhwc' if isinstance(sh[-1], int) and sh[-1] == 3 else 'nchw')" "${ONNX}")
+  shape_for() { [ "$LAYOUT" = nhwc ] && echo "1x$1x$1x3" || echo "1x3x$1x$1"; }
+  echo "   input layout: ${LAYOUT} (name ${IN_NAME})"
 
   echo "== [4/5] build ONE fp16 engine with an optimization profile (${MIN_RES}/${OPT_RES}/${MAX_RES})"
   ENGINE="${OUT_DIR}/da3_${M}_${TARGET}.engine"
   if ! trtexec --onnx="${ONNX}" --saveEngine="${ENGINE}" --fp16 --skipInference \
-        --minShapes="${IN_NAME}:1x3x${MIN_RES}x${MIN_RES}" \
-        --optShapes="${IN_NAME}:1x3x${OPT_RES}x${OPT_RES}" \
-        --maxShapes="${IN_NAME}:1x3x${MAX_RES}x${MAX_RES}" >/tmp/trt_${M}.log 2>&1; then
+        --minShapes="${IN_NAME}:$(shape_for ${MIN_RES})" \
+        --optShapes="${IN_NAME}:$(shape_for ${OPT_RES})" \
+        --maxShapes="${IN_NAME}:$(shape_for ${MAX_RES})" >/tmp/trt_${M}.log 2>&1; then
     echo "   TRT BUILD FAILED — tail of log:" >&2; tail -15 /tmp/trt_${M}.log >&2; continue
   fi
   [ -s "${ENGINE}" ] || { echo "   engine empty for ${M}" >&2; continue; }
@@ -138,7 +160,7 @@ VERIFY
     [ "$s" -gt "$MAX_RES" ] && continue
     # This trtexec prints "GPU latency: X ms" per interval and no "median:" line -- matching on
     # "median:" silently produced FAIL for every size. Take the median of the samples instead.
-    ms=$(trtexec --loadEngine="${ENGINE}" --shapes="${IN_NAME}:1x3x${s}x${s}" \
+    ms=$(trtexec --loadEngine="${ENGINE}" --shapes="${IN_NAME}:$(shape_for ${s})" \
          --iterations=50 2>&1 | grep -oE "GPU latency: [0-9.]+" | grep -oE "[0-9.]+$" \
          | python3 -c "
 import sys

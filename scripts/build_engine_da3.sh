@@ -85,6 +85,28 @@ for M in "${MODEL_LIST[@]}"; do
   fi
   python3 ./graph_surgeon.py "${ONNX}" "${ONNX}" >/dev/null
 
+  # Pin the BATCH dimension to 1 while leaving height/width symbolic. holoinfer accepts
+  # Holoscan's rank-3 (HWC) tensor only when the model's batch dim is a fixed 1 -- with a
+  # symbolic batch it demands rank 4 and the app dies with
+  #     "Input tensor preprocessed has rank: 3, Model expects the rank to be 4"
+  # This is exactly what distinguishes the working DA2 graphs ([1,518,518,3]) from the DA3
+  # export (['batch','height','width',3]). We only ever infer one frame, so nothing is lost.
+  python3 - "${ONNX}" <<'PINBATCH'
+import sys, onnx
+path = sys.argv[1]
+m = onnx.load(path)
+def pin(vi):
+    dims = vi.type.tensor_type.shape.dim
+    if dims and not dims[0].HasField("dim_value"):
+        dims[0].ClearField("dim_param")
+        dims[0].dim_value = 1
+        return True
+    return False
+changed = sum(pin(v) for v in list(m.graph.input) + list(m.graph.output))
+onnx.save(m, path)
+print(f"   pinned batch=1 on {changed} tensor(s); H/W left dynamic")
+PINBATCH
+
   # NOTE the ordering: verification runs on the POST-surgery graph, because that is what actually
   # gets built into the engine — graph_surgeon could in principle re-freeze the dynamic axes.
   echo "== [3/5] inspect I/O + VERIFY the graph really accepts other sizes"

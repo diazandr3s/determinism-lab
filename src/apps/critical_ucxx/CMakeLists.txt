@@ -11,6 +11,8 @@ if(HAVE_HOLOLINK)
       holoscan::ops::format_converter
       holoscan::ops::inference
       holoscan::ops::bayer_demosaic
+      holoscan::ops::holoviz
+      depth_colorize
       determinism_lab::ucxx_send_receive
       roi_reduce
       nbody

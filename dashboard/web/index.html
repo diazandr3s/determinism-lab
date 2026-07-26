@@ -782,9 +782,7 @@ function refresh(hostId) {
           "stays in process 1, so the number stays comparable to the single-process build.&#10;" +
           "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
         : {disabled: true, tip:
-          "Needs the HSB camera path; this machine runs the USB webcam front-end."}) ) +
-
-      row("MPS",
+          "Needs the HSB camera path; this machine runs the USB webcam front-end."}),
         tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
           "Not implemented yet. CUDA Multi-Process Service lets kernels from DIFFERENT processes " +
           "run concurrently on the GPU instead of being time-sliced between contexts.&#10;" +

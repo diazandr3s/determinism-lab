@@ -100,13 +100,34 @@ case "$ACTION" in
     for a in "$@"; do
       case "$a" in
         --show-camera|--show-depth)
-          DISPLAY=:1 XAUTHORITY=/run/user/"$UID"/gdm/Xauthority \
-            xhost +si:localuser:root >/dev/null 2>&1 || true
+          # Resolve the display and its auth file rather than hard-coding them. This USED to be
+          # DISPLAY=:1 with /run/user/$UID/gdm/Xauthority, and both were wrong on this bench:
+          # the X sockets are :0 and :1001 (no :1), and Xorg authenticates against the *gdm system
+          # user's* Xauthority (/run/user/123/...), not the login user's. The viewers therefore
+          # died with "Glfw Error 65550: Failed to detect any supported platform" long before the
+          # distributed work touched them.
+          VIZ_DISPLAY="${VIZ_DISPLAY:-}"
+          if [ -z "$VIZ_DISPLAY" ]; then
+            # Prefer :0 (the seat's own server) over higher numbers, which are remote-desktop
+            # sessions (NoMachine takes :1001 here) and are not on the physical monitor.
+            for sock in /tmp/.X11-unix/X0 /tmp/.X11-unix/X*; do
+              [ -e "$sock" ] || continue
+              VIZ_DISPLAY=":${sock##*/X}"; break
+            done
+          fi
+          # Xorg's -auth argument is the authoritative location; fall back to the usual spots.
+          VIZ_XAUTH="${VIZ_XAUTH:-$(ps -eo command | sed -n 's/.*Xorg.*-auth \([^ ]*\).*/\1/p' | head -1)}"
+          [ -n "$VIZ_XAUTH" ] || VIZ_XAUTH="/run/user/$UID/gdm/Xauthority"
+          DISPLAY="$VIZ_DISPLAY" XAUTHORITY="$VIZ_XAUTH" \
+            sudo -E xhost +si:localuser:root >/dev/null 2>&1 || true
           X11_ARGS=(
             -v /tmp/.X11-unix:/tmp/.X11-unix
-            -v /run/user/"$UID"/gdm/Xauthority:/tmp/xauth:ro
-            -e DISPLAY=:1 -e XAUTHORITY=/tmp/xauth
+            -v "$VIZ_XAUTH":/tmp/xauth:ro
+            -e DISPLAY="$VIZ_DISPLAY" -e XAUTHORITY=/tmp/xauth
+            # GLFW needs this or it reports "Failed to detect any supported platform".
+            -e XDG_RUNTIME_DIR=/run/user/"$UID"
           )
+          echo "viz: DISPLAY=$VIZ_DISPLAY XAUTHORITY=$VIZ_XAUTH" >&2
           break
           ;;
       esac

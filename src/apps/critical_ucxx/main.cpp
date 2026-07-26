@@ -96,6 +96,7 @@
 #include <holoscan/holoscan.hpp>
 #include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
 #include <holoscan/operators/format_converter/format_converter.hpp>
+#include <holoscan/operators/holoviz/holoviz.hpp>
 #include <holoscan/operators/inference/inference.hpp>
 
 #include "operators/ucxx_send_receive/receiver_op/ucxx_receiver_op.hpp"
@@ -103,6 +104,7 @@
 #include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
@@ -153,8 +155,21 @@ struct Config {
     int64_t host_id = 1;
     int32_t camera_mode_for_sidecar = 0;
 
-    // UCXX transport. The critical side listens so it can come up first (it owns the camera and
-    // the ~40 s FPGA reset + PTP convergence) and run standalone until the AI app attaches.
+    // Viz roles are opt-in per stream: the sender only exists if the corresponding viewer was
+    // requested, so an unused viewer costs the producer nothing.
+    bool show_camera = false;
+    bool show_depth = false;
+
+    // UCXX transport. Producers LISTEN and consumers CONNECT, so a producer can come up first
+    // (the critical role owns the ~40 s FPGA reset + PTP convergence) and run standalone until
+    // its consumers attach. Three independent streams, each its own endpoint + port + tag:
+    //   base+0  critical -> ai        : 4K Bayer frame
+    //   base+1  critical -> camviz    : the same Bayer frame (camviz does its own demosaic, so
+    //                                   that GPU work lands in the VIZ process -- which is the
+    //                                   point once the viewers move to the iGPU)
+    //   base+2  ai       -> depthviz  : the Depth Anything output tensor
+    // Note the depth viewer hangs off the AI role, not the critical one: it needs the INFERENCE
+    // result, and routing it that way keeps the critical path down to at most two senders.
     std::string ucxx_host = "127.0.0.1";
     int ucxx_port = 13337;
     uint64_t ucxx_tag = 1;
@@ -271,6 +286,19 @@ public:
             add_flow(csi_to_bayer, instrumentation, { { "output", "input" } });
         }
         add_flow(csi_to_bayer, sender, { { "output", "in" } });
+
+        // Second tee, only if the camera viewer was asked for. Same async/non-blocking contract
+        // as the AI tee, so a stalled or absent viewer cannot push back on the critical path.
+        if (cfg_.show_camera) {
+            auto cam_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_cam",
+                Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 1),
+                Arg("listen", true));
+            auto cam_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_cam",
+                Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
+                Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
+            cam_sender->enable_metadata(false);
+            add_flow(csi_to_bayer, cam_sender, { { "output", "in" } });
+        }
     }
 
 private:
@@ -345,7 +373,20 @@ public:
             Arg("dynamic_input_dims", true), Arg("enable_cuda_graphs", false),
             Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")));
 
-        auto sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
+        // Without a depth viewer the inference output is discarded (pure antagonist); with one,
+        // it goes out over UCXX to the depthviz role.
+        std::shared_ptr<Operator> tail;
+        if (cfg_.show_depth) {
+            auto depth_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_depth",
+                Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 2),
+                Arg("listen", true));
+            tail = make_operator<ops::UcxxSenderOp>("ucxx_sender_depth",
+                Arg("endpoint", depth_endpoint), Arg("tag", cfg_.ucxx_tag + 4),
+                Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
+        } else {
+            tail = make_operator<determinism_lab::NullSinkOp>("null_sink");
+        }
+        auto sink = tail;
 
         for (auto& op : { std::static_pointer_cast<Operator>(ucxx_receiver),
                  std::static_pointer_cast<Operator>(image_processor),
@@ -364,7 +405,105 @@ public:
         add_flow(fc1, fc2, { { "tensor", "source_video" } });
         add_flow(fc2, fc3, { { "tensor", "source_video" } });
         add_flow(fc3, inference, { { "tensor", "receivers" } });
-        add_flow(inference, sink, { { "transmitter", "input" } });
+        add_flow(inference, sink, { { "transmitter", cfg_.show_depth ? "in" : "input" } });
+    }
+
+private:
+    const Config cfg_;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Role "camviz": the camera viewer, in its own process. Receives the raw Bayer frame and does
+// its OWN demosaic, so that GPU work belongs to this process -- which is the whole point once
+// the viewers move to the Thor iGPU and the dGPU is left compute-only.
+// ---------------------------------------------------------------------------------------------
+class CamVizApp : public holoscan::Application {
+public:
+    explicit CamVizApp(const Config& cfg)
+        : cfg_(cfg)
+    {
+    }
+
+    void compose() override
+    {
+        using namespace holoscan;
+
+        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
+            Arg("hostname", cfg_.ucxx_host), Arg("port", cfg_.ucxx_port + 1),
+            Arg("listen", false));
+        auto receiver = make_operator<ops::UcxxReceiverOp>("ucxx_receiver",
+            Arg("endpoint", endpoint), Arg("tag", cfg_.ucxx_tag + 2),
+            Arg("buffer_size", cfg_.frame_bytes), Arg("receive_on_device", true),
+            Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
+
+        auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
+            "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
+            Arg("pixel_format", 0));
+        auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
+            3840UL * 4 * sizeof(uint16_t) * 2160UL, 3);
+        auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
+            Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
+            Arg("interpolation_mode", 0));
+        auto holoviz = make_operator<ops::HolovizOp>("holoviz_camera", Arg("headless", false),
+            Arg("framebuffer_srgb", true),
+            Arg("window_title", std::string("Determinism Lab -- Camera")));
+
+        for (auto& op : { std::static_pointer_cast<Operator>(receiver),
+                 std::static_pointer_cast<Operator>(image_processor),
+                 std::static_pointer_cast<Operator>(demosaic),
+                 std::static_pointer_cast<Operator>(holoviz) }) {
+            op->enable_metadata(false);
+        }
+
+        add_flow(receiver, image_processor, { { "out", "input" } });
+        add_flow(image_processor, demosaic, { { "output", "receiver" } });
+        add_flow(demosaic, holoviz, { { "transmitter", "receivers" } });
+    }
+
+private:
+    const Config cfg_;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Role "depthviz": the depth-map viewer. Fed from the AI role (it needs the inference result,
+// not the camera frame), so toggling this viewer never touches the critical process.
+// ---------------------------------------------------------------------------------------------
+class DepthVizApp : public holoscan::Application {
+public:
+    explicit DepthVizApp(const Config& cfg)
+        : cfg_(cfg)
+    {
+    }
+
+    void compose() override
+    {
+        using namespace holoscan;
+
+        // Depth Anything emits (1, 1, H, W) float32 at the selected input resolution.
+        const int depth_bytes
+            = cfg_.ai_input_size * cfg_.ai_input_size * static_cast<int>(sizeof(float));
+
+        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
+            Arg("hostname", cfg_.ucxx_host), Arg("port", cfg_.ucxx_port + 2),
+            Arg("listen", false));
+        auto receiver = make_operator<ops::UcxxReceiverOp>("ucxx_receiver",
+            Arg("endpoint", endpoint), Arg("tag", cfg_.ucxx_tag + 4),
+            Arg("buffer_size", depth_bytes), Arg("receive_on_device", true),
+            Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
+
+        auto colorize = make_operator<determinism_lab::DepthColorizeOp>("depth_colorize");
+        auto holoviz = make_operator<ops::HolovizOp>("holoviz_depth", Arg("headless", false),
+            Arg("framebuffer_srgb", true),
+            Arg("window_title", std::string("Determinism Lab -- Depth")));
+
+        for (auto& op : { std::static_pointer_cast<Operator>(receiver),
+                 std::static_pointer_cast<Operator>(colorize),
+                 std::static_pointer_cast<Operator>(holoviz) }) {
+            op->enable_metadata(false);
+        }
+
+        add_flow(receiver, colorize, { { "out", "input" } });
+        add_flow(colorize, holoviz, { { "output", "receivers" } });
     }
 
 private:
@@ -391,6 +530,8 @@ int main(int argc, char** argv)
         // Accepted and ignored: run_app.sh passes the single-process build's flags to both
         // topologies, and getopt already tolerates unknown ones. Listing the harmless ones
         // explicitly keeps that intent visible rather than accidental.
+        { "show-camera", no_argument, nullptr, 0 },
+        { "show-depth", no_argument, nullptr, 0 },
         { "pattern", required_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "gpu-target", required_argument, nullptr, 0 },
@@ -433,6 +574,10 @@ int main(int argc, char** argv)
             cfg.frame_limit = std::stoll(arg);
         } else if (name == "metrics-file") {
             cfg.metrics_file = arg;
+        } else if (name == "show-camera") {
+            cfg.show_camera = true;
+        } else if (name == "show-depth") {
+            cfg.show_depth = true;
         } else if (name == "metrics-dir") {
             cfg.metrics_dir = arg;
         } else if (name == "host-id") {
@@ -479,12 +624,19 @@ int main(int argc, char** argv)
     if (cfg.role == "ai") {
         auto app = holoscan::make_application<AiApp>(cfg);
         app->run();
+    } else if (cfg.role == "camviz") {
+        auto app = holoscan::make_application<CamVizApp>(cfg);
+        app->run();
+    } else if (cfg.role == "depthviz") {
+        auto app = holoscan::make_application<DepthVizApp>(cfg);
+        app->run();
     } else if (cfg.role == "critical") {
         auto app = holoscan::make_application<CriticalApp>(cfg);
         app->enable_metadata(true);
         app->run();
     } else {
-        std::cerr << "unknown --role '" << cfg.role << "' (expected: critical | ai)" << std::endl;
+        std::cerr << "unknown --role '" << cfg.role
+                  << "' (expected: critical | ai | camviz | depthviz)" << std::endl;
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;

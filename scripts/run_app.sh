@@ -18,6 +18,8 @@ UNIT=cul-app
 DISTRIBUTED="${DISTRIBUTED:-}"
 UNIT_CRIT=ucxx-critical
 UNIT_AI=ucxx-ai
+UNIT_CAM=ucxx-cam
+UNIT_DEPTH=ucxx-depth
 UCXX_PORT="${UCXX_PORT:-13337}"
 HOST_ID="${HOST_ID:-1}"
 GPU="${GPU:-0}"
@@ -40,7 +42,7 @@ mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; 
 stop_app() {
   # Always tear down BOTH topologies: the user can switch between them, and a leftover
   # container from the other one would hold the camera / the RoCE queue pair.
-  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI"; do
+  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH"; do
     sudo systemctl stop "$u" 2>/dev/null || true
     sudo systemctl reset-failed "$u" 2>/dev/null || true
     docker rm -f "$u" 2>/dev/null || true
@@ -93,8 +95,12 @@ case "$ACTION" in
 
     # Does this launch want the AI antagonist? The distributed topology needs to know, because
     # the ai role is a separate process it must start (or not).
-    WANT_LOAD=""
-    for a in "$@"; do [ "$a" = "--load" ] && WANT_LOAD=1; done
+    WANT_LOAD=""; WANT_CAM=""; WANT_DEPTH=""
+    for a in "$@"; do
+      [ "$a" = "--load" ]        && WANT_LOAD=1
+      [ "$a" = "--show-camera" ] && WANT_CAM=1
+      [ "$a" = "--show-depth" ]  && WANT_DEPTH=1
+    done
 
     X11_ARGS=()
     for a in "$@"; do
@@ -177,11 +183,41 @@ case "$ACTION" in
           sudo systemd-run --unit="$UNIT_AI" --collect \
             docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
               "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
+              ${WANT_DEPTH:+--show-depth} \
               --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}" \
               --ai-input-size "${AI_SIZE:-714}"
         ) >/dev/null 2>&1 &
       fi
-      echo "started distributed (host_id=$HOST_ID gpu=$DGPU_UUID frames=$FRAMES flags=$* load=${WANT_LOAD:-0})"
+      # Viewers, each its own process. They CONNECT, so they must start after their producer:
+      # camviz consumes from critical, depthviz from ai. Both need the X11 mounts, which the
+      # producers do not (they are headless), so DIST_DOCKER + X11_ARGS.
+      if [ -n "${WANT_CAM:-}" ]; then
+        ( for _ in $(seq 120); do
+            journalctl -u "$UNIT_CRIT" --since '-5min' --no-pager 2>/dev/null \
+              | grep -q 'PTP converged\|Skipping reset' && break
+            sleep 1
+          done
+          sleep 4
+          sudo systemd-run --unit="$UNIT_CAM" --collect \
+            docker run --rm --name "$UNIT_CAM" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
+              hololink-demo:2.7.0 \
+              "$DIST_BIN" --role camviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT"
+        ) >/dev/null 2>&1 &
+      fi
+      if [ -n "${WANT_DEPTH:-}" ] && [ -n "${WANT_LOAD:-}" ]; then
+        ( for _ in $(seq 150); do
+            docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${UNIT_AI}$" && break
+            sleep 1
+          done
+          sleep 8   # let the ai role load its TRT engine and open the depth endpoint
+          sudo systemd-run --unit="$UNIT_DEPTH" --collect \
+            docker run --rm --name "$UNIT_DEPTH" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
+              hololink-demo:2.7.0 \
+              "$DIST_BIN" --role depthviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
+              --ai-input-size "${AI_SIZE:-714}"
+        ) >/dev/null 2>&1 &
+      fi
+      echo "started distributed (host_id=$HOST_ID gpu=$DGPU_UUID frames=$FRAMES flags=$* load=${WANT_LOAD:-0} cam=${WANT_CAM:-0} depth=${WANT_DEPTH:-0})"
       exit 0
     fi
 

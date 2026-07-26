@@ -129,6 +129,8 @@
   .flow .proc { fill: none; stroke-dasharray: 4 3; stroke-width: 1.2; opacity: .75; }
   .flow .proc-crit { stroke: var(--crit); }
   .flow .proc-ai { stroke: var(--load); }
+  .flow .proc-cam { stroke: #39c5cf; }
+  .flow .proc-depth { stroke: #a371f7; }
   .flow .proclabel { font-size: 8px; font-weight: 600; font-family: sans-serif;
                      letter-spacing: .03em; opacity: .9; }
   .flow .ucxx-edge { stroke-dasharray: 3 2; }
@@ -528,7 +530,7 @@ function drawFlow(hostId, h, u) {
                    : u.kernel === "off"   ? ["(no compute)", "pipeline only"]
                    :                        ["ROI reduce", "128² mean"];
   const dist = !!u.distributed;
-  const svg = `<svg viewBox="0 0 940 ${dist ? 178 : 168}" preserveAspectRatio="xMidYMid meet">
+  const svg = `<svg viewBox="0 0 940 ${dist ? 190 : 168}" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
     <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
@@ -539,8 +541,14 @@ function drawFlow(hostId, h, u) {
     ${dist ? `
     <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
     <text class="proclabel proc-crit" x="10" y="18" fill="var(--crit)" stroke="none">process 1</text>
-    <rect class="proc proc-ai" x="424" y="92" width="${depthOn ? 466 : 310}" height="72" rx="9"/>
-    <text class="proclabel proc-ai" x="432" y="160" fill="var(--load)" stroke="none">process 2</text>
+    <rect class="proc proc-ai" x="424" y="92" width="310" height="66" rx="9"/>
+    <text class="proclabel proc-ai" x="432" y="170" fill="var(--load)" stroke="none">process 2</text>
+    ${camOn ? `
+    <rect class="proc proc-cam" x="706" y="10" width="160" height="60" rx="9"/>
+    <text class="proclabel proc-cam" x="712" y="82" fill="#39c5cf" stroke="none">process 3</text>` : ""}
+    ${depthOn ? `
+    <rect class="proc proc-depth" x="740" y="102" width="152" height="60" rx="9"/>
+    <text class="proclabel proc-depth" x="746" y="174" fill="#a371f7" stroke="none">process 4</text>` : ""}
     <text class="proclabel" x="392" y="112" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
       text-anchor="middle">UCXX</text>
     <text class="proclabel" x="392" y="122" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
@@ -550,10 +558,10 @@ function drawFlow(hostId, h, u) {
     <path class="edge edge-crit" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
     <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M380,87 C408,87 414,132 436,132"/>
-    <path class="edge ${camEdge}" d="M380,87 L786,87 L786,61"/>
+    <path class="edge ${camEdge}${dist ? " ucxx-edge" : ""}" d="M380,87 L786,87 L786,61"/>
     <path class="edge edge-crit" d="M532,40 L560,40"/>
     <path class="edge ${le}" d="M556,132 L584,132"/>
-    <path class="edge ${depthEdge}" d="M722,132 L746,132"/>
+    <path class="edge ${depthEdge}${dist ? " ucxx-edge" : ""}" d="M722,132 L746,132"/>
     ${fnode(8, 66, 128, 42, "n-shared", camLabel[0], camLabel[1])}
     ${fnode(152, 66, 120, 42, "n-shared", rxLabel[0], rxLabel[1])}
     ${fnode(288, 66, 92, 42, "n-critical", prepLabel[0], prepLabel[1])}

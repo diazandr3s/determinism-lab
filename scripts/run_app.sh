@@ -12,6 +12,13 @@ set -u
 
 ACTION="${1:-start}"; shift || true
 UNIT=cul-app
+# Topology: DISTRIBUTED=1 runs the critical_ucxx TWO-PROCESS build (role critical + role ai,
+# joined by the holohub UCXX operators over CUDA IPC) instead of the single-process
+# critical_under_load. Two extra units, so stop_app has to clean up all three.
+DISTRIBUTED="${DISTRIBUTED:-}"
+UNIT_CRIT=ucxx-critical
+UNIT_AI=ucxx-ai
+UCXX_PORT="${UCXX_PORT:-13337}"
 HOST_ID="${HOST_ID:-1}"
 GPU="${GPU:-0}"
 FRAMES="${FRAMES:-0}"
@@ -31,9 +38,13 @@ HOME_DIR="$HOME/determinism-lab"
 mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; must exist
 
 stop_app() {
-  sudo systemctl stop "$UNIT" 2>/dev/null || true
-  sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
-  docker rm -f "$UNIT" 2>/dev/null || true
+  # Always tear down BOTH topologies: the user can switch between them, and a leftover
+  # container from the other one would hold the camera / the RoCE queue pair.
+  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI"; do
+    sudo systemctl stop "$u" 2>/dev/null || true
+    sudo systemctl reset-failed "$u" 2>/dev/null || true
+    docker rm -f "$u" 2>/dev/null || true
+  done
 }
 
 case "$ACTION" in
@@ -80,6 +91,11 @@ case "$ACTION" in
     [ -n "${CRITICAL_SMS:-}" ]    && APP_FLAGS+=(--critical-sms "$CRITICAL_SMS")
     [ -n "${LOAD_SMS:-}" ]        && APP_FLAGS+=(--load-sms "$LOAD_SMS")
 
+    # Does this launch want the AI antagonist? The distributed topology needs to know, because
+    # the ai role is a separate process it must start (or not).
+    WANT_LOAD=""
+    for a in "$@"; do [ "$a" = "--load" ] && WANT_LOAD=1; done
+
     X11_ARGS=()
     for a in "$@"; do
       case "$a" in
@@ -96,6 +112,59 @@ case "$ACTION" in
       esac
     done
 
+    # ---------------- distributed (UCXX) topology ----------------
+    # Two processes in two containers. Requirements learned the hard way, all load-bearing:
+    #   --pid=host   : CUDA IPC validates the peer process. WITHOUT a shared PID namespace the
+    #                  cuda_ipc transport is never even instantiated, UCX silently falls back to
+    #                  the RoCE NIC, and every receive dies with ibv_reg_mr "Bad address" because
+    #                  that NIC's memory domain cannot register device memory. --ipc=host alone
+    #                  is NOT enough. This single flag is the difference between a working AI
+    #                  branch and 0% GPU.
+    #   --gpus by UUID: with the Thor iGPU visible, NVML memory queries fail on it and take the
+    #                  run down with them.
+    #   UCX_TLS=all  : let UCX choose; it picks cuda_ipc itself. Hand-restricting to
+    #                  cuda_ipc,cuda_copy,sm,self strips every active-message transport and the
+    #                  endpoint handshake dies with "no am bcopy".
+    # The critical role LISTENS, so it comes up first (it owns the ~40 s FPGA reset + PTP
+    # convergence) and measures standalone until the AI role attaches.
+    if [ -n "$DISTRIBUTED" ]; then
+      DGPU_UUID="${DGPU_UUID:-$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader \
+        | awk -F', ' '$2 !~ /Thor/ {print $1; exit}')}"
+      [ -n "$DGPU_UUID" ] || { echo "could not resolve a discrete GPU UUID" >&2; exit 1; }
+      DIST_DOCKER=(--net host --gpus "device=$DGPU_UUID" --runtime=nvidia --privileged
+        --ulimit stack=33554432 --ipc=host --pid=host
+        -v /dev:/dev -v /sys/devices:/sys/devices -v /sys/bus/pci/devices:/sys/bus/pci/devices
+        -v /sys/kernel/mm/hugepages:/sys/kernel/mm/hugepages -v "$HOME_DIR":/work
+        -e NVIDIA_VISIBLE_DEVICES="$DGPU_UUID" -e CUDA_VISIBLE_DEVICES=0
+        -e UCX_TLS=all)
+      DIST_BIN=/work/build/apps/critical_ucxx/critical_ucxx
+      # role critical: owns the camera, writes the metrics the dashboard tails.
+      sudo systemd-run --unit="$UNIT_CRIT" --collect \
+        docker run --rm --name "$UNIT_CRIT" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
+          "$DIST_BIN" --role critical --ucxx-port "$UCXX_PORT" \
+          --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
+          --host-id "$HOST_ID" "$@"
+      # role ai: only started when the AI workload is actually requested. Without --load the
+      # demo is the bare critical path, and a second idle process would just muddy the picture.
+      if [ -n "${WANT_LOAD:-}" ]; then
+        ( for _ in $(seq 120); do
+            journalctl -u "$UNIT_CRIT" --since '-5min' --no-pager 2>/dev/null \
+              | grep -q 'PTP converged\|Skipping reset' && break
+            sleep 1
+          done
+          sleep 3
+          sudo systemd-run --unit="$UNIT_AI" --collect \
+            docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
+              "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
+              --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}" \
+              --ai-input-size "${AI_SIZE:-714}"
+        ) >/dev/null 2>&1 &
+      fi
+      echo "started distributed (host_id=$HOST_ID gpu=$DGPU_UUID frames=$FRAMES flags=$* load=${WANT_LOAD:-0})"
+      exit 0
+    fi
+
+    # ---------------- single-process topology (default) ----------------
     sudo systemd-run --unit="$UNIT" --collect \
       docker run --rm --name "$UNIT" --net host --gpus all --runtime=nvidia --privileged \
         --ulimit stack=33554432 \

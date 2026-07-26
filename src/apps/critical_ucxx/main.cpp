@@ -76,7 +76,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -145,7 +147,11 @@ struct Config {
     std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
     int32_t ai_input_size = 714;
     std::string metrics_file;
+    // Same convention as critical_under_load so the dashboard can discover these runs: given a
+    // directory, write <dir>/run_<ts>_host<N>.bin plus a .json sidecar describing the config.
+    std::string metrics_dir;
     int64_t host_id = 1;
+    int32_t camera_mode_for_sidecar = 0;
 
     // UCXX transport. The critical side listens so it can come up first (it owns the camera and
     // the ~40 s FPGA reset + PTP convergence) and run standalone until the AI app attaches.
@@ -381,6 +387,13 @@ int main(int argc, char** argv)
         { "ai-input-size", required_argument, nullptr, 0 },
         { "frame-limit", required_argument, nullptr, 0 },
         { "metrics-file", required_argument, nullptr, 0 },
+        { "metrics-dir", required_argument, nullptr, 0 },
+        // Accepted and ignored: run_app.sh passes the single-process build's flags to both
+        // topologies, and getopt already tolerates unknown ones. Listing the harmless ones
+        // explicitly keeps that intent visible rather than accidental.
+        { "pattern", required_argument, nullptr, 0 },
+        { "knobs", required_argument, nullptr, 0 },
+        { "gpu-target", required_argument, nullptr, 0 },
         { "host-id", required_argument, nullptr, 0 },
         { "ucxx-host", required_argument, nullptr, 0 },
         { "ucxx-port", required_argument, nullptr, 0 },
@@ -420,6 +433,8 @@ int main(int argc, char** argv)
             cfg.frame_limit = std::stoll(arg);
         } else if (name == "metrics-file") {
             cfg.metrics_file = arg;
+        } else if (name == "metrics-dir") {
+            cfg.metrics_dir = arg;
         } else if (name == "host-id") {
             cfg.host_id = std::stoll(arg);
         } else if (name == "ucxx-host") {
@@ -431,6 +446,34 @@ int main(int argc, char** argv)
         } else if (name == "frame-bytes") {
             cfg.frame_bytes = std::stoi(arg);
         }
+    }
+
+    // Only the critical role produces measurements; the ai role is a pure antagonist.
+    if (cfg.role == "critical" && !cfg.metrics_dir.empty() && cfg.metrics_file.empty()) {
+        const std::time_t now_t = std::time(nullptr);
+        std::tm tm_buf {};
+        localtime_r(&now_t, &tm_buf);
+        char stamp[32];
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_buf);
+        const std::string run_id
+            = std::string("run_") + stamp + "_host" + std::to_string(cfg.host_id);
+        cfg.metrics_file = cfg.metrics_dir + "/" + run_id + ".bin";
+        const std::string sidecar = cfg.metrics_dir + "/" + run_id + ".json";
+        if (std::FILE* j = std::fopen(sidecar.c_str(), "w")) {
+            // source=3 (roce), gpu_target=2 (dgpu): this build is HSB + dGPU only.
+            std::fprintf(j,
+                "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":3,"
+                "\"gpu_target\":2,\"knobs\":0,\"load\":true,\"show_camera\":false,"
+                "\"show_depth\":false,\"camera_mode\":%d,\"frame_limit\":%lld,"
+                "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d,"
+                "\"distributed\":true}\n",
+                run_id.c_str(), static_cast<long long>(now_t),
+                static_cast<long long>(cfg.host_id), cfg.camera_mode_for_sidecar,
+                static_cast<long long>(cfg.frame_limit), cfg.kernel.c_str(),
+                static_cast<int>(cfg.bodies), static_cast<int>(cfg.ai_input_size));
+            std::fclose(j);
+        }
+        std::cout << "metrics run: " << cfg.metrics_file << std::endl;
     }
 
     if (cfg.role == "ai") {

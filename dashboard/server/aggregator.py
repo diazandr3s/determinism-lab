@@ -67,6 +67,10 @@ state = defaultdict(
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
+        "distributed": False,  # was the last launch the critical_ucxx two-process build? The
+        #                        app's sidecar does not carry this, so we remember what WE
+        #                        launched. Goes stale if someone starts the app outside the
+        #                        dashboard, which is the same caveat as any other launch flag.
         "last_frame": None,  # last sensor frame index seen (for drop detection)
         "gap_count": 0,      # frames the pipeline never delivered = it could not keep up
         "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
@@ -293,6 +297,7 @@ def snapshot():
                 "camera_mode": cfg.get("camera_mode", 0),
                 "show_camera": bool(cfg.get("show_camera", False)),
                 "show_depth": bool(cfg.get("show_depth", False)),
+                "distributed": st["distributed"],
                 "knobs": knobs,
                 "run_id": st["run_id"],
                 "gaps": st["gap_count"],
@@ -391,14 +396,20 @@ class Handler(BaseHTTPRequestHandler):
             ai_size = 714
         if ai_size % 14 or not (98 <= ai_size <= 1400):
             ai_size = 714
+        # Topology: 1 = the critical_ucxx two-process build (critical + ai joined by UCXX),
+        # empty = the single-process critical_under_load build. Coerced to a literal so nothing
+        # from the client reaches the ssh command line.
+        distributed = "1" if body.get("distributed") else ""
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-               f"AI_SIZE={ai_size}")
+               f"AI_SIZE={ai_size} DISTRIBUTED={distributed}")
         if host_id in GREENCTX_SMS:
             crit_sms, load_sms = GREENCTX_SMS[host_id]
             env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
         with _lock:
             state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
+            if action != "stop":
+                state[host_id]["distributed"] = bool(distributed)
         if action == "stop":
             cmd = f"{env} bash {script} stop"
         else:

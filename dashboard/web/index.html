@@ -124,6 +124,14 @@
   .flow .edge-cam-on { stroke: #2a8a91; }
   .flow .edge-depth-on { stroke: #6f42c1; }
   .flow .band { font-weight: 600; font-family: sans-serif; letter-spacing: .04em; }
+  /* Distributed mode: dashed envelopes showing which operators live in which PROCESS, plus the
+     UCXX hop between them. Only drawn when the Distributed (UCXX) toggle is on. */
+  .flow .proc { fill: none; stroke-dasharray: 4 3; stroke-width: 1.2; opacity: .75; }
+  .flow .proc-crit { stroke: var(--crit); }
+  .flow .proc-ai { stroke: var(--load); }
+  .flow .proclabel { font-size: 8px; font-weight: 600; font-family: sans-serif;
+                     letter-spacing: .03em; opacity: .9; }
+  .flow .ucxx-edge { stroke-dasharray: 3 2; }
   .btn { font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 7px; cursor: pointer;
          border: 1px solid var(--edge); background: #21262d; color: var(--text); }
   .btn:hover:not(:disabled) { border-color: #58a6ff; }
@@ -225,11 +233,13 @@ const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
 // discrete AND Tegra iGPUs — verified). igpu: has a SEPARATE iGPU to move graphics onto, so the
 // compute GPU can stay clean; only true where there are two GPUs (T7000 = dGPU + Thor iGPU).
 const HOST_CAPS = {
-  1: {rt: true,  greenctx: true,  igpu: true},   // T7000: PREEMPT_RT, dGPU + Thor iGPU
-  2: {rt: true,  greenctx: true,  igpu: false},  // Mini: PREEMPT_RT, iGPU only — nothing to offload to
-  3: {rt: false, greenctx: true,  igpu: false},  // Spark: stock DGX-OS (non-RT), GB10 iGPU only
+  1: {rt: true,  greenctx: true,  igpu: true,  distributed: true},   // T7000: PREEMPT_RT, dGPU + Thor iGPU
+  2: {rt: true,  greenctx: true,  igpu: false, distributed: true},   // Mini: PREEMPT_RT, iGPU only — nothing to offload to
+  3: {rt: false, greenctx: true,  igpu: false, distributed: false},  // Spark: stock DGX-OS (non-RT), GB10 iGPU only
 };
-const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true};
+// distributed: critical_ucxx is only built where the HSB stack is (HAVE_HOLOLINK), so the Spark's
+// USB-webcam front-end has no distributed build to run.
+const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true, distributed: false};
 // Critical kernel options — what actually runs between frame-received and
 // result-ready. The measurement is identical for all of them, so they are directly comparable.
 // The row is already labelled "Critical Workload", so the options only need the state itself.
@@ -418,7 +428,7 @@ function render(msg) {
       // button is what actually applies `desired`. dirty = desired != applied (see isDirty).
       const seed = {
         load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
-        distributed: false,                       // V2 (UCXX) — not implemented yet
+        distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_ucxx)
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
@@ -444,7 +454,7 @@ function render(msg) {
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.
     const u = ui[hostId], d = u.desired;
     const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
-                  + `|${d.kernel}|${d.bodies}|${d.ai_size}`;
+                  + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.distributed}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
     // Two measurement rows: photon->memory (transport) + critical compute.
@@ -516,7 +526,8 @@ function drawFlow(hostId, h, u) {
   const kernelNode = u.kernel === "nbody" ? ["N-Body", `${fmtK(u.bodies)} bodies`]
                    : u.kernel === "off"   ? ["(no compute)", "pipeline only"]
                    :                        ["ROI reduce", "128² mean"];
-  const svg = `<svg viewBox="0 0 940 168" preserveAspectRatio="xMidYMid meet">
+  const dist = !!u.distributed;
+  const svg = `<svg viewBox="0 0 940 ${dist ? 178 : 168}" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
     <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
@@ -524,11 +535,22 @@ function drawFlow(hostId, h, u) {
     <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
+    ${dist ? `
+    <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
+    <text class="proclabel proc-crit" x="10" y="18" fill="var(--crit)" stroke="none">
+      process 1 &#183; critical_ucxx --role critical</text>
+    <rect class="proc proc-ai" x="424" y="92" width="${depthOn ? 466 : 310}" height="72" rx="9"/>
+    <text class="proclabel proc-ai" x="432" y="${loadOn ? 160 : 160}" fill="var(--load)" stroke="none">
+      process 2 &#183; critical_ucxx --role ai</text>
+    <text class="proclabel" x="392" y="112" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
+      text-anchor="middle">UCXX</text>
+    <text class="proclabel" x="392" y="122" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
+      text-anchor="middle">CUDA IPC</text>` : ""}
     <path class="edge" d="M136,87 L152,87"/>
     <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->
     <path class="edge edge-crit" d="M272,87 L288,87"/>
     <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
-    <path class="edge ${le}" d="M380,87 C408,87 414,132 436,132"/>
+    <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M380,87 C408,87 414,132 436,132"/>
     <path class="edge ${camEdge}" d="M380,87 L786,87 L786,61"/>
     <path class="edge edge-crit" d="M532,40 L560,40"/>
     <path class="edge ${le}" d="M556,132 L584,132"/>
@@ -641,6 +663,7 @@ function refresh(hostId) {
   const cap = caps(hostId);
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this machine -> never enable/send k3
   if (!cap.rt) d.rtos = false;            // no PREEMPT_RT kernel -> never enable/send k1
+  if (!cap.distributed) d.distributed = false;  // no critical_ucxx build on this machine
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
   const primaryLabel = running ? "Restart" : "Start";
@@ -723,6 +746,21 @@ function refresh(hostId) {
             `<b id="bodies-lbl-${hostId}">${fmtK(d.bodies)}</b></span>`
           : "") +
 
+      row("Topology",
+        tog("distributed", "Distributed (UCXX)", d.distributed, "knob-on", cap.distributed ? {tip:
+          "Runs the pipeline as TWO SEPARATE PROCESSES instead of one, joined by the UCXX " +
+          "operators from holohub (UcxxSenderOp / UcxxReceiverOp / UcxxEndpoint).&#10;" +
+          "• process 1 — the critical path: receiver → CSI→Bayer → kernel → benchmark&#10;" +
+          "• process 2 — Depth Anything, fed the Bayer frame over UCXX&#10;" +
+          "UCXX carries the frame by CUDA IPC zero-copy (same GPU, pointer handover, no host " +
+          "round trip), so the tee costs ~0.01 ms.&#10;" +
+          "Why it matters: the AI workload gets its own process and its own CUDA context, so it " +
+          "cannot contend with the critical path inside a shared one. The whole measured span " +
+          "stays in process 1, so the number stays comparable to the single-process build.&#10;" +
+          "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
+        : {disabled: true, tip:
+          "Needs the HSB camera path; this machine runs the USB webcam front-end."}) ) +
+
       row("AI Workload",
         tog("load", "Depth Anything", d.load, "load-on", {tip:
           "Runs Depth Anything V3 BASE (Apache-2.0) on the same GPU as the critical path — the " +
@@ -747,16 +785,6 @@ function refresh(hostId) {
       `<details class="ctlsec knobs"${sec.knobs ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'knobs',this.open)">` +
       `<summary>Determinism Knobs</summary><div class="ctlrows">` +
-      row("Distributed Apps",
-        `<button class="btn toggle ph tip" disabled data-tip="` +
-        `Not implemented yet (V2). Splits the single graph into SEPARATE apps that talk over ` +
-        `UCXX — which falls back to CUDA IPC on a single machine, so frames are handed over by ` +
-        `pointer rather than copied.&#10;` +
-        `Planned split: (1) critical branch, (2) camera Holoviz view, (3) Depth Anything.&#10;` +
-        `Why it is a determinism knob: the AI workload gets its own process and its own CUDA ` +
-        `context, so it can no longer contend with the critical path inside a shared context.">` +
-        `Distributed: N/A</button>`) +
-
       row("CPU",
         tog("rtos", "PREEMPT_RT", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
@@ -913,7 +941,7 @@ function toggle(hostId, which) {
   if (which === "pin")      { d.pin = !d.pin; }
   if (which === "greenctx") { d.greenctx = !d.greenctx; }
   // "igpu" is a disabled placeholder — not toggleable yet.
-  // "distributed" is a disabled placeholder (V2, not implemented) — no toggle.
+  if (which === "distributed") { d.distributed = !d.distributed; }
   refresh(hostId);
 }
 
@@ -941,8 +969,8 @@ function stop(hostId) {
 
 function ctl(hostId, action, d) {
   // Determinism knobs: the merged "Real-Time CPU" button is K1+K2; Green Context is K3. Sent as
-  // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. ("distributed" is V2,
-  // not implemented yet; carried for forward-compat and ignored by the backend.)
+  // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. `distributed` selects the
+  // critical_ucxx two-process build instead of critical_under_load (aggregator -> DISTRIBUTED).
   const ks = [];
   if (d.rtos) ks.push("k1");      // RT scheduling policy
   if (d.pin) ks.push("k2");       // dedicated worker threads + core affinity

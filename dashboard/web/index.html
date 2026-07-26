@@ -210,6 +210,7 @@
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
   /* Measurement TABS: four spans, one visible at a time. Four stacked rows made the pane too
      tall to read; tabs keep every measurement one click away without scrolling. */
+  .buildstamp { font-size: 10px; color: #6e7681; margin-left: 10px; letter-spacing: .02em; }
   .mtabs { display: flex; gap: 6px; margin: 10px 0 6px; flex-wrap: wrap; }
   .mtab { background: #0d1117; border: 1px solid #21262d; color: var(--muted); cursor: pointer;
           padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 600;
@@ -249,7 +250,7 @@
 </head>
 <body>
 <header>
-  <h1>Determinism Lab</h1>
+  <h1>Determinism Lab</h1><span class="buildstamp" title="UI build loaded in THIS browser. If it does not change after a reload, you are running a cached page — hard-reload (Cmd-Shift-R).">ui __BUILD_STAMP__</span>
 </header>
 <div id="tabs"></div>
 <div id="panes"></div>

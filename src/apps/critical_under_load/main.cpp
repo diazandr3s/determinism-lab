@@ -415,10 +415,15 @@ public:
             "prep_image_processor", Arg("optical_black", 50),
             Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0),
             crit_stream);
+        // 8 blocks, not 3: the block count has to cover the pipeline's in-flight depth, and that
+        // depth is set by how slow the CRITICAL KERNEL is. Three was sized against the 0.5 ms
+        // ROI kernel; N-Body at 128k takes ~10 ms per frame, so buffers pile up and the pool
+        // runs dry with "Too many chunks allocated, memory of size 66355200 not available" --
+        // every frame, which looked like N-Body simply refusing to start.
         auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
             static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
                 * camera_->get_height(),
-            3);
+            8);
         auto prep_demosaic = make_operator<ops::BayerDemosaicOp>("prep_demosaic",
             Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
             Arg("alpha_value", 65535),

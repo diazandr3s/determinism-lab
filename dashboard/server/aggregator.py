@@ -547,8 +547,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             body = (WEB_DIR / "index.html").read_bytes()
+            # Stamp the page's own mtime + size into it so the running build is visible in the
+            # UI. Without this there is no way to tell a stale cached page from a current one,
+            # which has already cost a debugging session: the served file was correct while the
+            # browser was executing an older copy.
+            stamp = time.strftime("%H:%M:%S", time.localtime((WEB_DIR / "index.html").stat().st_mtime))
+            body = body.replace(b"__BUILD_STAMP__", f"{stamp}·{len(body) // 1024}k".encode())
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
+            # This file changes constantly during development and the browser has no way to know.
+            # Never cache it.
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

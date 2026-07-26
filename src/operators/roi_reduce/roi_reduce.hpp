@@ -25,6 +25,9 @@ void launch_roi_mean(const uint16_t* image, int height, int width, int roi_width
 
 // RGBA8888 uint8 variant (V4L2/USB path): mean of the RGB channels over the ROI.
 // image_width is in pixels; each pixel is 4 bytes (R,G,B,A).
+void launch_roi_mean_rgba16(const uint16_t* image, int height, int width, int roi_width,
+    int roi_height, float* out_mean, cudaStream_t stream);
+
 void launch_roi_mean_rgba8(const uint8_t* image, int height, int width, int roi_width,
     int roi_height, float* out_mean, cudaStream_t stream);
 

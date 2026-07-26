@@ -42,6 +42,8 @@ add_subdirectory(operators/roi_reduce)
 add_subdirectory(operators/nbody)
 add_subdirectory(operators/instrumentation)
 add_subdirectory(operators/arrival_stamp)
+add_subdirectory(operators/prep_stamp)
+add_subdirectory(operators/ai_benchmark)
 # gpu_load (Depth Anything antagonist sink) and depth_colorize (depth Holoviz) are
 # Holoscan-only and used by the load/viz branches on every platform (HSB and USB).
 add_subdirectory(operators/gpu_load)

@@ -68,6 +68,9 @@ void InstrumentationOp::setup(holoscan::OperatorSpec& spec)
         "Per-run .bin path for the metrics stream (empty = disabled)", std::string {});
     spec.param(result_sync_, "result_sync", "ResultSync",
         "Block on the D2H sync so t2 = result-on-host (true), or skip it (false)", true);
+    spec.param(ai_channel_, "ai_channel", "AiChannel",
+        "Shared AI-branch latency channel (optional; absent in the distributed build)",
+        std::shared_ptr<AiLatencyChannel> {});
 }
 
 void InstrumentationOp::start()
@@ -141,7 +144,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     // metadata-handling issue on HSB samples can otherwise segfault here).
     auto meta = metadata();
     int64_t timestamp_s = 0, timestamp_ns = 0, received_s = 0, received_ns = 0, frame_number = -1;
-    int64_t metadata_s = 0, metadata_ns = 0;
+    int64_t metadata_s = 0, metadata_ns = 0, prepared_s = 0, prepared_ns = 0, ai_ns = 0;
     if (meta) {
         timestamp_s = meta->get<int64_t>("timestamp_s", 0);
         timestamp_ns = meta->get<int64_t>("timestamp_ns", 0);
@@ -150,6 +153,15 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
         metadata_s = meta->get<int64_t>("metadata_s", 0);
         metadata_ns = meta->get<int64_t>("metadata_ns", 0);
         frame_number = meta->get<int64_t>("frame_number", -1);
+        // tf: set by PrepStampOp between ingestion and the critical kernel. Absent (0) when the
+        // pipeline has no prep stage, in which case the whole t1->t2 span stays attributed to
+        // compute rather than being split on a guess.
+        prepared_s = meta->get<int64_t>("prepared_s", 0);
+        prepared_ns = meta->get<int64_t>("prepared_ns", 0);
+        // AI-branch latency for this frame, published by AiBenchmarkOp when the antagonist runs
+        // in THIS process. In the distributed build the AI branch is a separate process and
+        // reports separately, so this stays 0.
+        ai_ns = meta->get<int64_t>("ai_latency_ns", 0);
     }
 
     const cudaStream_t stream = op_input.receive_cuda_stream("input");
@@ -174,6 +186,14 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     // FPGA end-of-frame (metadata packet formation): splits transport (t1-t0) into
     // FPGA readout (t0->tm) vs transmit + host receiver wake-up (tm->t1).
     const int64_t tm_ns = metadata_s * kNsPerSecond + metadata_ns;
+    const int64_t tf_ns
+        = (prepared_s || prepared_ns) ? prepared_s * kNsPerSecond + prepared_ns : 0;
+    // The AI branch publishes through the shared channel when it lives in this process. In the
+    // distributed build it is a separate process, so this stays 0 and the dashboard shows the AI
+    // row as unavailable rather than inventing a value.
+    if (ai_channel_.has_value() && ai_channel_.get()) {
+        ai_ns = ai_channel_.get()->latency();
+    }
     if ((timestamp_s == 0) && (timestamp_ns == 0)) {
         missing_timestamp_count_++;
     }
@@ -188,7 +208,9 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
         slot.frame_idx = static_cast<uint64_t>(frame_number);
         slot.t0_ns = t0_ns;
         slot.t1_ns = t1_ns;
+        slot.tf_ns = tf_ns;
         slot.t2_ns = t2_ns;
+        slot.ai_ns = ai_ns;
         slot.aux = (static_cast<uint64_t>(drops_.load(std::memory_order_relaxed)) << 32)
             | roi_bits;
         ring_head_.store(head + 1, std::memory_order_release);
@@ -227,6 +249,16 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
             std::printf("  | readout(t0->tm)=%9.1f us  xmit+host(tm->t1)=%9.1f us",
                 static_cast<double>(tm_ns - t0_ns) / 1e3, static_cast<double>(t1_ns - tm_ns) / 1e3);
         }
+        // The two host-clock spans, printed separately now that frame preparation is measured:
+        // prep = unpack + demosaic (ingestion), compute = the application kernel.
+        if (tf_ns > 0) {
+            std::printf("  | prep(t1->tf)=%8.1f us  compute(tf->t2)=%8.1f us",
+                static_cast<double>(tf_ns - t1_ns) / 1e3,
+                static_cast<double>(t2_ns - tf_ns) / 1e3);
+        }
+        if (ai_ns > 0) {
+            std::printf("  | ai=%8.1f us", static_cast<double>(ai_ns) / 1e3);
+        }
         std::printf("\n");
         std::fflush(stdout);
     }
@@ -234,7 +266,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
 
 void InstrumentationOp::writer_loop()
 {
-    // Drain the ring and append fixed 40-byte MetricsRecord to the run file. The
+    // Drain the ring and append fixed 56-byte MetricsRecord to the run file. The
     // Mac dashboard tails this file over SSH. Flush after each drain so `tail -f`
     // sees records promptly.
     while (running_.load(std::memory_order_relaxed)) {

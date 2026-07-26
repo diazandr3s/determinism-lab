@@ -53,6 +53,8 @@
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
+#include "operators/ai_benchmark/ai_benchmark.hpp"
+#include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
 
 namespace {
@@ -367,24 +369,59 @@ public:
         auto critical_op = make_critical_op(*this, workload_, crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
+        // Shared AI-latency channel: the AI branch publishes into it and InstrumentationOp
+        // reads it. Not metadata, because the AI branch runs with metadata disabled by design.
+        auto ai_channel = make_resource<determinism_lab::AiLatencyChannel>("ai_channel");
         auto instrumentation_operator = make_operator<determinism_lab::InstrumentationOp>(
             "instrumentation", Arg("record_capacity", record_capacity),
             Arg("print_every", int64_t { 60 }), Arg("metrics_file", metrics_.metrics_file),
-            Arg("result_sync", metrics_.result_sync));
+            Arg("result_sync", metrics_.result_sync), Arg("ai_channel", ai_channel));
+
+        // FRAME PREPARATION, now measured as its own span. Optical-black correction and
+        // demosaic are ISP/ingestion work: every camera application pays them and none of them
+        // are application logic. Putting them on the measured path -- and marking the boundary
+        // with PrepStampOp (tf) -- means "critical compute" finally means just the application
+        // kernel, and the kernel operates on a real RGB image instead of raw CFA data.
+        //
+        // Cost: the headline t1->t2 number gets split, and the prep half is not small. That is
+        // the honest trade: a representative pipeline with a visible ingestion cost, rather than
+        // a flattering number that quietly excluded work every real system does.
+        const auto prep_bayer_format = camera_->get_bayer_format();
+        auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
+            "prep_image_processor", Arg("optical_black", 50),
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0));
+        auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
+            static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
+                * camera_->get_height(),
+            3);
+        auto prep_demosaic = make_operator<ops::BayerDemosaicOp>("prep_demosaic",
+            Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
+            Arg("alpha_value", 65535),
+            Arg("bayer_grid_pos", static_cast<int>(prep_bayer_format)),
+            Arg("interpolation_mode", 0));
+        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
 
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
+        add_flow(csi_to_bayer_operator, prep_image_processor, { { "output", "input" } });
+        add_flow(prep_image_processor, prep_demosaic, { { "output", "receiver" } });
+        add_flow(prep_demosaic, prep_stamp, { { "transmitter", "input" } });
         if (critical_op) {
-            add_flow(csi_to_bayer_operator, critical_op, { { "output", "input" } });
+            add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation_operator, { { "output", "input" } });
         } else {
             // "off": measure the bare pipeline with no critical compute at all.
-            add_flow(csi_to_bayer_operator, instrumentation_operator, { { "output", "input" } });
+            add_flow(prep_stamp, instrumentation_operator, { { "output", "input" } });
         }
 
         // Critical branch operators (K1/K2 pin these to their own worker/core). The camera-view
         // Holoviz fan-out (below) is deliberately excluded — it is a separate rendering load.
         std::vector<std::shared_ptr<Operator>> critical_ops {
-            receiver_operator, csi_to_bayer_operator, instrumentation_operator,
+            std::static_pointer_cast<Operator>(prep_image_processor),
+            std::static_pointer_cast<Operator>(prep_demosaic),
+            std::static_pointer_cast<Operator>(prep_stamp),
+            std::static_pointer_cast<Operator>(receiver_operator),
+            std::static_pointer_cast<Operator>(csi_to_bayer_operator),
+            std::static_pointer_cast<Operator>(instrumentation_operator),
         };
         if (critical_op) {
             critical_ops.push_back(critical_op);
@@ -527,7 +564,11 @@ public:
             op->enable_metadata(false);
         }
 
-        add_flow(csi_to_bayer_operator, image_processor_load, { { "output", "input" } });
+        auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
+            "ai_stamp", Arg("channel", ai_channel));
+        ai_stamp->enable_metadata(false);
+        add_flow(csi_to_bayer_operator, ai_stamp, { { "output", "input" } });
+        add_flow(ai_stamp, image_processor_load, { { "output", "input" } });
         add_flow(image_processor_load, demosaic_load, { { "output", "receiver" } });
         add_flow(demosaic_load, fc1, { { "transmitter", "source_video" } });
         add_flow(fc1, fc2, { { "tensor", "source_video" } });
@@ -552,9 +593,13 @@ public:
             add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
         } else {
             // No depth viz: discard the inference output (pure antagonist).
-            auto null_sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
-            null_sink->enable_metadata(false);
-            add_flow(da_inference, null_sink, { { "transmitter", "input" } });
+            // AiBenchmarkOp replaces the discard sink: it consumes the inference output the
+            // same way, but syncs the stream and publishes the AI branch's end-to-end latency
+            // (the fourth measurement) before dropping it.
+            auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
+                "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
+            ai_bench->enable_metadata(false);
+            add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
         }
         }  // end if (enable_load_)
 

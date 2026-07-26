@@ -6,16 +6,17 @@ One UDP datagram = Header (16 B) + N * Record (40 B), little-endian.
 import struct
 
 MAGIC = 0x31424C44  # 'DLB1'
-VERSION = 1
+VERSION = 2
 DEFAULT_PORT = 55123
 
 # <  little-endian
 # I  magic (u32)   B ver  B host_id  B source  B knobs
 # I  seq (u32)     H n_records       B gpu_target  B reserved
 _HEADER = struct.Struct("<IBBBBIHBB")
-_RECORD = struct.Struct("<Qqqq Q")  # frame_idx u64, t0 t1 t2 i64, aux u64
+# v2: frame_idx u64, t0 t1 tf t2 ai i64, aux u64
+_RECORD = struct.Struct("<Qqqqqq Q")
 HEADER_SIZE = _HEADER.size  # 16
-RECORD_SIZE = _RECORD.size  # 40
+RECORD_SIZE = _RECORD.size  # 56
 
 SOURCE_NAMES = {0: "usb", 1: "linux", 2: "coe", 3: "roce"}
 GPU_NAMES = {0: "-", 1: "igpu", 2: "dgpu"}
@@ -45,18 +46,25 @@ def parse_datagram(data: bytes):
     for _ in range(n):
         if off + RECORD_SIZE > len(data):
             break
-        frame, t0, t1, t2, aux = _RECORD.unpack_from(data, off)
+        frame, t0, t1, tf, t2, ai, aux = _RECORD.unpack_from(data, off)
         off += RECORD_SIZE
+        # tf == 0 means the app did not measure frame preparation (older build, or a pipeline
+        # with no prep stage). Fall back to attributing the whole span to compute rather than
+        # inventing a split, so an unmeasured field never silently becomes a plausible number.
+        have_tf = tf > 0 and t1 > 0
         records.append(
             {
                 "frame": frame,
                 "t0_ns": t0,
                 "t1_ns": t1,
+                "tf_ns": tf,
                 "t2_ns": t2,
-                # compute-path (host-clock, trustworthy); transport/e2e need PTP (bench-broken)
-                "compute_us": (t2 - t1) / 1e3,
+                # host-clock spans (trustworthy); transport/e2e also need FPGA PTP
+                "prep_us": (tf - t1) / 1e3 if have_tf else None,
+                "compute_us": (t2 - tf) / 1e3 if have_tf else (t2 - t1) / 1e3,
                 "transport_us": (t1 - t0) / 1e3,
                 "e2e_us": (t2 - t0) / 1e3,
+                "ai_us": ai / 1e3 if ai > 0 else None,
                 "drops": aux >> 32,
             }
         )

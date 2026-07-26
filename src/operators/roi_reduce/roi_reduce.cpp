@@ -75,8 +75,16 @@ void RoiReduceOp::compute(holoscan::InputContext& op_input, holoscan::OutputCont
     float* out_mean = device_ring_ + ring_index_;
     ring_index_ = (ring_index_ + 1) % kRingSize;
 
+    // Dispatch on (element size, channel count). Bayer u16 and demosaiced RGBA16 have the SAME
+    // itemsize, so keying on itemsize alone silently reads RGBA16 with a single-channel stride
+    // and produces a plausible but wrong number -- exactly the kind of bug that never announces
+    // itself.
+    const int channels = (shape.size() >= 3) ? static_cast<int>(shape[2]) : 1;
     const int64_t itemsize = static_cast<int64_t>(tensor->itemsize());
-    if (itemsize == 2) {
+    if (itemsize == 2 && channels == 4) {
+        launch_roi_mean_rgba16(reinterpret_cast<const uint16_t*>(tensor->data()), height, width,
+            roi_width_.get(), roi_height_.get(), out_mean, stream);
+    } else if (itemsize == 2) {
         launch_roi_mean(reinterpret_cast<const uint16_t*>(tensor->data()), height, width,
             roi_width_.get(), roi_height_.get(), out_mean, stream);
     } else if (itemsize == 1) {
@@ -84,7 +92,8 @@ void RoiReduceOp::compute(holoscan::InputContext& op_input, holoscan::OutputCont
             roi_width_.get(), roi_height_.get(), out_mean, stream);
     } else {
         throw std::runtime_error("RoiReduceOp: unsupported element size "
-            + std::to_string(itemsize) + " (expected 2=Bayer u16 or 1=RGBA u8)");
+            + std::to_string(itemsize) + " channels=" + std::to_string(channels)
+            + " (expected u16x1 Bayer, u16x4 RGBA16, or u8x4 RGBA8)");
     }
     cuda_check(cudaGetLastError(), "roi_mean kernel launch");
 

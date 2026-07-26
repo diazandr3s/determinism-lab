@@ -31,6 +31,8 @@
 
 #include <holoscan/holoscan.hpp>
 
+#include "operators/ai_benchmark/ai_benchmark.hpp"
+
 #include "common/metrics_wire.hpp"
 
 namespace determinism_lab {
@@ -62,7 +64,10 @@ private:
     // config
     holoscan::Parameter<int64_t> record_capacity_;
     holoscan::Parameter<int64_t> print_every_;
-    holoscan::Parameter<std::string> metrics_file_; // per-run .bin path (empty => no stream)
+    holoscan::Parameter<std::string> metrics_file_;
+    // Optional: shared channel carrying the AI branch's latest latency. Read directly rather
+    // than via metadata, because the AI branch runs with metadata disabled by design.
+    holoscan::Parameter<std::shared_ptr<AiLatencyChannel>> ai_channel_; // per-run .bin path (empty => no stream)
     // When true (default): block on cudaStreamSynchronize so t2 = "ROI result resident on host".
     // When false: skip the sync and stamp t2 right after launching the D2H copy = "critical op
     // finished dispatching" (tighter, but the GPU result isn't guaranteed landed). A/B knob for

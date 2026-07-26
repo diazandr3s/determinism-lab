@@ -16,6 +16,8 @@ target_link_libraries(critical_under_load
     nbody
     instrumentation
     arrival_stamp
+    prep_stamp
+    ai_benchmark
     gpu_load
     depth_colorize
     CUDA::cuda_driver

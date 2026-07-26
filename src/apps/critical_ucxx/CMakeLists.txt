@@ -17,6 +17,8 @@ if(HAVE_HOLOLINK)
       roi_reduce
       nbody
       instrumentation
+      prep_stamp
+      ai_benchmark
       gpu_load
       hololink::common
       hololink::core

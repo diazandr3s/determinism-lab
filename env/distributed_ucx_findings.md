@@ -1,5 +1,23 @@
 # Distributed (UCX) app — first run, 2026-07-26
 
+> ## CORRECTION (2026-07-26, after user review)
+>
+> **This document measures the WRONG architecture.** It uses Holoscan's built-in *distributed
+> fragments* (`make_fragment` + cross-fragment `add_flow` + `--driver/--worker`), not the
+> **UCXX operators** (`UcxxSenderOp` / `UcxxReceiverOp` / `UcxxEndpoint`) from holohub, which is
+> what was actually asked for.
+>
+> The 86x regression below is a property of the **AppDriver/fragment** path specifically. Its root
+> cause, `AppDriver::exclude_cuda_ipc_transport_on_igpu()`, lives in **AppDriver** — and the UCXX
+> operators do not use AppDriver at all. Each side is just a normal Holoscan app. That code path
+> never runs, so the CUDA IPC kill does not apply.
+>
+> The conclusion "process isolation does not pay off on this platform" was therefore
+> **over-generalised and is withdrawn.** What the run below legitimately establishes is narrower:
+> *Holoscan distributed fragments are unusable for this workload on IGX Thor*, plus three real
+> startup bugs. See "Why UCXX should not have this problem" at the end.
+
+
 `critical_distributed` had never been executed. It now runs end to end, and the result is a
 clear negative: **the design as scaffolded is not viable on IGX Thor.**
 
@@ -84,3 +102,53 @@ it now would expose a control that makes the headline number 86x worse.
 This is a genuinely useful result for the field-enablement story — "we tried process isolation and
 measured why it does not pay off on this platform" is a stronger teaching point than not having
 tried. It is also the second IGX-Thor-specific Holoscan limitation this project has hit.
+
+
+---
+
+# Why UCXX should not have this problem (assessment, 2026-07-26)
+
+Read from the holohub sources (`operators/ucxx_send_receive/README.md`, `ucxx_endpoint.cpp`).
+
+| | Holoscan fragments (what was measured above) | UCXX operators (what was asked for) |
+|---|---|---|
+| Orchestration | `AppDriver` + workers, gRPC handshake, fragment scheduling | **none** — two ordinary Holoscan apps |
+| CUDA IPC | **force-disabled** by `exclude_cuda_ipc_transport_on_igpu()` | that code never runs; `ucxx_endpoint.cpp` is explicitly written *for* `UCX_TLS=all` |
+| Transmit | synchronous on the critical fragment's scheduler | **async**, bounded by `max_in_flight` (default 1) |
+| Backpressure | none — a slow consumer stalls the critical path | `blocking=false` (default) **drops** sends rather than stalling |
+| Startup | driver-before-worker ordering, NVML-on-iGPU crash, getopt clash | none of these exist |
+
+Three specific things in the UCXX design directly address what broke here:
+
+1. **No AppDriver, so no CUDA IPC kill.** This is the whole 86x. `exclude_cuda_ipc_transport_on_igpu()`
+   is an AppDriver method; with UCXX there is no driver, so nothing rewrites `UCX_TLS`.
+   `ucxx_endpoint.cpp` goes further — it does a deliberate TCP out-of-band address exchange
+   *specifically* so that "UCX can negotiate and enable all available transports correctly...
+   (e.g. CUDA not being used even when it is the best option)". Same node, same GPU is the ideal
+   CUDA IPC case: the payload can be a pointer handoff rather than a 16.6 MB round trip.
+
+2. **Async sends with `max_in_flight`.** The sender does not block the calling operator's
+   scheduler, which is exactly where all 90 ms of our regression sat (`upstream`, host pipeline,
+   with `gpu_sync_wait` ~5 us).
+
+3. **Drop-on-stall is built in.** `blocking=false` "drains inputs and drops sends while
+   disconnected", and inputs beyond `max_in_flight` are dropped. That is OPEN QUESTION 4 and
+   remedy (c) from the fragment write-up, already solved in the operator.
+
+### Caveats — this is reasoning, not yet a measurement
+
+- The README is careful: zero-copy holds "where possible", and UCX "may also internally stage/copy
+  depending on configuration, message size, and transport support". CUDA IPC is not guaranteed;
+  it has to be verified on this box.
+- `UcxxReceiverOp` needs a fixed `buffer_size`, so the payload size must be decided up front.
+- Requires HSDK >= 3.9.0; we are on 4.4.0.
+- Payload choice still matters. If CUDA IPC engages, sending the full 4K Bayer frame may be nearly
+  free and the demo keeps the clean "AI branch owns demosaic+resize" split. If it does not engage,
+  fall back to sending the resized tensor.
+
+### Bonus property worth having
+
+With UCXX the two apps are genuinely independent processes — the AI app can be started, killed, or
+restarted without touching the critical app. For a live demo that is strictly better than the
+fragment model, where the driver tears down every worker when one fails (which is exactly what we
+saw with the iGPU NVML failure).

@@ -4,7 +4,14 @@
  * Same measurement as critical_under_load, but the pipeline is split into SEPARATE FRAGMENTS
  * which Holoscan runs as separate PROCESSES, connected over UCX.
  *
- * !! MEASURED 2026-07-26: THIS DESIGN IS NOT VIABLE AS WRITTEN. See OPEN QUESTION 2 below.
+ * !! WRONG MECHANISM -- to be rewritten. This uses Holoscan's built-in DISTRIBUTED FRAGMENTS
+ * (make_fragment + cross-fragment add_flow + --driver/--worker). The intended design is the
+ * holohub UCXX operators (UcxxSenderOp / UcxxReceiverOp / UcxxEndpoint), where each side is an
+ * ORDINARY Holoscan app and UCXX carries the data. See env/distributed_ucx_findings.md.
+ *
+ * !! MEASURED 2026-07-26: THIS FRAGMENT-BASED DESIGN IS NOT VIABLE. See OPEN QUESTION 2 below.
+ * Note the failure is specific to the AppDriver path and does NOT imply UCXX will be slow: the
+ * root cause below is an AppDriver method, and the UCXX operators never construct an AppDriver.
  * The critical path degrades from p50 1.05 ms (single-app) to p50 90.6 ms here -- ~86x worse --
  * because Holoscan DISABLES CUDA IPC on any iGPU-bearing platform (IGX Thor qualifies, even
  * though both fragments run on the dGPU), so each 16.6 MB 4K Bayer frame is copied
@@ -412,9 +419,12 @@ int main(int argc, char** argv)
  *      c. Make the transmit non-blocking / drop-oldest so a slow AI fragment cannot stall the
  *         critical scheduler. Needed regardless (see 4), but does not fix the copy cost.
  *
- *    Until one of these lands, the single-app build with green contexts (K3) remains the better
- *    isolation story on this hardware, and the "Distributed Apps" dashboard button should stay
- *    disabled.
+ *      d. THE ACTUAL PLAN: drop fragments entirely and use the holohub UCXX operators. No
+ *         AppDriver means exclude_cuda_ipc_transport_on_igpu() never runs, so (b) stops being a
+ *         blocker; the sender is async with max_in_flight, which addresses (c); and each side is
+ *         an ordinary app, so none of the three startup problems above exist.
+ *
+ *    The "Distributed Apps" dashboard button stays disabled until the UCXX rewrite is measured.
  *
  * 3. Bayer format / demosaic parameters in AiFragment are currently hard-coded (bayer_format 3,
  *    4K pool sizing). In the single-app build they come from the camera object, which this

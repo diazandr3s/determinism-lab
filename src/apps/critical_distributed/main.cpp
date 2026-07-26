@@ -2,8 +2,13 @@
  * critical_distributed: the V2 architecture of the Determinism Lab demo.
  *
  * Same measurement as critical_under_load, but the pipeline is split into SEPARATE FRAGMENTS
- * which Holoscan runs as separate PROCESSES, connected over UCX (which falls back to CUDA IPC
- * on a single machine, so device buffers are handed over rather than copied through the host).
+ * which Holoscan runs as separate PROCESSES, connected over UCX.
+ *
+ * !! MEASURED 2026-07-26: THIS DESIGN IS NOT VIABLE AS WRITTEN. See OPEN QUESTION 2 below.
+ * The critical path degrades from p50 1.05 ms (single-app) to p50 90.6 ms here -- ~86x worse --
+ * because Holoscan DISABLES CUDA IPC on any iGPU-bearing platform (IGX Thor qualifies, even
+ * though both fragments run on the dGPU), so each 16.6 MB 4K Bayer frame is copied
+ * device->host->device on the critical fragment's own scheduler.
  *
  *   fragment "critical" : RoceReceiver -> CsiToBayer -> <critical kernel> -> Instrumentation
  *          |                                   \___ (UCX) ___
@@ -254,6 +259,11 @@ public:
             Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
             Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
             Arg("enable_fp16", true),
+            // Same two DA3 dynamic-shape requirements as the single-app build: holoinfer must be
+            // told the input dims are dynamic, and CUDA Graphs must be OFF (capture does not
+            // survive the dynamic-shape setup -- enqueueV3 dies with
+            // cudaErrorStreamCaptureInvalidated).
+            Arg("dynamic_input_dims", true), Arg("enable_cuda_graphs", false),
             Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")));
 
         auto sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
@@ -320,11 +330,19 @@ int main(int argc, char** argv)
         { "host-id", required_argument, nullptr, 0 },
         { 0, 0, nullptr, 0 },
     };
+    // Holoscan's own distributed flags (--driver, --worker, --fragments, --address,
+    // --worker-address, --config) are parsed by the framework, not by us. Silence getopt and skip
+    // anything we do not recognise, otherwise it prints "unrecognized option '--address'" and
+    // leaves idx stale -- which would then index opts[] out of the option we actually matched.
+    opterr = 0;
     while (true) {
-        int idx = 0;
+        int idx = -1;
         const int c = getopt_long(argc, argv, "", opts, &idx);
         if (c == -1) {
             break;
+        }
+        if (c == '?' || idx < 0) {
+            continue; // a framework flag (or a genuinely unknown one); leave it for Holoscan
         }
         const std::string name(opts[idx].name);
         const std::string arg(optarg ? optarg : "");
@@ -360,10 +378,43 @@ int main(int argc, char** argv)
 /*
  * OPEN QUESTIONS — resolve before trusting numbers from this build:
  *
- * 2. Does the UCX fan-out perturb the critical path? The tee is off csi_to_bayer inside the
- *    critical fragment, so serialisation/transmit runs on THAT fragment's scheduler. If it costs
- *    measurable time, pin the transmit to a non-critical core (K2 already gives us per-branch
- *    pools) — but this must be MEASURED against the single-app baseline, not assumed.
+ * 2. ANSWERED 2026-07-26, and the answer is bad. The UCX fan-out perturbs the critical path
+ *    catastrophically:
+ *
+ *        single-app   p50  1.05 ms   std 0.24   max   2.36    (612 frames)
+ *        distributed  p50 90.56 ms   std 5.09   max 102.75    (13 frames)
+ *
+ *    All of it sits in `upstream` (t1 -> instrumentation entry), i.e. the host pipeline, with
+ *    gpu_sync_wait still ~5 us -- so the GPU is idle and the critical fragment's SCHEDULER is the
+ *    bottleneck. Frame rate collapses to ~1/6 fps and the scheduler logs thousands of
+ *    "Deadlock detected after dispatch due to external event" warnings.
+ *
+ *    Root cause: the log line `Disabling CUDA IPC with UCX_TLS=^cuda_ipc`, from
+ *    AppDriver::exclude_cuda_ipc_transport_on_igpu(). Holoscan turns CUDA IPC off for the WHOLE
+ *    application whenever the platform has an integrated GPU. IGX Thor always does -- even when,
+ *    as here, every fragment is pinned to the dGPU and the iGPU is not even visible to the
+ *    container (NVIDIA_VISIBLE_DEVICES set to the dGPU UUID). Setting UCX_TLS=all in the
+ *    environment does NOT override it; Holoscan rewrites the variable.
+ *
+ *    So this file's original claim -- "UCX falls back to CUDA IPC on a single machine, so device
+ *    buffers are handed over rather than copied through the host" -- is FALSE on this platform.
+ *    Every frame is a 3840*2160*2 = 16.6 MB round trip through host memory, ~1 GB/s at 60 fps,
+ *    synchronously on the critical fragment's scheduler.
+ *
+ *    Ways forward, none yet tried:
+ *      a. Shrink the cross-wire payload. Sending the AI branch's already-resized tensor
+ *         (714*714*3 float = 6.1 MB, or 1.5 MB as uint8) instead of the full 4K Bayer frame is
+ *         10-40x less data -- but it moves demosaic+resize INTO the critical fragment, which is
+ *         exactly the GPU work we were trying to move out. Needs measuring both ways.
+ *      b. Find a supported way to keep CUDA IPC on IGX Thor when no fragment uses the iGPU.
+ *         Worth raising with the Holoscan team alongside the holoinfer NVBug -- the iGPU-based
+ *         exclusion looks too broad for a dGPU-pinned application.
+ *      c. Make the transmit non-blocking / drop-oldest so a slow AI fragment cannot stall the
+ *         critical scheduler. Needed regardless (see 4), but does not fix the copy cost.
+ *
+ *    Until one of these lands, the single-app build with green contexts (K3) remains the better
+ *    isolation story on this hardware, and the "Distributed Apps" dashboard button should stay
+ *    disabled.
  *
  * 3. Bayer format / demosaic parameters in AiFragment are currently hard-coded (bayer_format 3,
  *    4K pool sizing). In the single-app build they come from the camera object, which this

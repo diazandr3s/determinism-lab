@@ -229,6 +229,11 @@ public:
             Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
             Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
             Arg("enable_fp16", true),
+            // The DA3 engine has dynamic height/width. Without this holoinfer treats the binding
+            // as fixed-rank and rejects Holoscan's rank-3 HWC tensor with "Input tensor
+            // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
+            // static DA2 engines worked and the dynamic DA3 one did not.
+            Arg("dynamic_input_dims", true),
             Arg("allocator", make_resource<UnboundedAllocator>("v4l2_inference_pool")),
             load_stream);
         load_ops = { fc_load, da_inference };
@@ -481,6 +486,11 @@ public:
             Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
             Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
             Arg("enable_fp16", true),
+            // The DA3 engine has dynamic height/width. Without this holoinfer treats the binding
+            // as fixed-rank and rejects Holoscan's rank-3 HWC tensor with "Input tensor
+            // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
+            // static DA2 engines worked and the dynamic DA3 one did not.
+            Arg("dynamic_input_dims", true),
             Arg("allocator", make_resource<UnboundedAllocator>("inference_pool_load")),
             load_stream);
 

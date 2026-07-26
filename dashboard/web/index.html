@@ -444,9 +444,23 @@ function renderMeasureTabs(hostId, avail) {
 function applyMeasure(hostId) {
   const p = panes[hostId];
   if (!p) return;
+  let becameVisible = false;
   for (const m of MEASURES) {
     const row = p.el.querySelector(`#mrow-${m.key}-${hostId}`);
-    if (row) row.classList.toggle("mshow", m.key === activeMeasure);
+    if (!row) continue;
+    const want = m.key === activeMeasure;
+    if (want && !row.classList.contains("mshow")) becameVisible = true;
+    row.classList.toggle("mshow", want);
+  }
+  // EVERY plot is constructed while its row is display:none, so uPlot sizes them all to width 0
+  // and they render as blank. Nothing re-fits them unless the user switches tab or resizes the
+  // window, which is why the charts came up empty. Re-fit on the frame after a row becomes
+  // visible, once layout has actually given it a width.
+  // No activeHost guard: fitPane already skips containers with zero width, so calling it for a
+  // background pane is harmless -- whereas skipping it on the very first render (before
+  // setActive has run) is exactly how the charts came up blank.
+  if (becameVisible) {
+    requestAnimationFrame(() => fitPane(hostId));
   }
 }
 

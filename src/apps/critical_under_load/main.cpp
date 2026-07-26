@@ -234,6 +234,12 @@ public:
             // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
             // static DA2 engines worked and the dynamic DA3 one did not.
             Arg("dynamic_input_dims", true),
+            // CUDA Graphs (on by default) are incompatible with this dynamic-shape path: TRT
+            // reports "CUDA Graphs enabled but allocated blocking CUDA stream; falling back to
+            // internally-created non-blocking stream", then enqueueV3 dies inside the capture
+            // with cudaErrorStreamCaptureInvalidated. Graph capture buys little here anyway --
+            // this is one big ViT enqueue per frame, not a long tail of small launches.
+            Arg("enable_cuda_graphs", false),
             Arg("allocator", make_resource<UnboundedAllocator>("v4l2_inference_pool")),
             load_stream);
         load_ops = { fc_load, da_inference };
@@ -491,6 +497,12 @@ public:
             // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
             // static DA2 engines worked and the dynamic DA3 one did not.
             Arg("dynamic_input_dims", true),
+            // CUDA Graphs (on by default) are incompatible with this dynamic-shape path: TRT
+            // reports "CUDA Graphs enabled but allocated blocking CUDA stream; falling back to
+            // internally-created non-blocking stream", then enqueueV3 dies inside the capture
+            // with cudaErrorStreamCaptureInvalidated. Graph capture buys little here anyway --
+            // this is one big ViT enqueue per frame, not a long tail of small launches.
+            Arg("enable_cuda_graphs", false),
             Arg("allocator", make_resource<UnboundedAllocator>("inference_pool_load")),
             load_stream);
 

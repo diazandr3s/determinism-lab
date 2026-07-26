@@ -723,8 +723,8 @@ function refresh(hostId) {
           : "") +
 
       row("AI Workload",
-        tog("load", "AI", d.load, "load-on", {tip:
-          "Runs Depth Anything V3 SMALL (Apache-2.0) on the same GPU as the critical path — the " +
+        tog("load", "Depth Anything", d.load, "load-on", {tip:
+          "Runs Depth Anything V3 BASE (Apache-2.0) on the same GPU as the critical path — the " +
           "antagonist whose contention the determinism knobs are meant to contain.&#10;" +
           "It is deliberately SOFT real-time: fed from the camera fan-out at 60 fps, so it " +
           "should keep up but a miss only degrades its own output. The critical path is the HARD " +
@@ -738,7 +738,7 @@ function refresh(hostId) {
         `Sizes are multiples of 14 (ViT patch size). Watch the GPU readout beside the status to ` +
         `see the duty cycle move.">` +
           AI_SIZES.map(([v, l]) =>
-            `<option value="${v}"${d.ai_size === v ? " selected" : ""}>AI res: ${l}</option>`).join("") +
+            `<option value="${v}"${d.ai_size === v ? " selected" : ""}>Input Res: ${l}</option>`).join("") +
         `</select>`) +
       `</div></details>` +
 

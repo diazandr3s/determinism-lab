@@ -85,27 +85,56 @@ for M in "${MODEL_LIST[@]}"; do
   fi
   python3 ./graph_surgeon.py "${ONNX}" "${ONNX}" >/dev/null
 
-  # Pin the BATCH dimension to 1 while leaving height/width symbolic. holoinfer accepts
-  # Holoscan's rank-3 (HWC) tensor only when the model's batch dim is a fixed 1 -- with a
-  # symbolic batch it demands rank 4 and the app dies with
-  #     "Input tensor preprocessed has rank: 3, Model expects the rank to be 4"
-  # This is exactly what distinguishes the working DA2 graphs ([1,518,518,3]) from the DA3
-  # export (['batch','height','width',3]). We only ever infer one frame, so nothing is lost.
-  python3 - "${ONNX}" <<'PINBATCH'
-import sys, onnx
+  # Make the graph input RANK 3 (H,W,C) to match what Holoscan actually hands to holoinfer.
+  #
+  # Why: on the DYNAMIC path holoinfer forwards the Holoscan tensor's dims to
+  # IExecutionContext::setInputShape verbatim. Holoscan tensors are HWC (rank 3) while the
+  # engine binding is (1,H,W,C) (rank 4), so TRT rejects it:
+  #     setInputShape: Error Code 3: condition: engineDims.nbDims == dims.nbDims
+  # The STATIC path never calls setInputShape, which is why the DA2 static engines tolerate the
+  # same mismatch and this only bites the one-engine dynamic build.
+  #
+  # So we expose a rank-3 input and immediately Unsqueeze it back to the rank-4 the network
+  # wants. The batch dim is reintroduced INSIDE the graph, costing one no-op reshape, and
+  # height/width stay symbolic — we keep exactly one engine across all resolutions.
+  python3 - "${ONNX}" <<'RANK3'
+import sys, numpy as np, onnx
+from onnx import helper, numpy_helper
+
 path = sys.argv[1]
 m = onnx.load(path)
-def pin(vi):
-    dims = vi.type.tensor_type.shape.dim
-    if dims and not dims[0].HasField("dim_value"):
-        dims[0].ClearField("dim_param")
-        dims[0].dim_value = 1
-        return True
-    return False
-changed = sum(pin(v) for v in list(m.graph.input) + list(m.graph.output))
+g = m.graph
+inp = g.input[0]
+dims = list(inp.type.tensor_type.shape.dim)
+if len(dims) != 4:
+    print(f"   input is already rank {len(dims)}; leaving it alone")
+    sys.exit(0)
+
+outer = inp.name                 # what holoinfer will bind (rank 3)
+inner = outer + "_batched"       # what the network consumes (rank 4)
+
+# every consumer of the old input now reads the unsqueezed tensor instead
+for node in g.node:
+    for i, x in enumerate(node.input):
+        if x == outer:
+            node.input[i] = inner
+
+# rank-3 view of the original shape, dropping the leading batch dim
+tail = [(d.dim_value if d.HasField("dim_value") else (d.dim_param or None)) for d in dims[1:]]
+new_in = helper.make_tensor_value_info(outer, inp.type.tensor_type.elem_type, tail)
+g.input.remove(inp)
+g.input.insert(0, new_in)
+
+# Unsqueeze(axis=0). Opset >= 13 takes axes as an input tensor, not an attribute.
+axes = numpy_helper.from_array(np.array([0], dtype=np.int64), name=outer + "_axes0")
+g.initializer.append(axes)
+g.node.insert(0, helper.make_node("Unsqueeze", [outer, outer + "_axes0"], [inner],
+                                  name="batchify_for_holoinfer"))
+
+onnx.checker.check_model(m, full_check=False)
 onnx.save(m, path)
-print(f"   pinned batch=1 on {changed} tensor(s); H/W left dynamic")
-PINBATCH
+print(f"   input {outer} is now rank 3 {tail}; batch restored inside the graph")
+RANK3
 
   # NOTE the ordering: verification runs on the POST-surgery graph, because that is what actually
   # gets built into the engine — graph_surgeon could in principle re-freeze the dynamic axes.
@@ -130,11 +159,11 @@ name = ins[0].name
 decl = ins[0].shape
 def probe_shape(side):
     out = []
-    for i, d in enumerate(decl):
+    for d in decl:
         if isinstance(d, int):
             out.append(d)              # fixed dim (e.g. the channel count)
-        elif i == 0:
-            out.append(1)              # batch
+        elif "batch" in str(d).lower():
+            out.append(1)              # batch, wherever it sits
         else:
             out.append(side)           # symbolic height/width
     return tuple(out)
@@ -161,8 +190,16 @@ VERIFY
 import onnxruntime as ort, sys
 sh = ort.InferenceSession(sys.argv[1], providers=['CPUExecutionProvider']).get_inputs()[0].shape
 print('nhwc' if isinstance(sh[-1], int) and sh[-1] == 3 else 'nchw')" "${ONNX}")
-  shape_for() { [ "$LAYOUT" = nhwc ] && echo "1x$1x$1x3" || echo "1x3x$1x$1"; }
-  echo "   input layout: ${LAYOUT} (name ${IN_NAME})"
+  # Build the profile shape string from the graph's own declared shape: after the rank-3
+  # surgery there is no leading batch dim, and a hard-coded "1x..." would put TRT's profile at a
+  # different rank than the binding -- the very mismatch this build is fixing.
+  shape_for() { python3 -c "
+import onnxruntime as ort, sys
+side = int(sys.argv[2])
+sh = ort.InferenceSession(sys.argv[1], providers=['CPUExecutionProvider']).get_inputs()[0].shape
+print('x'.join(str(d) if isinstance(d, int)
+                else ('1' if 'batch' in str(d).lower() else str(side)) for d in sh))" "${ONNX}" "$1"; }
+  echo "   input layout: ${LAYOUT} (name ${IN_NAME}), profile shape at ${OPT_RES}: $(shape_for ${OPT_RES})"
 
   echo "== [4/5] build ONE fp16 engine with an optimization profile (${MIN_RES}/${OPT_RES}/${MAX_RES})"
   ENGINE="${OUT_DIR}/da3_${M}_${TARGET}.engine"

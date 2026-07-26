@@ -38,6 +38,7 @@ if(HAVE_HOLOLINK)
   find_package(Hololink REQUIRED CONFIG PATHS "${HOLOLINK_CMAKE_DIR}" NO_DEFAULT_PATH)
 endif()
 
+add_subdirectory(knobs)
 add_subdirectory(operators/roi_reduce)
 add_subdirectory(operators/nbody)
 add_subdirectory(operators/instrumentation)

@@ -6,6 +6,8 @@
 <title>Determinism Lab</title>
 <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css" />
 <style>
+  html { scrollbar-gutter: stable; }  /* opening a control section used to add a scrollbar and
+                                         nudge the whole header (Start/Stop) sideways */
   :root {
     --bg: #0d1117; --panel: #161b22; --edge: #30363d; --text: #e6edf3;
     --muted: #8b949e; --p99: #f778ba; --ok: #3fb950;
@@ -462,24 +464,35 @@ function setMeasure(key) {
 // One place that decides whether each measurement has anything to show, so the tab strip, the
 // row body and the "why not" text can never disagree.
 function measureAvailability(h) {
+  // A tab is dimmed only when the measurement CANNOT exist on this machine/topology -- not when
+  // it merely has no data yet. Keying this off "do we have samples" made every tab except
+  // Critical Compute look disabled whenever the app was stopped, which read as broken.
   const has = (k) => ((h[`stats_${k}`] || {}).p50 !== undefined &&
                       (h[`stats_${k}`] || {}).p50 !== null);
   return {
     c: null,
-    p: has("prep") ? null
-       : "No frame-preparation samples yet. This build stamps the boundary between ingestion " +
-         "(unpack + demosaic) and the application kernel; if it stays empty the app predates " +
-         "that stamp.",
+    p: null,   // every current build stamps the prep boundary
     t: h.transport_available ? null
        : "Photon→memory latency is unavailable on this machine — the USB webcam path has no " +
          "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) machines " +
          "expose it.",
-    // Data-driven, NOT keyed off the knobs bitmask: the distributed build writes knobs=0 in its
-    // sidecar, so a bitmask check reported "not running" while Depth Anything was plainly running.
-    a: has("ai") ? null
-       : "Depth Anything is not running, or has not produced a sample yet. Turn on the Depth " +
-         "Anything workload to measure it.",
+    a: h.ai_available === false
+       ? "The AI workload cannot be measured in this configuration."
+       : null,
   };
+}
+
+// Separate from availability: a measurement can be perfectly available and simply have no
+// samples yet (app stopped, or the workload that produces it is switched off). That is an empty
+// chart with an explanation, not a disabled tab.
+function measureEmptyReason(h, key) {
+  const st = h[`stats_${key}`] || {};
+  if (st.p50 !== undefined && st.p50 !== null) return null;
+  if (key === "a") {
+    return "No Depth Anything samples yet — turn on the Depth Anything workload, or wait for " +
+           "the first frames.";
+  }
+  return "No samples yet — start the app, or wait for the first frames.";
 }
 
 function setActive(hostId) {
@@ -574,7 +587,7 @@ function render(msg) {
 
     const showRow = (key, stats, chart, plot, hist, colour, lock) => {
       const row = p.el.querySelector(`#mrow-${key}-${hostId}`);
-      const why = avail[key];
+      const why = avail[key] || measureEmptyReason(h, key);
       if (why) {
         row.classList.add("no-data");
         document.getElementById(`unavail-${key}-${hostId}`).textContent = why;
@@ -662,17 +675,15 @@ function drawFlow(hostId, h, u) {
     <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
     <text class="proclabel proc-crit" x="10" y="17" fill="var(--crit)" stroke="none">process 1</text>
     <rect class="proc proc-ai" x="424" y="92" width="310" height="${loadOn ? 120 : 66}" rx="9"/>
-    <text class="proclabel proc-ai" x="432" y="105" fill="var(--load)" stroke="none">process 2</text>
+    <text class="proclabel proc-ai" x="432" y="${loadOn ? 205 : 151}" fill="var(--load)"
+      stroke="none">process 2</text>
     ${camOn ? `
     <rect class="proc proc-cam" x="706" y="10" width="160" height="60" rx="9"/>
     <text class="proclabel proc-cam" x="714" y="23" fill="#39c5cf" stroke="none">process 3</text>` : ""}
     ${depthOn ? `
     <rect class="proc proc-depth" x="740" y="102" width="152" height="60" rx="9"/>
     <text class="proclabel proc-depth" x="748" y="115" fill="#a371f7" stroke="none">process 4</text>` : ""}
-    <text class="proclabel" x="392" y="112" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
-      text-anchor="middle">UCXX</text>
-    <text class="proclabel" x="392" y="122" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
-      text-anchor="middle">CUDA IPC</text>` : ""}
+` : ""}
     <path class="edge" d="M136,87 L152,87"/>
     <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->
     <path class="edge edge-prep" d="M272,87 L282,87"/>

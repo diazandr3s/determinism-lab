@@ -1,4 +1,4 @@
-#include "knobs.hpp"
+#include "knobs/knobs.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -92,10 +92,13 @@ GreenContextStreamPools make_green_context_pools(holoscan::Fragment& frag, const
         "gc_critical", gc_pool, 0, "critical");
     auto gc_load = frag.make_resource<holoscan::CudaGreenContext>("gc_load", gc_pool, 1, "load");
     // CudaStreamPool(dev_id, stream_flags, stream_priority, reserved_size, max_size, green_ctx, id)
+    // max_size 24, not 5: frame preparation added three stream-using operators to the critical
+    // branch, and an exhausted pool does not fail loudly -- it just refuses to allocate every
+    // frame and shows up as huge latency spikes.
     pools.critical = frag.make_resource<holoscan::CudaStreamPool>(
-        "sp_critical", 0, 0, 0, 1, 5, gc_critical, "critical");
+        "sp_critical", 0, 0, 0, 1, 24, gc_critical, "critical");
     pools.load = frag.make_resource<holoscan::CudaStreamPool>(
-        "sp_load", 0, 0, 0, 1, 5, gc_load, "load");
+        "sp_load", 0, 0, 0, 1, 24, gc_load, "load");
     pools.active = true;
     HOLOSCAN_LOG_INFO("K3: green context on device {} — critical={} SMs, load={} SMs (of {}).",
         cfg.dev_id, cfg.critical_sms, cfg.load_sms, sm_count);

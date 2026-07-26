@@ -1,6 +1,5 @@
 add_executable(critical_under_load
   main.cpp
-  knobs.cpp
 )
 
 # Always linked: the V4L2/USB critical path AND the Depth Anything load/viz branch,
@@ -16,6 +15,7 @@ target_link_libraries(critical_under_load
     nbody
     instrumentation
     arrival_stamp
+    knobs
     prep_stamp
     ai_benchmark
     gpu_load

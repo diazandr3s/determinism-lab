@@ -73,6 +73,7 @@
  */
 
 #include <getopt.h>
+#include <sys/utsname.h>
 
 #include <chrono>
 #include <cstdint>
@@ -104,6 +105,7 @@
 #include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "knobs/knobs.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
 #include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
@@ -155,6 +157,8 @@ struct Config {
     // directory, write <dir>/run_<ts>_host<N>.bin plus a .json sidecar describing the config.
     std::string metrics_dir;
     std::string ai_metrics_file;
+    std::string knobs; // comma list: k1,k2,k3
+    determinism_lab::KnobConfig knob_cfg;
     int64_t host_id = 1;
     int32_t camera_mode_for_sidecar = 0;
 
@@ -241,6 +245,18 @@ public:
                   make_condition<CountCondition>("count", cfg_.frame_limit))
             : std::static_pointer_cast<Condition>(make_condition<BooleanCondition>("ok", true));
 
+        // K3 (green context) if requested, otherwise an explicit stream pool -- GXF's internal
+        // default caps at 5 streams and the prep chain pushes the critical branch past that, at
+        // which point allocation fails silently every frame.
+        auto gc = determinism_lab::make_green_context_pools(*this, cfg_.knob_cfg);
+        ArgList crit_stream;
+        if (gc.active) {
+            crit_stream.add(Arg("cuda_stream_pool", gc.critical));
+        } else {
+            crit_stream.add(Arg("cuda_stream_pool",
+                make_resource<CudaStreamPool>("sp_critical", 0, 0, 0, 1, 24)));
+        }
+
         auto csi_pool = make_resource<BlockMemoryPool>("csi_pool", 1,
             camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), 4);
         auto csi_to_bayer = make_operator<hololink::operators::CsiToBayerOp>("csi_to_bayer",
@@ -257,10 +273,11 @@ public:
         std::shared_ptr<Operator> critical_op;
         if (cfg_.kernel == "nbody") {
             critical_op = make_operator<determinism_lab::NBodyOp>("nbody",
-                Arg("bodies", cfg_.bodies), Arg("roi_width", 128), Arg("roi_height", 128));
+                Arg("bodies", cfg_.bodies), Arg("roi_width", 128), Arg("roi_height", 128),
+                crit_stream);
         } else if (cfg_.kernel != "off") {
-            critical_op = make_operator<determinism_lab::RoiReduceOp>(
-                "roi_reduce", Arg("roi_width", 128), Arg("roi_height", 128));
+            critical_op = make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
+                Arg("roi_width", 128), Arg("roi_height", 128), crit_stream);
         }
 
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
@@ -288,7 +305,8 @@ public:
         const auto prep_bayer_format = camera_->get_bayer_format();
         auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
             "prep_image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0));
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0),
+            crit_stream);
         auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
             static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
                 * camera_->get_height(),
@@ -297,7 +315,7 @@ public:
             Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
             Arg("alpha_value", 65535),
             Arg("bayer_grid_pos", static_cast<int>(prep_bayer_format)),
-            Arg("interpolation_mode", 0));
+            Arg("interpolation_mode", 0), crit_stream);
         auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
 
         add_flow(receiver, csi_to_bayer, { { "output", "input" } });
@@ -311,6 +329,23 @@ public:
             add_flow(prep_stamp, instrumentation, { { "output", "input" } });
         }
         add_flow(csi_to_bayer, sender, { { "output", "in" } });
+
+        // K1/K2. Note the load-branch vector is EMPTY here by construction: in this topology the
+        // AI workload is a different process entirely, so there is no load branch to pin off the
+        // critical core -- the process split has already done that job more thoroughly than K2
+        // can. K2 still gives the critical branch its own pinned worker.
+        std::vector<std::shared_ptr<Operator>> critical_ops {
+            std::static_pointer_cast<Operator>(receiver),
+            std::static_pointer_cast<Operator>(csi_to_bayer),
+            std::static_pointer_cast<Operator>(prep_image_processor),
+            std::static_pointer_cast<Operator>(prep_demosaic),
+            std::static_pointer_cast<Operator>(prep_stamp),
+            std::static_pointer_cast<Operator>(instrumentation),
+        };
+        if (critical_op) {
+            critical_ops.push_back(critical_op);
+        }
+        determinism_lab::apply_thread_pinning(*this, cfg_.knob_cfg, critical_ops, {});
 
         // Second tee, only if the camera viewer was asked for. Same async/non-blocking contract
         // as the AI tee, so a stalled or absent viewer cannot push back on the critical path.
@@ -350,6 +385,18 @@ public:
         using namespace holoscan;
 
         // listen=false: this side connects to the critical app, which is already up.
+        // K3 has to be applied HERE TOO, or it is a lie in this topology. A green context only
+        // constrains the process that created it: if only the critical process partitions, the
+        // critical path is capped to its slice while this process keeps the whole GPU -- the
+        // opposite of what the knob claims, and actively harmful once the critical kernel is
+        // heavy enough to want SMs. The ai role therefore builds the SAME split and takes
+        // partition 1 (the "load" slice).
+        auto gc = determinism_lab::make_green_context_pools(*this, cfg_.knob_cfg);
+        ArgList ai_stream;
+        if (gc.active) {
+            ai_stream.add(Arg("cuda_stream_pool", gc.load));
+        }
+
         auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
             Arg("hostname", cfg_.ucxx_host), Arg("port", cfg_.ucxx_port), Arg("listen", false));
         auto ucxx_receiver = make_operator<ops::UcxxReceiverOp>("ucxx_receiver",
@@ -365,7 +412,7 @@ public:
             3840UL * 4 * sizeof(uint16_t) * 2160UL, 3);
         auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
             Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
-            Arg("interpolation_mode", 0));
+            Arg("interpolation_mode", 0), ai_stream);
 
         auto fc1 = make_operator<ops::FormatConverterOp>("fc1",
             Arg("in_dtype", std::string("rgba16161616")), Arg("out_dtype", std::string("rgb888")),
@@ -396,7 +443,7 @@ public:
             // OFF because capture does not survive the dynamic-shape setup (enqueueV3 dies with
             // cudaErrorStreamCaptureInvalidated).
             Arg("dynamic_input_dims", true), Arg("enable_cuda_graphs", false),
-            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")));
+            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")), ai_stream);
 
         // The AI branch measures itself. In this topology it is its own process, so there is no
         // InstrumentationOp to publish through -- it writes its own metrics stream instead, and
@@ -568,13 +615,18 @@ int main(int argc, char** argv)
         { "metrics-file", required_argument, nullptr, 0 },
         { "metrics-dir", required_argument, nullptr, 0 },
         { "ai-metrics-file", required_argument, nullptr, 0 },
+        { "knobs", required_argument, nullptr, 0 },
+        { "critical-core", required_argument, nullptr, 0 },
+        { "load-core", required_argument, nullptr, 0 },
+        { "dispatcher-core", required_argument, nullptr, 0 },
+        { "critical-sms", required_argument, nullptr, 0 },
+        { "load-sms", required_argument, nullptr, 0 },
         // Accepted and ignored: run_app.sh passes the single-process build's flags to both
         // topologies, and getopt already tolerates unknown ones. Listing the harmless ones
         // explicitly keeps that intent visible rather than accidental.
         { "show-camera", no_argument, nullptr, 0 },
         { "show-depth", no_argument, nullptr, 0 },
         { "pattern", required_argument, nullptr, 0 },
-        { "knobs", required_argument, nullptr, 0 },
         { "gpu-target", required_argument, nullptr, 0 },
         { "host-id", required_argument, nullptr, 0 },
         { "ucxx-host", required_argument, nullptr, 0 },
@@ -623,6 +675,18 @@ int main(int argc, char** argv)
             cfg.metrics_dir = arg;
         } else if (name == "ai-metrics-file") {
             cfg.ai_metrics_file = arg;
+        } else if (name == "knobs") {
+            cfg.knobs = arg;
+        } else if (name == "critical-core") {
+            cfg.knob_cfg.critical_core = std::stoi(arg);
+        } else if (name == "load-core") {
+            cfg.knob_cfg.load_core = std::stoi(arg);
+        } else if (name == "dispatcher-core") {
+            cfg.knob_cfg.dispatcher_core = std::stoi(arg);
+        } else if (name == "critical-sms") {
+            cfg.knob_cfg.critical_sms = std::stoi(arg);
+        } else if (name == "load-sms") {
+            cfg.knob_cfg.load_sms = std::stoi(arg);
         } else if (name == "host-id") {
             cfg.host_id = std::stoll(arg);
         } else if (name == "ucxx-host") {
@@ -662,6 +726,27 @@ int main(int argc, char** argv)
             std::fclose(j);
         }
         std::cout << "metrics run: " << cfg.metrics_file << std::endl;
+    }
+
+    // Translate the comma list into the KnobConfig the shared layer expects, and gate K1 on an
+    // actual PREEMPT_RT kernel so it degrades to plain pinning elsewhere rather than failing.
+    {
+        const std::string& k = cfg.knobs;
+        cfg.knob_cfg.k1_rt = k.find("k1") != std::string::npos;
+        cfg.knob_cfg.k2_threads = k.find("k2") != std::string::npos;
+        cfg.knob_cfg.k3_greenctx = k.find("k3") != std::string::npos;
+        struct utsname un {};
+        cfg.knob_cfg.have_rt_kernel = (uname(&un) == 0)
+            && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
+        if (cfg.role == "critical" && !cfg.knobs.empty()) {
+            std::cout << "knobs: " << cfg.knobs
+                      << (cfg.knob_cfg.have_rt_kernel ? "" : " (no PREEMPT_RT kernel)")
+                      << std::endl;
+        }
+    }
+    if (cfg.role == "critical") {
+        determinism_lab::apply_dispatcher_env(cfg.knob_cfg);
+        determinism_lab::apply_pm_qos(cfg.knob_cfg);
     }
 
     if (cfg.role == "ai") {

@@ -111,8 +111,16 @@ void NBodyOp::compute(holoscan::InputContext& op_input, holoscan::OutputContext&
 
     // 1) Seed from the sensor: same ROI reduction as RoiReduceOp, straight into a device float
     //    (no host round-trip, so the whole critical op stays async on this stream).
+    // Dispatch on (element size, channel count), NOT itemsize alone. Bayer u16 and the
+    // demosaiced RGBA16 that frame preparation now produces share an itemsize, so keying on it
+    // alone reads RGBA16 with a single-channel stride: no crash, just a silently wrong seed.
+    // Same bug as RoiReduceOp had; fixed here for the same reason.
+    const int channels = (shape.size() >= 3) ? static_cast<int>(shape[2]) : 1;
     const int64_t itemsize = static_cast<int64_t>(tensor->itemsize());
-    if (itemsize == 2) {
+    if (itemsize == 2 && channels == 4) {
+        launch_roi_mean_rgba16(reinterpret_cast<const uint16_t*>(tensor->data()), height, width,
+            roi_width_.get(), roi_height_.get(), frame_seed_, stream);
+    } else if (itemsize == 2) {
         launch_roi_mean(reinterpret_cast<const uint16_t*>(tensor->data()), height, width,
             roi_width_.get(), roi_height_.get(), frame_seed_, stream);
     } else if (itemsize == 1) {
@@ -120,7 +128,8 @@ void NBodyOp::compute(holoscan::InputContext& op_input, holoscan::OutputContext&
             roi_width_.get(), roi_height_.get(), frame_seed_, stream);
     } else {
         throw std::runtime_error("NBodyOp: unsupported element size "
-            + std::to_string(itemsize) + " (expected 2=Bayer u16 or 1=RGBA u8)");
+            + std::to_string(itemsize) + " channels=" + std::to_string(channels)
+            + " (expected u16x1 Bayer, u16x4 RGBA16, or u8x4 RGBA8)");
     }
 
     // 2) One N-body step driven by that seed (the heavy, deterministic part).

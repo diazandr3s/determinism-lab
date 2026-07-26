@@ -45,7 +45,7 @@
 #include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
 #endif
 
-#include "knobs.hpp"
+#include "knobs/knobs.hpp"
 
 #include "common/metrics_wire.hpp"
 #include "operators/arrival_stamp/arrival_stamp.hpp"
@@ -149,6 +149,18 @@ public:
         if (gc.active) {
             crit_stream.add(Arg("cuda_stream_pool", gc.critical));
             load_stream.add(Arg("cuda_stream_pool", gc.load));
+        } else {
+            // Without K3 the operators fall back to GXF's INTERNAL default stream pool, whose
+            // max_size is 5. Frame preparation added three more stream-using operators to the
+            // critical branch and blew straight through it:
+            //   [error] CudaStreamPool reached capacity(5), could not allocate more streams
+            // which does not abort -- it just fails the allocation every frame and produces
+            // enormous spikes (122 ms observed). Give both branches an explicit, generously
+            // sized pool so the knob-off path is not quietly worse than the knob-on one.
+            crit_stream.add(Arg("cuda_stream_pool",
+                make_resource<CudaStreamPool>("sp_critical_default", 0, 0, 0, 1, 24)));
+            load_stream.add(Arg("cuda_stream_pool",
+                make_resource<CudaStreamPool>("sp_load_default", 0, 0, 0, 1, 24)));
         }
 
         // V4L2 capture converts to RGBA8888 by default (pass_through off). width/height/
@@ -345,6 +357,18 @@ public:
         if (gc.active) {
             crit_stream.add(Arg("cuda_stream_pool", gc.critical));
             load_stream.add(Arg("cuda_stream_pool", gc.load));
+        } else {
+            // Without K3 the operators fall back to GXF's INTERNAL default stream pool, whose
+            // max_size is 5. Frame preparation added three more stream-using operators to the
+            // critical branch and blew straight through it:
+            //   [error] CudaStreamPool reached capacity(5), could not allocate more streams
+            // which does not abort -- it just fails the allocation every frame and produces
+            // enormous spikes (122 ms observed). Give both branches an explicit, generously
+            // sized pool so the knob-off path is not quietly worse than the knob-on one.
+            crit_stream.add(Arg("cuda_stream_pool",
+                make_resource<CudaStreamPool>("sp_critical_default", 0, 0, 0, 1, 24)));
+            load_stream.add(Arg("cuda_stream_pool",
+                make_resource<CudaStreamPool>("sp_load_default", 0, 0, 0, 1, 24)));
         }
 
         auto csi_to_bayer_pool = make_resource<BlockMemoryPool>("csi_to_bayer_pool",
@@ -389,7 +413,8 @@ public:
         const auto prep_bayer_format = camera_->get_bayer_format();
         auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
             "prep_image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0));
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0),
+            crit_stream);
         auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
             static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
                 * camera_->get_height(),
@@ -398,7 +423,7 @@ public:
             Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
             Arg("alpha_value", 65535),
             Arg("bayer_grid_pos", static_cast<int>(prep_bayer_format)),
-            Arg("interpolation_mode", 0));
+            Arg("interpolation_mode", 0), crit_stream);
         auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
 
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });

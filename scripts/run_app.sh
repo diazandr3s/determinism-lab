@@ -192,6 +192,9 @@ case "$ACTION" in
             docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
               "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
               ${WANT_DEPTH:+--show-depth} \
+              ${KNOBS:+--knobs "$KNOBS"} \
+              ${CRITICAL_SMS:+--critical-sms "$CRITICAL_SMS"} \
+              ${LOAD_SMS:+--load-sms "$LOAD_SMS"} \
               --ai-metrics-file "/work/results/ai_host${HOST_ID}.bin" \
               --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}" \
               --ai-input-size "${AI_SIZE:-714}"

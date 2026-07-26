@@ -17,6 +17,7 @@ if(HAVE_HOLOLINK)
       roi_reduce
       nbody
       instrumentation
+      knobs
       prep_stamp
       ai_benchmark
       gpu_load

@@ -444,7 +444,7 @@ function render(msg) {
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.
     const u = ui[hostId], d = u.desired;
     const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
-                  + `|${d.kernel}|${d.bodies}`;
+                  + `|${d.kernel}|${d.bodies}|${d.ai_size}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
     // Two measurement rows: photon->memory (transport) + critical compute.
@@ -508,7 +508,8 @@ function drawFlow(hostId, h, u) {
   const camLabel = isUsb ? ["USB Webcam", "C615 · 1080p@30"] : ["HSB Camera", cam];
   const rxLabel = isUsb ? ["V4L2 capture", "USB → " + gpu] : [src + " receiver", src + " → " + gpu];
   const prepLabel = isUsb ? ["FormatConverter", "→ RGBA"] : ["CSI→Bayer", "unpack raw"];
-  const preLabel = isUsb ? ["Preprocess", "→ 518² fp32"] : ["Preprocess ×3", "→ 518² fp32"];
+  const aiSize = u.ai_size || 714;
+  const preLabel = ["Resize + convert", `→ ${aiSize}² fp32`];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
   const depthEdge = depthOn ? "edge-depth-on" : le;
   // The critical node reflects the selected critical kernel (and its dial, for N-body).
@@ -540,7 +541,7 @@ function drawFlow(hostId, h, u) {
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
     ${fnode(712, 19, 148, 42, camCls, "Holoviz", "camera feed")}
     ${fnode(436, 111, 120, 42, lc, preLabel[0], preLabel[1])}
-    ${fnode(584, 111, 138, 42, lc, "Depth Anything", "ViT-S TRT")}
+    ${fnode(584, 111, 138, 42, lc, "Depth Anything", "V3 BASE · dynamic TRT")}
     ${fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")}
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;

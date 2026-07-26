@@ -208,6 +208,8 @@
               display: flex; align-items: baseline; gap: 8px; }
   .rowtitle.t { color: var(--tran); }   /* photon->memory accent */
   .rowtitle.c { color: var(--crit); }  /* critical compute accent (blue) */
+  .rowtitle.p { color: #3fb950; }      /* frame preparation accent (green) */
+  .rowtitle.a { color: var(--load); }  /* AI workload accent (red, matches the AI path) */
   .rowtitle .rowsub { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
   .mrow .measured { border-top: none; padding-top: 0; margin: 2px 0 8px; }
   .unavail { display: none; color: var(--muted); font-size: 12px; font-style: italic;
@@ -335,16 +337,22 @@ function mkPane(hostId) {
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
     <div class="flow" id="flow-${hostId}"></div>
-    ${mkRow(hostId, "c", "c", "Critical Compute", "compute on the critical path")}
-    ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}`;
+    ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
+    ${mkRow(hostId, "p", "p", "Frame Preparation", "CSI unpack + demosaic")}
+    ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}
+    ${mkRow(hostId, "a", "a", "AI Workload", "Depth Anything, end to end")}`;
   document.getElementById("panes").appendChild(el);
 
-  const plotT = mkPlot(`chart-t-${hostId}`, "photon→host (ms)", "#d29922");
+  const plotT = mkPlot(`chart-t-${hostId}`, "photon→memory (ms)", "#d29922");
   const plotC = mkPlot(`chart-c-${hostId}`, "compute (ms)", "#58a6ff");
+  const plotP = mkPlot(`chart-p-${hostId}`, "frame prep (ms)", "#3fb950");
+  const plotA = mkPlot(`chart-a-${hostId}`, "AI branch (ms)", "#f85149");
   panes[hostId] = {
-    el, plotT, plotC,
+    el, plotT, plotC, plotP, plotA,
     histT: document.getElementById(`hist-t-${hostId}`),
     histC: document.getElementById(`hist-c-${hostId}`),
+    histP: document.getElementById(`hist-p-${hostId}`),
+    histA: document.getElementById(`hist-a-${hostId}`),
   };
 }
 
@@ -365,13 +373,15 @@ function mkTab(hostId) {
 function fitPane(hostId) {
   const p = panes[hostId], h = last[hostId];
   if (!p) return;
-  for (const [key, plot] of [["t", p.plotT], ["c", p.plotC]]) {
+  for (const [key, plot] of [["t", p.plotT], ["c", p.plotC], ["p", p.plotP], ["a", p.plotA]]) {
     const cont = document.getElementById(`chart-${key}-${hostId}`);
     if (cont && cont.clientWidth > 0) plot.setSize({width: cont.clientWidth, height: plot.height});
   }
   if (h) {
     drawHist(p.histT, h.chart_transport || [], (h.stats_transport || {}).p99 || 0, "#d29922");
     drawHist(p.histC, h.chart_compute || [], (h.stats_compute || {}).p99 || 0, "#58a6ff");
+    drawHist(p.histP, h.chart_prep || [], (h.stats_prep || {}).p99 || 0, "#3fb950");
+    drawHist(p.histA, h.chart_ai || [], (h.stats_ai || {}).p99 || 0, "#f85149");
   }
 }
 
@@ -460,19 +470,49 @@ function render(msg) {
                   + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.distributed}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
-    // Two measurement rows: photon->memory (transport) + critical compute.
+    // Four measurement rows. Anything a platform cannot produce says WHY rather than going
+    // blank, so an empty chart is never ambiguous between "no data yet" and "not measurable".
+    const rowUnavailable = (key, why) => {
+      p.el.querySelector(`#mrow-${key}-${hostId}`).classList.add("no-data");
+      document.getElementById(`unavail-${key}-${hostId}`).textContent = why;
+    };
+    const rowAvailable = (key) =>
+      p.el.querySelector(`#mrow-${key}-${hostId}`).classList.remove("no-data");
+
+    rowAvailable("c");
     fillRow(hostId, "c", h.stats_compute || h.stats || {}, h.chart_compute || [],
             p.plotC, p.histC, "#58a6ff", lockY);
-    if (h.transport_available) {
-      p.el.querySelector(`#mrow-t-${hostId}`).classList.remove("no-data");
-      fillRow(hostId, "t", h.stats_transport || {}, h.chart_transport || [],
-              p.plotT, p.histT, "#d29922", false);  // transport auto-scales (~80 ms >> 15)
+
+    if (h.prep_available !== false) {
+      rowAvailable("p");
+      fillRow(hostId, "p", h.stats_prep || {}, h.chart_prep || [],
+              p.plotP, p.histP, "#3fb950", false);
     } else {
-      const row = p.el.querySelector(`#mrow-t-${hostId}`);
-      row.classList.add("no-data");
-      document.getElementById(`unavail-t-${hostId}`).textContent =
-        "Photon→memory latency is unavailable on this machine — the USB webcam path has no " +
-        "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) machines expose it.";
+      rowUnavailable("p", "This build does not stamp the frame-preparation boundary, so unpack " +
+        "and demosaic cannot be separated from the critical kernel.");
+    }
+
+    if (h.transport_available) {
+      rowAvailable("t");
+      fillRow(hostId, "t", h.stats_transport || {}, h.chart_transport || [],
+              p.plotT, p.histT, "#d29922", false);  // auto-scales (~180 ms >> the rest)
+    } else {
+      rowUnavailable("t", "Photon→memory latency is unavailable on this machine — the USB " +
+        "webcam path has no FPGA/PTP timestamp for the photon-to-receive interval. Only the " +
+        "HSB (RoCE) machines expose it.");
+    }
+
+    if (h.ai_available === false) {
+      rowUnavailable("a", "The distributed (UCXX) topology runs Depth Anything in a separate " +
+        "process, which reports its own latency to its own log rather than into this stream. " +
+        "Switch to the single-process topology to see it here.");
+    } else if (!h.knobs || !h.knobs.includes("load")) {
+      rowUnavailable("a", "Depth Anything is not running — turn on the Depth Anything workload " +
+        "to measure it.");
+    } else {
+      rowAvailable("a");
+      fillRow(hostId, "a", h.stats_ai || {}, h.chart_ai || [],
+              p.plotA, p.histA, "#f85149", false);
     }
   }
 }
@@ -581,16 +621,45 @@ function drawFlow(hostId, h, u) {
               :                        "ROI reduce";
   // These MUST list exactly the blue nodes in the diagram: the arrival stamp (t1) happens at the
   // capture node, so the capture op itself is NOT critical compute — everything after it is.
-  const pipe = isUsb ? `FormatConverter → ${kname} → Benchmark`
-                     : `CSI→Bayer → ${kname} → Benchmark`;
+  const pipe = isUsb ? `${kname} → Benchmark`
+                     : `${kname} → Benchmark`;
   const titleC = document.getElementById(`rowtitle-c-${hostId}`);
   if (titleC) {
     titleC.dataset.tip =
-      `What's measured: from the frame LANDING IN MEMORY to the critical-path result being ready ` +
-      `— i.e. it starts exactly where Photon → Memory ends.\n` +
+      `What's measured: from the frame being READY TO USE to the critical-path result being ` +
+      `ready — i.e. it starts exactly where Frame Preparation ends.\n` +
       `${pipe}.\n` +
+      `This is the APPLICATION's own compute, and nothing else. Ingestion work (unpack, ` +
+      `demosaic) used to be counted here, which made the number look like application cost ` +
+      `when most of it was not; it now has its own row.\n` +
       `This is the deterministic stage the knobs act on — the one that must hold its deadline ` +
       `every frame.`;
+  }
+
+  // Frame preparation: ingestion work between arrival and the application kernel.
+  const titleP = document.getElementById(`rowtitle-p-${hostId}`);
+  if (titleP) {
+    titleP.dataset.tip =
+      `What's measured: from the frame LANDING IN MEMORY to it being READY TO USE.\n` +
+      (isUsb ? `FormatConverter → RGBA.\n`
+             : `CSI→Bayer unpack → optical-black correction → demosaic.\n`) +
+      `This is ISP/ingestion work: every camera application pays it and none of them choose it, ` +
+      `so it is not application compute. It sits on the critical path and the knobs act on it, ` +
+      `which is why it gets its own row rather than being folded into the transport figure.\n` +
+      `Caveat: demosaic is asynchronous, so the boundary is stamped when preparation is handed ` +
+      `on, not when the GPU finishes it — a slow demosaic surfaces in Critical Compute.`;
+  }
+
+  // AI workload: the soft-real-time branch, measured against its own deadline.
+  const titleA = document.getElementById(`rowtitle-a-${hostId}`);
+  if (titleA) {
+    titleA.dataset.tip =
+      `What's measured: the AI branch end to end — frame entering the branch to the Depth ` +
+      `Anything output being ready on the GPU.\n` +
+      `Deliberately SOFT real-time: it is frame-paced at 60 fps, so it should keep up, but a ` +
+      `miss degrades only its own output. The critical path is the HARD real-time one.\n` +
+      `The 16.7 ms line is one frame period. Raise the input resolution until this row crosses ` +
+      `it while Critical Compute holds — that contrast is the demo.`;
   }
 
   // Photon -> arrival: the yellow nodes. Absolute latency needs the FPGA's PTP stamp, which only
@@ -605,7 +674,10 @@ function drawFlow(hostId, h, u) {
       : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
         `(frame-readout start) to the frame RESIDENT IN MEMORY on this machine.\n` +
         `HSB camera → RoCE receiver: sensor readout (~1 frame) + transport/buffering.\n` +
-        `Measured on this bench: ~15.8 ms readout + ~68 ms buffering inside the HSB FPGA egress.`;
+        `Measured on this bench: ~15.8 ms readout + a LARGE, VARYING buffer inside the HSB FPGA ` +
+        `egress (~68 ms when first characterised, ~160 ms now). It grows under host backpressure ` +
+        `and is not cleared by a software reset. Under investigation with the sensor-bridge team ` +
+        `— treat the absolute value as the FPGA's, not this machine's.`;
   }
 
   // Row subtitles are source-specific too (the USB path has no HSB or RoCE in it).

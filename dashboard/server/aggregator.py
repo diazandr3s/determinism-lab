@@ -56,14 +56,18 @@ START_GRACE = 60.0  # after a start/restart request, show "starting" until data 
 
 state = defaultdict(
     lambda: {
-        "compute": deque(maxlen=WINDOW),    # t2-t1 (host compute, critical path)
-        "transport": deque(maxlen=WINDOW),  # t1-t0 (photon->host); HSB only (needs FPGA t0)
+        "compute": deque(maxlen=WINDOW),    # tf-t2 (the application kernel alone)
+        "transport": deque(maxlen=WINDOW),  # t1-t0 (photon->memory); HSB only (needs FPGA t0)
+        "prep": deque(maxlen=WINDOW),       # t1-tf (CSI unpack + demosaic; ingestion work)
+        "ai": deque(maxlen=WINDOW),         # AI-branch end-to-end; single-process build only
         "frames": deque(maxlen=WINDOW),
         "run_id": None,
         "config": {},
         "last_rx": 0.0,
         "run_max": 0.0,            # historical worst-case compute THIS run (post-warmup)
         "run_max_transport": 0.0,  # historical worst-case transport THIS run (post-warmup)
+        "run_max_prep": 0.0,
+        "run_max_ai": 0.0,
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
@@ -200,11 +204,15 @@ def host_worker(host_id, alias, rdir):
                 st = state[host_id]
                 st["compute"].clear()
                 st["transport"].clear()
+                st["prep"].clear()
+                st["ai"].clear()
                 st["frames"].clear()
                 st["run_id"] = cfg.get("run_id")
                 st["config"] = cfg
                 st["run_max"] = 0.0
                 st["run_max_transport"] = 0.0
+                st["run_max_prep"] = 0.0
+                st["run_max_ai"] = 0.0
                 st["run_started_at"] = None
                 st["last_frame"] = None
                 st["gap_count"] = 0
@@ -233,7 +241,8 @@ def host_worker(host_id, alias, rdir):
                     st["run_started_at"] = now
                 warming = (now - st["run_started_at"]) < DISCARD_SECONDS
                 for i in range(n):
-                    _f, t0, t1, t2, _aux = metrics_wire._RECORD.unpack_from(buf, i * rec)
+                    _f, t0, t1, tf, t2, ai, _aux = metrics_wire._RECORD.unpack_from(
+                        buf, i * rec)
                     # Sensor frame indices are consecutive; a jump means frames the pipeline
                     # never processed -- i.e. the critical path could not keep up with the
                     # camera. Surfaced in the UI so an over-heavy kernel is obvious.
@@ -242,8 +251,22 @@ def host_worker(host_id, alias, rdir):
                     st["last_frame"] = _f
                     if warming:
                         continue  # discard this run's warmup/settling window entirely
-                    c = (t2 - t1) / 1e6  # milliseconds
+                    # tf splits the host-side span into ingestion vs application compute. When
+                    # tf is absent (0) the whole span stays attributed to compute, matching the
+                    # pre-v2 meaning rather than fabricating a split.
+                    have_tf = tf > 0
+                    c = ((t2 - tf) if have_tf else (t2 - t1)) / 1e6  # milliseconds
                     st["compute"].append(c)
+                    if have_tf:
+                        pr = (tf - t1) / 1e6
+                        st["prep"].append(pr)
+                        if pr > st["run_max_prep"]:
+                            st["run_max_prep"] = pr
+                    if ai > 0:
+                        a = ai / 1e6
+                        st["ai"].append(a)
+                        if a > st["run_max_ai"]:
+                            st["run_max_ai"] = a
                     st["frames"].append(_f)
                     if c > st["run_max"]:
                         st["run_max"] = c
@@ -289,6 +312,16 @@ def snapshot():
             if st_t and st["run_max_transport"] > 0:
                 st_t["max"] = round(st["run_max_transport"], 1)
 
+            prep = list(st["prep"])
+            st_p = stats(prep)
+            if st_p and st["run_max_prep"] > 0:
+                st_p["max"] = round(st["run_max_prep"], 1)
+
+            ai_series = list(st["ai"])
+            st_ai = stats(ai_series)
+            if st_ai and st["run_max_ai"] > 0:
+                st_ai["max"] = round(st["run_max_ai"], 1)
+
             out["hosts"][host_id] = {
                 "status": status,
                 "online": status == "live",  # kept for button enable/disable
@@ -313,13 +346,23 @@ def snapshot():
                 "stats": s,  # back-compat alias for compute
                 "stats_compute": s,
                 "stats_transport": st_t,
+                "stats_prep": st_p,
+                "stats_ai": st_ai,
                 "chart_frames": list(st["frames"])[-CHART:],
                 "chart_compute": [round(x, 3) for x in compute[-CHART:]],  # ms
                 "chart_transport": [round(x, 3) for x in transport[-CHART:]],  # ms
+                "chart_prep": [round(x, 3) for x in prep[-CHART:]],  # ms
+                "chart_ai": [round(x, 3) for x in ai_series[-CHART:]],  # ms
                 # photon->host exists only on the HSB/RoCE path (FPGA stamps t0). Key off the
                 # host's configured source so the row is stable across offline/live (an idle
                 # T7000 still "has" it; the USB/V4L2 Spark never does -> "unavailable").
                 "transport_available": HOST_SOURCE.get(host_id, "roce") != "v4l2",
+                # Frame preparation exists wherever the app stamps tf (any current build).
+                "prep_available": True,
+                # The AI row needs the AI branch in the SAME process as the instrumentation. The
+                # distributed topology runs it separately, so it reports no ai_ns -- shown as
+                # unavailable rather than blank, so the reason is visible.
+                "ai_available": not st["distributed"],
             }
     return out
 

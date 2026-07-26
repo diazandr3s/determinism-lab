@@ -152,3 +152,77 @@ With UCXX the two apps are genuinely independent processes — the AI app can be
 restarted without touching the critical app. For a live demo that is strictly better than the
 fragment model, where the driver tears down every worker when one fails (which is exactly what we
 saw with the iGPU NVML failure).
+
+---
+
+# RESOLVED (2026-07-26): UCXX works, and the fragment criticism STANDS
+
+`critical_ucxx` (two ordinary Holoscan apps + holohub UCXX operators) is working and measured.
+
+| build | p50 | std | max | AI load during measurement |
+|---|---|---|---|---|
+| single-app | 1.05 ms | 0.24 | 2.36 | 36% GPU |
+| **UCXX distributed** | **1.06 ms** | 0.34 | 2.14 | **36% GPU, 188 W, separate process + container** |
+| Holoscan fragments | 90.56 ms | 5.09 | 102.75 | — |
+
+The critical path is statistically indistinguishable from single-app while Depth Anything
+saturates the same GPU from another process. Transport confirmed from `UCX_PROTO_INFO`:
+
+```
+rendezvous data send from cuda/GPU0 to cuda
+  1..inf | zero-copy flushed write to remote | cuda_ipc/cuda
+```
+
+Genuine CUDA IPC zero-copy — no host round trip.
+
+## The criticism of exclude_cuda_ipc_transport_on_igpu() is REINSTATED
+
+I had said I would withdraw it if CUDA IPC turned out to be unavailable on this hardware. **It is
+available** — demonstrated above, dGPU, IGX Thor, two separate containers. So Holoscan's blanket
+disabling of CUDA IPC for any application on an iGPU-bearing platform *is* too broad: it costs a
+~86x regression on exactly the hardware where distributed Holoscan should shine, for a condition
+(iGPU present) that does not imply the application uses the iGPU. Worth raising alongside the
+holoinfer NVBug.
+
+## Operational requirements — get these wrong and it silently degrades
+
+1. **Containers need `--pid=host`, not just `--ipc=host`.** CUDA IPC validates the peer process.
+   Without a shared PID namespace, `cuda_ipc` is never instantiated — it appears **zero** times in
+   the UCX log — UCX silently falls back to the RoCE NIC, and every receive dies with:
+   ```
+   ibv_reg_mr(address=0x..., length=16588800, access=0xf) failed: Bad address
+   failed to register address 0x... (cuda) on md[6]=roceP4p3s0f1: (md supports: host)
+   ```
+   because that NIC's memory domain cannot register device memory. **Adding `--pid=host` was the
+   single change that took the AI branch from 0% GPU to fully working.**
+
+2. **Leave `UCX_TLS=all`.** UCX selects `cuda_ipc` by itself once `--pid=host` allows it.
+   Hand-restricting to `cuda_ipc,cuda_copy,sm,self` removes every active-message-capable transport
+   and the endpoint handshake fails outright with `no am bcopy`. If restricting at all, keep `tcp`
+   for the control path.
+
+3. **`buffer_size` must be >= the true payload** (16,588,800 for a packed 4K 16-bit Bayer frame),
+   or every receive fails with `Message truncated`.
+
+## Upstream bug found in the vendored operators
+
+`serialize_tensor.cpp`, `buildTensorHeader(const holoscan::Tensor&)` multiplied strides by
+`bytes_per_element`. But `holoscan::Tensor::strides()` **already returns bytes** — the SDK header
+says so explicitly:
+
+> "unlike `DLTensor.strides`, the strides this method returns are in number of bytes, not elements
+> (to be consistent with NumPy/CuPy's strides)."
+
+So every stride was inflated by `bytes_per_element`: a packed 4K Bayer frame was described as
+`(15360, 4, 4)` / 33,177,598 bytes instead of `(7680, 2, 2)` / 16,588,800, and `BayerDemosaicOp`
+rejected the reconstructed tensor as non-row-major. Note the sibling `nvidia::gxf::Tensor` overload
+is correct (GXF strides are bytes and it does not multiply). Fixed locally; worth an upstream PR.
+
+## Two methodology errors of mine, recorded so they are not repeated
+
+- Early runs reported "GPU 0%" partly because `--frame-limit` expired (~33-50 s at 60 fps) before
+  the GPU was sampled at 75 s — I was measuring an app that had already exited. Fixed by removing
+  the frame limit and asserting the container is still running at sample time.
+- I twice reasoned about transport selection from incomplete log reading instead of grepping for
+  whether the transport was instantiated at all. `grep -c cuda_ipc` returning 0 is the fast,
+  unambiguous check.

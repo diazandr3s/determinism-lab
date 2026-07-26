@@ -210,6 +210,11 @@
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
   /* Measurement TABS: four spans, one visible at a time. Four stacked rows made the pane too
      tall to read; tabs keep every measurement one click away without scrolling. */
+  /* Any uncaught JS error is shown ON THE PAGE. A silent console error is indistinguishable
+     from "the button does nothing", which has already cost several debugging rounds. */
+  #jserr { display: none; position: fixed; top: 0; left: 0; right: 0; z-index: 9999;
+           background: #7d1a1a; color: #ffdede; font: 12px/1.5 ui-monospace, monospace;
+           padding: 6px 10px; border-bottom: 1px solid #ff7b72; white-space: pre-wrap; }
   .buildstamp { font-size: 10px; color: #6e7681; margin-left: 10px; letter-spacing: .02em; }
   .mtabs { display: flex; gap: 6px; margin: 10px 0 6px; flex-wrap: wrap; }
   .mtab { background: #0d1117; border: 1px solid #21262d; color: var(--muted); cursor: pointer;
@@ -249,6 +254,7 @@
 </style>
 </head>
 <body>
+<div id="jserr"></div>
 <header>
   <h1>Determinism Lab</h1><span class="buildstamp" title="UI build loaded in THIS browser. If it does not change after a reload, you are running a cached page — hard-reload (Cmd-Shift-R).">ui __BUILD_STAMP__</span>
 </header>
@@ -258,6 +264,22 @@
 
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
 <script>
+// Surface JS errors on the page. Without this, a handler that throws looks exactly like a button
+// that is wired up wrong, and the only way to tell them apart is to ask the user to open devtools.
+(function () {
+  function show(msg) {
+    var el = document.getElementById("jserr");
+    if (!el) return;
+    el.style.display = "block";
+    el.textContent = "JS ERROR: " + msg + "  —  copy this to Claude";
+  }
+  window.addEventListener("error", function (e) {
+    show((e.message || "?") + "  @" + (e.filename || "").split("/").pop() + ":" + e.lineno);
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    show("unhandled promise rejection: " + (e.reason && e.reason.message || e.reason));
+  });
+})();
 const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
 // Per-host determinism-knob capability. rt: PREEMPT_RT kernel (K1 real-time priority). greenctx:
 // CUDA green-context SM partitioning (K3) — a DISCRETE-GPU feature, so only the T7000's RTX PRO
@@ -436,6 +458,18 @@ function fitPane(hostId) {
 function renderMeasureTabs(hostId, avail) {
   const bar = document.getElementById(`mtabs-${hostId}`);
   if (!bar) return;
+  // Rebuild ONLY when the strip's content would actually change.
+  //
+  // This used to run on every stream tick, replacing the buttons several times a second. A mouse
+  // click only fires when mousedown and mouseup land on the SAME element, so the buttons were
+  // being destroyed between the two and the click event never completed -- the tabs were
+  // unclickable by mouse while keyboard activation (Enter on a focused button) still worked,
+  // because that is instantaneous. It also stole focus back to the first tab on every rebuild,
+  // which looked like the page flashing.
+  const key = activeMeasure + "|" + MEASURES.map(m => avail[m.key] ? "0" : "1").join("");
+  const p = panes[hostId];
+  if (p && p.lastMeasureKey === key) { applyMeasure(hostId); return; }
+  if (p) p.lastMeasureKey = key;
   bar.innerHTML = MEASURES.map(m => {
     const off = avail[m.key] ? " dim" : "";
     const on = m.key === activeMeasure ? " on" : "";

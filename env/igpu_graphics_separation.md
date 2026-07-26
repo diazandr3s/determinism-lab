@@ -121,3 +121,46 @@ would not even deliver the viewers without the multi-process split and probably 
 - gdrive: *Technical restrictions/limitations on IGX - THOR platform* (ray-tracing/context rule)
 - NVbug 5885398 — *IGX Thor CX-7 RDMA to dGPU crashing* — relevant to our RoCE-into-dGPU path; worth
   reading given we depend on exactly that.
+
+---
+
+## CORRECTION (2026-07-26): the iGPU IS visible to Vulkan *inside the container*
+
+An earlier section of this document said Vulkan enumerates only the dGPU, so Holoviz could not
+target the iGPU at all. **That was measured on the host and does not hold inside the container**,
+which is where Holoviz actually runs.
+
+| Vulkan device | host | container |
+|---|---|---|
+| RTX PRO 6000 (dGPU) | yes | yes |
+| NVIDIA Tegra NVIDIA Thor (iGPU) | **no** | **yes** |
+
+Cause: the host sets `NV_DISABLE_IGPU_GRAPHICS=1` in `/etc/environment`. Container processes do not
+inherit it, so `vulkaninfo` in `hololink-demo:2.7.0` reports both NVIDIA devices (plus llvmpipe).
+
+So the precondition I thought was missing is already satisfied, and no IGX-SW 2.1 upgrade, driver
+change, or display reconfiguration is needed to *render* on the iGPU.
+
+### What is still open
+
+1. **HolovizOp has no device-selection parameter** (checked `holoviz.hpp`). Steering it to the iGPU
+   would have to go through the Vulkan loader / CUDA ordinal (`CUDA_VISIBLE_DEVICES`,
+   `VK_LOADER_DEVICE_SELECT`, PRIME offload vars). Untested.
+2. **Presentation still crosses GPUs.** The X server and the physical monitor are on the dGPU, so
+   rendering on the iGPU means presenting to a dGPU-driven display. That may fail or may cost a
+   copy — has to be measured, not assumed.
+3. **This does NOT by itself deliver the determinism win.** The measured spike cause was the
+   *desktop* (Xorg + gnome-shell + NoMachine) doing periodic work on the measurement dGPU. Moving
+   Holoviz to the iGPU does not move Xorg. The 70ms -> 3ms result came from stopping gdm, which the
+   dashboard's "Disable Graphics" button already does.
+
+   Moving Holoviz to the iGPU is therefore about **keeping the viewers usable while the dGPU stays
+   clean** — a usability win on top of the determinism win, not a substitute for it. Moving the
+   whole desktop to the iGPU remains a separate, riskier host-level change (Xorg is hard-pinned via
+   `BusID "PCI:9@4:0:0"` and the monitor is on the dGPU).
+
+### Cheapest next experiment (no host changes, reversible)
+
+Run the app with `--show-camera` inside the container with the CUDA/Vulkan device steered at the
+iGPU and see (a) whether Holoviz starts, (b) which device `nvidia-smi` shows the rendering on.
+Requires no `/etc/environment` edit and no display reconfiguration.

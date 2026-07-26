@@ -96,8 +96,8 @@ struct Config {
     int camera_mode_index = 0;
     std::string kernel = "roi"; // off | roi | nbody
     int32_t bodies = 65536;
-    std::string engine_path = "/work/models/da3_DA3-SMALL_dgpu.engine";
-    int32_t ai_input_size = 504;   // DA3 native process-res; one dynamic engine covers the range
+    std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
+    int32_t ai_input_size = 714;   // one dynamic DA3 engine covers 294..1400
     std::string metrics_file;
     int64_t host_id = 1;
 };

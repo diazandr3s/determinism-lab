@@ -247,11 +247,14 @@ const fmtK = n => `${Math.round(n / 1024)}k`;
 // resolution is what decides how much of each 16.7 ms period it occupies. Depth Anything V3
 // SMALL (Apache-2.0) exports a genuinely dynamic-shape graph, so ONE engine serves every size:
 // changing this is a restart, not a rebuild. Sizes must be multiples of 14 (ViT patch size).
+// Percentages are MEASURED on the T7000 dGPU with DA3-BASE: share of the 16.7 ms frame budget
+// consumed by one inference, i.e. the AI branch's duty cycle at 60 fps.
 const AI_SIZES = [
-  [294,  "294² · light"],
-  [504,  "504² · moderate"],
-  [714,  "714² · heavy"],
-  [1008, "1008² · over budget"],
+  [294,  "294² · 15% budget"],
+  [504,  "504² · 21%"],
+  [714,  "714² · 36%"],
+  [1008, "1008² · 82% — near saturation"],
+  [1400, "1400² · 209% — over budget"],
 ];
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
@@ -419,7 +422,7 @@ function render(msg) {
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
-        ai_size: h.ai_input_size || 504,  // AI input resolution = antagonist intensity dial
+        ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
         igpu: false,                      // route graphics to the iGPU (placeholder)
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
@@ -950,7 +953,7 @@ function ctl(hostId, action, d) {
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
-                          ai_size: d.ai_size || 504}),
+                          ai_size: d.ai_size || 714}),
   }).catch(() => {});
 }
 

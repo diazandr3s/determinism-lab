@@ -79,9 +79,10 @@ struct WorkloadConfig {
     // AI-branch input resolution. The antagonist runs at frame rate, so this is what decides how
     // much of each 16.7 ms frame period it occupies -- its intensity dial. Depth Anything V3
     // exports a genuinely dynamic-shape graph, so ONE engine serves every size here.
-    // Measured on the T7000 dGPU with DA3-SMALL: 294=3.2ms (19% of budget), 504=6.2 (37%),
-    // 714=12.9 (77%), 1008=26.5 (159%, i.e. deliberately over budget).
-    int32_t ai_input_size = 504; // must be a multiple of 14 (ViT patch size)
+    // Measured on the T7000 dGPU with DA3-BASE: 294=15% of the frame budget, 504=21%,
+    // 714=36%, 1008=82%, 1400=209% (deliberately over budget, so the soft-real-time
+    // AI branch misses its deadline while the hard-real-time critical path holds).
+    int32_t ai_input_size = 714; // must be a multiple of 14 (ViT patch size)
 };
 
 // Build the selected critical kernel, or nullptr for "off". Both options take the frame as
@@ -670,7 +671,7 @@ int main(int argc, char** argv)
     bool show_depth = false;
     // Depth Anything V3 SMALL: Apache-2.0, and its ONNX export is genuinely dynamic-shape, so a
     // single engine covers every --ai-input-size. (DA2 needed one static engine per size.)
-    std::string engine_path = "/work/models/da3_DA3-SMALL_dgpu.engine";
+    std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
     MetricsConfig metrics;
     holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
 

@@ -74,6 +74,17 @@ for M in "${MODEL_LIST[@]}"; do
   fi
   [ -s "${ONNX}" ] || { echo "   no ONNX produced for ${M}" >&2; continue; }
 
+  # HSDK's InferenceOp feeds tensors in Holoscan's layout; without this the model rejects the
+  # FormatConverter output with "Input tensor preprocessed has rank: 3, Model expects rank 4".
+  # The DA2 path always did this; the DA3 path originally skipped it.
+  echo "== [2b/5] graph_surgeon for HSDK InferenceOp compatibility"
+  if [ ! -f graph_surgeon.py ]; then
+    curl -sLO https://raw.githubusercontent.com/nvidia-holoscan/holoscan-sdk/refs/heads/main/scripts/graph_surgeon.py
+  fi
+  python3 ./graph_surgeon.py "${ONNX}" "${ONNX}" >/dev/null
+
+  # NOTE the ordering: verification runs on the POST-surgery graph, because that is what actually
+  # gets built into the engine — graph_surgeon could in principle re-freeze the dynamic axes.
   echo "== [3/5] inspect I/O + VERIFY the graph really accepts other sizes"
   # Prints the input name TRT needs for its profile, and proves the graph generalises before we
   # spend minutes building an engine that might only work at one size.

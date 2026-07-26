@@ -304,7 +304,7 @@ def snapshot():
                 "gpu_load": st["gpu"],
                 "kernel": cfg.get("kernel", "roi"),
                 "bodies": cfg.get("bodies", 65536),
-                "ai_input_size": cfg.get("ai_input_size", 504),
+                "ai_input_size": cfg.get("ai_input_size", 714),
                 "stats": s,  # back-compat alias for compute
                 "stats_compute": s,
                 "stats_transport": st_t,
@@ -386,11 +386,11 @@ class Handler(BaseHTTPRequestHandler):
         # AI input resolution: the antagonist's intensity dial (multiple of 14, one dynamic
         # DA3 engine covers the range).
         try:
-            ai_size = int(body.get("ai_size", 504))
+            ai_size = int(body.get("ai_size", 714))
         except (TypeError, ValueError):
-            ai_size = 504
+            ai_size = 714
         if ai_size % 14 or not (98 <= ai_size <= 1400):
-            ai_size = 504
+            ai_size = 714
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
                f"AI_SIZE={ai_size}")

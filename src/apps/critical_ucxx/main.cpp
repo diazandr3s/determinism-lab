@@ -1,0 +1,438 @@
+/*
+ * critical_ucxx: the V2 architecture of the Determinism Lab demo, done properly.
+ *
+ * TWO ORDINARY HOLOSCAN APPLICATIONS, one per role, with the holohub UCXX operators carrying the
+ * frame between them:
+ *
+ *   --role critical : RoceReceiver -> CsiToBayer -> <critical kernel> -> Instrumentation
+ *                                          \___ UcxxSenderOp ___
+ *   --role ai       :        UcxxReceiverOp ___/  -> preprocess -> DepthAnything -> sink
+ *
+ * WHY NOT HOLOSCAN'S DISTRIBUTED FRAGMENTS: the earlier `critical_distributed` used
+ * make_fragment + cross-fragment add_flow + --driver/--worker, and measured p50 90.6 ms on the
+ * critical path versus 1.05 ms single-app -- ~86x worse. Root cause was
+ * AppDriver::exclude_cuda_ipc_transport_on_igpu(), which force-disables CUDA IPC for the WHOLE
+ * application on any iGPU-bearing platform. IGX Thor always qualifies, even with every fragment
+ * pinned to the dGPU, so each 16.6 MB Bayer frame took a device->host->device round trip
+ * synchronously on the critical scheduler. See env/distributed_ucx_findings.md.
+ *
+ * There is no AppDriver here. Each role is a plain holoscan::Application, so that code path never
+ * runs and UCX is free to negotiate CUDA transports. The vendored ucxx_endpoint.cpp is written
+ * for exactly this: it performs an out-of-band TCP address exchange specifically so that
+ * "UCX can negotiate and enable all available transports correctly (e.g. CUDA not being used even
+ * when it is the best option)".
+ *
+ * Three further properties we get for free, all of which were open problems in the fragment build:
+ *   - the sender is ASYNCHRONOUS (max_in_flight, default 1), so it does not block the critical
+ *     path's scheduler -- which is exactly where all 90 ms of the fragment regression sat;
+ *   - blocking=false means the sender DROPS while the AI side is absent or slow, instead of
+ *     applying backpressure to the critical path;
+ *   - the two processes are independent, so the AI app can be started, killed and restarted
+ *     without touching the critical app (the fragment driver tore down every worker when one
+ *     failed).
+ *
+ * Launch (critical listens; start it first, then attach the AI app):
+ *   critical_ucxx --role critical --ucxx-port 13337 [--metrics-dir ...]
+ *   critical_ucxx --role ai       --ucxx-host 127.0.0.1 --ucxx-port 13337
+ *
+ * STATUS (2026-07-26): builds, runs, and the headline result is in -- but the AI side is not
+ * yet consuming frames, so the comparison is not complete.
+ *
+ *   critical path t2-t1, UCXX sender active :  p50 1.21 ms  std 0.32  max 1.84   (n=48)
+ *   single-app baseline                     :  p50 1.05 ms  std 0.24  max 2.36
+ *   FRAGMENT build (AppDriver)              :  p50 90.56 ms std 5.09  max 102.75
+ *
+ * So the UCXX tee costs ~0.16 ms on the critical path, versus the ~89 ms the fragment build cost.
+ * That is the whole point of this rewrite and it holds.
+ *
+ * REMAINING BUG: the AI app dies at `demosaic` with
+ *     "Tensor must have a row-major memory layout. Detected shape: (2160, 3840, 1),
+ *      strides: (15360, 4, 4)"
+ * The frame arrives intact (no truncation once frame_bytes is right), but the reconstructed
+ * tensor's layout is not what BayerDemosaicOp accepts, even though the identical operator chain
+ * works in-process in critical_under_load. Either the strides are being round-tripped
+ * incorrectly through TensorHeader, or CsiToBayer's output is genuinely non-packed and only
+ * survives in-process. Next step is to log the tensor's element type and strides on the SENDER
+ * side and compare with what the receiver reconstructs.
+ *
+ * Because the AI app crashes, no inference ran during the measurement above (GPU stayed at 0%).
+ * The 1.21 ms therefore shows the SENDER does not perturb the critical path -- it does NOT yet
+ * show the critical path holding while Depth Anything saturates the GPU from another process.
+ * That is the measurement still owed. Do not quote this as the finished comparison.
+ *
+ * Also still unverified: whether CUDA IPC actually engages. UCX_PROTO_INFO=y produced no
+ * transport lines in either log, so the protocol selection has not been observed yet.
+ */
+
+#include <getopt.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include <hololink/common/cuda_helper.hpp>
+#include <hololink/core/data_channel.hpp>
+#include <hololink/core/enumerator.hpp>
+#include <hololink/core/hololink.hpp>
+#include <hololink/operators/csi_to_bayer/csi_to_bayer.hpp>
+#include <hololink/operators/image_processor/image_processor.hpp>
+#include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
+#include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+
+#include <holoscan/holoscan.hpp>
+#include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
+#include <holoscan/operators/format_converter/format_converter.hpp>
+#include <holoscan/operators/inference/inference.hpp>
+
+#include "operators/ucxx_send_receive/receiver_op/ucxx_receiver_op.hpp"
+#include "operators/ucxx_send_receive/sender_op/ucxx_sender_op.hpp"
+#include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
+
+#include "common/metrics_wire.hpp"
+#include "operators/gpu_load/null_sink.hpp"
+#include "operators/instrumentation/instrumentation.hpp"
+#include "operators/nbody/nbody.hpp"
+#include "operators/roi_reduce/roi_reduce.hpp"
+
+namespace {
+
+// Same PTP convergence poll as the single-app build: FPGA_PTP_SYNC_STAT only reports that sync
+// messages are seen, while the FPGA servo keeps converging for tens of seconds after a reset.
+bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
+    int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
+{
+    const auto deadline
+        = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_s);
+    int consecutive = 0;
+    while (consecutive < required_consecutive) {
+        const auto offset_ns
+            = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
+        consecutive = (std::abs(offset_ns) < threshold_ns) ? consecutive + 1 : 0;
+        if (std::chrono::steady_clock::now() > deadline) {
+            std::cerr << "PTP offset-from-master did not converge below " << threshold_ns
+                      << " ns within " << timeout_s << " s (last: " << offset_ns
+                      << " ns); photon->memory numbers will be offset." << std::endl;
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return true;
+}
+
+struct Config {
+    std::string role = "critical"; // critical | ai
+    std::string hololink_ip = "192.168.0.3";
+    bool skip_reset = false;
+    std::string ibv_name = "roceP4p3s0f1";
+    uint32_t ibv_port = 1;
+    int32_t expander_configuration = 1;
+    int64_t frame_limit = 0;
+    int camera_mode_index = 0;
+    std::string kernel = "roi"; // off | roi | nbody
+    int32_t bodies = 65536;
+    std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
+    int32_t ai_input_size = 714;
+    std::string metrics_file;
+    int64_t host_id = 1;
+
+    // UCXX transport. The critical side listens so it can come up first (it owns the camera and
+    // the ~40 s FPGA reset + PTP convergence) and run standalone until the AI app attaches.
+    std::string ucxx_host = "127.0.0.1";
+    int ucxx_port = 13337;
+    uint64_t ucxx_tag = 1;
+    // UcxxReceiverOp needs a FIXED payload buffer size, and it must be >= the real payload or
+    // every receive fails with "Message truncated".
+    //
+    // MEASURED, not assumed: the CsiToBayer output tensor is shape (2160, 3840, 1) with strides
+    // (15360, 4, 4) -- i.e. FOUR bytes per element, not the two you would expect for 16-bit
+    // Bayer. So one 4K frame is 2160 * 15360 = 33,177,600 bytes. Setting this to 3840*2160*2
+    // truncates every frame.
+    int frame_bytes = 2160 * 15360;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Role "critical": the measured path, plus a UCXX tee to the AI app. An ordinary Application --
+// no fragments, no driver.
+// ---------------------------------------------------------------------------------------------
+class CriticalApp : public holoscan::Application {
+public:
+    explicit CriticalApp(const Config& cfg)
+        : cfg_(cfg)
+    {
+    }
+
+    void compose() override
+    {
+        using namespace holoscan;
+
+        CudaCheck(cuInit(0));
+        CUdevice cu_device;
+        CudaCheck(cuDeviceGet(&cu_device, 0));
+        CudaCheck(cuDevicePrimaryCtxRetain(&cu_context_, cu_device));
+
+        channel_metadata_ = hololink::Enumerator::find_channel(cfg_.hololink_ip);
+        hololink_channel_ = std::make_unique<hololink::DataChannel>(channel_metadata_);
+        camera_ = std::make_shared<hololink::sensors::NativeImx274Sensor>(
+            *hololink_channel_, cfg_.expander_configuration);
+        const auto mode
+            = static_cast<hololink::sensors::imx274_mode::Mode>(cfg_.camera_mode_index);
+        camera_->set_mode(mode);
+
+        auto hololink = hololink_channel_->hololink();
+        hololink->start();
+        if (!cfg_.skip_reset) {
+            hololink->reset(); // resets the FPGA, which DROPS the PTP lock
+            std::cout << "Waiting for PTP sync." << std::endl;
+            if (!hololink->ptp_synchronize()) {
+                throw std::runtime_error(
+                    "Failed to synchronize PTP; is ptp4l running on this machine?");
+            }
+            std::cout << "PTP sync messages seen; waiting for offset convergence." << std::endl;
+            wait_for_ptp_convergence(hololink);
+            std::cout << "PTP converged." << std::endl;
+        } else {
+            std::cout << "Skipping reset (warm restart); assuming PTP already converged."
+                      << std::endl;
+        }
+        camera_->setup_clock();
+        camera_->configure(mode);
+        camera_->set_digital_gain_reg(4);
+
+        auto condition = cfg_.frame_limit
+            ? std::static_pointer_cast<Condition>(
+                  make_condition<CountCondition>("count", cfg_.frame_limit))
+            : std::static_pointer_cast<Condition>(make_condition<BooleanCondition>("ok", true));
+
+        auto csi_pool = make_resource<BlockMemoryPool>("csi_pool", 1,
+            camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), 4);
+        auto csi_to_bayer = make_operator<hololink::operators::CsiToBayerOp>("csi_to_bayer",
+            Arg("allocator", csi_pool), Arg("cuda_device_ordinal", 0));
+        camera_->configure_converter(csi_to_bayer);
+
+        auto receiver = make_operator<hololink::operators::RoceReceiverOp>("receiver", condition,
+            Arg("frame_size", csi_to_bayer->get_csi_length()), Arg("frame_context", cu_context_),
+            Arg("ibv_name", cfg_.ibv_name), Arg("ibv_port", cfg_.ibv_port),
+            Arg("hololink_channel", hololink_channel_.get()),
+            Arg("device_start", std::function<void()>([this] { camera_->start(); })),
+            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })));
+
+        std::shared_ptr<Operator> critical_op;
+        if (cfg_.kernel == "nbody") {
+            critical_op = make_operator<determinism_lab::NBodyOp>("nbody",
+                Arg("bodies", cfg_.bodies), Arg("roi_width", 128), Arg("roi_height", 128));
+        } else if (cfg_.kernel != "off") {
+            critical_op = make_operator<determinism_lab::RoiReduceOp>(
+                "roi_reduce", Arg("roi_width", 128), Arg("roi_height", 128));
+        }
+
+        auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
+            Arg("record_capacity", int64_t { 4096 }), Arg("print_every", int64_t { 60 }),
+            Arg("metrics_file", cfg_.metrics_file));
+
+        // The UCXX tee. listen=true: this side is the server, so it can be up and measuring
+        // before the AI app exists. blocking=false so a missing or slow AI app causes DROPS
+        // rather than backpressure into the critical path -- the single most important setting
+        // in this file.
+        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
+            Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
+            Arg("listen", true));
+        auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
+            Arg("tag", cfg_.ucxx_tag), Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
+        // The tee carries no metadata: a second metadata consumer off the stamp races
+        // MetadataDictionary::update under the multithreaded scheduler (same reason the
+        // single-app build disables metadata on its whole load branch).
+        sender->enable_metadata(false);
+
+        add_flow(receiver, csi_to_bayer, { { "output", "input" } });
+        if (critical_op) {
+            add_flow(csi_to_bayer, critical_op, { { "output", "input" } });
+            add_flow(critical_op, instrumentation, { { "output", "input" } });
+        } else {
+            add_flow(csi_to_bayer, instrumentation, { { "output", "input" } });
+        }
+        add_flow(csi_to_bayer, sender, { { "output", "in" } });
+    }
+
+private:
+    const Config cfg_;
+    CUcontext cu_context_ = nullptr;
+    hololink::Metadata channel_metadata_;
+    std::unique_ptr<hololink::DataChannel> hololink_channel_;
+    std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera_;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Role "ai": the antagonist, in its own process and its own CUDA context. Also an ordinary
+// Application; it just gets its frames from UCXX instead of from a camera.
+// ---------------------------------------------------------------------------------------------
+class AiApp : public holoscan::Application {
+public:
+    explicit AiApp(const Config& cfg)
+        : cfg_(cfg)
+    {
+    }
+
+    void compose() override
+    {
+        using namespace holoscan;
+
+        // listen=false: this side connects to the critical app, which is already up.
+        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
+            Arg("hostname", cfg_.ucxx_host), Arg("port", cfg_.ucxx_port), Arg("listen", false));
+        auto ucxx_receiver = make_operator<ops::UcxxReceiverOp>("ucxx_receiver",
+            Arg("endpoint", endpoint), Arg("tag", cfg_.ucxx_tag),
+            Arg("buffer_size", cfg_.frame_bytes), Arg("receive_on_device", true),
+            Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
+
+        auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
+            "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
+            Arg("pixel_format", 0));
+
+        auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
+            3840UL * 4 * sizeof(uint16_t) * 2160UL, 3);
+        auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
+            Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
+            Arg("interpolation_mode", 0));
+
+        auto fc1 = make_operator<ops::FormatConverterOp>("fc1",
+            Arg("in_dtype", std::string("rgba16161616")), Arg("out_dtype", std::string("rgb888")),
+            Arg("pool", make_resource<UnboundedAllocator>("fc1_pool")));
+        auto fc2 = make_operator<ops::FormatConverterOp>("fc2",
+            Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
+            Arg("pool", make_resource<UnboundedAllocator>("fc2_pool")));
+        auto fc3 = make_operator<ops::FormatConverterOp>("fc3",
+            Arg("in_dtype", std::string("rgba8888")),
+            Arg("out_tensor_name", std::string("preprocessed")),
+            Arg("out_dtype", std::string("float32")), Arg("resize_width", cfg_.ai_input_size),
+            Arg("resize_height", cfg_.ai_input_size), Arg("scale_min", 0.0F),
+            Arg("scale_max", 1.0F), Arg("out_channel_order", std::vector<int> { 0, 1, 2 }),
+            Arg("pool", make_resource<UnboundedAllocator>("fc3_pool")));
+
+        ops::InferenceOp::DataMap model_path_map;
+        model_path_map.insert("depth", cfg_.engine_path);
+        ops::InferenceOp::DataVecMap pre_processor_map;
+        pre_processor_map.insert("depth", { "preprocessed" });
+        ops::InferenceOp::DataVecMap inference_map;
+        inference_map.insert("depth", { "inference_output" });
+        auto inference = make_operator<ops::InferenceOp>("da_inference",
+            Arg("backend", std::string("trt")), Arg("model_path_map", model_path_map),
+            Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
+            Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
+            Arg("enable_fp16", true),
+            // DA3 is a dynamic-shape engine: holoinfer must be told so, and CUDA Graphs must be
+            // OFF because capture does not survive the dynamic-shape setup (enqueueV3 dies with
+            // cudaErrorStreamCaptureInvalidated).
+            Arg("dynamic_input_dims", true), Arg("enable_cuda_graphs", false),
+            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")));
+
+        auto sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
+
+        for (auto& op : { std::static_pointer_cast<Operator>(ucxx_receiver),
+                 std::static_pointer_cast<Operator>(image_processor),
+                 std::static_pointer_cast<Operator>(demosaic),
+                 std::static_pointer_cast<Operator>(fc1),
+                 std::static_pointer_cast<Operator>(fc2),
+                 std::static_pointer_cast<Operator>(fc3),
+                 std::static_pointer_cast<Operator>(inference),
+                 std::static_pointer_cast<Operator>(sink) }) {
+            op->enable_metadata(false);
+        }
+
+        add_flow(ucxx_receiver, image_processor, { { "out", "input" } });
+        add_flow(image_processor, demosaic, { { "output", "receiver" } });
+        add_flow(demosaic, fc1, { { "transmitter", "source_video" } });
+        add_flow(fc1, fc2, { { "tensor", "source_video" } });
+        add_flow(fc2, fc3, { { "tensor", "source_video" } });
+        add_flow(fc3, inference, { { "tensor", "receivers" } });
+        add_flow(inference, sink, { { "transmitter", "input" } });
+    }
+
+private:
+    const Config cfg_;
+};
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    Config cfg;
+    const struct option opts[] = {
+        { "role", required_argument, nullptr, 0 },
+        { "hololink", required_argument, nullptr, 0 },
+        { "skip-reset", no_argument, nullptr, 0 },
+        { "ibv-name", required_argument, nullptr, 0 },
+        { "critical-kernel", required_argument, nullptr, 0 },
+        { "bodies", required_argument, nullptr, 0 },
+        { "engine", required_argument, nullptr, 0 },
+        { "ai-input-size", required_argument, nullptr, 0 },
+        { "frame-limit", required_argument, nullptr, 0 },
+        { "metrics-file", required_argument, nullptr, 0 },
+        { "host-id", required_argument, nullptr, 0 },
+        { "ucxx-host", required_argument, nullptr, 0 },
+        { "ucxx-port", required_argument, nullptr, 0 },
+        { "ucxx-tag", required_argument, nullptr, 0 },
+        { "frame-bytes", required_argument, nullptr, 0 },
+        { 0, 0, nullptr, 0 },
+    };
+    opterr = 0;
+    while (true) {
+        int idx = -1;
+        const int c = getopt_long(argc, argv, "", opts, &idx);
+        if (c == -1) {
+            break;
+        }
+        if (c == '?' || idx < 0) {
+            continue;
+        }
+        const std::string name(opts[idx].name);
+        const std::string arg(optarg ? optarg : "");
+        if (name == "role") {
+            cfg.role = arg;
+        } else if (name == "hololink") {
+            cfg.hololink_ip = arg;
+        } else if (name == "skip-reset") {
+            cfg.skip_reset = true;
+        } else if (name == "ibv-name") {
+            cfg.ibv_name = arg;
+        } else if (name == "critical-kernel") {
+            cfg.kernel = arg;
+        } else if (name == "bodies") {
+            cfg.bodies = std::stoi(arg);
+        } else if (name == "engine") {
+            cfg.engine_path = arg;
+        } else if (name == "ai-input-size") {
+            cfg.ai_input_size = std::stoi(arg);
+        } else if (name == "frame-limit") {
+            cfg.frame_limit = std::stoll(arg);
+        } else if (name == "metrics-file") {
+            cfg.metrics_file = arg;
+        } else if (name == "host-id") {
+            cfg.host_id = std::stoll(arg);
+        } else if (name == "ucxx-host") {
+            cfg.ucxx_host = arg;
+        } else if (name == "ucxx-port") {
+            cfg.ucxx_port = std::stoi(arg);
+        } else if (name == "ucxx-tag") {
+            cfg.ucxx_tag = std::stoull(arg);
+        } else if (name == "frame-bytes") {
+            cfg.frame_bytes = std::stoi(arg);
+        }
+    }
+
+    if (cfg.role == "ai") {
+        auto app = holoscan::make_application<AiApp>(cfg);
+        app->run();
+    } else if (cfg.role == "critical") {
+        auto app = holoscan::make_application<CriticalApp>(cfg);
+        app->enable_metadata(true);
+        app->run();
+    } else {
+        std::cerr << "unknown --role '" << cfg.role << "' (expected: critical | ai)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

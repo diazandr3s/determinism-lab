@@ -47,6 +47,12 @@ add_subdirectory(operators/arrival_stamp)
 add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
 add_subdirectory(apps/critical_under_load)
-# V2: the same pipeline split across fragments/processes (UCX). Additive — the single-app build
-# above is unchanged, so the two can be measured against each other.
+# V2, first attempt: the same pipeline split across Holoscan FRAGMENTS (UCX via AppDriver).
+# Measured at ~86x worse than the single-app build because AppDriver force-disables CUDA IPC on
+# iGPU platforms; kept for reference and for the write-up. See env/distributed_ucx_findings.md.
 add_subdirectory(apps/critical_distributed)
+
+# V2, done properly: two ordinary Holoscan apps joined by the holohub UCXX operators. Vendored
+# under external/operators/ so upstream's own include paths resolve unmodified.
+include(${CMAKE_CURRENT_SOURCE_DIR}/../external/operators/ucxx_send_receive/determinism_lab.cmake)
+add_subdirectory(apps/critical_ucxx)

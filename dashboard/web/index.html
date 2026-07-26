@@ -429,6 +429,7 @@ function render(msg) {
       const seed = {
         load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
         distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_ucxx)
+        mps: false,                       // CUDA MPS — placeholder, not implemented yet
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
@@ -537,11 +538,9 @@ function drawFlow(hostId, h, u) {
     <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     ${dist ? `
     <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
-    <text class="proclabel proc-crit" x="10" y="18" fill="var(--crit)" stroke="none">
-      process 1 &#183; critical_ucxx --role critical</text>
+    <text class="proclabel proc-crit" x="10" y="18" fill="var(--crit)" stroke="none">process 1</text>
     <rect class="proc proc-ai" x="424" y="92" width="${depthOn ? 466 : 310}" height="72" rx="9"/>
-    <text class="proclabel proc-ai" x="432" y="${loadOn ? 160 : 160}" fill="var(--load)" stroke="none">
-      process 2 &#183; critical_ucxx --role ai</text>
+    <text class="proclabel proc-ai" x="432" y="160" fill="var(--load)" stroke="none">process 2</text>
     <text class="proclabel" x="392" y="112" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
       text-anchor="middle">UCXX</text>
     <text class="proclabel" x="392" y="122" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
@@ -746,21 +745,6 @@ function refresh(hostId) {
             `<b id="bodies-lbl-${hostId}">${fmtK(d.bodies)}</b></span>`
           : "") +
 
-      row("Topology",
-        tog("distributed", "Distributed (UCXX)", d.distributed, "knob-on", cap.distributed ? {tip:
-          "Runs the pipeline as TWO SEPARATE PROCESSES instead of one, joined by the UCXX " +
-          "operators from holohub (UcxxSenderOp / UcxxReceiverOp / UcxxEndpoint).&#10;" +
-          "• process 1 — the critical path: receiver → CSI→Bayer → kernel → benchmark&#10;" +
-          "• process 2 — Depth Anything, fed the Bayer frame over UCXX&#10;" +
-          "UCXX carries the frame by CUDA IPC zero-copy (same GPU, pointer handover, no host " +
-          "round trip), so the tee costs ~0.01 ms.&#10;" +
-          "Why it matters: the AI workload gets its own process and its own CUDA context, so it " +
-          "cannot contend with the critical path inside a shared one. The whole measured span " +
-          "stays in process 1, so the number stays comparable to the single-process build.&#10;" +
-          "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
-        : {disabled: true, tip:
-          "Needs the HSB camera path; this machine runs the USB webcam front-end."}) ) +
-
       row("AI Workload",
         tog("load", "Depth Anything", d.load, "load-on", {tip:
           "Runs Depth Anything V3 BASE (Apache-2.0) on the same GPU as the critical path — the " +
@@ -784,7 +768,32 @@ function refresh(hostId) {
       // ================= right column: determinism knobs =================
       `<details class="ctlsec knobs"${sec.knobs ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'knobs',this.open)">` +
-      `<summary>Determinism Knobs</summary><div class="ctlrows">` +
+      `<summary>Knobs</summary><div class="ctlrows">` +
+      row("Process",
+        tog("distributed", "Distributed (UCXX)", d.distributed, "knob-on", cap.distributed ? {tip:
+          "Runs the pipeline as TWO SEPARATE PROCESSES instead of one, joined by the UCXX " +
+          "operators from holohub (UcxxSenderOp / UcxxReceiverOp / UcxxEndpoint).&#10;" +
+          "• process 1 — the critical path: receiver → CSI→Bayer → kernel → benchmark&#10;" +
+          "• process 2 — Depth Anything, fed the Bayer frame over UCXX&#10;" +
+          "UCXX carries the frame by CUDA IPC zero-copy (same GPU, pointer handover, no host " +
+          "round trip), so the tee costs ~0.01 ms.&#10;" +
+          "Why it matters: the AI workload gets its own process and its own CUDA context, so it " +
+          "cannot contend with the critical path inside a shared one. The whole measured span " +
+          "stays in process 1, so the number stays comparable to the single-process build.&#10;" +
+          "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
+        : {disabled: true, tip:
+          "Needs the HSB camera path; this machine runs the USB webcam front-end."}) ) +
+
+      row("MPS",
+        tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
+          "Not implemented yet. CUDA Multi-Process Service lets kernels from DIFFERENT processes " +
+          "run concurrently on the GPU instead of being time-sliced between contexts.&#10;" +
+          "Why it pairs with Process: splitting into two processes gives each its own CUDA " +
+          "context, and without MPS the GPU context-switches between them rather than running " +
+          "them side by side. MPS is what turns that separation into genuine concurrency.&#10;" +
+          "Expected to compose with Green Context, which partitions SMs; MPS governs whether the " +
+          "partitions can be occupied at the same time."})) +
+
       row("CPU",
         tog("rtos", "PREEMPT_RT", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +

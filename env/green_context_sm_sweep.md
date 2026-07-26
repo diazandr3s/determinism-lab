@@ -1,0 +1,68 @@
+# Green-context SM sweep — does the right split depend on the workload?
+
+Measured 2026-07-26 on the T7000 dGPU (RTX PRO 6000, 188 SMs). Question raised by Zhijin: we
+assumed a fixed `[critical=16, load=172]` partition — shouldn't it vary with the critical workload
+(ROI vs N-body, body count) and with DA3's resolution?
+
+**Answer: yes, and the fixed split is actively harmful for the heavy kernel.**
+
+## Method
+
+`KNOBS=k3` with `CRITICAL_SMS` swept over 16 / 47 / 94 / 141 (load gets 188 − that), AI fixed at
+DA3-BASE @714. Each run measures the `tf → t2` span (the application kernel alone, now that frame
+preparation has its own span) plus the AI branch. ~45 s settle, then 30 samples; first 3 dropped as
+warmup.
+
+## Results
+
+| crit SMs | load SMs | N-body @128k | std | ROI mean | std |
+|---|---|---|---|---|---|
+| 16 | 172 | **76.49 ms** | 0.02 | 0.51 ms | 0.23 |
+| 47 | 141 | **13.26 ms** | 1.82 | 0.52 ms | 0.44 |
+| 94 | 94 | **17.41 ms** | 0.11 | 0.49 ms | 0.26 |
+| 141 | 47 | **15.33 ms** | 2.29 | 0.45 ms | 0.27 |
+
+Reference: N-body @128k with no green context at all is **13.01 ms**.
+
+## What this establishes
+
+1. **ROI mean is completely insensitive** to its SM allocation — 0.45–0.52 ms across a 9× range.
+   It is not SM-bound, which is why the fixed `[16, 172]` split has never hurt: the DEFAULT kernel
+   happens to be the one that does not care.
+2. **N-body @128k falls off a cliff below ~47 SMs.** At 16 SMs it takes **76.49 ms**, a 5.8x
+   penalty versus the unpartitioned 13.01 ms, with `std 0.02` — a hard compute ceiling, not jitter.
+   So with the N-body kernel selected, K3 as currently configured makes the headline number nearly
+   six times worse while claiming to improve determinism.
+3. **Above ~47 SMs this sweep cannot rank the options.** 13.26 / 17.41 / 15.33 is non-monotonic and
+   two of the three have std 1.8–2.3, so the spreads overlap. The honest statement is "≥47 is
+   enough, more does not clearly help" — NOT "47 is optimal".
+
+## Confounds — read before extending this into a formula
+
+- **Partition granularity changes with the request.** The driver log shows
+  `min_sm_count: 4, expected_groups: 47` for the 16/172 split but `min_sm_count: 2,
+  expected_groups: 94` for 94/94. So these runs do not vary SM count alone; they also vary how the
+  device is grouped. Any precise model needs this pinned first.
+- **The AI column is unusable in the N-body rows.** It reads 130–485 ms throughout, because 128k
+  N-body plus DA3 exceeds the 16.7 ms frame budget and the pipeline queues. That is the
+  over-budget regime, not DA3's SM sensitivity. From the ROI rows — where the system is inside
+  budget — DA3 @714 looks fairly insensitive too (7.94 ms on 47 SMs vs 8.16 ms on 172), but the
+  resolution dial has not been swept.
+
+## Proposed change (not yet implemented)
+
+Replace the constant with a floor driven by the critical kernel's demand:
+
+- `off` / `roi` → keep a small critical partition (16). It is genuinely free, and it maximises the
+  AI's share, which is what the demo is about.
+- `nbody` → **at least 47 SMs**, scaled with body count. At 128k, less is catastrophic.
+- DA3 takes the remainder; the data so far says it tolerates that well.
+
+I would implement this as an explicit table keyed on `(kernel, bodies)` carrying these measured
+numbers, rather than inventing a continuous formula from four points.
+
+## Still to measure
+
+- Body count at fixed 47 SMs, to place the knee (is 47 the floor for 128k specifically, or for
+  N-body generally?).
+- DA3 resolution against load SMs, inside budget, to confirm the AI side really is insensitive.

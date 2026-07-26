@@ -173,17 +173,26 @@ case "$ACTION" in
           --host-id "$HOST_ID" "$@"
       # role ai: only started when the AI workload is actually requested. Without --load the
       # demo is the bare critical path, and a second idle process would just muddy the picture.
+      # Wait until the critical role is actually ACCEPTING on the UCXX control port. The old
+      # heuristic (grep the journal for "PTP converged", then sleep) raced: the endpoint is
+      # created at the end of compose(), long after that line is printed, so consumers died with
+      # "Failed to connect control socket ... (errno: 111)".
+      wait_for_ucxx_port() {
+        for _ in $(seq 180); do
+          (exec 3<>/dev/tcp/127.0.0.1/"$UCXX_PORT") 2>/dev/null && { exec 3>&-; return 0; }
+          sleep 1
+        done
+        echo "timed out waiting for the critical role to listen on $UCXX_PORT" >&2
+        return 1
+      }
+
       if [ -n "${WANT_LOAD:-}" ]; then
-        ( for _ in $(seq 120); do
-            journalctl -u "$UNIT_CRIT" --since '-5min' --no-pager 2>/dev/null \
-              | grep -q 'PTP converged\|Skipping reset' && break
-            sleep 1
-          done
-          sleep 3
+        ( wait_for_ucxx_port || exit 1
           sudo systemd-run --unit="$UNIT_AI" --collect \
             docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
               "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
               ${WANT_DEPTH:+--show-depth} \
+              --ai-metrics-file "/work/results/ai_host${HOST_ID}.bin" \
               --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}" \
               --ai-input-size "${AI_SIZE:-714}"
         ) >/dev/null 2>&1 &
@@ -192,12 +201,8 @@ case "$ACTION" in
       # camviz consumes from critical, depthviz from ai. Both need the X11 mounts, which the
       # producers do not (they are headless), so DIST_DOCKER + X11_ARGS.
       if [ -n "${WANT_CAM:-}" ]; then
-        ( for _ in $(seq 120); do
-            journalctl -u "$UNIT_CRIT" --since '-5min' --no-pager 2>/dev/null \
-              | grep -q 'PTP converged\|Skipping reset' && break
-            sleep 1
-          done
-          sleep 4
+        ( wait_for_ucxx_port || exit 1
+          sleep 2
           sudo systemd-run --unit="$UNIT_CAM" --collect \
             docker run --rm --name "$UNIT_CAM" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \
@@ -205,11 +210,10 @@ case "$ACTION" in
         ) >/dev/null 2>&1 &
       fi
       if [ -n "${WANT_DEPTH:-}" ] && [ -n "${WANT_LOAD:-}" ]; then
-        ( for _ in $(seq 150); do
-            docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${UNIT_AI}$" && break
+        ( for _ in $(seq 240); do
+            (exec 3<>/dev/tcp/127.0.0.1/$((UCXX_PORT + 2))) 2>/dev/null && { exec 3>&-; break; }
             sleep 1
           done
-          sleep 8   # let the ai role load its TRT engine and open the depth endpoint
           sudo systemd-run --unit="$UNIT_DEPTH" --collect \
             docker run --rm --name "$UNIT_DEPTH" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \

@@ -104,6 +104,8 @@
 #include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "operators/ai_benchmark/ai_benchmark.hpp"
+#include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
@@ -152,6 +154,7 @@ struct Config {
     // Same convention as critical_under_load so the dashboard can discover these runs: given a
     // directory, write <dir>/run_<ts>_host<N>.bin plus a .json sidecar describing the config.
     std::string metrics_dir;
+    std::string ai_metrics_file;
     int64_t host_id = 1;
     int32_t camera_mode_for_sidecar = 0;
 
@@ -278,12 +281,34 @@ public:
         // single-app build disables metadata on its whole load branch).
         sender->enable_metadata(false);
 
+        // Frame preparation, measured as its own span -- same chain and same reasoning as the
+        // single-process build, so the two topologies stay directly comparable. Without this the
+        // distributed build would report an empty Frame Preparation row and a Critical Compute
+        // figure that silently included ingestion, i.e. the exact mislabelling we just removed.
+        const auto prep_bayer_format = camera_->get_bayer_format();
+        auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
+            "prep_image_processor", Arg("optical_black", 50),
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0));
+        auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
+            static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
+                * camera_->get_height(),
+            3);
+        auto prep_demosaic = make_operator<ops::BayerDemosaicOp>("prep_demosaic",
+            Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
+            Arg("alpha_value", 65535),
+            Arg("bayer_grid_pos", static_cast<int>(prep_bayer_format)),
+            Arg("interpolation_mode", 0));
+        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
+
         add_flow(receiver, csi_to_bayer, { { "output", "input" } });
+        add_flow(csi_to_bayer, prep_image_processor, { { "output", "input" } });
+        add_flow(prep_image_processor, prep_demosaic, { { "output", "receiver" } });
+        add_flow(prep_demosaic, prep_stamp, { { "transmitter", "input" } });
         if (critical_op) {
-            add_flow(csi_to_bayer, critical_op, { { "output", "input" } });
+            add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation, { { "output", "input" } });
         } else {
-            add_flow(csi_to_bayer, instrumentation, { { "output", "input" } });
+            add_flow(prep_stamp, instrumentation, { { "output", "input" } });
         }
         add_flow(csi_to_bayer, sender, { { "output", "in" } });
 
@@ -373,39 +398,54 @@ public:
             Arg("dynamic_input_dims", true), Arg("enable_cuda_graphs", false),
             Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")));
 
-        // Without a depth viewer the inference output is discarded (pure antagonist); with one,
-        // it goes out over UCXX to the depthviz role.
-        std::shared_ptr<Operator> tail;
+        // The AI branch measures itself. In this topology it is its own process, so there is no
+        // InstrumentationOp to publish through -- it writes its own metrics stream instead, and
+        // the dashboard tails it over ssh exactly like the critical one.
+        auto ai_channel = make_resource<determinism_lab::AiLatencyChannel>("ai_channel");
+        auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
+            "ai_stamp", Arg("channel", ai_channel));
+        auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>("ai_benchmark",
+            Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }),
+            Arg("metrics_file", cfg_.ai_metrics_file));
+
+        // ai_bench always consumes the inference output, so no discard sink is needed. The
+        // depth viewer, when requested, is an ADDITIONAL consumer over UCXX.
+        std::shared_ptr<Operator> depth_sender;
         if (cfg_.show_depth) {
             auto depth_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_depth",
                 Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 2),
                 Arg("listen", true));
-            tail = make_operator<ops::UcxxSenderOp>("ucxx_sender_depth",
+            depth_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_depth",
                 Arg("endpoint", depth_endpoint), Arg("tag", cfg_.ucxx_tag + 4),
                 Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
-        } else {
-            tail = make_operator<determinism_lab::NullSinkOp>("null_sink");
         }
-        auto sink = tail;
 
-        for (auto& op : { std::static_pointer_cast<Operator>(ucxx_receiver),
+        for (auto& op : { std::static_pointer_cast<Operator>(ai_stamp),
+                 std::static_pointer_cast<Operator>(ai_bench),
+                 std::static_pointer_cast<Operator>(ucxx_receiver),
                  std::static_pointer_cast<Operator>(image_processor),
                  std::static_pointer_cast<Operator>(demosaic),
                  std::static_pointer_cast<Operator>(fc1),
                  std::static_pointer_cast<Operator>(fc2),
                  std::static_pointer_cast<Operator>(fc3),
-                 std::static_pointer_cast<Operator>(inference),
-                 std::static_pointer_cast<Operator>(sink) }) {
+                 std::static_pointer_cast<Operator>(inference) }) {
             op->enable_metadata(false);
         }
+        if (depth_sender) {
+            depth_sender->enable_metadata(false);
+        }
 
-        add_flow(ucxx_receiver, image_processor, { { "out", "input" } });
+        add_flow(ucxx_receiver, ai_stamp, { { "out", "input" } });
+        add_flow(ai_stamp, image_processor, { { "output", "input" } });
         add_flow(image_processor, demosaic, { { "output", "receiver" } });
         add_flow(demosaic, fc1, { { "transmitter", "source_video" } });
         add_flow(fc1, fc2, { { "tensor", "source_video" } });
         add_flow(fc2, fc3, { { "tensor", "source_video" } });
         add_flow(fc3, inference, { { "tensor", "receivers" } });
-        add_flow(inference, sink, { { "transmitter", cfg_.show_depth ? "in" : "input" } });
+        add_flow(inference, ai_bench, { { "transmitter", "input" } });
+        if (depth_sender) {
+            add_flow(inference, depth_sender, { { "transmitter", "in" } });
+        }
     }
 
 private:
@@ -527,6 +567,7 @@ int main(int argc, char** argv)
         { "frame-limit", required_argument, nullptr, 0 },
         { "metrics-file", required_argument, nullptr, 0 },
         { "metrics-dir", required_argument, nullptr, 0 },
+        { "ai-metrics-file", required_argument, nullptr, 0 },
         // Accepted and ignored: run_app.sh passes the single-process build's flags to both
         // topologies, and getopt already tolerates unknown ones. Listing the harmless ones
         // explicitly keeps that intent visible rather than accidental.
@@ -580,6 +621,8 @@ int main(int argc, char** argv)
             cfg.show_depth = true;
         } else if (name == "metrics-dir") {
             cfg.metrics_dir = arg;
+        } else if (name == "ai-metrics-file") {
+            cfg.ai_metrics_file = arg;
         } else if (name == "host-id") {
             cfg.host_id = std::stoll(arg);
         } else if (name == "ucxx-host") {
@@ -611,11 +654,11 @@ int main(int argc, char** argv)
                 "\"gpu_target\":2,\"knobs\":0,\"load\":true,\"show_camera\":false,"
                 "\"show_depth\":false,\"camera_mode\":%d,\"frame_limit\":%lld,"
                 "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d,"
-                "\"distributed\":true}\n",
+                "\"wire_version\":%d,\"distributed\":true}\n",
                 run_id.c_str(), static_cast<long long>(now_t),
                 static_cast<long long>(cfg.host_id), cfg.camera_mode_for_sidecar,
                 static_cast<long long>(cfg.frame_limit), cfg.kernel.c_str(),
-                static_cast<int>(cfg.bodies), static_cast<int>(cfg.ai_input_size));
+                static_cast<int>(cfg.bodies), static_cast<int>(cfg.ai_input_size), static_cast<int>(determinism_lab::kMetricsVersion));
             std::fclose(j);
         }
         std::cout << "metrics run: " << cfg.metrics_file << std::endl;

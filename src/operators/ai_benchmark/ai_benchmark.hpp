@@ -24,7 +24,11 @@
 #include <cstdint>
 #include <vector>
 
+#include <cstdio>
+
 #include <holoscan/holoscan.hpp>
+
+#include "common/metrics_wire.hpp"
 
 namespace determinism_lab {
 
@@ -82,8 +86,18 @@ public:
 private:
     holoscan::Parameter<std::shared_ptr<AiLatencyChannel>> channel_;
     holoscan::Parameter<int64_t> print_every_;
+    // When the AI branch runs in its OWN process (the distributed topology) there is no
+    // InstrumentationOp to hand the value to, so it writes its own metrics file next to the
+    // critical one and the dashboard picks it up over ssh -- exactly like the main stream.
+    holoscan::Parameter<std::string> metrics_file_;
     std::vector<double> samples_;
+    std::vector<MetricsRecord> pending_;
+    std::FILE* file_ = nullptr;
     int64_t frames_ = 0;
+
+public:
+    void start() override;
+    void stop() override;
 };
 
 } // namespace determinism_lab

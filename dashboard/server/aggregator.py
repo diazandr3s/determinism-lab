@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import select
+import base64
 import subprocess
 import threading
 import time
@@ -121,6 +122,39 @@ def latest_run(alias, rdir, host_id):
     return out, cfg
 
 
+def ai_stream_tail(alias, rdir, host_id, n_records=600):
+    """Read the tail of the AI branch's own metrics file.
+
+    In the distributed topology Depth Anything runs in its own process, so it cannot publish
+    through the critical path's InstrumentationOp. It writes the SAME 56-byte record to its own
+    file instead, and we read the tail of it here -- the same ssh-and-parse mechanism as the main
+    stream, just polled rather than streamed, because the AI branch is soft real-time and does
+    not need per-frame immediacy.
+
+    Reads a whole number of records from the END, so the slice is always record-aligned.
+    """
+    nbytes = n_records * metrics_wire.RECORD_SIZE
+    try:
+        out = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias,
+             f"tail -c {nbytes} {rdir}/ai_host{host_id}.bin 2>/dev/null | base64 -w0"],
+            capture_output=True, timeout=10).stdout.decode().strip()
+        if not out:
+            return []
+        raw = base64.b64decode(out)
+        # Drop any leading partial record so the parse stays aligned.
+        raw = raw[len(raw) % metrics_wire.RECORD_SIZE:]
+        vals = []
+        for i in range(len(raw) // metrics_wire.RECORD_SIZE):
+            rec = metrics_wire._RECORD.unpack_from(raw, i * metrics_wire.RECORD_SIZE)
+            ai_ns = rec[5]
+            if ai_ns > 0:
+                vals.append(ai_ns / 1e6)  # ms
+        return vals
+    except Exception:
+        return []
+
+
 def host_probe(alias, nvsmi_index):
     """One ssh round-trip for the two host facts the dashboard needs:
 
@@ -179,9 +213,21 @@ def run_poller(host_id, alias, rdir, switch):
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
         g, gpu = host_probe(alias, NVSMI_INDEX.get(host_id, 0))
+        # Only bother when the critical stream carries no AI samples of its own -- i.e. the
+        # distributed topology, where the AI branch is a separate process.
+        ai_ext = []
+        with _lock:
+            need_ext = not state[host_id]["ai"]
+        if need_ext:
+            ai_ext = ai_stream_tail(alias, rdir, host_id)
         with _lock:
             state[host_id]["graphics"] = g
             state[host_id]["gpu"] = gpu
+            if ai_ext:
+                st = state[host_id]
+                st["ai"].clear()
+                st["ai"].extend(ai_ext[-st["ai"].maxlen:])
+                st["run_max_ai"] = max(st["run_max_ai"], max(ai_ext))
         time.sleep(5)
 
 
@@ -216,6 +262,20 @@ def host_worker(host_id, alias, rdir):
                 st["run_started_at"] = None
                 st["last_frame"] = None
                 st["gap_count"] = 0
+            # A wire-format mismatch does NOT fail loudly -- it silently misaligns every record
+            # and produces plausible-looking nonsense (epoch timestamps read as latencies). So
+            # check the version the app recorded before trusting a byte of it.
+            wv = cfg.get("wire_version")
+            if wv is not None and wv != metrics_wire.VERSION:
+                print(f"[host {host_id}] SKIPPING run {cfg.get('run_id')}: it was written with "
+                      f"wire version {wv}, this aggregator speaks {metrics_wire.VERSION}. "
+                      f"Rebuild the app on the device (a stale binary is the usual cause).",
+                      flush=True)
+                with _lock:
+                    state[host_id]["run_id"] = cfg.get("run_id")
+                    state[host_id]["config"] = dict(cfg, wire_mismatch=True)
+                tail = None
+                continue
             tail = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5",
                  alias, f"tail -f -c +1 {newest}"],
@@ -359,10 +419,9 @@ def snapshot():
                 "transport_available": HOST_SOURCE.get(host_id, "roce") != "v4l2",
                 # Frame preparation exists wherever the app stamps tf (any current build).
                 "prep_available": True,
-                # The AI row needs the AI branch in the SAME process as the instrumentation. The
-                # distributed topology runs it separately, so it reports no ai_ns -- shown as
-                # unavailable rather than blank, so the reason is visible.
-                "ai_available": not st["distributed"],
+                # Available from either source: the in-process channel (single-process build)
+                # or the AI process's own metrics file read over ssh (distributed build).
+                "ai_available": True,
             }
     return out
 

@@ -1014,14 +1014,15 @@ int main(int argc, char** argv)
                 "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
                 "\"gpu_target\":%lld,\"knobs\":%lld,\"load\":%s,\"show_camera\":%s,"
                 "\"show_depth\":%s,\"camera_mode\":%d,\"frame_limit\":%lld,"
-                "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d}\n",
+                "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d,\"wire_version\":%d}\n",
                 run_id.c_str(), static_cast<long long>(now_t),
                 static_cast<long long>(metrics.host_id), static_cast<long long>(metrics.source),
                 static_cast<long long>(metrics.gpu_target), static_cast<long long>(metrics.knobs),
                 enable_load ? "true" : "false", show_camera ? "true" : "false",
                 show_depth ? "true" : "false", camera_mode_index,
                 static_cast<long long>(frame_limit), workload.kernel.c_str(),
-                static_cast<int>(workload.bodies), static_cast<int>(workload.ai_input_size));
+                static_cast<int>(workload.bodies), static_cast<int>(workload.ai_input_size),
+                static_cast<int>(determinism_lab::kMetricsVersion));
             std::fclose(j);
         }
         std::cout << "metrics run: " << metrics.metrics_file << std::endl;

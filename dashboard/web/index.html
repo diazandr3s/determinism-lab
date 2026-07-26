@@ -112,12 +112,17 @@
   .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; }
   .flow .n-shared { stroke: var(--tran); }   /* sensor -> memory stage */
   .flow .n-critical { stroke: var(--crit); }
+  /* Frame preparation gets its own colour, matching the Frame Preparation measurement row.
+     It used to be drawn as critical compute, which is exactly the mislabelling the four-row
+     split was meant to fix. */
+  .flow .n-prep { stroke: #3fb950; }
   .flow .n-load-on { stroke: var(--load); }
   .flow .n-load-off { stroke: #373e47; }
   .flow .n-cam-on { stroke: #39c5cf; }
   .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
   .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->memory stage */
+  .flow .edge-prep { stroke: #3fb950; }
   .flow .edge-crit { stroke: #2b6cb0; }
   .flow .edge-load-on { stroke: #a02622; }
   .flow .edge-load-off { stroke: #30363d; }
@@ -502,11 +507,7 @@ function render(msg) {
         "HSB (RoCE) machines expose it.");
     }
 
-    if (h.ai_available === false) {
-      rowUnavailable("a", "The distributed (UCXX) topology runs Depth Anything in a separate " +
-        "process, which reports its own latency to its own log rather than into this stream. " +
-        "Switch to the single-process topology to see it here.");
-    } else if (!h.knobs || !h.knobs.includes("load")) {
+    if (!h.knobs || !h.knobs.includes("load")) {
       rowUnavailable("a", "Depth Anything is not running — turn on the Depth Anything workload " +
         "to measure it.");
     } else {
@@ -560,7 +561,9 @@ function drawFlow(hostId, h, u) {
   const isUsb = (h.source || "").toLowerCase() === "usb";
   const camLabel = isUsb ? ["USB Webcam", "C615 · 1080p@30"] : ["HSB Camera", cam];
   const rxLabel = isUsb ? ["V4L2 capture", "USB → " + gpu] : [src + " receiver", src + " → " + gpu];
-  const prepLabel = isUsb ? ["FormatConverter", "→ RGBA"] : ["CSI→Bayer", "unpack raw"];
+  // This node is the whole frame-preparation stage, i.e. everything between the arrival stamp
+  // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.
+  const prepLabel = isUsb ? ["Frame Prep", "→ RGBA"] : ["Frame Prep", "unpack + demosaic"];
   const aiSize = u.ai_size || 714;
   const preLabel = ["Resize + convert", `→ ${aiSize}² fp32`];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
@@ -574,6 +577,7 @@ function drawFlow(hostId, h, u) {
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
     <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
+    <text class="band" font-size="9" x="288" y="57" fill="#3fb950">frame preparation</text>
     <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">critical compute</text>
     <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
@@ -595,16 +599,16 @@ function drawFlow(hostId, h, u) {
       text-anchor="middle">CUDA IPC</text>` : ""}
     <path class="edge" d="M136,87 L152,87"/>
     <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->
-    <path class="edge edge-crit" d="M272,87 L288,87"/>
-    <path class="edge edge-crit" d="M380,87 C408,87 414,40 436,40"/>
-    <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M380,87 C408,87 414,132 436,132"/>
-    <path class="edge ${camEdge}${dist ? " ucxx-edge" : ""}" d="M380,87 L786,87 L786,61"/>
+    <path class="edge edge-prep" d="M272,87 L282,87"/>
+    <path class="edge edge-crit" d="M386,87 C408,87 414,40 436,40"/>
+    <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M386,87 C408,87 414,132 436,132"/>
+    <path class="edge ${camEdge}${dist ? " ucxx-edge" : ""}" d="M386,87 L786,87 L786,61"/>
     <path class="edge edge-crit" d="M532,40 L560,40"/>
     <path class="edge ${le}" d="M556,132 L584,132"/>
     <path class="edge ${depthEdge}${dist ? " ucxx-edge" : ""}" d="M722,132 L746,132"/>
     ${fnode(8, 66, 128, 42, "n-shared", camLabel[0], camLabel[1])}
     ${fnode(152, 66, 120, 42, "n-shared", rxLabel[0], rxLabel[1])}
-    ${fnode(288, 66, 92, 42, "n-critical", prepLabel[0], prepLabel[1])}
+    ${fnode(282, 66, 104, 42, "n-prep", prepLabel[0], prepLabel[1])}
     ${fnode(436, 19, 96, 42, u.kernel === "off" ? "n-load-off" : "n-critical",
             kernelNode[0], kernelNode[1])}
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}

@@ -66,6 +66,33 @@ void AiBenchmarkOp::setup(holoscan::OperatorSpec& spec)
     spec.param(channel_, "channel", "Channel", "Shared AI latency channel");
     spec.param(print_every_, "print_every", "Print every", "Frames between summaries",
         int64_t { 300 });
+    spec.param(metrics_file_, "metrics_file", "MetricsFile",
+        "Own .bin stream, used when the AI branch runs in its own process (empty = disabled)",
+        std::string {});
+}
+
+void AiBenchmarkOp::start()
+{
+    if (!metrics_file_.get().empty()) {
+        file_ = std::fopen(metrics_file_.get().c_str(), "wb");
+        if (file_ == nullptr) {
+            std::fprintf(stderr, "AiBenchmarkOp: cannot open %s; AI metrics stream disabled\n",
+                metrics_file_.get().c_str());
+        }
+    }
+    pending_.reserve(64);
+}
+
+void AiBenchmarkOp::stop()
+{
+    if (file_ != nullptr) {
+        if (!pending_.empty()) {
+            std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_);
+        }
+        std::fflush(file_);
+        std::fclose(file_);
+        file_ = nullptr;
+    }
 }
 
 void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
@@ -95,6 +122,24 @@ void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
 
     samples_.push_back(double(latency_ns) / 1e3);
     frames_++;
+
+    // Same 56-byte record as the critical stream so the dashboard parses both with one struct.
+    // Only frame_idx and ai_ns are meaningful here; the t0/t1/tf/t2 fields belong to the
+    // critical path, which this process does not observe, so they stay 0 rather than being
+    // filled with something that looks like a measurement.
+    if (file_ != nullptr) {
+        MetricsRecord r {};
+        r.frame_idx = static_cast<uint64_t>(frames_);
+        r.ai_ns = latency_ns;
+        pending_.push_back(r);
+        // Batch the writes: this runs on the AI branch, which is soft real-time, but there is no
+        // reason to do a syscall per frame.
+        if (pending_.size() >= 30) {
+            std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_);
+            std::fflush(file_);
+            pending_.clear();
+        }
+    }
     const int64_t every = print_every_.has_value() ? print_every_.get() : 300;
     if (every > 0 && (frames_ % every) == 0 && !samples_.empty()) {
         std::vector<double> v = samples_;

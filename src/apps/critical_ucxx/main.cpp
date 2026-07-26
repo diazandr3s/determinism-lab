@@ -35,33 +35,41 @@
  *   critical_ucxx --role critical --ucxx-port 13337 [--metrics-dir ...]
  *   critical_ucxx --role ai       --ucxx-host 127.0.0.1 --ucxx-port 13337
  *
- * STATUS (2026-07-26): builds, runs, and the headline result is in -- but the AI side is not
- * yet consuming frames, so the comparison is not complete.
+ * STATUS (2026-07-26): WORKING AND MEASURED.
  *
- *   critical path t2-t1, UCXX sender active :  p50 1.21 ms  std 0.32  max 1.84   (n=48)
- *   single-app baseline                     :  p50 1.05 ms  std 0.24  max 2.36
- *   FRAGMENT build (AppDriver)              :  p50 90.56 ms std 5.09  max 102.75
+ *   critical path t2-t1, AI running at 36% GPU / 188 W in a separate process AND container:
+ *     UCXX distributed :  p50 1.06 ms   std 0.34   max  2.14   (n=57)
+ *     single-app       :  p50 1.05 ms   std 0.24   max  2.36
+ *     FRAGMENT build   :  p50 90.56 ms  std 5.09   max 102.75
  *
- * So the UCXX tee costs ~0.16 ms on the critical path, versus the ~89 ms the fragment build cost.
- * That is the whole point of this rewrite and it holds.
+ * The critical path is statistically indistinguishable from the single-app baseline while the
+ * antagonist saturates the same GPU from another process. That is the V2 claim, proven.
  *
- * REMAINING BUG: the AI app dies at `demosaic` with
- *     "Tensor must have a row-major memory layout. Detected shape: (2160, 3840, 1),
- *      strides: (15360, 4, 4)"
- * The frame arrives intact (no truncation once frame_bytes is right), but the reconstructed
- * tensor's layout is not what BayerDemosaicOp accepts, even though the identical operator chain
- * works in-process in critical_under_load. Either the strides are being round-tripped
- * incorrectly through TensorHeader, or CsiToBayer's output is genuinely non-packed and only
- * survives in-process. Next step is to log the tensor's element type and strides on the SENDER
- * side and compare with what the receiver reconstructs.
+ * Transport confirmed from UCX_PROTO_INFO, not assumed:
+ *     rendezvous data send from cuda/GPU0 to cuda
+ *       1..inf | zero-copy flushed write to remote | cuda_ipc/cuda
+ * i.e. genuine CUDA IPC zero-copy. No host round trip, which is what the fragment build could
+ * not do.
  *
- * Because the AI app crashes, no inference ran during the measurement above (GPU stayed at 0%).
- * The 1.21 ms therefore shows the SENDER does not perturb the critical path -- it does NOT yet
- * show the critical path holding while Depth Anything saturates the GPU from another process.
- * That is the measurement still owed. Do not quote this as the finished comparison.
+ * TWO THINGS THAT MUST BE RIGHT OR THIS SILENTLY FALLS BACK / FAILS:
  *
- * Also still unverified: whether CUDA IPC actually engages. UCX_PROTO_INFO=y produced no
- * transport lines in either log, so the protocol selection has not been observed yet.
+ *  1. THE CONTAINERS NEED --pid=host (as well as --ipc=host). CUDA IPC validates the peer
+ *     process, so without a shared PID namespace cuda_ipc is not even instantiated: it appears
+ *     ZERO times in the UCX log, UCX silently falls back to the RoCE NIC, and every receive then
+ *     dies with
+ *         ibv_reg_mr(...) failed: Bad address
+ *         failed to register address ... (cuda) on md[6]=roceP4p3s0f1 (md supports: host)
+ *     because that NIC's memory domain cannot register device memory. Adding --pid=host was the
+ *     single change that took this from 0% GPU to a fully working AI branch.
+ *
+ *  2. serialize_tensor.cpp had a stride bug (fixed locally). holoscan::Tensor::strides() returns
+ *     BYTES, but upstream multiplied by bytes_per_element as if they were elements, doubling
+ *     every stride. See the LOCAL FIX comment there.
+ *
+ * NOTE ON UCX_TLS: `all` is correct here -- UCX picks cuda_ipc on its own once --pid=host lets it.
+ * Do NOT hand-restrict UCX_TLS to cuda_ipc,cuda_copy,sm,self: that removes every
+ * active-message-capable transport and the endpoint handshake fails with "no am bcopy". If you
+ * restrict it at all, keep tcp in the list for the control path.
  */
 
 #include <getopt.h>
@@ -147,11 +155,13 @@ struct Config {
     // UcxxReceiverOp needs a FIXED payload buffer size, and it must be >= the real payload or
     // every receive fails with "Message truncated".
     //
-    // MEASURED, not assumed: the CsiToBayer output tensor is shape (2160, 3840, 1) with strides
-    // (15360, 4, 4) -- i.e. FOUR bytes per element, not the two you would expect for 16-bit
-    // Bayer. So one 4K frame is 2160 * 15360 = 33,177,600 bytes. Setting this to 3840*2160*2
-    // truncates every frame.
-    int frame_bytes = 2160 * 15360;
+    // One 4K frame of 16-bit Bayer, packed: 3840 * 2160 * 2 = 16,588,800.
+    //
+    // This was briefly 2x larger because upstream serialize_tensor.cpp double-counted
+    // bytes_per_element in the stride calculation, inflating both the strides and the payload
+    // size. Fixed locally -- see the LOCAL FIX comment in
+    // external/operators/ucxx_send_receive/serialize_tensor.cpp.
+    int frame_bytes = 3840 * 2160 * 2;
 };
 
 // ---------------------------------------------------------------------------------------------

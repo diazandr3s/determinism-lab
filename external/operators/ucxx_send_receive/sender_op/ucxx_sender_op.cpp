@@ -154,6 +154,26 @@ void UcxxSenderOp::compute(holoscan::InputContext& input, holoscan::OutputContex
   send.keepalive_entity = in_message;
   send.header = resolved->header;
 
+  // DIAGNOSTIC (determinism-lab): log the wire layout ONCE per run. Cheap, and it is how we
+  // caught the stride bug fixed in serialize_tensor.cpp -- worth keeping for the next surprise.
+  {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      const auto& h = send.header;
+      std::string dims, strides;
+      for (uint32_t i = 0; i < h.rank; ++i) {
+        dims += std::to_string(h.dims[i]) + (i + 1 < h.rank ? ", " : "");
+        strides += std::to_string(h.strides[i]) + (i + 1 < h.rank ? ", " : "");
+      }
+      HOLOSCAN_LOG_INFO(
+          "UCXX-SENDER header: rank={} dims=({}) strides_bytes=({}) bytes_per_element={} "
+          "element_type={} storage={} payload_bytes={}",
+          h.rank, dims, strides, h.bytes_per_element, static_cast<int>(h.element_type),
+          static_cast<int>(h.storage_type), resolved->data_size);
+    }
+  }
+
   const uint64_t tag_base = tag_.get();
   send.header_request = ucxx_endpoint->tagSend(
       &send.header, sizeof(holoscan::ops::ucxx::TensorHeader), ::ucxx::Tag{tag_base});

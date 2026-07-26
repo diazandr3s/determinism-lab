@@ -99,12 +99,25 @@ TensorHeader buildTensorHeader(const holoscan::Tensor& tensor) {
   header.rank = static_cast<uint32_t>(tensor.ndim());
   for (uint32_t i = 0; i < header.rank; ++i) {
     header.dims[i] = static_cast<int32_t>(tensor.shape()[i]);
-    // DLPack strides are int64_t; reject negative strides (flipped views not supported)
+    // Strides are int64_t; reject negative strides (flipped views not supported)
     if (tensor.strides()[i] < 0) {
       header.dims[0] = 0;
       return header;
     }
-    header.strides[i] = static_cast<uint64_t>(tensor.strides()[i]) * header.bytes_per_element;
+    // LOCAL FIX (determinism-lab, 2026-07-26) -- upstream multiplied by bytes_per_element here.
+    //
+    // holoscan::Tensor::strides() ALREADY returns BYTES, not elements. From
+    // holoscan/core/domain/tensor.hpp:135 -- "Note that, unlike DLTensor.strides, the strides
+    // this method returns are in number of bytes, not elements (to be consistent with
+    // NumPy/CuPy's strides)."
+    //
+    // Multiplying again inflated every stride by bytes_per_element, so a packed 4K 16-bit Bayer
+    // frame was described as (15360, 4, 4) instead of (7680, 2, 2) and its payload as 33,177,598
+    // bytes instead of 16,588,800. The receiver then wrapped the buffer with those doubled
+    // strides and BayerDemosaicOp rejected it: "Tensor must have a row-major memory layout".
+    // Note the sibling nvidia::gxf::Tensor overload above is correct -- it assigns
+    // tensor.stride(i) with no multiplication, because GXF strides are bytes too.
+    header.strides[i] = static_cast<uint64_t>(tensor.strides()[i]);
   }
   return header;
 }

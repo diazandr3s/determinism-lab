@@ -16,7 +16,10 @@ import argparse
 import json
 import os
 import select
+import atexit
+import sys
 import base64
+import signal
 import subprocess
 import threading
 import time
@@ -51,6 +54,19 @@ GREENCTX_SMS = {3: (16, 32)}
 NVSMI_INDEX = {1: 1, 2: 0, 3: 0}
 
 _lock = threading.Lock()
+# Every `ssh ... tail -f` we spawn, so they can be reaped on exit. Without this, killing the
+# aggregator orphans one ssh per host, and they keep streaming from the devkits forever -- they
+# accumulate silently across restarts (four were found alive after a few restarts).
+_LIVE_TAILS = set()
+
+
+def _reap_tails(*_args):
+    for proc in list(_LIVE_TAILS):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _LIVE_TAILS.clear()
 DISCARD_SECONDS = 3.0  # discard each run's first seconds (frame-1 CUDA/TRT/Holoviz warmup,
 #                        GPU clock ramp, settling). Steady-state by ~1s; 3s = margin. Tunable.
 START_GRACE = 60.0  # after a start/restart request, show "starting" until data flows
@@ -245,6 +261,7 @@ def host_worker(host_id, alias, rdir):
             newest, cfg = pend
             if tail:
                 tail.kill()
+                _LIVE_TAILS.discard(tail)
             buf = b""
             with _lock:
                 st = state[host_id]
@@ -281,6 +298,7 @@ def host_worker(host_id, alias, rdir):
                  alias, f"tail -f -c +1 {newest}"],
                 stdout=subprocess.PIPE,
             )
+            _LIVE_TAILS.add(tail)
         if not tail:
             time.sleep(0.5)
             continue
@@ -564,4 +582,7 @@ def main():
 
 
 if __name__ == "__main__":
+    atexit.register(_reap_tails)
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(_sig, lambda *_a: (_reap_tails(), sys.exit(0)))
     main()

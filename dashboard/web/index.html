@@ -206,6 +206,27 @@
   canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
                 border-radius: 6px; }
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
+  /* Measurement TABS: four spans, one visible at a time. Four stacked rows made the pane too
+     tall to read; tabs keep every measurement one click away without scrolling. */
+  .mtabs { display: flex; gap: 6px; margin: 10px 0 6px; flex-wrap: wrap; }
+  .mtab { background: #0d1117; border: 1px solid #21262d; color: var(--muted); cursor: pointer;
+          padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 600;
+          font-family: inherit; letter-spacing: .01em; display: flex; align-items: center; gap: 6px; }
+  .mtab:hover { border-color: #30363d; color: #c9d1d9; }
+  .mtab.on { background: #161b22; color: #e6edf3; }
+  .mtab.on.mt-c { border-color: var(--crit); }
+  .mtab.on.mt-p { border-color: #3fb950; }
+  .mtab.on.mt-t { border-color: var(--tran); }
+  .mtab.on.mt-a { border-color: var(--load); }
+  .mtab .mdot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .55; }
+  .mtab.mt-c .mdot { background: var(--crit); }
+  .mtab.mt-p .mdot { background: #3fb950; }
+  .mtab.mt-t .mdot { background: var(--tran); }
+  .mtab.mt-a .mdot { background: var(--load); }
+  .mtab.dim .mdot { background: #6e7681; }
+  /* Only the selected measurement is rendered. */
+  .mrow { display: none; }
+  .mrow.mshow { display: block; }
   /* Two stacked measurement rows per device: photon->memory (transport) and critical compute. */
   .mrow { border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 10px; }
   .mrow:first-of-type { border-top: none; margin-top: 4px; }
@@ -277,6 +298,17 @@ const AI_SIZES = [
 ];
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
+// The four measurement spans, in pipeline order for the tab strip. `key` matches the DOM ids
+// created by mkRow and the stats_/chart_ field suffixes from the aggregator.
+const MEASURES = [
+  {key: "t", label: "Photon → Memory"},
+  {key: "p", label: "Frame Preparation"},
+  {key: "c", label: "Critical Compute"},
+  {key: "a", label: "AI Workload"},
+];
+// Global, not per-host: when comparing machines you almost always want the same measurement on
+// each, and a per-host selection makes the tabs disagree as you switch devices.
+let activeMeasure = "c";
 const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
@@ -342,6 +374,7 @@ function mkPane(hostId) {
     <div class="tags" id="tags-${hostId}"></div>
     <div class="controls" id="controls-${hostId}"></div>
     <div class="flow" id="flow-${hostId}"></div>
+    <div class="mtabs" id="mtabs-${hostId}"></div>
     ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
     ${mkRow(hostId, "p", "p", "Frame Preparation", "CSI unpack + demosaic")}
     ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}
@@ -388,6 +421,65 @@ function fitPane(hostId) {
     drawHist(p.histP, h.chart_prep || [], (h.stats_prep || {}).p99 || 0, "#3fb950");
     drawHist(p.histA, h.chart_ai || [], (h.stats_ai || {}).p99 || 0, "#f85149");
   }
+}
+
+// Render the measurement tab strip for a host. `avail` maps key -> null when available, or a
+// reason string when not, so an unavailable measurement is dimmed rather than hidden -- the user
+// can still click it and read why.
+function renderMeasureTabs(hostId, avail) {
+  const bar = document.getElementById(`mtabs-${hostId}`);
+  if (!bar) return;
+  bar.innerHTML = MEASURES.map(m => {
+    const off = avail[m.key] ? " dim" : "";
+    const on = m.key === activeMeasure ? " on" : "";
+    return `<button class="mtab mt-${m.key}${on}${off}" onclick="setMeasure('${m.key}')" ` +
+           `title="${off ? avail[m.key].replace(/"/g, "&quot;") : m.label}">` +
+           `<span class="mdot"></span>${m.label}</button>`;
+  }).join("");
+  applyMeasure(hostId);
+}
+
+function applyMeasure(hostId) {
+  const p = panes[hostId];
+  if (!p) return;
+  for (const m of MEASURES) {
+    const row = p.el.querySelector(`#mrow-${m.key}-${hostId}`);
+    if (row) row.classList.toggle("mshow", m.key === activeMeasure);
+  }
+}
+
+function setMeasure(key) {
+  activeMeasure = key;
+  for (const id in panes) {
+    applyMeasure(+id);
+    const h = last[id];
+    if (h) renderMeasureTabs(+id, measureAvailability(h));
+  }
+  // The newly-shown plot was hidden (zero width) until now, so it must be re-fit.
+  if (activeHost != null) fitPane(activeHost);
+}
+
+// One place that decides whether each measurement has anything to show, so the tab strip, the
+// row body and the "why not" text can never disagree.
+function measureAvailability(h) {
+  const has = (k) => ((h[`stats_${k}`] || {}).p50 !== undefined &&
+                      (h[`stats_${k}`] || {}).p50 !== null);
+  return {
+    c: null,
+    p: has("prep") ? null
+       : "No frame-preparation samples yet. This build stamps the boundary between ingestion " +
+         "(unpack + demosaic) and the application kernel; if it stays empty the app predates " +
+         "that stamp.",
+    t: h.transport_available ? null
+       : "Photon→memory latency is unavailable on this machine — the USB webcam path has no " +
+         "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) machines " +
+         "expose it.",
+    // Data-driven, NOT keyed off the knobs bitmask: the distributed build writes knobs=0 in its
+    // sidecar, so a bitmask check reported "not running" while Depth Anything was plainly running.
+    a: has("ai") ? null
+       : "Depth Anything is not running, or has not produced a sample yet. Turn on the Depth " +
+         "Anything workload to measure it.",
+  };
 }
 
 function setActive(hostId) {
@@ -475,46 +567,30 @@ function render(msg) {
                   + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.distributed}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
-    // Four measurement rows. Anything a platform cannot produce says WHY rather than going
-    // blank, so an empty chart is never ambiguous between "no data yet" and "not measurable".
-    const rowUnavailable = (key, why) => {
-      p.el.querySelector(`#mrow-${key}-${hostId}`).classList.add("no-data");
-      document.getElementById(`unavail-${key}-${hostId}`).textContent = why;
+    // Measurement rows, one shown at a time via the tab strip. Availability is computed in one
+    // place so the tab, the row and the explanation never disagree.
+    const avail = measureAvailability(h);
+    renderMeasureTabs(hostId, avail);
+
+    const showRow = (key, stats, chart, plot, hist, colour, lock) => {
+      const row = p.el.querySelector(`#mrow-${key}-${hostId}`);
+      const why = avail[key];
+      if (why) {
+        row.classList.add("no-data");
+        document.getElementById(`unavail-${key}-${hostId}`).textContent = why;
+      } else {
+        row.classList.remove("no-data");
+        fillRow(hostId, key, stats, chart, plot, hist, colour, lock);
+      }
     };
-    const rowAvailable = (key) =>
-      p.el.querySelector(`#mrow-${key}-${hostId}`).classList.remove("no-data");
 
-    rowAvailable("c");
-    fillRow(hostId, "c", h.stats_compute || h.stats || {}, h.chart_compute || [],
-            p.plotC, p.histC, "#58a6ff", lockY);
-
-    if (h.prep_available !== false) {
-      rowAvailable("p");
-      fillRow(hostId, "p", h.stats_prep || {}, h.chart_prep || [],
-              p.plotP, p.histP, "#3fb950", false);
-    } else {
-      rowUnavailable("p", "This build does not stamp the frame-preparation boundary, so unpack " +
-        "and demosaic cannot be separated from the critical kernel.");
-    }
-
-    if (h.transport_available) {
-      rowAvailable("t");
-      fillRow(hostId, "t", h.stats_transport || {}, h.chart_transport || [],
-              p.plotT, p.histT, "#d29922", false);  // auto-scales (~180 ms >> the rest)
-    } else {
-      rowUnavailable("t", "Photon→memory latency is unavailable on this machine — the USB " +
-        "webcam path has no FPGA/PTP timestamp for the photon-to-receive interval. Only the " +
-        "HSB (RoCE) machines expose it.");
-    }
-
-    if (!h.knobs || !h.knobs.includes("load")) {
-      rowUnavailable("a", "Depth Anything is not running — turn on the Depth Anything workload " +
-        "to measure it.");
-    } else {
-      rowAvailable("a");
-      fillRow(hostId, "a", h.stats_ai || {}, h.chart_ai || [],
-              p.plotA, p.histA, "#f85149", false);
-    }
+    showRow("c", h.stats_compute || h.stats || {}, h.chart_compute || [], p.plotC, p.histC,
+            "#58a6ff", lockY);
+    showRow("p", h.stats_prep || {}, h.chart_prep || [], p.plotP, p.histP, "#3fb950", false);
+    // transport auto-scales (~180 ms dwarfs the rest)
+    showRow("t", h.stats_transport || {}, h.chart_transport || [], p.plotT, p.histT,
+            "#d29922", false);
+    showRow("a", h.stats_ai || {}, h.chart_ai || [], p.plotA, p.histA, "#f85149", false);
   }
 }
 
@@ -573,7 +649,7 @@ function drawFlow(hostId, h, u) {
                    : u.kernel === "off"   ? ["(no compute)", "pipeline only"]
                    :                        ["ROI reduce", "128² mean"];
   const dist = !!u.distributed;
-  const svg = `<svg viewBox="0 0 940 ${dist ? 190 : 168}" preserveAspectRatio="xMidYMid meet">
+  const svg = `<svg viewBox="0 0 940 ${loadOn ? 212 : 168}" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
     <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
@@ -584,15 +660,15 @@ function drawFlow(hostId, h, u) {
     <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     ${dist ? `
     <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
-    <text class="proclabel proc-crit" x="10" y="18" fill="var(--crit)" stroke="none">process 1</text>
-    <rect class="proc proc-ai" x="424" y="92" width="310" height="66" rx="9"/>
-    <text class="proclabel proc-ai" x="432" y="170" fill="var(--load)" stroke="none">process 2</text>
+    <text class="proclabel proc-crit" x="10" y="17" fill="var(--crit)" stroke="none">process 1</text>
+    <rect class="proc proc-ai" x="424" y="92" width="310" height="${loadOn ? 120 : 66}" rx="9"/>
+    <text class="proclabel proc-ai" x="432" y="105" fill="var(--load)" stroke="none">process 2</text>
     ${camOn ? `
     <rect class="proc proc-cam" x="706" y="10" width="160" height="60" rx="9"/>
-    <text class="proclabel proc-cam" x="712" y="82" fill="#39c5cf" stroke="none">process 3</text>` : ""}
+    <text class="proclabel proc-cam" x="714" y="23" fill="#39c5cf" stroke="none">process 3</text>` : ""}
     ${depthOn ? `
     <rect class="proc proc-depth" x="740" y="102" width="152" height="60" rx="9"/>
-    <text class="proclabel proc-depth" x="746" y="174" fill="#a371f7" stroke="none">process 4</text>` : ""}
+    <text class="proclabel proc-depth" x="748" y="115" fill="#a371f7" stroke="none">process 4</text>` : ""}
     <text class="proclabel" x="392" y="112" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
       text-anchor="middle">UCXX</text>
     <text class="proclabel" x="392" y="122" fill="${loadOn ? "#f85149" : "#6e7681"}" stroke="none"
@@ -616,6 +692,9 @@ function drawFlow(hostId, h, u) {
     ${fnode(436, 111, 120, 42, lc, preLabel[0], preLabel[1])}
     ${fnode(584, 111, 138, 42, lc, "Depth Anything", "V3 BASE · dynamic TRT")}
     ${fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")}
+    ${loadOn ? `
+    <path class="edge ${le}" d="M653,153 L653,166"/>
+    ${fnode(584, 166, 138, 38, lc, "AI Benchmark", "record AI latency")}` : ""}
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 

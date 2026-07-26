@@ -60,6 +60,8 @@ pip install -q -r requirements.txt
 # requirements.txt misses transitive deps of the vendored depth_anything_3 package; the export
 # died on "ModuleNotFoundError: No module named 'addict'". Install them explicitly.
 pip install -q addict einops timm huggingface_hub safetensors || true
+# graph_surgeon.py needs onnx_graphsurgeon (the DA2 build installs it; this one did not).
+pip install -q onnx onnx-graphsurgeon || true
 
 IFS=',' read -r -a MODEL_LIST <<< "$MODELS"
 for M in "${MODEL_LIST[@]}"; do

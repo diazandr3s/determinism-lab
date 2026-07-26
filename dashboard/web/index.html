@@ -303,12 +303,16 @@ const AI_SIZES = [
 const CORES = {critical: 7, load: 9, dispatcher: 5};
 // The four measurement spans, in pipeline order for the tab strip. `key` matches the DOM ids
 // created by mkRow and the stats_/chart_ field suffixes from the aggregator.
+// `key` is the DOM/tab id; `field` is the aggregator's stats_/chart_ suffix. These differ, and
+// conflating them is what made every tab report "No samples yet" while the server was sending
+// full statistics: the lookup was stats_c / stats_p / stats_t / stats_a, none of which exist.
 const MEASURES = [
-  {key: "t", label: "Photon → Memory"},
-  {key: "p", label: "Frame Preparation"},
-  {key: "c", label: "Critical Compute"},
-  {key: "a", label: "AI Workload"},
+  {key: "t", field: "transport", label: "Photon → Memory"},
+  {key: "p", field: "prep",      label: "Frame Preparation"},
+  {key: "c", field: "compute",   label: "Critical Compute"},
+  {key: "a", field: "ai",        label: "AI Workload"},
 ];
+const MEASURE_FIELD = Object.fromEntries(MEASURES.map(m => [m.key, m.field]));
 // Global, not per-host: when comparing machines you almost always want the same measurement on
 // each, and a per-host selection makes the tabs disagree as you switch devices.
 let activeMeasure = "c";
@@ -501,7 +505,7 @@ function measureAvailability(h) {
 // samples yet (app stopped, or the workload that produces it is switched off). That is an empty
 // chart with an explanation, not a disabled tab.
 function measureEmptyReason(h, key) {
-  const st = h[`stats_${key}`] || {};
+  const st = h[`stats_${MEASURE_FIELD[key]}`] || {};
   if (st.p50 !== undefined && st.p50 !== null) return null;
   if (key === "a") {
     return "No Depth Anything samples yet — turn on the Depth Anything workload, or wait for " +

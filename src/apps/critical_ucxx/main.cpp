@@ -85,6 +85,9 @@
 #include <string>
 #include <thread>
 
+// HSB/RoCE front-end. Absent where hololink has no RDMA receiver (the Mini) or no hololink at
+// all (the Spark); those hosts build the V4L2 front-end only.
+#ifdef HAVE_HOLOLINK
 #include <hololink/common/cuda_helper.hpp>
 #include <hololink/core/data_channel.hpp>
 #include <hololink/core/enumerator.hpp>
@@ -93,6 +96,7 @@
 #include <hololink/operators/image_processor/image_processor.hpp>
 #include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+#endif
 
 #include <holoscan/holoscan.hpp>
 #include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
@@ -120,6 +124,7 @@ namespace {
 
 // Same PTP convergence poll as the single-app build: FPGA_PTP_SYNC_STAT only reports that sync
 // messages are seen, while the FPGA servo keeps converging for tens of seconds after a reset.
+#ifdef HAVE_HOLOLINK
 bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
     int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
 {
@@ -140,6 +145,7 @@ bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololin
     }
     return true;
 }
+#endif // HAVE_HOLOLINK
 
 struct Config {
     std::string role = "critical"; // critical | ai | camviz | depthviz
@@ -228,7 +234,12 @@ public:
             compose_v4l2();
             return;
         }
+#ifdef HAVE_HOLOLINK
         compose_hsb();
+#else
+        throw std::runtime_error(
+            "critical_ucxx was built without the HSB/RoCE front-end; use --source v4l2");
+#endif
     }
 
     // USB webcam front-end (DGX Spark). No HSB, no PTP, no CUDA driver context needed -- the
@@ -316,6 +327,7 @@ public:
         return nullptr;
     }
 
+#ifdef HAVE_HOLOLINK
     void compose_hsb()
     {
         using namespace holoscan;
@@ -479,12 +491,16 @@ public:
         }
     }
 
+#endif // HAVE_HOLOLINK
+
 private:
     const Config cfg_;
+#ifdef HAVE_HOLOLINK
     CUcontext cu_context_ = nullptr;
     hololink::Metadata channel_metadata_;
     std::unique_ptr<hololink::DataChannel> hololink_channel_;
     std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera_;
+#endif
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -529,11 +545,13 @@ public:
         const bool usb = (cfg_.source == "v4l2");
 
         std::shared_ptr<Operator> image_processor, demosaic, fc1, fc2;
+#ifdef HAVE_HOLOLINK
         if (!usb) {
             image_processor = make_operator<hololink::operators::ImageProcessorOp>(
                 "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
                 Arg("pixel_format", 0));
         }
+#endif
 
         if (!usb) {
             // 8 blocks for the same reason as the critical path's pool: a slow consumer makes

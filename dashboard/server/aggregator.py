@@ -163,6 +163,7 @@ state = defaultdict(
         "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
         "gpus": [],          # every GPU on the host: [{index, name, util, power, power_max}]
         "distributed_built": None,  # is critical_ucxx present? None = not probed yet
+        "clocks": {},        # measurement GPU's clock-lock state; {} = not probed yet
         "ai_model": None,    # which Depth Anything model the last launch used. Like `distributed`
         #                      this is remembered from what WE launched, since the run sidecar
         #                      does not record it; goes stale if the app is started by hand.
@@ -297,8 +298,22 @@ def host_probe(alias, nvsmi_index):
     # iGPU-graphics plan turns on there being a second device to move work onto.
     cmd = ("systemctl is-active gdm 2>/dev/null || true; "
            "nvidia-smi "
-           "--query-gpu=index,name,utilization.gpu,power.draw,power.max_limit "
+           "--query-gpu=index,name,utilization.gpu,power.draw,power.max_limit,clocks.gr,clocks.mem "
            "--format=csv,noheader,nounits 2>/dev/null || true; "
+           # Clock-lock state. Unlocked clocks move with load and temperature, so every latency
+           # number carries that variation and an A/B can end up measuring a clock difference
+           # rather than the change under test -- worth showing, not burying.
+           #
+           # Two mechanisms because these are genuinely different devices, and neither driver
+           # exposes a "-lgc is applied" flag (applications-clocks is deprecated and
+           # clocks_event_reasons does not cover it):
+           #   Tegra integrated : devfreq min_freq == max_freq is a real hardware-level answer
+           #   discrete / GB10  : no queryable flag, so our own service is the honest authority
+           "G=/sys/class/devfreq/gpu-gpc-0; "
+           "[ -e $G/min_freq ] && echo \"devfreq:$(cat $G/min_freq):$(cat $G/max_freq)\" "
+           "|| echo devfreq:none; "
+           "(systemctl is-active determinism-clocks.service 2>/dev/null "
+           "| sed 's/^/clocklock:/') || true; "
            "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off); "
            # Is the two-process build actually present on this machine? The UI used to decide
            # this from a hardcoded per-host table whose comment said critical_ucxx only exists
@@ -335,6 +350,7 @@ def host_probe(alias, nvsmi_index):
                 return None
 
         util, power, power_max = num(2), num(3), num(4)
+        sm_clk, mem_clk = num(5), num(6)
         if util is None:
             continue
         entry = {"index": int(parts[0]), "name": parts[1], "util": int(util)}
@@ -342,6 +358,12 @@ def host_probe(alias, nvsmi_index):
             entry["power"] = int(power)
         if power_max is not None:
             entry["power_max"] = int(power_max)
+        # A Tegra integrated GPU answers N/A here; that absence is what tells us to fall back to
+        # devfreq for its clock state rather than any per-host assumption.
+        if sm_clk is not None:
+            entry["sm_mhz"] = int(sm_clk)
+        if mem_clk is not None:
+            entry["mem_mhz"] = int(mem_clk)
         gpus.append(entry)
 
     # Back-compat: `gpu` stays the MEASUREMENT device so existing callers keep working.
@@ -350,9 +372,41 @@ def host_probe(alias, nvsmi_index):
         if g["index"] == nvsmi_index:
             gpu = {k: v for k, v in g.items() if k not in ("index", "name")}
             break
+    # Clock-lock summary for the MEASUREMENT GPU specifically -- the other device's clocks do not
+    # affect the numbers we publish.
+    #
+    # Which source to trust is decided by what the device itself reports, not by a host table: a
+    # GPU that gives nvidia-smi a clock is a discrete/SBSA part, and one that answers N/A is the
+    # Tegra integrated GPU whose clocks live in devfreq. On a two-GPU host devfreq therefore
+    # describes the OTHER GPU, which is why it is only consulted when nvidia-smi came up empty.
+    devfreq = next((l.strip() for l in out if l.strip().startswith("devfreq:")), "devfreq:none")
+    service_locked = any(l.strip() == "clocklock:active" for l in out)
+    measured = next((g for g in gpus if g["index"] == nvsmi_index), None)
+
+    clocks = {"locked": False, "sm_mhz": None, "mem_mhz": None, "how": None}
+    df_lo = df_hi = None
+    parts = devfreq.split(":")
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        df_lo, df_hi = int(parts[1]) // 1_000_000, int(parts[2]) // 1_000_000
+
+    sm = measured.get("sm_mhz") if measured else None
+    # Does devfreq describe the MEASURED GPU? Match on the reported clock rather than on the
+    # device's name: on a two-GPU host devfreq belongs to the integrated part, and comparing the
+    # frequency says so directly, where a name test ("is it a Thor?") is the kind of per-host
+    # assumption that goes stale the moment a new platform arrives.
+    if df_hi is not None and (sm is None or abs(sm - df_hi) <= 1):
+        # min == max is a real lock: the governor has no range left to move within.
+        clocks.update(sm_mhz=df_hi, how="devfreq", locked=(df_lo == df_hi))
+    elif sm is not None:
+        # No lock flag is queryable for discrete/SBSA parts, so our own service is the honest
+        # authority for "locked" -- and it is named as such rather than implied.
+        clocks.update(sm_mhz=sm, mem_mhz=measured.get("mem_mhz"),
+                      how="service", locked=service_locked)
+
     gpu["_gpus"] = gpus
     gpu['_mps'] = mps_daemon
     gpu['_dist'] = distributed_built
+    gpu['_clocks'] = clocks
     return graphics, gpu
 
 
@@ -369,11 +423,12 @@ def run_poller(host_id, alias, rdir, switch):
         with _lock:
             state[host_id]["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items()
-                         if k not in ("_mps", "_gpus", "_dist")}
+                         if k not in ("_mps", "_gpus", "_dist", "_clocks")}
             state[host_id]["gpu"] = gpu_clean
             state[host_id]["mps_daemon"] = (gpu or {}).get("_mps")
             state[host_id]["gpus"] = (gpu or {}).get("_gpus") or []
             state[host_id]["distributed_built"] = (gpu or {}).get("_dist")
+            state[host_id]["clocks"] = (gpu or {}).get("_clocks") or {}
         time.sleep(5)
 
 
@@ -571,6 +626,10 @@ def snapshot():
                 "reachable": st["graphics"] is not None,
                 "gpu_load": st["gpu"],
                 "gpus": st["gpus"],
+                # Clock-lock state of the measurement GPU. Surfaced because an unlocked GPU
+                # silently invalidates comparisons, and the locks are runtime-only -- a reboot
+                # reverts a host to its governor with nothing else to indicate it.
+                "clocks": st["clocks"],
                 "kernel": cfg.get("kernel", "roi"),
                 "bodies": cfg.get("bodies", 65536),
                 "ai_input_size": cfg.get("ai_input_size", 714),

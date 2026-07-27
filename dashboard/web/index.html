@@ -184,6 +184,9 @@
              border-radius: 999px; padding: 5px 12px; white-space: nowrap; flex: none; }
   .gpuload .lbl { color: var(--muted); font-weight: 600; }
   .gpuload.dimgpu { opacity: .55; }
+  /* Clock lock. Unlocked is the state worth noticing -- it silently invalidates comparisons --
+     so that is the one that gets the warning colour, and locked stays quiet. */
+  .gpuload.clkbad { border-color: var(--tran); color: var(--tran); background: #241d0f; }
   .gpuload.hot { border-color: var(--tran); color: var(--tran); background: #241d0f; }
   /* Light switch, for controls that take effect IMMEDIATELY (no Restart needed) — visually
      distinct from the staged ON/OFF buttons. Uses ::before for the knob so ::after stays free
@@ -1227,9 +1230,13 @@ function refresh(hostId) {
   // device alone, so with the old key the T7000's iGPU chip only ever repainted when the dGPU's
   // numbers happened to move -- it showed stale values the rest of the time.
   const gl = h.gpu_load || {};
-  const glKey = (h.gpus && h.gpus.length)
+  // The clock chip is rendered here too, so its state has to be part of the repaint key -- or a
+  // machine that loses its lock would keep showing "LOCKED" until its utilisation happened to
+  // move, which is exactly the wrong failure mode for a warning.
+  const ck = h.clocks || {};
+  const glKey = ((h.gpus && h.gpus.length)
     ? h.gpus.map(g => `${g.index}:${g.util}:${g.power}`).join("|")
-    : `${gl.util}|${gl.power}`;
+    : `${gl.util}|${gl.power}`) + `|${ck.locked}:${ck.sm_mhz}:${ck.mem_mhz}`;
   if (p.lastGlKey !== glKey) {
     p.lastGlKey = glKey;
     document.getElementById(`gpuload-${hostId}`).innerHTML =
@@ -1271,7 +1278,42 @@ function gpuLoadHtml(h) {
     const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
     const isMeasured = measured === undefined || g.index === measured;
     return gpuChip(short, g, g.name, isMeasured);
-  }).join("");
+  }).join("") + clockChip(h.clocks);
+}
+
+// Clock-lock state of the MEASUREMENT GPU, beside its utilisation.
+//
+// This is here because an unlocked GPU quietly invalidates every comparison: the governor moves
+// clock with load and temperature, so an A/B can be measuring a clock difference rather than the
+// change under test. And the locks are RUNTIME-ONLY -- a reboot returns a machine to its
+// governor with nothing else on screen to say so. Worth a permanent readout rather than
+// something you remember to check.
+function clockChip(c) {
+  if (!c || (c.sm_mhz === null && !c.locked)) return "";   // not probed yet
+  const sm = c.sm_mhz, mem = c.mem_mhz;
+  const how = c.how === "devfreq"
+    ? "devfreq reports min_freq == max_freq, so the governor has no range left to move within — " +
+      "a hardware-level answer."
+    : "No driver flag reports a clock lock on this GPU, so this reflects determinism-clocks." +
+      "service being active. The clock shown is what the GPU reports right now.";
+  const tip =
+    (c.locked
+      ? `Clocks are LOCKED — latency is not being perturbed by DVFS ramp.&#10;`
+      : `Clocks are NOT LOCKED. The governor moves them with load and temperature, so numbers ` +
+        `drift within a session and an A/B may be measuring a clock change rather than yours.&#10;`) +
+    (sm !== null && sm !== undefined ? `GPU clock locked at ${sm} MHz&#10;` : ``) +
+    (mem !== null && mem !== undefined
+      ? `Memory locked at ${mem} MHz&#10;`
+      : `Memory clock is not separately pinnable on this device.&#10;`) +
+    how + `&#10;` +
+    `Locks do not survive a reboot on their own; determinism-clocks.service re-applies them at ` +
+    `boot. If this reads unlocked, run scripts/lock_gpu_clocks.sh and check that unit.`;
+  const body = c.locked
+    ? [sm !== null && sm !== undefined ? `SM ${sm} MHz` : null,
+       mem !== null && mem !== undefined ? `MEM ${mem} MHz` : null].filter(Boolean).join(" · ")
+    : "UNLOCKED";
+  return `<span class="gpuload tip${c.locked ? "" : " clkbad"}" data-tip="${tip}">` +
+    `<span class="lbl">${c.locked ? "LOCKED" : "CLOCKS"}</span> ${body}</span>`;
 }
 
 function gpuChip(label, g, fullName, isMeasured) {

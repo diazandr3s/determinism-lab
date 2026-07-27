@@ -147,44 +147,58 @@ def latest_run(alias, rdir, host_id):
     return out, cfg
 
 
-def ai_stream_tail(alias, rdir, host_id, n_records=600):
-    """Read the tail of the AI branch's own metrics file.
+def ai_tail_worker(host_id, alias, rdir):
+    """Stream the AI branch's own metrics file, the same way the critical stream is read.
 
-    In the distributed topology Depth Anything runs in its own process, so it cannot publish
-    through the critical path's InstrumentationOp. It writes the SAME 56-byte record to its own
-    file instead, and we read the tail of it here -- the same ssh-and-parse mechanism as the main
-    stream, just polled rather than streamed, because the AI branch is soft real-time and does
-    not need per-frame immediacy.
+    In the distributed topology the AI branch is a separate process with its own file. This used
+    to be POLLED from run_poller, which sleeps 5 s and already makes two other ssh round-trips per
+    iteration -- so the AI chart advanced in ~5-10 s jumps while every other chart moved smoothly.
+    Polling was never the right shape for it; it is a stream.
 
-    Reads a whole number of records from the END, so the slice is always record-aligned.
+    `tail -F` (not -f) so the tail survives the file being cleared and recreated at the start of
+    each run -- with -f it would keep following the old, unlinked inode and go silent forever.
     """
-    nbytes = n_records * metrics_wire.RECORD_SIZE
-    # FRESHNESS GUARD. The AI stream has a fixed filename, so it outlives the run that wrote it.
-    # Without this check the dashboard happily replays a dead run's AI latencies forever: the row
-    # shows plausible numbers that never move, while the app is not even running. Only accept the
-    # file if it was modified in the last few seconds, i.e. something is still writing to it.
-    max_age_s = 15
-    try:
-        out = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias,
-             f"f={rdir}/ai_host{host_id}.bin; "
-             f"[ -f $f ] && [ $(( $(date +%s) - $(stat -c %Y $f) )) -le {max_age_s} ] && "
-             f"tail -c {nbytes} $f | base64 -w0"],
-            capture_output=True, timeout=10).stdout.decode().strip()
-        if not out:
-            return []
-        raw = base64.b64decode(out)
-        # Drop any leading partial record so the parse stays aligned.
-        raw = raw[len(raw) % metrics_wire.RECORD_SIZE:]
-        vals = []
-        for i in range(len(raw) // metrics_wire.RECORD_SIZE):
-            rec = metrics_wire._RECORD.unpack_from(raw, i * metrics_wire.RECORD_SIZE)
-            ai_ns = rec[5]
-            if ai_ns > 0:
-                vals.append(ai_ns / 1e6)  # ms
-        return vals
-    except Exception:
-        return []
+    path = f"{rdir}/ai_host{host_id}.bin"
+    rec = metrics_wire.RECORD_SIZE
+    while True:
+        proc = subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", alias,
+             f"tail -F -c +1 {path} 2>/dev/null"],
+            stdout=subprocess.PIPE,
+        )
+        _LIVE_TAILS.add(proc)
+        buf = b""
+        try:
+            while True:
+                chunk = proc.stdout.read(rec)
+                if not chunk:
+                    break
+                buf += chunk
+                n = len(buf) // rec
+                if not n:
+                    continue
+                with _lock:
+                    st = state[host_id]
+                    # Ignore this stream entirely when the critical stream carries ai_ns itself
+                    # (single-process build); there the value is already inline and authoritative.
+                    if not st.get("ai_inline"):
+                        for i in range(n):
+                            ai_ns = metrics_wire._RECORD.unpack_from(buf, i * rec)[5]
+                            if ai_ns > 0:
+                                a = ai_ns / 1e6
+                                st["ai"].append(a)
+                                if a > st["run_max_ai"]:
+                                    st["run_max_ai"] = a
+                buf = buf[n * rec:]
+        except Exception:
+            pass
+        finally:
+            _LIVE_TAILS.discard(proc)
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        time.sleep(2)   # the file may simply not exist yet; retry
 
 
 def host_probe(alias, nvsmi_index):
@@ -250,18 +264,6 @@ def run_poller(host_id, alias, rdir, switch):
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
         g, gpu = host_probe(alias, NVSMI_INDEX.get(host_id, 0))
-        # Poll the AI branch's own stream EVERY cycle when the critical stream carries no ai_ns
-        # of its own -- i.e. the distributed topology, where the AI branch is a separate process.
-        #
-        # This used to be gated on "the series is currently empty", which read the file exactly
-        # ONCE: after the first read the series was non-empty forever, so it was never refreshed
-        # and the AI chart populated and then froze. The gate must be "is the AI branch in THIS
-        # process" (a property of the topology), not "do we already have samples".
-        ai_ext = []
-        with _lock:
-            need_ext = not state[host_id].get("ai_inline")
-        if need_ext:
-            ai_ext = ai_stream_tail(alias, rdir, host_id)
         with _lock:
             state[host_id]["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items() if k != "_mps"}
@@ -280,6 +282,7 @@ def host_worker(host_id, alias, rdir):
     """Reader: only reads the tail pipe (no ssh calls here), so it stays smooth."""
     switch = {"pending": None}
     threading.Thread(target=run_poller, args=(host_id, alias, rdir, switch), daemon=True).start()
+    threading.Thread(target=ai_tail_worker, args=(host_id, alias, rdir), daemon=True).start()
     tail = None
     buf = b""
     rec = metrics_wire.RECORD_SIZE

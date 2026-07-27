@@ -469,8 +469,22 @@ public:
         // the honest trade: a representative pipeline with a visible ingestion cost, rather than
         // a flattering number that quietly excluded work every real system does.
         const auto prep_bayer_format = camera_->get_bayer_format();
-        auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-            "prep_image_processor", Arg("optical_black", 50),
+        // ONE ImageProcessorOp for the whole application, shared by every branch.
+        //
+        // This operator works IN PLACE -- optical_black_correction and white_balance_gains both
+        // write through input_tensor->pointer(), and it re-emits the SAME entity rather than
+        // allocating an output. There used to be THREE of them (prep, camera view, AI branch),
+        // each hanging off the csi_to_bayer fan-out. Holoscan fan-out shares the buffer, so the
+        // same 4K Bayer frame was optical-black-subtracted and white-balanced up to three times,
+        // racing on the multithreaded scheduler. That is what made the camera view look like a
+        // broken demosaic, it got worse as more branches were enabled, and it silently corrupted
+        // the CRITICAL path's own input -- the frame the headline number is computed from.
+        //
+        // Correcting once and fanning out AFTER is both correct and cheaper: BayerDemosaicOp
+        // reads this buffer and writes into its own pool, so the three demosaics are read-only
+        // consumers and cannot interfere with each other.
+        auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
+            "image_processor", Arg("optical_black", 50),
             Arg("bayer_format", static_cast<int>(prep_bayer_format)),
             Arg("pixel_format", static_cast<int>(camera_->get_pixel_format())),
             crit_stream);
@@ -491,8 +505,8 @@ public:
         auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
 
         add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
-        add_flow(csi_to_bayer_operator, prep_image_processor, { { "output", "input" } });
-        add_flow(prep_image_processor, prep_demosaic, { { "output", "receiver" } });
+        add_flow(csi_to_bayer_operator, image_processor, { { "output", "input" } });
+        add_flow(image_processor, prep_demosaic, { { "output", "receiver" } });
         add_flow(prep_demosaic, prep_stamp, { { "transmitter", "input" } });
         if (critical_op) {
             add_flow(prep_stamp, critical_op, { { "output", "input" } });
@@ -505,7 +519,7 @@ public:
         // Critical branch operators (K1/K2 pin these to their own worker/core). The camera-view
         // Holoviz fan-out (below) is deliberately excluded — it is a separate rendering load.
         std::vector<std::shared_ptr<Operator>> critical_ops {
-            std::static_pointer_cast<Operator>(prep_image_processor),
+            std::static_pointer_cast<Operator>(image_processor),
             std::static_pointer_cast<Operator>(prep_demosaic),
             std::static_pointer_cast<Operator>(prep_stamp),
             std::static_pointer_cast<Operator>(receiver_operator),
@@ -518,21 +532,15 @@ public:
         std::vector<std::shared_ptr<Operator>> load_ops;
 
         const auto bayer_format_viz = camera_->get_bayer_format();
-        const auto pixel_format_viz = camera_->get_pixel_format();
 
-        // Optional camera-view Holoviz (--show-camera): a THIRD consumer of the same
-        // Bayer frame off csi_to_bayer (critical + load + camera-viz). Mirrors the Stage A
-        // imx274_player viz chain: ImageProcessorOp -> BayerDemosaicOp (RGBA16) -> HolovizOp
-        // presenting on the monitor. Purpose: put GPU graphics-rendering load next to the
-        // critical path so we can measure whether rendering perturbs it. Metadata is OFF on
-        // every op here so this extra fan-out never races the critical branch's metadata
-        // merge (see the load-branch note below).
+        // Optional camera-view Holoviz (--show-camera): a second consumer of the CORRECTED
+        // Bayer frame. It used to run its own ImageProcessorOp, which -- since that operator
+        // works in place on a shared buffer -- meant enabling the camera view silently corrupted
+        // the critical path's pixels. It now demosaics the shared correction and presents it.
+        // Purpose is unchanged: put GPU rendering load next to the critical path so we can
+        // measure whether rendering perturbs it. Metadata is OFF on every op here so this
+        // fan-out never races the critical branch's metadata merge.
         if (show_camera_) {
-            auto image_processor_camera = make_operator<hololink::operators::ImageProcessorOp>(
-                "image_processor_camera", Arg("optical_black", 50),
-                Arg("bayer_format", int(bayer_format_viz)),
-                Arg("pixel_format", int(pixel_format_viz)));
-
             const uint32_t rgba_components_per_pixel = 4;
             auto demosaic_camera_pool = make_resource<BlockMemoryPool>("demosaic_pool_camera",
                 1, // device memory
@@ -549,30 +557,25 @@ public:
                 Arg("window_title", std::string("Determinism Lab -- Camera")));
 
             for (auto& op : {
-                     std::static_pointer_cast<holoscan::Operator>(image_processor_camera),
                      std::static_pointer_cast<holoscan::Operator>(demosaic_camera),
                      std::static_pointer_cast<holoscan::Operator>(holoviz_camera),
                  }) {
                 op->enable_metadata(false);
             }
 
-            add_flow(csi_to_bayer_operator, image_processor_camera, { { "output", "input" } });
-            add_flow(image_processor_camera, demosaic_camera, { { "output", "receiver" } });
+            add_flow(image_processor, demosaic_camera, { { "output", "receiver" } });
             add_flow(demosaic_camera, holoviz_camera, { { "transmitter", "receivers" } });
         }
 
         // The load branch is scoped so the critical-branch thread pinning (K1/K2) below runs
         // whether or not the antagonist is enabled.
         if (enable_load_) {
-        // GPU-load branch (Depth Anything ViT-S): fan out the same Bayer frame off
-        // csi_to_bayer, run the heavy transformer to create GPU contention, discard the
-        // result. Exists only to pressure the shared GPU against the critical branch.
+        // GPU-load branch (Depth Anything): fan out the CORRECTED Bayer frame, run the heavy
+        // transformer to create GPU contention, discard the result. Exists only to pressure the
+        // shared GPU against the critical branch. It, too, used to apply its own in-place
+        // ImageProcessorOp to the shared buffer -- so merely enabling the antagonist changed the
+        // pixels the critical path measured. It now demosaics the shared correction.
         const auto bayer_format = camera_->get_bayer_format();
-        const auto pixel_format = camera_->get_pixel_format();
-        auto image_processor_load = make_operator<hololink::operators::ImageProcessorOp>(
-            "image_processor_load", Arg("optical_black", 50),
-            Arg("bayer_format", int(bayer_format)), Arg("pixel_format", int(pixel_format)));
-
         const uint32_t rgba_components_per_pixel = 4;
         auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool_load",
             1, // device memory
@@ -633,9 +636,8 @@ public:
             load_stream);
 
         // Load-branch operators (K1/K2 pin these to a separate worker/core so the antagonist
-        // never shares the critical branch's thread). image_processor_load is included for
-        // pinning even though it keeps its default stream (hololink op; no green-ctx binding).
-        load_ops = { image_processor_load, demosaic_load, fc1, fc2, format_converter_load,
+        // never shares the critical branch's thread).
+        load_ops = { demosaic_load, fc1, fc2, format_converter_load,
             da_inference };
 
         // The load branch is a discard-output antagonist that needs no frame metadata.
@@ -644,7 +646,7 @@ public:
         // MetadataDictionary::update and intermittently segfaults. Disabling metadata on
         // the load-branch ops removes that second consumer while the critical branch keeps
         // metadata (needed for PTP timestamps after the HSB FPGA reflash).
-        for (auto& op : { std::static_pointer_cast<holoscan::Operator>(image_processor_load),
+        for (auto& op : {
                  std::static_pointer_cast<holoscan::Operator>(demosaic_load),
                  std::static_pointer_cast<holoscan::Operator>(fc1),
                  std::static_pointer_cast<holoscan::Operator>(fc2),
@@ -656,9 +658,8 @@ public:
         auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
             "ai_stamp", Arg("channel", ai_channel));
         ai_stamp->enable_metadata(false);
-        add_flow(csi_to_bayer_operator, ai_stamp, { { "output", "input" } });
-        add_flow(ai_stamp, image_processor_load, { { "output", "input" } });
-        add_flow(image_processor_load, demosaic_load, { { "output", "receiver" } });
+        add_flow(image_processor, ai_stamp, { { "output", "input" } });
+        add_flow(ai_stamp, demosaic_load, { { "output", "receiver" } });
         add_flow(demosaic_load, fc1, { { "transmitter", "source_video" } });
         add_flow(fc1, fc2, { { "tensor", "source_video" } });
         add_flow(fc2, format_converter_load, { { "tensor", "source_video" } });
@@ -788,31 +789,6 @@ void usage(const char* program)
 // is gated to >=8 workers by default; we run 3, so a light/idle graph would otherwise lag
 // ~2 frame periods until a busy op pumps it (observed on the Spark V4L2 baseline). These
 // args re-enable prompt dispatch for a 3-worker graph. Verified: no regression on T7000/HSB.
-void configure_scheduler(holoscan::Application& app, const std::string& mode, int workers)
-{
-    // "busypoll" (default): keep an idle multi-worker graph responsive without a busy op to pump
-    // it (else it lags ~2 frame periods -- see the Spark V4L2 baseline, whose source posts no
-    // async events between frames). Workers stay awake (queue-stealing) so the periodic
-    // dispatcher notify keeps firing; min_workers=1 enables it for our workers.
-    // "simple": stock EBS, no busy-poll. Exposed via --scheduler so the busy-poll cost can be
-    // A/B'd on identical hardware without a rebuild between runs.
-    // worker_thread_number is exposed via --workers: with the antagonist branch, >1 worker is
-    // needed for concurrency, but the multi-worker inter-op handoff adds ~0.5ms to the critical
-    // chain vs a single worker (regression hunt); pinning the chain (K2) recovers it.
-    holoscan::ArgList args;
-    args.add(holoscan::Arg("worker_thread_number", static_cast<int64_t>(workers)));
-    if (mode != "simple") {
-        args.add(holoscan::Arg("enable_worker_postcheck_fastpath", true));
-        args.add(holoscan::Arg("enable_queue_stealing", true));
-        args.add(holoscan::Arg("postcheck_fallback_notify_min_workers", static_cast<int64_t>(1)));
-        args.add(holoscan::Arg("postcheck_fallback_notify_interval", static_cast<int64_t>(1)));
-        args.add(holoscan::Arg("postcheck_fallback_notify_min_period_ns", static_cast<int64_t>(10000)));
-    }
-    app.scheduler(app.make_scheduler<holoscan::EventBasedScheduler>("event-based", args));
-    std::cout << "scheduler: EventBasedScheduler mode=" << mode << " workers=" << workers
-              << std::endl;
-}
-
 } // anonymous namespace
 
 int main(int argc, char** argv)
@@ -1169,7 +1145,7 @@ int main(int argc, char** argv)
                 frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs, workload);
             // t1/t2 flow to InstrumentationOp through the app metadata dictionary.
             application->enable_metadata(true);
-            configure_scheduler(*application, scheduler_mode, scheduler_workers);
+            determinism_lab::configure_scheduler(*application, scheduler_mode, scheduler_workers);
             // K1 (must precede run()). No-op unless k1 on; RT auto-degrades on the non-RT Spark.
             determinism_lab::apply_dispatcher_env(knobs);
             determinism_lab::apply_pm_qos(knobs);
@@ -1204,7 +1180,7 @@ int main(int argc, char** argv)
             frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs, workload);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
-        configure_scheduler(*application, scheduler_mode, scheduler_workers);
+        determinism_lab::configure_scheduler(*application, scheduler_mode, scheduler_workers);
         // K1 (must precede run(), which activates the graph + reads the dispatcher env).
         determinism_lab::apply_dispatcher_env(knobs);
         determinism_lab::apply_pm_qos(knobs);

@@ -521,7 +521,12 @@ public:
         } else {
             add_flow(prep_stamp, instrumentation, { { "output", "input" } });
         }
-        add_flow(csi_to_bayer, sender, { { "output", "in" } });
+        // Tee AFTER the correction, not from csi_to_bayer. ImageProcessorOp works IN PLACE on
+        // the buffer it is handed, so a sender reading csi_to_bayer's output was serialising a
+        // frame that prep_image_processor was concurrently rewriting -- a race that corrupted
+        // whatever the consumer roles received. Sending the corrected frame also means the
+        // consumers no longer repeat the correction, which was a second in-place pass.
+        add_flow(prep_image_processor, sender, { { "output", "in" } });
 
         // K1/K2. Note the load-branch vector is EMPTY here by construction: in this topology the
         // AI workload is a different process entirely, so there is no load branch to pin off the
@@ -550,7 +555,7 @@ public:
                 Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
                 Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
             cam_sender->enable_metadata(false);
-            add_flow(csi_to_bayer, cam_sender, { { "output", "in" } });
+            add_flow(prep_image_processor, cam_sender, { { "output", "in" } });
         }
     }
 
@@ -607,15 +612,9 @@ public:
         // which is what makes their numbers comparable.
         const bool usb = (cfg_.source == "v4l2");
 
-        std::shared_ptr<Operator> image_processor, demosaic, fc1, fc2;
-#ifdef HAVE_HOLOLINK
-        if (!usb) {
-            image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-                "image_processor", Arg("optical_black", 50),
-                Arg("bayer_format", cfg_.bayer_format),
-                Arg("pixel_format", cfg_.pixel_format));
-        }
-#endif
+        // No ImageProcessorOp here: the critical role now corrects ONCE and sends the corrected
+        // frame, so repeating it would apply optical-black subtraction and white balance twice.
+        std::shared_ptr<Operator> demosaic, fc1, fc2;
 
         if (!usb) {
             // 8 blocks for the same reason as the critical path's pool: a slow consumer makes
@@ -684,7 +683,7 @@ public:
         for (auto& op : { std::static_pointer_cast<Operator>(ai_stamp),
                  std::static_pointer_cast<Operator>(ai_bench),
                  std::static_pointer_cast<Operator>(ucxx_receiver),
-                 image_processor, demosaic, fc1, fc2,
+                 demosaic, fc1, fc2,
                  std::static_pointer_cast<Operator>(fc3),
                  std::static_pointer_cast<Operator>(inference) }) {
             if (op) {
@@ -699,8 +698,7 @@ public:
         if (usb) {
             add_flow(ai_stamp, fc3, { { "output", "source_video" } });
         } else {
-            add_flow(ai_stamp, image_processor, { { "output", "input" } });
-            add_flow(image_processor, demosaic, { { "output", "receiver" } });
+            add_flow(ai_stamp, demosaic, { { "output", "receiver" } });
             add_flow(demosaic, fc1, { { "transmitter", "source_video" } });
             add_flow(fc1, fc2, { { "tensor", "source_video" } });
             add_flow(fc2, fc3, { { "tensor", "source_video" } });
@@ -757,10 +755,7 @@ public:
         }
 
 #ifdef HAVE_HOLOLINK
-        auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-            "image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", cfg_.bayer_format),
-            Arg("pixel_format", cfg_.pixel_format));
+        // Corrected upstream by the critical role; this process only demosaics and presents.
         auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
             3840UL * 4 * sizeof(uint16_t) * 2160UL, 8);
         auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
@@ -769,14 +764,12 @@ public:
             Arg("interpolation_mode", 0));
 
         for (auto& op : { std::static_pointer_cast<Operator>(receiver),
-                 std::static_pointer_cast<Operator>(image_processor),
                  std::static_pointer_cast<Operator>(demosaic),
                  std::static_pointer_cast<Operator>(holoviz) }) {
             op->enable_metadata(false);
         }
 
-        add_flow(receiver, image_processor, { { "out", "input" } });
-        add_flow(image_processor, demosaic, { { "output", "receiver" } });
+        add_flow(receiver, demosaic, { { "out", "receiver" } });
         add_flow(demosaic, holoviz, { { "transmitter", "receivers" } });
 #else
         throw std::runtime_error(
@@ -1056,16 +1049,23 @@ int main(int argc, char** argv)
             return EXIT_SUCCESS;
         }
         auto app = holoscan::make_application<AiApp>(cfg);
+        determinism_lab::configure_scheduler(*app);
         app->run();
     } else if (cfg.role == "camviz") {
         auto app = holoscan::make_application<CamVizApp>(cfg);
+        determinism_lab::configure_scheduler(*app);
         app->run();
     } else if (cfg.role == "depthviz") {
         auto app = holoscan::make_application<DepthVizApp>(cfg);
+        determinism_lab::configure_scheduler(*app);
         app->run();
     } else if (cfg.role == "critical") {
         auto app = holoscan::make_application<CriticalApp>(cfg);
         app->enable_metadata(true);
+        // The measured role, so this matters most: without it this build ran the default greedy
+        // scheduler while critical_under_load ran the busy-poll EventBasedScheduler, and the two
+        // topologies' numbers were being compared as though the apparatus were identical.
+        determinism_lab::configure_scheduler(*app);
         app->run();
     } else {
         std::cerr << "unknown --role '" << cfg.role

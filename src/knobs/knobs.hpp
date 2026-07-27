@@ -81,6 +81,25 @@ void apply_dispatcher_env(const KnobConfig& cfg);
 // unless K1. The fd is intentionally leaked (closing it releases the PM-QoS request).
 void apply_pm_qos(const KnobConfig& cfg);
 
+// The scheduler EVERY app in the lab runs under. Shared, not copied, because the scheduler is
+// part of the measurement apparatus: two builds running different schedulers do not produce
+// comparable numbers, however carefully each one is instrumented.
+//
+// This lived only in critical_under_load, so critical_ucxx silently ran Holoscan's default
+// GREEDY scheduler. Besides making the two builds incomparable, greedy stops the graph outright
+// when nothing is ready yet --
+//     "Some entities are waiting for execution, but there are no periodic or async entities
+//      to get out of the deadlock"
+// -- which is invisible on the HSB hosts (the sensor is already streaming when a consumer role
+// attaches) and fatal on the webcam host, whose capture takes longer to start. That is what
+// killed the Spark's distributed AI role.
+//
+// mode "busypoll" (default): keep an idle multi-worker graph responsive without a busy op to
+// pump it, or it lags ~2 frame periods. "simple": stock EBS, so the busy-poll cost can be A/B'd
+// on identical hardware without a rebuild.
+void configure_scheduler(holoscan::Application& app, const std::string& mode = "busypoll",
+    int workers = 3);
+
 }  // namespace determinism_lab
 
 #endif  // DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_KNOBS_HPP

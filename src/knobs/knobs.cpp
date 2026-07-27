@@ -194,4 +194,28 @@ void apply_pm_qos(const KnobConfig& cfg)
     // fd intentionally left open for process lifetime.
 }
 
+void configure_scheduler(holoscan::Application& app, const std::string& mode, int workers)
+{
+    // Busy-poll keeps an idle multi-worker graph responsive without a busy op to pump it (else
+    // it lags ~2 frame periods -- the V4L2 source posts no async events between frames). Workers
+    // stay awake via queue-stealing so the periodic dispatcher notify keeps firing;
+    // min_workers=1 enables it for our workers.
+    //
+    // worker_thread_number: with the antagonist branch, >1 worker is needed for concurrency, but
+    // the multi-worker inter-op handoff adds ~0.5 ms to the critical chain versus a single
+    // worker; pinning the chain (K2) recovers it.
+    holoscan::ArgList args;
+    args.add(holoscan::Arg("worker_thread_number", static_cast<int64_t>(workers)));
+    if (mode != "simple") {
+        args.add(holoscan::Arg("enable_worker_postcheck_fastpath", true));
+        args.add(holoscan::Arg("enable_queue_stealing", true));
+        args.add(holoscan::Arg("postcheck_fallback_notify_min_workers", static_cast<int64_t>(1)));
+        args.add(holoscan::Arg("postcheck_fallback_notify_interval", static_cast<int64_t>(1)));
+        args.add(
+            holoscan::Arg("postcheck_fallback_notify_min_period_ns", static_cast<int64_t>(10000)));
+    }
+    app.scheduler(app.make_scheduler<holoscan::EventBasedScheduler>("event-based", args));
+    HOLOSCAN_LOG_INFO("scheduler: EventBasedScheduler mode={} workers={}", mode, workers);
+}
+
 }  // namespace determinism_lab

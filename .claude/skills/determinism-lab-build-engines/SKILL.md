@@ -31,9 +31,13 @@ Only two are usable in a field demo:
 | **DA3-BASE** | 120M | Apache-2.0 | Discrete GPUs; the default antagonist |
 | DA3-LARGE / GIANT | — | **CC-BY-NC** | Do not ship — non-commercial |
 
-Build both where you can. DA3 exports a genuinely dynamic-shape graph, so **one engine per model
-per machine covers every input resolution** — the resolution dial in the dashboard then works
-without rebuilding.
+**Build both on every machine.** DA3 exports a genuinely dynamic-shape graph, so one engine per
+model per machine covers every input resolution — and with both models present, the dashboard's
+model dropdown and resolution dial both work without rebuilding anything. Two engines per host
+is the intended steady state, not a luxury.
+
+Name them `da3_<MODEL>_<arch>.engine`; the dashboard looks them up per host and per model, so a
+consistent name is what makes switching a restart rather than an edit.
 
 Choosing between them is a judgement about what you want to show:
 
@@ -44,7 +48,8 @@ Choosing between them is a judgement about what you want to show:
   real-time path holds), but if you want *contended and still in budget*, use SMALL.
 
 Do not quietly switch models per machine to make numbers look better. If a platform needs SMALL,
-say so and compare SMALL-to-SMALL.
+say so and compare SMALL-to-SMALL — that is exactly why both are installed everywhere rather
+than picking one per host at build time.
 
 ## Build
 

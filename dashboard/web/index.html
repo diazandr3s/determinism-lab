@@ -337,6 +337,18 @@ const fmtK = n => `${Math.round(n / 1024)}k`;
 // changing this is a restart, not a rebuild. Sizes must be multiples of 14 (ViT patch size).
 // Percentages are MEASURED on the T7000 dGPU with DA3-BASE: share of the 16.7 ms frame budget
 // consumed by one inference, i.e. the AI branch's duty cycle at 60 fps.
+// Antagonist model. Both are Apache-2.0 and both are installed on every host, built for that
+// host's GPU architecture -- the comparison is only meaningful if every machine runs the same
+// network. DA3-LARGE/GIANT are CC-BY-NC and deliberately excluded.
+//
+// Which to pick is a judgement about what you want to show. BASE is the heavier antagonist and
+// is over budget on the integrated parts at mid resolutions -- a legitimate demo state. SMALL is
+// what shows a pipeline that is genuinely contended and still holding, which is usually the more
+// useful field message on an iGPU.
+const AI_MODEL_LABELS = {
+  "DA3-SMALL": "DA3 SMALL · 80M",
+  "DA3-BASE":  "DA3 BASE · 120M",
+};
 const AI_SIZES = [
   [294,  "294² · 15% budget"],
   [504,  "504² · 21%"],
@@ -658,6 +670,7 @@ function render(msg) {
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
         ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
+        ai_model: h.ai_model || "DA3-BASE", // which Depth Anything model the antagonist runs
         igpu: false,                      // route graphics to the iGPU (placeholder)
         critical_sms: defaultSms(hostId),  // K3 split; 16 SMs matches the app default
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
@@ -680,7 +693,7 @@ function render(msg) {
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.
     const u = ui[hostId], d = u.desired;
     const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
-                  + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.distributed}`;
+                  + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.ai_model}|${d.distributed}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
     // Measurement rows, one shown at a time via the tab strip. Availability is computed in one
@@ -768,6 +781,9 @@ function drawFlow(hostId, h, u) {
   // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.
   const prepLabel = isUsb ? ["Frame Prep", "→ RGBA"] : ["Frame Prep", "unpack + demosaic"];
   const aiSize = u.ai_size || 714;
+  // Name the model actually selected. This said "V3 BASE" unconditionally, which was wrong the
+  // moment the antagonist became switchable -- and the graph is the thing people screenshot.
+  const aiModelLabel = ((u.ai_model || "DA3-BASE").replace("DA3-", "V3 ")) + " · dynamic TRT";
   const preLabel = ["Resize + convert", `→ ${aiSize}² fp32`];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
   const depthEdge = depthOn ? "edge-depth-on" : le;
@@ -833,7 +849,7 @@ function drawFlow(hostId, h, u) {
     ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
     ${fnode(712, 19, 148, 42, camCls, "Holoviz", "camera feed")}
     ${fnode(436, 111, 120, 42, lc, preLabel[0], preLabel[1])}
-    ${fnode(584, 111, 138, 42, lc, "Depth Anything", "V3 BASE · dynamic TRT")}
+    ${fnode(584, 111, 138, 42, lc, "Depth Anything", aiModelLabel)}
     ${fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")}
     ${loadOn ? `
     <path class="edge ${le}" d="M653,153 L653,166"/>
@@ -985,7 +1001,7 @@ function refresh(hostId) {
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.ai_size}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
+               + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
@@ -1057,12 +1073,27 @@ function refresh(hostId) {
 
       row("AI Workload",
         tog("load", "Depth Anything", d.load, "load-on", {tip:
-          "Runs Depth Anything V3 BASE (Apache-2.0) on the same GPU as the critical path — the " +
+          "Runs Depth Anything V3 (Apache-2.0) on the same GPU as the critical path — the " +
           "antagonist whose contention the determinism knobs are meant to contain.&#10;" +
           "It is deliberately SOFT real-time: fed from the camera fan-out at 60 fps, so it " +
           "should keep up but a miss only degrades its own output. The critical path is the HARD " +
           "real-time one. Raise the resolution until the AI branch misses its deadline while the " +
           "critical path holds — that contrast is the point."}),
+        // Model picker. Both variants are installed on every host, each built for that host's
+        // GPU architecture, so switching is a restart rather than a rebuild -- and the numbers
+        // stay comparable across machines because every machine runs the same network.
+        `<select class="sel tip" onchange="setAiModel(${hostId}, this.value)" data-tip="` +
+        `Which Depth Anything model the antagonist runs.&#10;` +
+        `BASE (120M) is the heavier load and the default; on an integrated GPU it is over budget ` +
+        `at mid resolutions, which is a legitimate thing to show.&#10;` +
+        `SMALL (80M) is what demonstrates a pipeline that is genuinely contended and still ` +
+        `holding its deadline — usually the more useful message on an iGPU.&#10;` +
+        `Both are Apache-2.0. LARGE/GIANT are CC-BY-NC and not shipped. Switching model reloads ` +
+        `the engine, so it applies on the next Start/Restart.">` +
+          (h.ai_models || ["DA3-SMALL", "DA3-BASE"]).map(m =>
+            `<option value="${m}"${d.ai_model === m ? " selected" : ""}>` +
+            `${AI_MODEL_LABELS[m] || m}</option>`).join("") +
+        `</select>`,
         `<select class="sel tip" onchange="setAiSize(${hostId}, this.value)" data-tip="` +
         `AI input resolution — the antagonist's intensity dial.&#10;` +
         `The AI branch runs at frame rate, so resolution decides how much of each 16.7 ms period ` +
@@ -1257,7 +1288,8 @@ function isDirty(u) {
       || d.distributed !== a.distributed || d.mps !== a.mps
       || d.rtos !== a.rtos || d.pin !== a.pin
       || d.greenctx !== a.greenctx || d.critical_sms !== a.critical_sms
-      || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size;
+      || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size
+      || d.ai_model !== a.ai_model;
 }
 
 // Remember which control sections are expanded. Deliberately does NOT call refresh(): the
@@ -1271,6 +1303,13 @@ function setSection(hostId, key, open) {
 // apply on Start/Restart, like every other pipeline setting.
 function setAiSize(hostId, value) {
   ui[hostId].desired.ai_size = +value;
+  refresh(hostId);
+}
+
+// Model choice is sticky config like resolution: it stages into `desired` and applies on the
+// next Start/Restart, because swapping the engine means reloading it.
+function setAiModel(hostId, value) {
+  ui[hostId].desired.ai_model = value;
   refresh(hostId);
 }
 
@@ -1394,7 +1433,8 @@ function ctl(hostId, action, d) {
                           knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           critical_sms: d.critical_sms,
-                          ai_size: d.ai_size || 714}),
+                          ai_size: d.ai_size || 714,
+                          ai_model: d.ai_model || "DA3-BASE"}),
   }).catch(() => {});
 }
 

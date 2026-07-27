@@ -38,7 +38,7 @@ Several small tables in `aggregator.py`, each recording one fact. Fill in the on
 |---|---|---|
 | `HOSTS` | ssh alias + remote results dir | always |
 | `HOST_SOURCE` | front-end, if not the sensor bridge | webcam hosts |
-| `HOST_ENGINE` | **architecture-specific** engine path | any host running the AI workload |
+| `HOST_ENGINE` | **architecture-specific** engine paths, keyed by model | any host running the AI workload |
 | `HSB` | bridge IP + expander configuration | sensor-bridge hosts |
 | `GREENCTX_SMS` | (critical, load) SM split | hosts where K3 is used |
 | `NVSMI_INDEX` | nvidia-smi index of the measured GPU | multi-GPU hosts |
@@ -46,7 +46,9 @@ Several small tables in `aggregator.py`, each recording one fact. Fill in the on
 Two of these bite if you get them wrong:
 
 - **`HOST_ENGINE`** — engines are architecture-specific. Pointing a host at another machine's
-  engine makes the AI workload refuse to start. There is no sensible shared default.
+  engine makes the AI workload refuse to start. There is no sensible shared default. It is a map
+  per host, keyed by model (`DA3-SMALL`, `DA3-BASE`), because the UI lets you switch antagonist
+  model at runtime — every host should carry both so the comparison stays like for like.
 - **`HSB` expander configuration** — the value differs per camera. With the wrong one everything
   looks healthy (link up, PTP converged, receiver started) and then **no frames arrive, silently**.
   If a bridge host produces nothing and logs nothing, check this first.

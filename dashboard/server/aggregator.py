@@ -52,21 +52,31 @@ HOST_SOURCE = {3: "v4l2"}
 # Measured on the Thor iGPU with this DA3-BASE engine: 294=32% of the 16.7 ms frame budget,
 # 504=64%, 714=116%, 1008=268%, 1400=637% -- roughly 3x the dGPU's numbers, so 714 (the default
 # elsewhere) is already OVER budget here. That is a legitimate demo state, not a fault.
-# All three now run the SAME network (DA3-BASE), differing only in the architecture the engine
-# was built for. That is a precondition for the cross-platform comparison meaning anything: the
-# Spark previously ran a fixed-shape DAv2 ViT-S (25M) while the others ran DA3-BASE (120M), so
-# its AI number was measuring a different model and was not comparable with the other two.
+# Per-host TensorRT engines, keyed by MODEL. Engines are GPU-ARCHITECTURE specific, so there is
+# no shared default that works -- pointing a host at another machine's engine makes the AI
+# workload refuse to start. Every host carries the same two models so the antagonist can be
+# compared like for like; only the architecture the engine was built for differs.
+#
+# Both are Apache-2.0. DA3-LARGE/GIANT are CC-BY-NC and deliberately excluded.
 #
 # Standalone DA3-BASE, measured on each box at build time (% of the 16.7 ms frame budget):
 #   input   T7000 dGPU    Mini Thor iGPU    Spark GB10
 #   294        15%          5.30 ms/32%      4.74 ms/28%
 #   504        21%         10.75 ms/64%      9.02 ms/54%
 #   714        36%         19.30 ms/116%    17.63 ms/106%
-# GB10 and the Thor iGPU land within ~10% of each other, as expected for two integrated parts.
+# The two integrated parts land within ~10% of each other, as expected. BASE is over budget on
+# them at mid resolutions -- a legitimate demo state, but SMALL is what shows a contended
+# pipeline that still holds, which is why both are installed everywhere.
+AI_MODELS = ["DA3-SMALL", "DA3-BASE"]
+DEFAULT_AI_MODEL = "DA3-BASE"
+
 HOST_ENGINE = {
-    1: "/work/models/da3_DA3-BASE_dgpu.engine",
-    2: "/work/models/da3_DA3-BASE_igpu.engine",
-    3: "/work/models/da3_DA3-BASE_gb10.engine",
+    1: {"DA3-SMALL": "/work/models/da3_DA3-SMALL_dgpu.engine",
+        "DA3-BASE":  "/work/models/da3_DA3-BASE_dgpu.engine"},
+    2: {"DA3-SMALL": "/work/models/da3_DA3-SMALL_igpu.engine",
+        "DA3-BASE":  "/work/models/da3_DA3-BASE_igpu.engine"},
+    3: {"DA3-SMALL": "/work/models/da3_DA3-SMALL_gb10.engine",
+        "DA3-BASE":  "/work/models/da3_DA3-BASE_gb10.engine"},
 }
 
 # Per-host HSB facts. Discovered the hard way: with the wrong expander configuration the link
@@ -153,6 +163,9 @@ state = defaultdict(
         "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
         "gpus": [],          # every GPU on the host: [{index, name, util, power, power_max}]
         "distributed_built": None,  # is critical_ucxx present? None = not probed yet
+        "ai_model": None,    # which Depth Anything model the last launch used. Like `distributed`
+        #                      this is remembered from what WE launched, since the run sidecar
+        #                      does not record it; goes stale if the app is started by hand.
     }
 )
 
@@ -538,6 +551,10 @@ def snapshot():
                 "show_camera": bool(cfg.get("show_camera", False)),
                 "show_depth": bool(cfg.get("show_depth", False)),
                 "distributed": st["distributed"],
+                # Which antagonist model is selected, and which this build offers. Sent as a list
+                # so the UI never has to keep its own copy of the model set in step with ours.
+                "ai_model": st["ai_model"] or DEFAULT_AI_MODEL,
+                "ai_models": AI_MODELS,
                 # Whether the two-process build EXISTS here, probed from the host rather than
                 # assumed. None while unprobed, so the UI can fall back instead of greying out a
                 # capability the machine may well have.
@@ -670,9 +687,16 @@ class Handler(BaseHTTPRequestHandler):
         hsb_env = ""
         if hsb:
             hsb_env = f" HOLOLINK_IP={hsb['ip']} EXPANDER={hsb['expander']}"
+        # Model choice, coerced to a known value so nothing from the client reaches the ssh
+        # command line. Falls back to the default rather than erroring: an unknown model should
+        # start something sensible, not refuse to run.
+        ai_model = str(body.get("ai_model", "") or DEFAULT_AI_MODEL)
+        if ai_model not in AI_MODELS:
+            ai_model = DEFAULT_AI_MODEL
         engine_env = ""
-        if host_id in HOST_ENGINE:
-            engine_env = f" ENGINE={HOST_ENGINE[host_id]}"
+        engines = HOST_ENGINE.get(host_id)
+        if engines:
+            engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
                f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
@@ -694,6 +718,7 @@ class Handler(BaseHTTPRequestHandler):
             if action != "stop":
                 state[host_id]["distributed"] = bool(distributed)
                 state[host_id]["mps"] = bool(mps)
+                state[host_id]["ai_model"] = ai_model
         if action == "stop":
             cmd = f"{env} bash {script} stop"
         else:

@@ -27,6 +27,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import bench
 import metrics_wire
 
 WINDOW = 2000
@@ -172,18 +173,15 @@ state = defaultdict(
 
 
 def stats(vals):
-    if not vals:
+    """Live-window summary. Percentiles come from bench.summarize so there is exactly one
+    percentile implementation in this server -- the live tiles and the benchmark table must not be
+    able to disagree about what p99 means."""
+    s = bench.summarize(vals)
+    if not s:
         return {}
-    s = sorted(vals)
-    n = len(s)
-    mean = sum(s) / n
-    var = sum((x - mean) ** 2 for x in s) / n
-    q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
-    # values are milliseconds; 2 decimals keeps sub-ms differences visible
-    return {
-        "n": n, "min": round(s[0], 2), "mean": round(mean, 2), "p50": round(q(0.50), 2),
-        "p99": round(q(0.99), 2), "max": round(s[-1], 2), "std": round(var ** 0.5, 2),
-    }
+    # values are milliseconds; 2 decimals keeps sub-ms differences visible on the tiles
+    return {k: (round(s[k], 2) if k != "n" else s[k])
+            for k in ("n", "min", "mean", "p50", "p99", "max", "std")}
 
 
 def latest_run(alias, rdir, host_id):
@@ -260,11 +258,25 @@ def ai_tail_worker(host_id, alias, rdir):
                     # Ignore this stream entirely when the critical stream carries ai_ns itself
                     # (single-process build); there the value is already inline and authoritative.
                     if not st.get("ai_inline"):
+                        # In the distributed build the AI branch is its own process writing its own
+                        # file, so a benchmark capture has to be fed from here as well or the AI
+                        # column would be empty for exactly the topology whose whole point is to
+                        # separate the antagonist. These are not the same frames as the critical
+                        # records -- the AI branch is soft real-time and free to fall behind -- so
+                        # the AI row is a summary of the AI branch over the same wall-clock window,
+                        # not a per-frame join. Same relationship the live charts already have.
+                        started = st["run_started_at"]
+                        cap = BENCH.capture_for(host_id, st["run_id"])
+                        if cap is not None and (started is None
+                                                or (time.time() - started) < bench.SETTLE_SECONDS):
+                            cap = None
                         for i in range(n):
                             ai_ns = metrics_wire._RECORD.unpack_from(buf, i * rec)[5]
                             if ai_ns > 0:
                                 a = ai_ns / 1e6
                                 st["ai"].append(a)
+                                if cap is not None:
+                                    cap.data["ai"].append(a)
                                 if a > st["run_max_ai"]:
                                     st["run_max_ai"] = a
                 buf = buf[n * rec:]
@@ -507,14 +519,22 @@ def host_worker(host_id, alias, rdir):
                 if st["run_started_at"] is None:
                     st["run_started_at"] = now
                 warming = (now - st["run_started_at"]) < DISCARD_SECONDS
+                # A benchmark capture, if one is armed for this run, gets its own longer settle
+                # window (bench.SETTLE_SECONDS) than the display one. The display window only has
+                # to keep the first frame's CUDA init off the chart; a benchmark sample set has to
+                # be defensible, so the two are deliberately different numbers.
+                cap = BENCH.capture_for(host_id, st["run_id"])
+                if cap is not None and (now - st["run_started_at"]) < bench.SETTLE_SECONDS:
+                    cap = None
                 for i in range(n):
                     _f, t0, t1, tf, t2, ai, _aux = metrics_wire._RECORD.unpack_from(
                         buf, i * rec)
                     # Sensor frame indices are consecutive; a jump means frames the pipeline
                     # never processed -- i.e. the critical path could not keep up with the
                     # camera. Surfaced in the UI so an over-heavy kernel is obvious.
-                    if st["last_frame"] is not None and _f > st["last_frame"] + 1:
-                        st["gap_count"] += int(_f - st["last_frame"] - 1)
+                    prev_f = st["last_frame"]
+                    if prev_f is not None and _f > prev_f + 1:
+                        st["gap_count"] += int(_f - prev_f - 1)
                     st["last_frame"] = _f
                     if warming:
                         continue  # discard this run's warmup/settling window entirely
@@ -522,6 +542,7 @@ def host_worker(host_id, alias, rdir):
                     # tf is absent (0) the whole span stays attributed to compute, matching the
                     # pre-v2 meaning rather than fabricating a split.
                     have_tf = tf > 0
+                    pr = tr = a = None
                     c = ((t2 - tf) if have_tf else (t2 - t1)) / 1e6  # milliseconds
                     st["compute"].append(c)
                     if have_tf:
@@ -545,8 +566,42 @@ def host_worker(host_id, alias, rdir):
                         st["transport"].append(tr)
                         if tr > st["run_max_transport"]:
                             st["run_max_transport"] = tr
+                    if cap is not None:
+                        cap.feed(_f, prev_f, c, pr, tr, a, now)
                 st["last_rx"] = now
             buf = buf[n * rec :]
+
+
+def host_view(host_id):
+    """The few live facts the benchmark driver needs, as a plain dict.
+
+    Deliberately narrow: the driver decides when a point is ready to capture and what provenance
+    to stamp on the result, and nothing else about the dashboard should be reachable from it.
+    """
+    with _lock:
+        st = state.get(host_id)
+        if st is None:
+            return {}
+        now = time.time()
+        started = st["run_started_at"]
+        live = (now - st["last_rx"]) < 3.0 and started is not None \
+            and (now - started) >= DISCARD_SECONDS
+        cfg = st["config"]
+        return {
+            "status": "live" if live else "not-live",
+            "run_id": st["run_id"],
+            "run_started_at": started,
+            "clocks": dict(st["clocks"] or {}),
+            "source": metrics_wire.SOURCE_NAMES.get(cfg.get("source"), "?"),
+            "gpu": metrics_wire.GPU_NAMES.get(cfg.get("gpu_target"), "?"),
+            "graphics_enabled": st["graphics"],
+        }
+
+
+# Benchmark results land next to the run files, on the Mac: determinism-lab/results/benchmarks.
+BENCH = bench.Bench(launch=lambda hid, act, cfg: launch(hid, act, cfg),
+                    host_state=host_view,
+                    store_dir=Path(__file__).resolve().parents[2] / "results" / "benchmarks")
 
 
 def snapshot():
@@ -660,6 +715,10 @@ def snapshot():
                 # or the AI process's own metrics file read over ssh (distributed build).
                 "ai_available": True,
             }
+    # Outside the state lock: the benchmark registry has its own, and taking them nested in two
+    # different orders from two different threads is how a dashboard deadlocks at 3am.
+    for host_id in out["hosts"]:
+        out["hosts"][host_id]["bench"] = BENCH.snapshot(host_id)
     return out
 
 
@@ -667,8 +726,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _json(self, payload, code=200):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        if self.path != "/control":
+        if self.path not in ("/control", "/benchmark"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", 0))
@@ -678,6 +745,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         host_id = int(body.get("host_id", 1))
+        if self.path == "/benchmark":
+            return self._benchmark(host_id, body)
         action = body.get("action", "")  # "start" | "restart" | "stop" | "graphics"
 
         # Graphics toggle: stop/start the desktop (gdm) on the measurement host. Xorg +
@@ -701,130 +770,198 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"ok":true}')
             return
 
-        load = bool(body.get("load", False))
-        show_camera = bool(body.get("show_camera", False))
-        show_depth = bool(body.get("show_depth", False))
-        if show_depth:
-            load = True  # depth map comes from the Depth Anything branch
         if host_id not in HOSTS or action not in ("start", "restart", "stop"):
             self.send_error(400)
             return
-        alias, rdir = HOSTS[host_id]
-        script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
-        gpu = 1 if body.get("gpu") == "igpu" else 0
-        # Fast restart: a "restart" is warm (pipeline was running -> FPGA powered + PTP locked),
-        # so skip the ~30-40s FPGA reset + PTP re-convergence. A cold "start" does the full reset.
-        skip_reset = "1" if action == "restart" else ""
-        # Determinism knobs -> run_app KNOBS -> --knobs. Sanitize to the known knob tokens (this
-        # string is interpolated into the ssh command, so never forward raw client input).
-        knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
-                         if k in ("k1", "k2", "k3", "k4"))
-        # Critical kernel selection + its tuning dial.
-        kernel = str(body.get("kernel", "roi"))
-        if kernel not in ("off", "roi", "nbody"):
-            kernel = "roi"
-        try:
-            bodies = max(4096, min(524288, int(body.get("bodies", 65536))))
-        except (TypeError, ValueError):
-            bodies = 65536
-        # AI input resolution: the antagonist's intensity dial (multiple of 14, one dynamic
-        # DA3 engine covers the range).
-        try:
-            ai_size = int(body.get("ai_size", 714))
-        except (TypeError, ValueError):
-            ai_size = 714
-        if ai_size % 14 or not (98 <= ai_size <= 1400):
-            ai_size = 714
-        # Topology: 1 = the critical_ucxx two-process build (critical + ai joined by UCXX),
-        # empty = the single-process critical_under_load build. Coerced to a literal so nothing
-        # from the client reaches the ssh command line.
-        distributed = "1" if body.get("distributed") else ""
-        # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
-        # server when their CUDA context is created -- the daemon must be up before the app starts.
-        mps = "1" if body.get("mps") else ""
-        hsb = HSB.get(host_id, {})
-        hsb_env = ""
-        if hsb:
-            hsb_env = f" HOLOLINK_IP={hsb['ip']} EXPANDER={hsb['expander']}"
-        # Model choice, coerced to a known value so nothing from the client reaches the ssh
-        # command line. Falls back to the default rather than erroring: an unknown model should
-        # start something sensible, not refuse to run.
-        ai_model = str(body.get("ai_model", "") or DEFAULT_AI_MODEL)
-        if ai_model not in AI_MODELS:
-            ai_model = DEFAULT_AI_MODEL
-        engine_env = ""
-        engines = HOST_ENGINE.get(host_id)
-        if engines:
-            engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
-        env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
-               f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-               f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
-        # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
-        # per-host default. Clamped server-side too -- an unrealizable split does not fail
-        # politely, it dies at graph activation.
-        if host_id in GREENCTX_SMS:
-            crit_sms, load_sms = GREENCTX_SMS[host_id]
-            total = crit_sms + load_sms
-            try:
-                req = int(body.get("critical_sms") or 0)
-            except (TypeError, ValueError):
-                req = 0
-            if 0 < req < total:
-                crit_sms, load_sms = req, total - req
-            env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
-        with _lock:
-            state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
-            if action != "stop":
-                state[host_id]["distributed"] = bool(distributed)
-                state[host_id]["mps"] = bool(mps)
-                state[host_id]["ai_model"] = ai_model
-        if action == "stop":
-            cmd = f"{env} bash {script} stop"
-        else:
-            flags = " ".join(f for f, on in [("--load", load), ("--show-camera", show_camera),
-                                             ("--show-depth", show_depth)] if on)
-            cmd = f"{env} bash {script} start {flags}"
-        # fire-and-forget; the dashboard will pick up the new run file automatically
-        subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        launch(host_id, action, body)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
 
+    def _benchmark(self, host_id, body):
+        """Registry + driver control. One endpoint, an `action` field, same shape as /control."""
+        action = body.get("action", "")
+        if host_id not in HOSTS:
+            return self._json({"ok": False, "error": "unknown host"}, 400)
+        if action == "register":
+            # The stored config IS the /control request body. Storing the request rather than a
+            # parsed summary is what makes a registered experiment replayable: there is no second
+            # translation step that could drift from what the dashboard's own buttons send.
+            exp = BENCH.register(host_id, body.get("config") or {}, body.get("label", ""),
+                                 body.get("repeats", 1), body.get("samples", 0))
+            return self._json({"ok": True, "experiment": exp})
+        if action == "unregister":
+            BENCH.unregister(host_id, int(body.get("id", 0)))
+            return self._json({"ok": True})
+        if action == "clear_queue":
+            BENCH.clear_queue(host_id)
+            return self._json({"ok": True})
+        if action == "clear_results":
+            BENCH.clear_results(host_id)
+            return self._json({"ok": True})
+        if action == "run":
+            ok, err = BENCH.start(host_id)
+            return self._json({"ok": ok, "error": err}, 200 if ok else 409)
+        if action == "stop":
+            BENCH.stop()
+            return self._json({"ok": True})
+        return self._json({"ok": False, "error": "unknown action"}, 400)
+
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            body = (WEB_DIR / "index.html").read_bytes()
-            # Stamp the page's own mtime + size into it so the running build is visible in the
-            # UI. Without this there is no way to tell a stale cached page from a current one,
-            # which has already cost a debugging session: the served file was correct while the
-            # browser was executing an older copy.
-            stamp = time.strftime("%H:%M:%S", time.localtime((WEB_DIR / "index.html").stat().st_mtime))
-            body = body.replace(b"__BUILD_STAMP__", f"{stamp}·{len(body) // 1024}k".encode())
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            # This file changes constantly during development and the browser has no way to know.
-            # Never cache it.
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Expires", "0")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path == "/stream":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            try:
-                while True:
-                    self.wfile.write(f"data: {json.dumps(snapshot())}\n\n".encode())
-                    self.wfile.flush()
-                    time.sleep(1 / 15)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            return self._serve_page()
+        if self.path == "/stream":
+            return self._serve_stream()
+        if self.path.startswith("/benchmark/export"):
+            return self._serve_export()
+        self.send_error(404)
+
+    def _serve_export(self):
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(self.path).query)
+        host_id = int(q["host_id"][0]) if q.get("host_id") else None
+        if (q.get("fmt") or ["csv"])[0] == "json":
+            body = json.dumps([r for r in BENCH.results
+                               if host_id is None or r["host_id"] == host_id],
+                              indent=1).encode()
+            ctype, ext = "application/json", "json"
         else:
-            self.send_error(404)
+            body = BENCH.csv(host_id).encode()
+            ctype, ext = "text/csv", "csv"
+        name = f"determinism-lab-benchmark{'-host' + str(host_id) if host_id else ''}.{ext}"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_page(self):
+        body = (WEB_DIR / "index.html").read_bytes()
+        # Stamp the page's own mtime + size into it so the running build is visible in the UI.
+        # Without this there is no way to tell a stale cached page from a current one, which has
+        # already cost a debugging session: the served file was correct while the browser was
+        # executing an older copy.
+        stamp = time.strftime("%H:%M:%S",
+                              time.localtime((WEB_DIR / "index.html").stat().st_mtime))
+        body = body.replace(b"__BUILD_STAMP__", f"{stamp}·{len(body) // 1024}k".encode())
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        # This file changes constantly during development and the browser has no way to know.
+        # Never cache it.
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            while True:
+                self.wfile.write(f"data: {json.dumps(snapshot())}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(1 / 15)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def launch(host_id, action, body):
+    """Start / restart / stop the measurement app on a host with a given configuration.
+
+    Shared by the /control endpoint and the benchmark driver, deliberately: a benchmark point has
+    to be launched by EXACTLY the same path a hand-driven run uses, or the table would be
+    describing a configuration the dashboard cannot reproduce. `body` is the same dict the UI
+    posts, which is also what a registered experiment stores -- so replaying an experiment is
+    replaying a request.
+    """
+    alias, rdir = HOSTS[host_id]
+    load = bool(body.get("load", False))
+    show_camera = bool(body.get("show_camera", False))
+    show_depth = bool(body.get("show_depth", False))
+    if show_depth:
+        load = True  # depth map comes from the Depth Anything branch
+    script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
+    gpu = 1 if body.get("gpu") == "igpu" else 0
+    # so skip the ~30-40s FPGA reset + PTP re-convergence. A cold "start" does the full reset.
+    skip_reset = "1" if action == "restart" else ""
+    # Determinism knobs -> run_app KNOBS -> --knobs. Sanitize to the known knob tokens (this
+    # string is interpolated into the ssh command, so never forward raw client input).
+    knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
+                     if k in ("k1", "k2", "k3", "k4"))
+    # Critical kernel selection + its tuning dial.
+    kernel = str(body.get("kernel", "roi"))
+    if kernel not in ("off", "roi", "nbody"):
+        kernel = "roi"
+    try:
+        bodies = max(4096, min(524288, int(body.get("bodies", 65536))))
+    except (TypeError, ValueError):
+        bodies = 65536
+    # AI input resolution: the antagonist's intensity dial (multiple of 14, one dynamic
+    # DA3 engine covers the range).
+    try:
+        ai_size = int(body.get("ai_size", 714))
+    except (TypeError, ValueError):
+        ai_size = 714
+    if ai_size % 14 or not (98 <= ai_size <= 1400):
+        ai_size = 714
+    # Topology: 1 = the critical_ucxx two-process build (critical + ai joined by UCXX),
+    # empty = the single-process critical_under_load build. Coerced to a literal so nothing
+    # from the client reaches the ssh command line.
+    distributed = "1" if body.get("distributed") else ""
+    # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
+    # server when their CUDA context is created -- the daemon must be up before the app starts.
+    mps = "1" if body.get("mps") else ""
+    hsb = HSB.get(host_id, {})
+    hsb_env = ""
+    if hsb:
+        hsb_env = f" HOLOLINK_IP={hsb['ip']} EXPANDER={hsb['expander']}"
+    # Model choice, coerced to a known value so nothing from the client reaches the ssh
+    # command line. Falls back to the default rather than erroring: an unknown model should
+    # start something sensible, not refuse to run.
+    ai_model = str(body.get("ai_model", "") or DEFAULT_AI_MODEL)
+    if ai_model not in AI_MODELS:
+        ai_model = DEFAULT_AI_MODEL
+    engine_env = ""
+    engines = HOST_ENGINE.get(host_id)
+    if engines:
+        engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
+    env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
+           f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
+           f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
+    # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
+    # per-host default. Clamped server-side too -- an unrealizable split does not fail
+    # politely, it dies at graph activation.
+    if host_id in GREENCTX_SMS:
+        crit_sms, load_sms = GREENCTX_SMS[host_id]
+        total = crit_sms + load_sms
+        try:
+            req = int(body.get("critical_sms") or 0)
+        except (TypeError, ValueError):
+            req = 0
+        if 0 < req < total:
+            crit_sms, load_sms = req, total - req
+        env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
+    with _lock:
+        state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
+        if action != "stop":
+            state[host_id]["distributed"] = bool(distributed)
+            state[host_id]["mps"] = bool(mps)
+            state[host_id]["ai_model"] = ai_model
+    if action == "stop":
+        cmd = f"{env} bash {script} stop"
+    else:
+        flags = " ".join(f for f, on in [("--load", load), ("--show-camera", show_camera),
+                                         ("--show-depth", show_depth)] if on)
+        cmd = f"{env} bash {script} start {flags}"
+    # fire-and-forget; the dashboard will pick up the new run file automatically
+    subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main():

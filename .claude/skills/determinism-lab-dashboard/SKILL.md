@@ -108,6 +108,42 @@ Toggles that change **host** state (like stopping the desktop) apply immediately
 change the **pipeline** are staged and applied on the next start. That distinction is worth
 knowing before concluding a control "did nothing".
 
+## Registered experiments and the benchmark driver
+
+The charts show what a machine is doing now. The **Benchmark** section answers the other question
+— what a configuration measures, reproducibly, so it can go in a table next to another one.
+
+- **Register Experiment** adds the configuration currently *staged in the controls* — not what is
+  running — to that host's queue, with a label, a repeat count and a sample target. Dial in a
+  config, register, change one thing, register again: the queue is your matrix. Registering never
+  disturbs a run in progress, and the queue is persisted, so it survives an aggregator restart.
+- **Run Benchmark** runs the queue in order. Each point is launched, given a settle window, then
+  sampled to its target, and the results table fills in as it goes.
+
+Two decisions inside that loop are worth knowing, because they are what make the rows comparable:
+
+**Every measured point is a warm restart, including the first.** If the app is not already up, the
+driver does one cold start and throws it away. Otherwise point 1 would be paying an FPGA reset and
+PTP re-convergence that no other point pays, and would be the odd row in its own table.
+
+**A capture is bound to a run id.** If the run changes underneath it — someone hits Restart, or a
+launch lands late — that sample set is discarded rather than half-filled with two runs' data.
+
+Every row carries its full config, its source and GPU, and the **clock-lock state at the time it
+was taken**, because by the time anyone reads the table the machine has moved on. Rows taken on an
+unlocked GPU are flagged `UNLOCKED` and are not comparable with locked ones; rows that never
+reached their sample target are flagged `SHORT`, which usually means the pipeline was dropping
+frames because it was over budget.
+
+The table has a tab per measurement plus a summary, and exports to CSV or JSON. Results are also
+written to `results/benchmarks/` on the machine running the aggregator as they are collected — a
+measurement that exists only in a browser tab is one refresh away from needing to be re-run.
+
+Sampling policy lives in `dashboard/server/bench.py`, with the reasoning next to each number.
+Defaults: 2000 samples (twice what p99 needs, deliberately not enough for p99.9, which is why
+none is reported) and a 10 s settle. See `determinism-lab-benchmark` for how to interpret any of
+it.
+
 ## Adding a measurement or a chart
 
 The record layout is defined once in `src/common/metrics_wire.hpp` and mirrored in

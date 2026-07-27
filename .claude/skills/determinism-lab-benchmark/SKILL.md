@@ -53,12 +53,19 @@ absolute value as the bridge's, not the machine's.
 1. **Change one thing.** Knob A/Bs must hold kernel, body count, AI resolution, viewers,
    topology and engine fixed.
 2. **Let it settle.** Discard the first seconds of every run: first-frame CUDA/TensorRT init,
-   Holoviz warmup and GPU clock ramp are not steady state.
+   Holoviz warmup and GPU clock ramp are not steady state. Measured rather than guessed here — the
+   transient is confined to the first ~2 s, and the benchmark driver discards 10 s. An earlier
+   estimate of 30 s was wrong by more than 10×, in the safe direction but at real cost in bench
+   time per point. `scripts/settle_profile.py` re-measures it on a long run.
 3. **Short runs for A/B, long runs only for rare spikes.** A minute is plenty to compare p50 and
    spread. Chasing a tail event is a different exercise and needs far longer.
 4. **Quote spread, not just p50.** This is a *determinism* lab — p99, max and standard deviation
    are the point. A change that improves p50 and worsens p99 has made things worse.
-5. **State n.** p99 over a couple of thousand samples is thin; p99.9 over that is meaningless.
+5. **State n, and do not quote a percentile it cannot support.** A percentile needs roughly
+   n ≥ 10/(1−p) before it stops being decided by which particular frames happened to be slow:
+   1000 for p99, 10000 for p99.9. The default 2000 samples is twice what p99 needs and nowhere
+   near p99.9, which is why nothing in the lab reports one. `max` is a single observation, not an
+   estimate of anything — quote it as the worst frame seen, not as a bound.
 6. **Re-measure the baseline in the same session.** These machines drift with thermal state and
    with whatever else is running.
 7. **Confirm the GPU clocks are locked first.** An unlocked GPU changes clock under load and heat,
@@ -103,7 +110,27 @@ rather than picking the best-looking point.
 
 ## Running a comparison
 
-Drive it through the launcher so every run is configured the same way:
+Use the dashboard's **Benchmark** section rather than driving runs by hand. It exists because
+every rule above is easy to state and easy to violate by accident, and the driver enforces the
+mechanical ones for you: a fixed sample count per point, a settle window discarded from every run,
+a warm restart for every point including the first, and a capture bound to one run id so two runs
+can never blend into one row.
+
+Set the controls to a configuration, click **Register Experiment**, change one thing, register
+again — the queue is your matrix. Then **Run Benchmark**. Defaults are 2000 samples and a 10 s
+settle per point (~40 s each), both configurable per experiment; repeats default to 1.
+
+Each result row carries its full configuration, source, GPU and **the clock-lock state at the time
+it was taken**, and is flagged if the GPU was unlocked or the capture came up short. Export to CSV
+or JSON from the table. Results are also written to `results/benchmarks/` beside the aggregator as
+they are collected.
+
+What the driver does *not* decide for you is still yours: whether the comparison is one variable,
+whether the configuration is inside budget, whether n supports the percentile you are about to
+quote, and whether the baseline was re-measured in this session.
+
+By hand, when you want something the driver does not cover — a dial sweep, or a run longer than a
+capture:
 
 ```bash
 ssh <host> 'SOURCE=<roce|v4l2> HOST_ID=<n> KERNEL=nbody BODIES=<n> AI_SIZE=<n> \

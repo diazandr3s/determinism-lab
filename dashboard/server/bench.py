@@ -1,0 +1,467 @@
+"""Determinism Lab benchmarking — registered experiments, fixed-N capture, driver loop.
+
+The live dashboard answers "what is this machine doing right now". This module answers the other
+question: "what does this configuration measure, reproducibly, so I can put it in a table next to
+another one". Those are different jobs and they want different sampling.
+
+Three pieces:
+
+  Capture   accumulates a FIXED number of samples from one run, after a settle window, for every
+            span the run produces. Pure accumulator, fed from the aggregator's reader thread.
+  Registry  the list of experiments the user has registered (a full config + repeats + label),
+            and the results collected so far. Persisted, so a matrix survives an aggregator
+            restart and results are never only in a browser tab.
+  Driver    the loop: launch a point, wait for it to actually be live, capture, next.
+
+Why capture separately instead of reading the live window: the live deques are a sliding window
+sized for charting, they start after a 3 s display warmup rather than a measurement settle, and
+they keep moving while you read them. A benchmark sample set has to be a closed set of n samples
+taken from a known window of one known run, or "n=2000, p99=x" does not mean anything.
+"""
+
+import csv
+import io
+import json
+import threading
+import time
+from pathlib import Path
+
+# ---------------------------------------------------------------------------------------------
+# Sampling policy. These are the two numbers that decide whether a result is defensible, so they
+# are named, explained and in one place rather than sprinkled through the driver.
+
+# Percentile estimates need roughly n >= 10/(1-p) samples before the quoted quantile stops being
+# dominated by which particular frames happened to be slow: 1000 for p99, 10000 for p99.9. 2000 is
+# 2x the p99 requirement -- p99 is then the 20th worst sample, not the 2nd -- and at 60 fps it
+# costs ~33 s per point, which keeps a 16-point matrix inside 15 minutes. It is deliberately NOT
+# enough for p99.9, and nothing here reports p99.9.
+DEFAULT_SAMPLES = 2000
+
+# Discard window at the start of every run. MEASURED rather than guessed: settle_profile.py
+# buckets a 10-minute run by elapsed time and prints the opening buckets in MADs from steady
+# state. The transient is confined to the first ~2 s -- first-frame CUDA/TensorRT init, Holoviz
+# warmup, GPU clock ramp -- and everything after that is stationary. 10 s is 5x that, which buys
+# margin for the near-budget and over-budget configurations, where the pipeline takes longer to
+# reach whatever queue depth it settles at and where the transient was not separately measured.
+#
+# An earlier proposal here was 30 s, from intuition. It was wrong by more than 10x, and the only
+# reason we know is that it got measured. If you change this, measure it again.
+SETTLE_SECONDS = 10.0
+
+# A capture that cannot reach its target is finished anyway rather than hanging the whole matrix.
+# Over budget the pipeline drops frames, so 2000 samples can take far longer than 33 s; this is
+# the point past which we stop waiting and report what we have, flagged `short`.
+CAPTURE_TIMEOUT = 240.0
+
+# How long to wait for a launched point to actually start producing data. A cold start on a
+# sensor-bridge host does an FPGA reset and PTP re-convergence, which is the slow case.
+LAUNCH_TIMEOUT_WARM = 150.0
+LAUNCH_TIMEOUT_COLD = 300.0
+
+# The camera runs at 60 fps, so a frame's whole host-side path (arrival -> result ready) has this
+# long before the next frame arrives. Used only to report a miss percentage; it is not enforced.
+FRAME_BUDGET_MS = 1000.0 / 60.0
+
+SPANS = ("compute", "prep", "transport", "ai")
+
+
+def summarize(vals):
+    """Percentile summary of a sample set. The single percentile implementation in this server."""
+    if not vals:
+        return {}
+    s = sorted(vals)
+    n = len(s)
+    mean = sum(s) / n
+    var = sum((x - mean) ** 2 for x in s) / n
+    # Nearest-rank on a 0-based sorted list. No interpolation: these are observed latencies, and
+    # an interpolated p99 is a number no frame ever took.
+    q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
+    return {
+        "n": n, "min": round(s[0], 3), "mean": round(mean, 3), "p50": round(q(0.50), 3),
+        "p90": round(q(0.90), 3), "p99": round(q(0.99), 3), "max": round(s[-1], 3),
+        "std": round(var ** 0.5, 3),
+    }
+
+
+class Capture:
+    """A closed set of n samples from one run, taken after that run has settled.
+
+    Owned by the driver, fed by the aggregator's reader thread. The two never touch it at the same
+    time by construction: the reader stops feeding the moment `done` is set, and the driver only
+    reads the sample lists after seeing `done`.
+    """
+
+    def __init__(self, run_id, samples, budget_ms=FRAME_BUDGET_MS):
+        self.run_id = run_id
+        self.target = samples
+        self.budget_ms = budget_ms
+        self.data = {k: [] for k in SPANS}
+        self.gaps = 0            # frames the pipeline never delivered during the capture window
+        self.misses = 0          # frames whose host-side path exceeded the frame budget
+        self.host_frames = 0     # frames for which the host-side path was measurable
+        self.started_at = None   # wall time of the first accepted sample
+        self.done = False
+        self.aborted = None      # reason string, or None
+
+    def feed(self, frame_idx, last_frame, compute, prep, transport, ai, now):
+        if self.done:
+            return
+        if self.started_at is None:
+            self.started_at = now
+        # A jump in the sensor's frame index is a frame the pipeline never processed. Counted
+        # inside the capture window only, so it describes THIS configuration rather than including
+        # the drops every pipeline takes while starting up.
+        if last_frame is not None and frame_idx > last_frame + 1:
+            self.gaps += int(frame_idx - last_frame - 1)
+        d = self.data
+        d["compute"].append(compute)
+        if prep is not None:
+            d["prep"].append(prep)
+            # The deadline that matters is the whole host-side path: from the frame arriving to
+            # the result being ready. Reported as a percentage rather than pass/fail because "how
+            # often" is the interesting question in a determinism lab.
+            self.host_frames += 1
+            if prep + compute > self.budget_ms:
+                self.misses += 1
+        if transport is not None:
+            d["transport"].append(transport)
+        if ai is not None:
+            d["ai"].append(ai)
+        if len(d["compute"]) >= self.target:
+            self.done = True
+
+    def finish(self, reason=None):
+        self.done = True
+        if reason:
+            self.aborted = reason
+
+    def result(self):
+        return {
+            "spans": {k: summarize(v) for k, v in self.data.items()},
+            "gaps": self.gaps,
+            "budget_ms": round(self.budget_ms, 2),
+            "deadline_miss_pct": (round(100.0 * self.misses / self.host_frames, 2)
+                                  if self.host_frames else None),
+            "seconds": round((time.time() - self.started_at), 1) if self.started_at else 0.0,
+            "samples_target": self.target,
+            "short": len(self.data["compute"]) < self.target,
+            "aborted": self.aborted,
+        }
+
+
+class Bench:
+    """Experiment registry + benchmark driver, one instance for the whole aggregator.
+
+    `launch(host_id, action, config)` and `host_state(host_id)` are injected so this module never
+    imports the aggregator -- the aggregator owns ssh and the live state, this owns the schedule.
+    `host_state` must return a dict with at least run_id, status and clocks.
+    """
+
+    def __init__(self, launch, host_state, store_dir):
+        self._launch = launch
+        self._host_state = host_state
+        self.dir = Path(store_dir)
+        self._lock = threading.Lock()
+        self._captures = {}        # host_id -> Capture, armed. Read lock-free by the reader.
+        self.queue = {}            # host_id -> [experiment]
+        self.results = []          # every completed point, newest last
+        self._next_id = 1
+        self.run = None            # live driver state, or None
+        self._stop = threading.Event()
+        self._load()
+
+    # -- persistence ---------------------------------------------------------------------------
+    # Results live on disk from the moment they exist. A measurement that only exists in a browser
+    # tab is one refresh away from having to be re-run, and re-running is minutes of bench time.
+
+    def _load(self):
+        try:
+            q = json.loads((self.dir / "queue.json").read_text())
+            self.queue = {int(k): v for k, v in q.get("queue", {}).items()}
+            self._next_id = int(q.get("next_id", 1))
+        except (OSError, ValueError):
+            pass
+        try:
+            self.results = json.loads((self.dir / "results.json").read_text())
+        except (OSError, ValueError):
+            self.results = []
+
+    def _save(self):
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.dir / "queue.json").write_text(json.dumps(
+                {"queue": {str(k): v for k, v in self.queue.items()},
+                 "next_id": self._next_id}, indent=1))
+            (self.dir / "results.json").write_text(json.dumps(self.results, indent=1))
+        except OSError as exc:
+            print(f"[bench] could not persist to {self.dir}: {exc}", flush=True)
+
+    # -- registry ------------------------------------------------------------------------------
+
+    def register(self, host_id, config, label="", repeats=1, samples=DEFAULT_SAMPLES):
+        exp = {
+            "id": self._next_id,
+            "label": label or describe(config),
+            "repeats": max(1, min(20, int(repeats or 1))),
+            "samples": max(100, min(50000, int(samples or DEFAULT_SAMPLES))),
+            "config": config,
+        }
+        with self._lock:
+            self._next_id += 1
+            self.queue.setdefault(host_id, []).append(exp)
+            self._save()
+        return exp
+
+    def unregister(self, host_id, exp_id):
+        with self._lock:
+            self.queue[host_id] = [e for e in self.queue.get(host_id, []) if e["id"] != exp_id]
+            self._save()
+
+    def clear_queue(self, host_id):
+        with self._lock:
+            self.queue[host_id] = []
+            self._save()
+
+    def clear_results(self, host_id=None):
+        with self._lock:
+            self.results = [r for r in self.results
+                            if host_id is not None and r["host_id"] != host_id]
+            self._save()
+
+    # -- capture hookup ------------------------------------------------------------------------
+
+    def capture_for(self, host_id, run_id):
+        """The armed capture for this host, if it belongs to this run. Called per record."""
+        cap = self._captures.get(host_id)
+        if cap is None or cap.done:
+            return None
+        if cap.run_id != run_id:
+            # The run changed underneath the capture -- someone restarted the app, or the driver's
+            # own launch landed late. Blending two runs is exactly what the run_id guard exists to
+            # prevent, so this set is thrown away rather than half-filled.
+            cap.finish("run changed mid-capture")
+            return None
+        return cap
+
+    # -- driver --------------------------------------------------------------------------------
+
+    def start(self, host_id):
+        with self._lock:
+            if self.run and self.run.get("active"):
+                return False, "a benchmark is already running"
+            points = []
+            for exp in self.queue.get(host_id, []):
+                for r in range(exp["repeats"]):
+                    points.append((exp, r + 1))
+            if not points:
+                return False, "no experiments registered"
+            self.run = {"active": True, "host_id": host_id, "total": len(points), "index": 0,
+                        "point": None, "repeat": 0, "phase": "starting", "captured": 0,
+                        "target": 0, "started_at": time.time(), "message": "", "batch": []}
+        self._stop.clear()
+        threading.Thread(target=self._drive, args=(host_id, points), daemon=True).start()
+        return True, ""
+
+    def stop(self):
+        self._stop.set()
+        cap = self._captures.get((self.run or {}).get("host_id"))
+        if cap:
+            cap.finish("stopped by user")
+
+    def _set(self, **kw):
+        with self._lock:
+            if self.run:
+                self.run.update(kw)
+
+    def _drive(self, host_id, points):
+        try:
+            self._drive_inner(host_id, points)
+        except Exception as exc:  # a crashed driver must not look like a finished one
+            import traceback
+            traceback.print_exc()
+            self._set(active=False, phase="failed", message=f"driver error: {exc}")
+        finally:
+            self._captures.pop(host_id, None)
+            with self._lock:
+                if self.run:
+                    self.run["active"] = False
+                self._save()
+
+    def _drive_inner(self, host_id, points):
+        # Every measured point is a WARM restart, including the first. A cold start does an FPGA
+        # reset and PTP re-convergence on the sensor-bridge hosts; a warm one does not. Mixing the
+        # two inside a matrix would make point 1 incomparable to the rest for no benefit, so if
+        # the app is not already up we bring it up once, throw that run away, and measure only
+        # warm restarts from then on.
+        if not self._running(host_id):
+            self._set(phase="priming", message="cold start (discarded) so every point is warm")
+            self._launch(host_id, "start", points[0][0]["config"])
+            if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
+                self._set(active=False, phase="failed",
+                          message="the app never came up for the priming start")
+                return
+
+        for i, (exp, repeat) in enumerate(points):
+            if self._stop.is_set():
+                self._set(active=False, phase="stopped", message="stopped by user")
+                return
+            self._set(index=i, point=exp["label"], repeat=repeat, phase="launching",
+                      captured=0, target=exp["samples"], message="")
+            prev_run = (self._host_state(host_id) or {}).get("run_id")
+            self._launch(host_id, "restart", exp["config"])
+            if not self._wait_live(host_id, prev_run, LAUNCH_TIMEOUT_WARM):
+                self._record_failure(host_id, exp, repeat, "the app never went live")
+                continue
+
+            st = self._host_state(host_id) or {}
+            run_id = st.get("run_id")
+            self._set(phase="settling")
+            # The settle window is timed from the run's first record, which the aggregator already
+            # tracks -- not from here, which would start the clock before the app has a pipeline.
+            deadline = time.time() + SETTLE_SECONDS + 30
+            while time.time() < deadline and not self._stop.is_set():
+                started = (self._host_state(host_id) or {}).get("run_started_at")
+                if started and (time.time() - started) >= SETTLE_SECONDS:
+                    break
+                time.sleep(0.25)
+            if self._stop.is_set():
+                self._set(active=False, phase="stopped", message="stopped by user")
+                return
+
+            self._set(phase="capturing")
+            cap = Capture(run_id, exp["samples"])
+            self._captures[host_id] = cap
+            t_end = time.time() + CAPTURE_TIMEOUT
+            while not cap.done and time.time() < t_end and not self._stop.is_set():
+                self._set(captured=len(cap.data["compute"]))
+                time.sleep(0.2)
+            if not cap.done:
+                cap.finish("timed out before reaching the sample target")
+            # The poll above exits on `done`, which is set by the sample that COMPLETES the set --
+            # so without this the bar freezes one short and reads 1999/2000 forever.
+            self._set(captured=len(cap.data["compute"]))
+            self._captures.pop(host_id, None)
+            self._record(host_id, exp, repeat, run_id, cap)
+            if self._stop.is_set():
+                self._set(active=False, phase="stopped", message="stopped by user")
+                return
+
+        self._set(active=False, phase="done", index=len(points),
+                  message="finished; the last configuration is left running")
+
+    def _running(self, host_id):
+        return (self._host_state(host_id) or {}).get("status") == "live"
+
+    def _wait_live(self, host_id, prev_run, timeout):
+        """Wait for a NEW run to be live. Keyed on run_id, not on status.
+
+        Status alone is not enough: for the first seconds after a restart the previous run's file
+        is still being tailed, so the host reports "live" while the data belongs to the run we are
+        replacing. Requiring a different run_id is what makes the capture belong to this point.
+        """
+        end = time.time() + timeout
+        while time.time() < end and not self._stop.is_set():
+            st = self._host_state(host_id) or {}
+            if st.get("status") == "live" and st.get("run_id") != prev_run:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _record(self, host_id, exp, repeat, run_id, cap):
+        st = self._host_state(host_id) or {}
+        row = {
+            "host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
+            "repeat": repeat, "repeats": exp["repeats"], "run_id": run_id,
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "config": exp["config"],
+            # Provenance that decides whether the row can be compared with another one at all. An
+            # unlocked GPU makes a result incomparable, and that fact has to travel WITH the row --
+            # by the time anyone reads the table, the machine's state has moved on.
+            "clocks": st.get("clocks") or {},
+            "source": st.get("source"), "gpu": st.get("gpu"),
+            "graphics_enabled": st.get("graphics_enabled"),
+        }
+        row.update(cap.result())
+        with self._lock:
+            self.results.append(row)
+            if self.run:
+                self.run.setdefault("batch", []).append(row)
+            self._save()
+
+    def _record_failure(self, host_id, exp, repeat, why):
+        with self._lock:
+            row = {"host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
+                   "repeat": repeat, "repeats": exp["repeats"], "run_id": None,
+                   "at": time.strftime("%Y-%m-%d %H:%M:%S"), "config": exp["config"],
+                   "spans": {}, "gaps": 0, "deadline_miss_pct": None, "seconds": 0.0,
+                   "samples_target": exp["samples"], "short": True, "aborted": why,
+                   "clocks": {}, "source": None, "gpu": None, "graphics_enabled": None}
+            self.results.append(row)
+            if self.run:
+                self.run.setdefault("batch", []).append(row)
+            self._save()
+
+    # -- views ---------------------------------------------------------------------------------
+
+    def snapshot(self, host_id):
+        with self._lock:
+            run = dict(self.run) if self.run and self.run.get("host_id") == host_id else None
+            if run:
+                run.pop("batch", None)
+            return {
+                "queue": list(self.queue.get(host_id, [])),
+                "run": run,
+                "results": [r for r in self.results if r["host_id"] == host_id],
+                "settle_s": SETTLE_SECONDS,
+                "default_samples": DEFAULT_SAMPLES,
+            }
+
+    def csv(self, host_id=None):
+        rows = [r for r in self.results if host_id is None or r["host_id"] == host_id]
+        cols = ["at", "host_id", "label", "repeat", "run_id", "samples_target", "short",
+                "gaps", "deadline_miss_pct", "budget_ms", "seconds", "clocks_locked",
+                "clocks_sm_mhz", "source", "gpu", "graphics_enabled"]
+        cfg_keys = sorted({k for r in rows for k in (r.get("config") or {})})
+        stat_keys = ("n", "min", "mean", "p50", "p90", "p99", "max", "std")
+        cols += [f"cfg_{k}" for k in cfg_keys]
+        cols += [f"{s}_{k}" for s in SPANS for k in stat_keys]
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            flat = {c: r.get(c) for c in cols}
+            flat["clocks_locked"] = (r.get("clocks") or {}).get("locked")
+            flat["clocks_sm_mhz"] = (r.get("clocks") or {}).get("sm_mhz")
+            for k in cfg_keys:
+                flat[f"cfg_{k}"] = (r.get("config") or {}).get(k)
+            for s in SPANS:
+                st = (r.get("spans") or {}).get(s) or {}
+                for k in stat_keys:
+                    flat[f"{s}_{k}"] = st.get(k)
+            w.writerow(flat)
+        return buf.getvalue()
+
+
+def describe(cfg):
+    """A short human label for a configuration, used when the user does not supply one.
+
+    Names only what is on, because a label listing every default reads as noise and the config
+    travels with the row anyway.
+    """
+    bits = []
+    k = cfg.get("kernel", "roi")
+    bits.append(f"nbody {cfg.get('bodies', 0) // 1024}k" if k == "nbody" else f"kernel {k}")
+    if cfg.get("load"):
+        bits.append(f"{cfg.get('ai_model', 'AI')} @{cfg.get('ai_size', '?')}")
+    else:
+        bits.append("no AI")
+    knobs = [n for n, on in (("K1", cfg.get("rtos")), ("K2", cfg.get("pin")),
+                             ("K3", cfg.get("greenctx"))) if on]
+    if cfg.get("greenctx") and cfg.get("critical_sms"):
+        knobs[-1] = f"K3/{cfg['critical_sms']}sm"
+    bits.append("+".join(knobs) if knobs else "no knobs")
+    if cfg.get("distributed"):
+        bits.append("distributed")
+    if cfg.get("cam") or cfg.get("depth"):
+        bits.append("viewers")
+    return " · ".join(bits)

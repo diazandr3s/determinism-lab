@@ -70,6 +70,11 @@ preparation going from ~1 ms to ~35 ms is not preparation getting slower, it is 
 drawing conclusions, check whether the configuration is inside budget at all. If it is not, the
 only honest statements are about the over-budget regime itself.
 
+**An engine benchmark is not an in-pipeline number.** The engine build reports the cost of one
+inference. The AI span additionally covers the branch's own demosaic, format conversion and
+resize, which on an integrated GPU roughly doubles it. Choosing a resolution from the engine
+table alone can put a machine over budget while the table said it had headroom.
+
 **A slow number may be a workload sized for another machine.** A body count that is comfortable
 on a discrete GPU can be crushing on an integrated one. If a machine looks pathologically slow,
 sweep the dial down before concluding the platform is at fault — the knee is usually sharp.

@@ -1107,12 +1107,14 @@ function refresh(hostId) {
         `covers every size here: changing it is a restart, not a rebuild.&#10;` +
         `Sizes are multiples of 14 (ViT patch size). Watch the GPU readout beside the status to ` +
         `see the duty cycle move.&#10;&#10;` +
-        `Measured share of the 16.7 ms budget for one inference (BASE / SMALL):&#10;` +
+        `Engine benchmark, share of the 16.7 ms budget for ONE INFERENCE (BASE / SMALL):&#10;` +
         `  discrete GPU   294²  15% / 13%   714²  36% / 18%   1400² 209% / 98%&#10;` +
-        `  Thor iGPU      294²  32% / 20%   714² 116% / 66%   1400² 637% / 353%&#10;` +
-        `Note 714² on the iGPU: BASE is over budget and SMALL is not — that pair is the clearest ` +
-        `demonstration of a contended pipeline that still holds. Your machine will differ; the ` +
-        `engine build prints its own table.">` +
+        `  Thor iGPU      294²  32% / 20%   714² 116% / 66%   1400² 637% / 353%&#10;&#10;` +
+        `Those are the ENGINE alone. The AI row measures the whole branch — its own demosaic, ` +
+        `format conversion and resize as well — which on an integrated GPU costs about as much ` +
+        `again. Measured in-pipeline on the Thor iGPU with SMALL: 294² = 9 ms, 504² = 15 ms, ` +
+        `714² tips over and the pipeline queues. So treat the table as a floor, not a forecast, ` +
+        `and read the AI row for the truth.">` +
           AI_SIZES.map(([v, l]) =>
             `<option value="${v}"${d.ai_size === v ? " selected" : ""}>Input Res: ${l}</option>`).join("") +
         `</select>`) +

@@ -101,9 +101,16 @@ build hits it.
 ssh <host> 'ls -la ~/determinism-lab/models/*.engine'
 ```
 
-Read the benchmark table the script prints — it is the most useful output. It tells you, per
-resolution, what fraction of a frame period this antagonist will consume on this machine, which
-is exactly the dial you will use when benchmarking. Record it.
+Read the benchmark table the script prints — it is the most useful output. Record it.
+
+**It is a floor, not a forecast.** Those numbers are the engine alone. The AI branch the lab
+measures also does its own demosaic, format conversion and resize before the inference, and on
+an integrated GPU that preprocessing costs about as much again. Measured on one Thor iGPU with
+SMALL: the engine table said 6.6 ms at 504², the in-pipeline AI span was 14.7 ms; at 714² the
+table said 11 ms and the pipeline tipped over budget entirely and began queueing.
+
+So use the table to choose a starting resolution, then read the AI row for the truth. A machine
+can look comfortable in the engine benchmark and be over budget in the pipeline.
 
 Then point the machine at its engine (dashboard `HOST_ENGINE`, or `ENGINE=` for a direct
 launch) and confirm the AI chart fills. If it starts and the chart stays empty, go to

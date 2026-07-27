@@ -83,6 +83,19 @@ ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
 | Colours wrong, "almost like the demosaic is broken", worse as more branches are enabled | The image-correction operator works **in place** and re-emits the same entity. Several of them on one fan-out correct the same buffer repeatedly and race. This also corrupts the critical path's own input | Correct once, fan out afterwards. Demosaic consumers are read-only and safe |
 | Colours wrong consistently, independent of branches | Hardcoded CFA phase or CSI pixel format that does not match the sensor | Read both from the sensor, never hardcode |
 
+### A control is greyed out, or a capability seems missing
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| A button is disabled on a machine that demonstrably supports the feature | A hardcoded per-host capability table that was accurate when written and is now stale. The comment next to it will confidently explain why the capability is absent | Probe the machine instead. Where the host can answer ("is this binary present", "is there an RDMA device"), ask it rather than tabulating it |
+| A machine reports a front-end or GPU it does not have | Same class: a per-host constant rather than something the run reports | Have the run report what it actually used, and derive the UI from that |
+| A measurement row is greyed out on a machine that has the hardware for it | Availability derived from a static table rather than from the run | Derive from the source the run reported |
+
+This category has recurred more than any other in this project. The tell is always the same: a
+per-host constant that was correct on the day it was written, with a comment explaining why,
+and nothing that updates either when the machine changes. If a fact can drift, do not store it
+next to a comment -- store the question and ask the machine.
+
 ### Numbers look implausible
 
 | Symptom | Cause | Fix |

@@ -53,6 +53,13 @@ Two of these bite if you get them wrong:
 
 Restart the aggregator after editing; these are read at startup.
 
+**Capability is probed, not tabulated.** Whether a machine can run the distributed topology is
+answered by the host (does the binary exist?), folded into the status poll the aggregator
+already makes. Static per-host capability tables in the UI exist only to cover the moment before
+the first probe lands. If you are tempted to add a machine to such a table, check first whether
+the host could answer the question directly -- a stale table is the most common reason a control
+is greyed out on a machine that supports the feature perfectly well.
+
 ## The four rows
 
 Same four spans as everywhere else — see `determinism-lab-benchmark` for what they mean and how

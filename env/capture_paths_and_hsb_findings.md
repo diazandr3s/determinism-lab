@@ -89,7 +89,25 @@ It writes through `input_tensor->pointer()` and re-emits the same entity. Three 
 one fan-out, so the same frame was corrected up to three times, racing. Enabling a *viewer*
 silently changed the pixels the *critical path* measured. Now corrected once, fanned out after.
 
-### 5. CoE needs nothing from a human
+### 5. Static per-host tables go stale, silently and repeatedly
+
+Four separate bugs this project hit are the same bug:
+
+| Static assumption | How it failed |
+|---|---|
+| `source` / `gpu_target` hardcoded in the sidecar | A socket-path host reported itself as RoCE + dGPU |
+| GPU selection as "the one that is not integrated" | Distributed mode never started on an integrated-only host |
+| `transport_available` from a per-host table | Would hide photon->memory once a webcam host gains a sensor bridge |
+| `distributed` capability from a per-host table | Button greyed out on a host that runs the topology fine |
+
+Every one was accurate the day it was written, carried a comment explaining why, and became
+wrong when the machine changed. Nothing updates a comment.
+
+The rule that keeps falling out: **where the machine can answer, ask it.** Whether a binary
+exists, whether an RDMA device is present, which receiver is in the graph, what the run actually
+used — all of these are cheap to probe and expensive to tabulate.
+
+### 6. CoE needs nothing from a human
 
 Interface and the bridge's MAC come from the enumeration metadata the app already has
 (`interface`, `mac_id`) — the same source hololink's own player uses. A hand-typed MAC would be

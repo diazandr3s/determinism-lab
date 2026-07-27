@@ -51,6 +51,7 @@
 #include "knobs/knobs.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "common/platform_probe.hpp"
 #include "operators/arrival_stamp/arrival_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
@@ -1001,12 +1002,16 @@ int main(int argc, char** argv)
         show_depth = false;
     }
     // Reflect load state into the knobs bitmask so the dashboard annotates it (b0=load).
+    // Report the front-end and GPU this run ACTUALLY uses. These drive the dashboard's app graph
+    // and row titles, and the HSB branch used to be hardcoded to roce/dgpu -- so the Mini, which
+    // has neither an RDMA NIC nor a discrete GPU, drew a "ROCE receiver" box and titled its first
+    // chart "sensor readout + HSB->RoCE transport". See src/common/platform_probe.hpp.
     if (source == "v4l2") {
-        metrics.source = 0; // usb
-        metrics.gpu_target = 1; // GB10 is an integrated GPU
+        metrics.source = determinism_lab::kSourceUsb;
     } else {
-        metrics.source = 3; // roce (T7000); refine per --transport in Stage F
+        metrics.source = determinism_lab::hsb_source_code();
     }
+    metrics.gpu_target = determinism_lab::gpu_target_code();
     if (enable_load) {
         metrics.knobs |= determinism_lab::kKnobLoad;
     }

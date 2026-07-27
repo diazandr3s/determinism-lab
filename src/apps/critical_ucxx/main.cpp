@@ -113,6 +113,7 @@
 #include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "common/platform_probe.hpp"
 #include "knobs/knobs.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
 #include "operators/arrival_stamp/arrival_stamp.hpp"
@@ -302,6 +303,21 @@ public:
             add_flow(prep_stamp, instrumentation, { { "output", "input" } });
         }
         add_flow(format_converter, sender, { { "tensor", "in" } });
+
+        // Second tee for the camera viewer, matching the HSB path. Without it --show-camera was
+        // accepted on the webcam front-end but nothing ever listened on base+1, so camviz sat in
+        // its connect retry forever. Same async/non-blocking contract as the AI tee, so a stalled
+        // or absent viewer cannot push back on the critical path.
+        if (cfg_.show_camera) {
+            auto cam_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_cam",
+                Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 1),
+                Arg("listen", true));
+            auto cam_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_cam",
+                Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
+                Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
+            cam_sender->enable_metadata(false);
+            add_flow(format_converter, cam_sender, { { "tensor", "in" } });
+        }
 
         std::vector<std::shared_ptr<Operator>> critical_ops {
             std::static_pointer_cast<Operator>(source),
@@ -704,7 +720,24 @@ public:
             Arg("endpoint", endpoint), Arg("tag", cfg_.ucxx_tag + 2),
             Arg("buffer_size", cfg_.wire_bytes()), Arg("receive_on_device", true),
             Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
+        auto holoviz = make_operator<ops::HolovizOp>("holoviz_camera", Arg("headless", false),
+            Arg("framebuffer_srgb", true),
+            Arg("window_title", std::string("Determinism Lab -- Camera")));
 
+        // What arrives on the wire depends on the front-end, and this used to assume Bayer
+        // unconditionally. The webcam path tees off the FormatConverter, so the frame is already
+        // RGBA and displayable -- running a Bayer unpack over it would be wrong even where the
+        // operators exist. They do not exist everywhere: ImageProcessorOp comes from hololink,
+        // which is not built on a host with no sensor bridge, so the unguarded version also broke
+        // the Spark build outright.
+        if (cfg_.source == "v4l2") {
+            receiver->enable_metadata(false);
+            holoviz->enable_metadata(false);
+            add_flow(receiver, holoviz, { { "out", "receivers" } });
+            return;
+        }
+
+#ifdef HAVE_HOLOLINK
         auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
             "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
             Arg("pixel_format", 0));
@@ -713,9 +746,6 @@ public:
         auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
             Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
             Arg("interpolation_mode", 0));
-        auto holoviz = make_operator<ops::HolovizOp>("holoviz_camera", Arg("headless", false),
-            Arg("framebuffer_srgb", true),
-            Arg("window_title", std::string("Determinism Lab -- Camera")));
 
         for (auto& op : { std::static_pointer_cast<Operator>(receiver),
                  std::static_pointer_cast<Operator>(image_processor),
@@ -727,6 +757,11 @@ public:
         add_flow(receiver, image_processor, { { "out", "input" } });
         add_flow(image_processor, demosaic, { { "output", "receiver" } });
         add_flow(demosaic, holoviz, { { "transmitter", "receivers" } });
+#else
+        throw std::runtime_error(
+            "camviz on the HSB path needs the hololink operators, which this build does not have; "
+            "use --source v4l2");
+#endif
     }
 
 private:
@@ -931,15 +966,24 @@ int main(int argc, char** argv)
         cfg.metrics_file = cfg.metrics_dir + "/" + run_id + ".bin";
         const std::string sidecar = cfg.metrics_dir + "/" + run_id + ".json";
         if (std::FILE* j = std::fopen(sidecar.c_str(), "w")) {
-            // source=3 (roce), gpu_target=2 (dgpu): this build is HSB + dGPU only.
+            // source/gpu_target were hardcoded to roce/dgpu here with the note "this build is HSB
+            // + dGPU only". That stopped being true once this app ran on the Mini (no RDMA NIC ->
+            // LinuxReceiverOp, no discrete GPU) and the Spark (--source v4l2 -> USB webcam, GB10
+            // iGPU), and the dashboard drew the wrong front-end box and row titles for both.
+            const int64_t sidecar_source = (cfg.source == "v4l2")
+                ? determinism_lab::kSourceUsb
+                : determinism_lab::hsb_source_code();
+            const int64_t sidecar_gpu = determinism_lab::gpu_target_code();
             std::fprintf(j,
-                "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":3,"
-                "\"gpu_target\":2,\"knobs\":0,\"load\":true,\"show_camera\":false,"
+                "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
+                "\"gpu_target\":%lld,\"knobs\":0,\"load\":true,\"show_camera\":false,"
                 "\"show_depth\":false,\"camera_mode\":%d,\"frame_limit\":%lld,"
                 "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d,"
                 "\"wire_version\":%d,\"distributed\":true}\n",
                 run_id.c_str(), static_cast<long long>(now_t),
-                static_cast<long long>(cfg.host_id), cfg.camera_mode_for_sidecar,
+                static_cast<long long>(cfg.host_id),
+                static_cast<long long>(sidecar_source), static_cast<long long>(sidecar_gpu),
+                cfg.camera_mode_for_sidecar,
                 static_cast<long long>(cfg.frame_limit), cfg.kernel.c_str(),
                 static_cast<int>(cfg.bodies), static_cast<int>(cfg.ai_input_size), static_cast<int>(determinism_lab::kMetricsVersion));
             std::fclose(j);

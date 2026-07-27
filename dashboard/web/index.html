@@ -48,7 +48,13 @@
           border-radius: 0 0 10px 10px; padding: 14px; margin: 0 18px; }
   .pane.active { display: block; }
   .pane h2 { margin: 0; font-size: 14px; font-weight: 600; }
-  .panehead { display: flex; align-items: center; gap: 14px; margin: 0 0 4px; }
+  /* flex-wrap matters on the T7000, the only host with TWO gpu chips: without it the header is a
+     single unwrappable row, so the chips were squeezed against the run buttons instead of moving
+     to a second line, and the dGPU one -- the longest, "dGPU 0% - 78/300 W" -- was what got lost. */
+  .panehead { display: flex; align-items: center; gap: 14px; margin: 0 0 4px; flex-wrap: wrap; }
+  /* The chips live inside ONE span, so panehead's gap applies to that span as a single flex item
+     and never between the chips. Give the container its own layout. */
+  .gpus { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   /* Pill so the width does not jump between "idle" and "shutting down"; matches the readout
      chip beside it. min-width fits the longest label with the text centred. */
   .status { font-size: 12px; font-weight: 700; letter-spacing: .01em; border-radius: 999px;
@@ -175,7 +181,7 @@
      Neutral at rest, amber once the GPU is genuinely busy (notable, still not a fault). */
   .gpuload { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
              color: var(--text); border: 1px solid var(--edge); background: #1c2128;
-             border-radius: 999px; padding: 5px 12px; white-space: nowrap; }
+             border-radius: 999px; padding: 5px 12px; white-space: nowrap; flex: none; }
   .gpuload .lbl { color: var(--muted); font-weight: 600; }
   .gpuload.dimgpu { opacity: .55; }
   .gpuload.hot { border-color: var(--tran); color: var(--tran); background: #241d0f; }
@@ -365,6 +371,13 @@ const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
 const last = {};    // host_id -> last server snapshot (drives status/stats/chart)
+// Optimistic graphics state, held until the SERVER agrees. graphics_enabled is refreshed by a
+// host probe every 5 s, but SSE snapshots arrive at 15 Hz -- so writing the optimistic value into
+// `last` survived about 67 ms before a snapshot still carrying the OLD value overwrote it. The
+// switch visibly flipped on and straight back off, and the click looked ignored, so you had to
+// click again. One frame of optimism is useless against a 5 s confirmation; hold the intent for
+// as long as confirmation can take. host_id -> {want, until}.
+const gfxPending = {};
 // Desired config the buttons reflect, decoupled from the server. Buttons flip this
 // instantly; whether that restarts the pipeline depends on whether it's running.
 // host_id -> {load, cam, depth, pendingStart, pendingSince, runIdAtClick}
@@ -420,7 +433,7 @@ function mkPane(hostId) {
       <!-- the tab already names the machine, so this only labels what follows -->
       <h2>Status:</h2>
       <span class="status" id="status-${hostId}"></span>
-      <span id="gpuload-${hostId}"></span>
+      <span class="gpus" id="gpuload-${hostId}"></span>
       <span class="actions" id="actions-${hostId}"></span>
     </div>
     <div class="tags" id="tags-${hostId}"></div>
@@ -550,8 +563,9 @@ function measureAvailability(h) {
     p: null,   // every current build stamps the prep boundary
     t: h.transport_available ? null
        : "Photon→memory latency is unavailable on this machine — the USB webcam path has no " +
-         "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB (RoCE) machines " +
-         "expose it.",
+         "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB machines expose " +
+         "it — via RoCE or UDP sockets alike, since the stamp comes from the FPGA, not the " +
+         "transport.",
     a: h.ai_available === false
        ? "The AI workload cannot be measured in this configuration."
        : null,
@@ -618,6 +632,13 @@ function render(msg) {
     if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); }
     if (activeHost === null) setActive(hostId);
     const p = panes[hostId];
+    // Keep showing what the user asked for until the probe confirms it (or we time out and let
+    // the truth back in, so a failed gdm stop/start is not hidden forever).
+    const gp = gfxPending[hostId];
+    if (gp) {
+      if (h.graphics_enabled === gp.want || Date.now() > gp.until) delete gfxPending[hostId];
+      else h.graphics_enabled = gp.want;
+    }
     last[hostId] = h;
     if (!ui[hostId]) {
       // first sight: seed the desired config from whatever's actually running. `desired` is what
@@ -722,11 +743,22 @@ function drawFlow(hostId, h, u) {
   const gpu = (h.gpu || "?").toUpperCase();
   const CAM_MODE = {0: "IMX274 · 4K@60fps", 1: "IMX274 · 1080p@60fps", 2: "IMX274 · 4K@60fps"};
   const cam = CAM_MODE[h.camera_mode] || "IMX274 · 4K@60fps";
-  // The three leading nodes differ by source: HSB (IMX274->RoCE->CSI/Bayer) vs USB webcam
+  // The three leading nodes differ by source: HSB (IMX274->receiver->CSI/Bayer) vs USB webcam
   // (C615->V4L2 capture->FormatConverter). The critical + AI tail is identical either way.
   const isUsb = (h.source || "").toLowerCase() === "usb";
   const camLabel = isUsb ? ["USB Webcam", "C615 · 1080p@30"] : ["HSB Camera", cam];
-  const rxLabel = isUsb ? ["V4L2 capture", "USB → " + gpu] : [src + " receiver", src + " → " + gpu];
+  // Name the front-end the app REPORTS, not an assumed one. This was a two-way usb/HSB split that
+  // labelled every HSB host "ROCE receiver", which is false on the Mini: it has no RDMA NIC and
+  // takes the same HSB stream through LinuxReceiverOp over UDP sockets.
+  const srcKey = (h.source || "").toLowerCase();
+  const SRC_LABEL = {
+    usb:   {rx: "V4L2 capture",   how: "USB"},
+    linux: {rx: "Linux receiver", how: "UDP sockets"},
+    coe:   {rx: "CoE receiver",   how: "CoE"},
+    roce:  {rx: "RoCE receiver",  how: "RoCE"},
+  };
+  const sl = SRC_LABEL[srcKey] || {rx: src + " receiver", how: src};
+  const rxLabel = [sl.rx, sl.how + " → " + gpu];
   // This node is the whole frame-preparation stage, i.e. everything between the arrival stamp
   // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.
   const prepLabel = isUsb ? ["Frame Prep", "→ RGBA"] : ["Frame Prep", "unpack + demosaic"];
@@ -862,18 +894,19 @@ function drawFlow(hostId, h, u) {
         `USB webcam → V4L2 capture.`
       : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
         `(frame-readout start) to the frame RESIDENT IN MEMORY on this machine.\n` +
-        `HSB camera → RoCE receiver: sensor readout (~1 frame) + transport/buffering.\n` +
+        `HSB camera → ${sl.rx}: sensor readout (~1 frame) + transport/buffering.\n` +
         `Measured on this bench: ~15.8 ms readout + a LARGE, VARYING buffer inside the HSB FPGA ` +
         `egress (~68 ms when first characterised, ~160 ms now). It grows under host backpressure ` +
         `and is not cleared by a software reset. Under investigation with the sensor-bridge team ` +
         `— treat the absolute value as the FPGA's, not this machine's.`;
   }
 
-  // Row subtitles are source-specific too (the USB path has no HSB or RoCE in it).
+  // Row subtitles are source-specific too (the USB path has no HSB in it at all, and the HSB
+  // hosts do not all use RoCE -- the Mini carries the same stream over UDP sockets).
   const subT = document.getElementById(`rowsub-t-${hostId}`);
   if (subT) {
     subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
-                             : "sensor readout + HSB→RoCE transport";
+                             : `sensor readout + HSB→${sl.how} transport`;
   }
 }
 
@@ -1137,8 +1170,13 @@ function refresh(hostId) {
 
   // Live GPU readout sits beside the status pill: both describe the machine right now, as
   // opposed to the staged pipeline config below.
+  // Key on EVERY GPU that gets rendered, not just the measurement one. gpu_load is the measured
+  // device alone, so with the old key the T7000's iGPU chip only ever repainted when the dGPU's
+  // numbers happened to move -- it showed stale values the rest of the time.
   const gl = h.gpu_load || {};
-  const glKey = `${gl.util}|${gl.power}`;
+  const glKey = (h.gpus && h.gpus.length)
+    ? h.gpus.map(g => `${g.index}:${g.util}:${g.power}`).join("|")
+    : `${gl.util}|${gl.power}`;
   if (p.lastGlKey !== glKey) {
     p.lastGlKey = glKey;
     document.getElementById(`gpuload-${hostId}`).innerHTML =
@@ -1283,6 +1321,9 @@ function toggleGraphics(hostId) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({host_id: hostId, action: "graphics", enabled: enable}),
   }).catch(() => {});
+  // 20 s: the probe runs every 5 s and stopping/starting gdm is not instant, so give confirmation
+  // room. If it never arrives the switch reverts on its own rather than lying about host state.
+  gfxPending[hostId] = {want: enable, until: Date.now() + 20000};
   if (last[hostId]) last[hostId].graphics_enabled = enable;  // optimistic; poller confirms
   refresh(hostId);
 }

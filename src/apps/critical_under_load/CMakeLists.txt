@@ -24,7 +24,7 @@ target_link_libraries(critical_under_load
 )
 
 # HSB/RoCE front-end (IMX274 capture + Bayer). T7000 / Mini only.
-if(HAVE_HOLOLINK)
+if(HAVE_HOLOLINK AND HAVE_ROCE)
   target_compile_definitions(critical_under_load PRIVATE HAVE_HOLOLINK=1)
   target_link_libraries(critical_under_load
     PRIVATE

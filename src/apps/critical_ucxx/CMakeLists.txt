@@ -2,7 +2,7 @@
 # operators carrying the frame between them. No AppDriver, so nothing force-disables CUDA IPC --
 # see the header of main.cpp and env/distributed_ucx_findings.md for why that matters.
 # Only built where the HSB stack is available.
-if(HAVE_HOLOLINK)
+if(HAVE_HOLOLINK AND HAVE_ROCE)
   add_executable(critical_ucxx main.cpp)
 
   target_link_libraries(critical_ucxx

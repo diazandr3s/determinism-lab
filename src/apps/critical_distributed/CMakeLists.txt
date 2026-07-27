@@ -1,6 +1,6 @@
 # V2 distributed build: the critical branch and the AI antagonist as separate fragments, which
 # Holoscan runs as separate processes over UCX. Only built where the HSB stack is available.
-if(HAVE_HOLOLINK)
+if(HAVE_HOLOLINK AND HAVE_ROCE)
   add_executable(critical_distributed main.cpp)
 
   target_link_libraries(critical_distributed

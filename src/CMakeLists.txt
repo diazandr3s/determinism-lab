@@ -18,7 +18,11 @@ endif()
 # hololink (HSB/RoCE + IMX274) is the T7000/Mini front-end. The DGX Spark uses a
 # USB webcam via Holoscan's V4L2 op and has no hololink stack, so make it optional:
 # build the Spark with -DHAVE_HOLOLINK=OFF to get the V4L2-only critical path.
-option(HAVE_HOLOLINK "Build with hololink (HSB/RoCE/IMX274) support" ON)
+option(HAVE_HOLOLINK "Build with hololink (HSB/IMX274) support" ON)
+# The IGX Thor Mini has hololink but NO ConnectX/RDMA, so its install exports no
+# hololink::operators::roce_receiver target and anything referencing it fails to configure.
+# Detected rather than assumed, so a host either has the RoCE front-end or it does not.
+option(HAVE_ROCE "Build the RoCE (RDMA) receive path" ON)
 
 find_package(holoscan REQUIRED CONFIG PATHS "/opt/nvidia/holoscan/lib/cmake/holoscan")
 find_package(CUDAToolkit REQUIRED)
@@ -36,6 +40,13 @@ if(HAVE_HOLOLINK)
       CACHE PATH "Directory containing HololinkConfig.cmake (full install)")
   list(APPEND CMAKE_MODULE_PATH "${HOLOLINK_CMAKE_DIR}") # provides Findibverbs.cmake
   find_package(Hololink REQUIRED CONFIG PATHS "${HOLOLINK_CMAKE_DIR}" NO_DEFAULT_PATH)
+  if(NOT TARGET hololink::operators::roce_receiver)
+    message(STATUS "hololink has no roce_receiver target here (no RDMA NIC) -- "
+                   "building without the RoCE front-end")
+    set(HAVE_ROCE OFF)
+  endif()
+else()
+  set(HAVE_ROCE OFF)
 endif()
 
 add_subdirectory(knobs)

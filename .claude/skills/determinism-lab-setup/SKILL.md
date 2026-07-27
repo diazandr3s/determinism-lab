@@ -110,7 +110,52 @@ A zero where you expected a non-zero means that receiver is not in the binary, w
 said. Note the single-process app currently selects its HSB receiver at *compile* time, so
 exactly one of `roce`/`sockets` will be non-zero — that is expected, not a fault.
 
-## 5. Confirm it runs
+## 5. Lock the GPU clocks — do this before measuring anything
+
+A GPU left on its normal governor changes clock under load and thermal pressure. Every latency
+number you take on it then carries that variation, and worse, an A/B comparison can be measuring
+a clock difference rather than the change you made. Locking the SM (and memory, where the board
+allows it) to a fixed, *sustainable* clock removes that variable entirely.
+
+Sustainable is the operative word: locking to nameplate maximum is worse than not locking,
+because most boards cannot hold it and drop back under sustained load, reintroducing exactly the
+variation you were trying to remove. Lock a little below the board's real ceiling instead.
+
+```bash
+ssh <host> 'bash ~/determinism-lab/scripts/lock_gpu_clocks.sh'
+```
+
+The script detects what the machine has and applies per-device values (recorded and justified in
+`env/gpu_clock_locks.md`). It is idempotent. Two mechanisms, because they are genuinely different
+devices:
+
+- **discrete / SBSA GPUs** — `nvidia-smi -pm 1`, `-lgc`, `-lmc`
+- **integrated Tegra GPUs** — devfreq, by writing `min_freq` and `max_freq` under
+  `/sys/class/devfreq/gpu-gpc-0`. `nvidia-smi -lgc` does not work here, and the memory
+  controller is shared, so on some boards it cannot be pinned at all
+
+**The locks are runtime-only and are lost on every reboot.** That is the part that actually
+bites: a machine quietly reverts to its governor after a power cycle, and nothing tells you.
+Install the boot-time unit once per host:
+
+```bash
+ssh <host> 'bash ~/determinism-lab/scripts/install_clock_lock_service.sh'
+ssh <host> 'sudo systemctl start determinism-clocks.service'   # apply now, do not wait for a reboot
+```
+
+Verify — and check the *clocks*, not just that the service is green:
+
+```bash
+ssh <host> 'systemctl is-enabled determinism-clocks.service
+  nvidia-smi --query-gpu=index,name,clocks.sm,clocks.mem,persistence_mode --format=csv,noheader
+  G=/sys/class/devfreq/gpu-gpc-0; [ -e $G/min_freq ] && echo "devfreq $(cat $G/min_freq) $(cat $G/max_freq)"'
+```
+
+`min_freq == max_freq` on the integrated path, and the discrete GPU sitting exactly on its target
+rather than near it, are what tell you the lock took. A service that is `enabled` proves only that
+it will run at boot.
+
+## 6. Confirm it runs
 
 Start the bare critical path, no AI, no viewers — the smallest thing that proves capture works:
 
@@ -134,7 +179,7 @@ A growing file means capture, preparation, the kernel and instrumentation all wo
 Then run `determinism-lab-smoke-test` for real coverage — a single start proves one path, not
 the platform.
 
-## Deploying a source change to several machines
+## 7. Deploying a source change to several machines
 
 ```bash
 for h in <host1> <host2> <host3>; do

@@ -104,6 +104,7 @@ next to a comment -- store the question and ask the machine.
 | One machine dramatically slower than a comparable one | A workload dial sized for a different class of GPU | Sweep it down; the knee is usually sharp |
 | Two platforms' AI numbers not comparable | Different model variants, or different engine shape policy | Same model everywhere before comparing |
 | A knob measures flat | Possibly real — some kernels are insensitive to it. Also possibly the knob degraded silently (e.g. RT priority on a non-RT kernel) | Check the knob actually engaged before concluding it does nothing |
+| Numbers drift over a session, or an A/B will not reproduce | GPU clocks not locked, so the governor is moving underneath the measurement. Locks are runtime-only, so a reboot silently reverts a machine that has no boot unit installed | `systemctl is-active determinism-clocks.service`, then check the clocks themselves; see `determinism-lab-setup` |
 
 ## Two habits that save the most time
 

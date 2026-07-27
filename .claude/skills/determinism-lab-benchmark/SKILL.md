@@ -61,6 +61,11 @@ absolute value as the bridge's, not the machine's.
 5. **State n.** p99 over a couple of thousand samples is thin; p99.9 over that is meaningless.
 6. **Re-measure the baseline in the same session.** These machines drift with thermal state and
    with whatever else is running.
+7. **Confirm the GPU clocks are locked first.** An unlocked GPU changes clock under load and heat,
+   so an A/B can be measuring a clock difference rather than your change. Check
+   `systemctl is-active determinism-clocks.service` and the actual clocks — see
+   `determinism-lab-setup`. Locks are runtime-only and lost on reboot, so a machine that has been
+   power-cycled without the boot unit installed is silently back on its governor.
 
 ## Pitfalls that have produced wrong conclusions here
 

@@ -511,6 +511,13 @@ def snapshot():
             if st_ai and st["run_max_ai"] > 0:
                 st_ai["max"] = round(st["run_max_ai"], 1)
 
+            # Fall back to the host's configured front-end only while no run has been seen
+            # yet, so the row stays stable across offline/live instead of flickering.
+            run_source = metrics_wire.SOURCE_NAMES.get(cfg.get("source"))
+            if run_source is None:
+                run_source = "usb" if HOST_SOURCE.get(host_id) == "v4l2" else "roce"
+            transport_available = run_source != "usb"
+
             out["hosts"][host_id] = {
                 "status": status,
                 "online": status == "live",  # kept for button enable/disable
@@ -545,10 +552,17 @@ def snapshot():
                 "chart_transport": [round(x, 3) for x in transport[-CHART:]],  # ms
                 "chart_prep": [round(x, 3) for x in prep[-CHART:]],  # ms
                 "chart_ai": [round(x, 3) for x in ai_series[-CHART:]],  # ms
-                # photon->host exists only on the HSB/RoCE path (FPGA stamps t0). Key off the
-                # host's configured source so the row is stable across offline/live (an idle
-                # T7000 still "has" it; the USB/V4L2 Spark never does -> "unavailable").
-                "transport_available": HOST_SOURCE.get(host_id, "roce") != "v4l2",
+                # photon->memory exists wherever the FPGA stamps t0 -- i.e. ANY HSB front-end
+                # (RoCE, UDP sockets, CoE alike, since the stamp comes from the bridge and not
+                # the transport) and never on the webcam path.
+                #
+                # Derived from the source the RUN actually reported, not from a static per-host
+                # table. That table encodes "the Spark is a webcam machine", which stopped being
+                # true the moment its image gained the RoCE front-end: once its ConnectX is
+                # cabled it will report roce, and a hardcoded False would hide a measurement it
+                # genuinely has. Same class of assumption as the hardcoded source/gpu_target
+                # that made the Mini claim RoCE.
+                "transport_available": transport_available,
                 # Frame preparation exists wherever the app stamps tf (any current build).
                 "prep_available": True,
                 # Available from either source: the in-process channel (single-process build)

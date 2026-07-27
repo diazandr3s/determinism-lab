@@ -28,15 +28,21 @@ target_link_libraries(critical_ucxx
     CUDA::cuda_driver
 )
 
-if(HAVE_HOLOLINK AND HAVE_ROCE)
+# The HSB sensor path needs hololink; WHICH receiver it uses depends on the hardware.
+if(HAVE_HOLOLINK)
   target_link_libraries(critical_ucxx
     PRIVATE
       hololink::common
       hololink::core
       hololink::operators::csi_to_bayer
       hololink::operators::image_processor
-      hololink::operators::roce_receiver
       hololink::sensors::native_imx274_camera_sensor
+      hololink::operators::linux_receiver_op
   )
   target_compile_definitions(critical_ucxx PRIVATE HAVE_HOLOLINK=1)
+  if(HAVE_ROCE)
+    # RDMA receive. Absent on the Mini, which falls back to LinuxReceiverOp over sockets.
+    target_link_libraries(critical_ucxx PRIVATE hololink::operators::roce_receiver)
+    target_compile_definitions(critical_ucxx PRIVATE HAVE_ROCE=1)
+  endif()
 endif()

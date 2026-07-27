@@ -48,7 +48,7 @@ mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; 
 
 start_mps() {
   sudo mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
-  if pgrep -f nvidia-cuda-mps-control >/dev/null; then
+  if pidof nvidia-cuda-mps-control >/dev/null 2>&1; then
     return 0   # already up; leave it alone
   fi
   # Pin the daemon to the GPU BY UUID. Clients inherit the server's device, so getting this
@@ -66,10 +66,21 @@ start_mps() {
 }
 
 stop_mps() {
-  pgrep -f nvidia-cuda-mps-control >/dev/null || return 0
-  echo quit | sudo CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" nvidia-cuda-mps-control >/dev/null 2>&1
+  # Be forceful. A wedged MPS daemon takes DOCKER DOWN WITH IT on this box: containers stick in
+  # Created forever and even `docker rm -f` hangs, while dockerd looks active and nvidia-smi
+  # answers fine. `echo quit` did NOT clear it; SIGKILL did, immediately.
+  #
+  # Note pidof, not pgrep: `pgrep -f nvidia-cuda-mps` matches the ssh command line running the
+  # check itself, so it always reports a false positive.
+  pidof nvidia-cuda-mps-control >/dev/null 2>&1 || pidof nvidia-cuda-mps-server >/dev/null 2>&1 \
+    || return 0
+  echo quit | sudo CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" \
+    timeout 10 nvidia-cuda-mps-control >/dev/null 2>&1 || true
   sleep 1
-  pkill -f nvidia-cuda-mps-control 2>/dev/null || true
+  for p in $(pidof nvidia-cuda-mps-server nvidia-cuda-mps-control 2>/dev/null); do
+    sudo kill -9 "$p" 2>/dev/null || true
+  done
+  sleep 1
 }
 
 stop_app() {

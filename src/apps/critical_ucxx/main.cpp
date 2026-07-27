@@ -94,7 +94,10 @@
 #include <hololink/core/hololink.hpp>
 #include <hololink/operators/csi_to_bayer/csi_to_bayer.hpp>
 #include <hololink/operators/image_processor/image_processor.hpp>
+#include <hololink/operators/linux_receiver/linux_receiver_op.hpp>
+#ifdef HAVE_ROCE
 #include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
+#endif
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
 #endif
 
@@ -388,12 +391,28 @@ public:
             Arg("allocator", csi_pool), Arg("cuda_device_ordinal", 0));
         camera_->configure_converter(csi_to_bayer);
 
-        auto receiver = make_operator<hololink::operators::RoceReceiverOp>("receiver", condition,
+        // Receiver choice is a HARDWARE fact, not a preference: RoceReceiverOp needs an RDMA
+        // NIC, which the Mini does not have. LinuxReceiverOp takes the same HSB stream over
+        // ordinary sockets and derives from the same BaseReceiverOp, so everything downstream --
+        // including the t1 stamp and the frame metadata the instrumentation reads -- is identical.
+        const ArgList receiver_common {
             Arg("frame_size", csi_to_bayer->get_csi_length()), Arg("frame_context", cu_context_),
-            Arg("ibv_name", cfg_.ibv_name), Arg("ibv_port", cfg_.ibv_port),
             Arg("hololink_channel", hololink_channel_.get()),
             Arg("device_start", std::function<void()>([this] { camera_->start(); })),
-            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })));
+            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })),
+        };
+        std::shared_ptr<Operator> receiver;
+#ifdef HAVE_ROCE
+        if (cfg_.source != "linux") {
+            receiver = make_operator<hololink::operators::RoceReceiverOp>("receiver", condition,
+                receiver_common, Arg("ibv_name", cfg_.ibv_name), Arg("ibv_port", cfg_.ibv_port));
+        }
+#endif
+        if (!receiver) {
+            receiver = make_operator<hololink::operators::LinuxReceiverOp>(
+                "receiver", condition, receiver_common);
+            std::cout << "receiver: LinuxReceiverOp (sockets)" << std::endl;
+        }
 
         std::shared_ptr<Operator> critical_op;
         if (cfg_.kernel == "nbody") {

@@ -88,6 +88,7 @@ state = defaultdict(
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
+        "mps": False,          # was the last launch under CUDA MPS?
         "distributed": False,  # was the last launch the critical_ucxx two-process build? The
         #                        app's sidecar does not carry this, so we remember what WE
         #                        launched. Goes stale if someone starts the app outside the
@@ -183,10 +184,13 @@ def host_probe(alias, nvsmi_index):
     Returns (graphics_on|None, gpu_dict). graphics_on is None only when the ssh itself failed,
     which the caller treats as "host unreachable".
     """
+    # Third line: is the MPS control daemon up? Like gdm this is host state the dashboard should
+    # reflect rather than assume, so the button can show what is actually true.
     cmd = ("systemctl is-active gdm 2>/dev/null || true; "
            f"nvidia-smi -i {nvsmi_index} "
            "--query-gpu=utilization.gpu,power.draw,power.max_limit "
-           "--format=csv,noheader,nounits 2>/dev/null || true")
+           "--format=csv,noheader,nounits 2>/dev/null || true; "
+           "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off)")
     try:
         out = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
@@ -197,6 +201,7 @@ def host_probe(alias, nvsmi_index):
     if not out:
         return None, {}
     graphics = out[0].strip() == "active"
+    mps_daemon = any(l.strip() == "mps:on" for l in out)
     gpu = {}
     if len(out) > 1 and out[1].strip():
         # Parse field by field: support varies per GPU (the GB10 reports utilization and power
@@ -216,6 +221,7 @@ def host_probe(alias, nvsmi_index):
                 gpu["power"] = round(power)
             if power_max is not None:
                 gpu["power_max"] = round(power_max)
+    gpu['_mps'] = mps_daemon
     return graphics, gpu
 
 
@@ -238,7 +244,9 @@ def run_poller(host_id, alias, rdir, switch):
             ai_ext = ai_stream_tail(alias, rdir, host_id)
         with _lock:
             state[host_id]["graphics"] = g
-            state[host_id]["gpu"] = gpu
+            gpu_clean = {k: v for k, v in (gpu or {}).items() if k != "_mps"}
+            state[host_id]["gpu"] = gpu_clean
+            state[host_id]["mps_daemon"] = (gpu or {}).get("_mps")
             if ai_ext:
                 st = state[host_id]
                 st["ai"].clear()
@@ -409,6 +417,8 @@ def snapshot():
                 "show_camera": bool(cfg.get("show_camera", False)),
                 "show_depth": bool(cfg.get("show_depth", False)),
                 "distributed": st["distributed"],
+                "mps": st["mps"],
+                "mps_running": st.get("mps_daemon"),
                 "knobs": knobs,
                 "run_id": st["run_id"],
                 "gaps": st["gap_count"],
@@ -520,9 +530,12 @@ class Handler(BaseHTTPRequestHandler):
         # empty = the single-process critical_under_load build. Coerced to a literal so nothing
         # from the client reaches the ssh command line.
         distributed = "1" if body.get("distributed") else ""
+        # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
+        # server when their CUDA context is created -- the daemon must be up before the app starts.
+        mps = "1" if body.get("mps") else ""
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-               f"AI_SIZE={ai_size} DISTRIBUTED={distributed}")
+               f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}")
         if host_id in GREENCTX_SMS:
             crit_sms, load_sms = GREENCTX_SMS[host_id]
             env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
@@ -530,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
             if action != "stop":
                 state[host_id]["distributed"] = bool(distributed)
+                state[host_id]["mps"] = bool(mps)
         if action == "stop":
             cmd = f"{env} bash {script} stop"
         else:

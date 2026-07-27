@@ -99,6 +99,7 @@
 #include <holoscan/operators/format_converter/format_converter.hpp>
 #include <holoscan/operators/holoviz/holoviz.hpp>
 #include <holoscan/operators/inference/inference.hpp>
+#include <holoscan/operators/v4l2_video_capture/v4l2_video_capture.hpp>
 
 #include "operators/ucxx_send_receive/receiver_op/ucxx_receiver_op.hpp"
 #include "operators/ucxx_send_receive/sender_op/ucxx_sender_op.hpp"
@@ -107,6 +108,7 @@
 #include "common/metrics_wire.hpp"
 #include "knobs/knobs.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
+#include "operators/arrival_stamp/arrival_stamp.hpp"
 #include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/gpu_load/null_sink.hpp"
@@ -140,7 +142,16 @@ bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololin
 }
 
 struct Config {
-    std::string role = "critical"; // critical | ai
+    std::string role = "critical"; // critical | ai | camviz | depthviz
+    // Front-end. "roce" = HSB/IMX274 (T7000, Mini). "v4l2" = USB webcam (DGX Spark), which has
+    // no HSB, no PTP and no Bayer stage -- so it has no photon->memory measurement either, and
+    // its frame preparation is a format conversion rather than a demosaic.
+    std::string source = "roce";
+    std::string video_device = "/dev/video0";
+    int32_t video_width = 1920;
+    int32_t video_height = 1080;
+    std::string video_format = "MJPG";
+    float video_fps = 30.0F;
     std::string hololink_ip = "192.168.0.3";
     bool skip_reset = false;
     std::string ibv_name = "roceP4p3s0f1";
@@ -190,6 +201,12 @@ struct Config {
     // size. Fixed locally -- see the LOCAL FIX comment in
     // external/operators/ucxx_send_receive/serialize_tensor.cpp.
     int frame_bytes = 3840 * 2160 * 2;
+    // Payload actually sent for this front-end. HSB sends packed 4K 16-bit Bayer; the webcam
+    // path sends RGBA8888 at the capture resolution.
+    int wire_bytes() const
+    {
+        return source == "v4l2" ? video_width * video_height * 4 : frame_bytes;
+    }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -204,6 +221,102 @@ public:
     }
 
     void compose() override
+    {
+        using namespace holoscan;
+
+        if (cfg_.source == "v4l2") {
+            compose_v4l2();
+            return;
+        }
+        compose_hsb();
+    }
+
+    // USB webcam front-end (DGX Spark). No HSB, no PTP, no CUDA driver context needed -- the
+    // Holoscan ops use the CUDA runtime. There is no Bayer stage either, so "frame preparation"
+    // here is the format conversion rather than unpack+demosaic; the span still exists and still
+    // separates ingestion from the application kernel, which is what makes the two front-ends
+    // comparable.
+    void compose_v4l2()
+    {
+        using namespace holoscan;
+
+        auto gc = determinism_lab::make_green_context_pools(*this, cfg_.knob_cfg);
+        ArgList crit_stream;
+        crit_stream.add(Arg("cuda_stream_pool",
+            gc.active ? gc.critical
+                      : make_resource<CudaStreamPool>("sp_critical", 0, 0, 0, 1, 24)));
+
+        auto condition = cfg_.frame_limit
+            ? std::static_pointer_cast<Condition>(
+                  make_condition<CountCondition>("count", cfg_.frame_limit))
+            : std::static_pointer_cast<Condition>(make_condition<BooleanCondition>("ok", true));
+
+        auto source = make_operator<ops::V4L2VideoCaptureOp>("v4l2", condition,
+            Arg("device", cfg_.video_device),
+            Arg("width", static_cast<uint32_t>(cfg_.video_width)),
+            Arg("height", static_cast<uint32_t>(cfg_.video_height)),
+            Arg("frame_rate", cfg_.video_fps), Arg("pixel_format", cfg_.video_format),
+            Arg("allocator", make_resource<UnboundedAllocator>("v4l2_pool")));
+        auto stamp = make_operator<determinism_lab::ArrivalStampOp>("arrival_stamp");
+        auto format_converter = make_operator<ops::FormatConverterOp>("v4l2_fc",
+            Arg("in_dtype", std::string("rgba8888")), Arg("out_dtype", std::string("rgba8888")),
+            Arg("out_tensor_name", std::string("frame")),
+            Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_pool")), crit_stream);
+        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
+
+        std::shared_ptr<Operator> critical_op = make_kernel(crit_stream);
+
+        auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
+            Arg("record_capacity", int64_t { 4096 }), Arg("print_every", int64_t { 60 }),
+            Arg("metrics_file", cfg_.metrics_file));
+
+        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
+            Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
+            Arg("listen", true));
+        auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
+            Arg("tag", cfg_.ucxx_tag), Arg("blocking", false),
+            Arg("max_in_flight", uint64_t { 1 }));
+        sender->enable_metadata(false);
+
+        add_flow(source, stamp, { { "signal", "input" } });
+        add_flow(stamp, format_converter, { { "output", "source_video" } });
+        add_flow(format_converter, prep_stamp, { { "tensor", "input" } });
+        if (critical_op) {
+            add_flow(prep_stamp, critical_op, { { "output", "input" } });
+            add_flow(critical_op, instrumentation, { { "output", "input" } });
+        } else {
+            add_flow(prep_stamp, instrumentation, { { "output", "input" } });
+        }
+        add_flow(format_converter, sender, { { "tensor", "in" } });
+
+        std::vector<std::shared_ptr<Operator>> critical_ops {
+            std::static_pointer_cast<Operator>(source),
+            std::static_pointer_cast<Operator>(stamp),
+            std::static_pointer_cast<Operator>(format_converter),
+            std::static_pointer_cast<Operator>(prep_stamp),
+            std::static_pointer_cast<Operator>(instrumentation),
+        };
+        if (critical_op) {
+            critical_ops.push_back(critical_op);
+        }
+        determinism_lab::apply_thread_pinning(*this, cfg_.knob_cfg, critical_ops, {});
+    }
+
+    std::shared_ptr<holoscan::Operator> make_kernel(const holoscan::ArgList& stream_args)
+    {
+        using namespace holoscan;
+        if (cfg_.kernel == "nbody") {
+            return make_operator<determinism_lab::NBodyOp>("nbody", Arg("bodies", cfg_.bodies),
+                Arg("roi_width", 128), Arg("roi_height", 128), stream_args);
+        }
+        if (cfg_.kernel != "off") {
+            return make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
+                Arg("roi_width", 128), Arg("roi_height", 128), stream_args);
+        }
+        return nullptr;
+    }
+
+    void compose_hsb()
     {
         using namespace holoscan;
 
@@ -406,25 +519,38 @@ public:
             Arg("hostname", cfg_.ucxx_host), Arg("port", cfg_.ucxx_port), Arg("listen", false));
         auto ucxx_receiver = make_operator<ops::UcxxReceiverOp>("ucxx_receiver",
             Arg("endpoint", endpoint), Arg("tag", cfg_.ucxx_tag),
-            Arg("buffer_size", cfg_.frame_bytes), Arg("receive_on_device", true),
+            Arg("buffer_size", cfg_.wire_bytes()), Arg("receive_on_device", true),
             Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
 
-        auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-            "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
-            Arg("pixel_format", 0));
+        // The webcam already delivers RGBA8888, so the Bayer stages do not exist on that path
+        // and one FormatConverter reaches the engine input. Branching here rather than in a
+        // second app means both front-ends share the UCXX/inference/benchmark tail exactly,
+        // which is what makes their numbers comparable.
+        const bool usb = (cfg_.source == "v4l2");
 
-        auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
-            3840UL * 4 * sizeof(uint16_t) * 2160UL, 3);
-        auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
-            Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
-            Arg("interpolation_mode", 0), ai_stream);
+        std::shared_ptr<Operator> image_processor, demosaic, fc1, fc2;
+        if (!usb) {
+            image_processor = make_operator<hololink::operators::ImageProcessorOp>(
+                "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
+                Arg("pixel_format", 0));
+        }
 
-        auto fc1 = make_operator<ops::FormatConverterOp>("fc1",
-            Arg("in_dtype", std::string("rgba16161616")), Arg("out_dtype", std::string("rgb888")),
-            Arg("pool", make_resource<UnboundedAllocator>("fc1_pool")));
-        auto fc2 = make_operator<ops::FormatConverterOp>("fc2",
-            Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
-            Arg("pool", make_resource<UnboundedAllocator>("fc2_pool")));
+        if (!usb) {
+            // 8 blocks for the same reason as the critical path's pool: a slow consumer makes
+            // frames pile up, and an exhausted BlockMemoryPool fails every frame without aborting.
+            auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
+                3840UL * 4 * sizeof(uint16_t) * 2160UL, 8);
+            demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
+                Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
+                Arg("interpolation_mode", 0), ai_stream);
+            fc1 = make_operator<ops::FormatConverterOp>("fc1",
+                Arg("in_dtype", std::string("rgba16161616")),
+                Arg("out_dtype", std::string("rgb888")),
+                Arg("pool", make_resource<UnboundedAllocator>("fc1_pool")));
+            fc2 = make_operator<ops::FormatConverterOp>("fc2",
+                Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
+                Arg("pool", make_resource<UnboundedAllocator>("fc2_pool")));
+        }
         auto fc3 = make_operator<ops::FormatConverterOp>("fc3",
             Arg("in_dtype", std::string("rgba8888")),
             Arg("out_tensor_name", std::string("preprocessed")),
@@ -475,24 +601,27 @@ public:
         for (auto& op : { std::static_pointer_cast<Operator>(ai_stamp),
                  std::static_pointer_cast<Operator>(ai_bench),
                  std::static_pointer_cast<Operator>(ucxx_receiver),
-                 std::static_pointer_cast<Operator>(image_processor),
-                 std::static_pointer_cast<Operator>(demosaic),
-                 std::static_pointer_cast<Operator>(fc1),
-                 std::static_pointer_cast<Operator>(fc2),
+                 image_processor, demosaic, fc1, fc2,
                  std::static_pointer_cast<Operator>(fc3),
                  std::static_pointer_cast<Operator>(inference) }) {
-            op->enable_metadata(false);
+            if (op) {
+                op->enable_metadata(false);
+            }
         }
         if (depth_sender) {
             depth_sender->enable_metadata(false);
         }
 
         add_flow(ucxx_receiver, ai_stamp, { { "out", "input" } });
-        add_flow(ai_stamp, image_processor, { { "output", "input" } });
-        add_flow(image_processor, demosaic, { { "output", "receiver" } });
-        add_flow(demosaic, fc1, { { "transmitter", "source_video" } });
-        add_flow(fc1, fc2, { { "tensor", "source_video" } });
-        add_flow(fc2, fc3, { { "tensor", "source_video" } });
+        if (usb) {
+            add_flow(ai_stamp, fc3, { { "output", "source_video" } });
+        } else {
+            add_flow(ai_stamp, image_processor, { { "output", "input" } });
+            add_flow(image_processor, demosaic, { { "output", "receiver" } });
+            add_flow(demosaic, fc1, { { "transmitter", "source_video" } });
+            add_flow(fc1, fc2, { { "tensor", "source_video" } });
+            add_flow(fc2, fc3, { { "tensor", "source_video" } });
+        }
         add_flow(fc3, inference, { { "tensor", "receivers" } });
         add_flow(inference, ai_bench, { { "transmitter", "input" } });
         if (depth_sender) {
@@ -525,7 +654,7 @@ public:
             Arg("listen", false));
         auto receiver = make_operator<ops::UcxxReceiverOp>("ucxx_receiver",
             Arg("endpoint", endpoint), Arg("tag", cfg_.ucxx_tag + 2),
-            Arg("buffer_size", cfg_.frame_bytes), Arg("receive_on_device", true),
+            Arg("buffer_size", cfg_.wire_bytes()), Arg("receive_on_device", true),
             Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
 
         auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
@@ -620,6 +749,12 @@ int main(int argc, char** argv)
         { "metrics-file", required_argument, nullptr, 0 },
         { "metrics-dir", required_argument, nullptr, 0 },
         { "ai-metrics-file", required_argument, nullptr, 0 },
+        { "source", required_argument, nullptr, 0 },
+        { "video-device", required_argument, nullptr, 0 },
+        { "video-width", required_argument, nullptr, 0 },
+        { "video-height", required_argument, nullptr, 0 },
+        { "video-format", required_argument, nullptr, 0 },
+        { "video-fps", required_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "critical-core", required_argument, nullptr, 0 },
         { "load-core", required_argument, nullptr, 0 },
@@ -680,6 +815,18 @@ int main(int argc, char** argv)
             cfg.metrics_dir = arg;
         } else if (name == "ai-metrics-file") {
             cfg.ai_metrics_file = arg;
+        } else if (name == "source") {
+            cfg.source = arg;
+        } else if (name == "video-device") {
+            cfg.video_device = arg;
+        } else if (name == "video-width") {
+            cfg.video_width = std::stoi(arg);
+        } else if (name == "video-height") {
+            cfg.video_height = std::stoi(arg);
+        } else if (name == "video-format") {
+            cfg.video_format = arg;
+        } else if (name == "video-fps") {
+            cfg.video_fps = std::stof(arg);
         } else if (name == "knobs") {
             cfg.knobs = arg;
         } else if (name == "critical-core") {

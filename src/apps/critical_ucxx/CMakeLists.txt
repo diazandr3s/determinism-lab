@@ -17,6 +17,8 @@ if(HAVE_HOLOLINK)
       roi_reduce
       nbody
       instrumentation
+      holoscan::ops::v4l2
+      arrival_stamp
       knobs
       prep_stamp
       ai_benchmark

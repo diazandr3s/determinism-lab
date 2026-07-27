@@ -16,6 +16,13 @@ UNIT=cul-app
 # joined by the holohub UCXX operators over CUDA IPC) instead of the single-process
 # critical_under_load. Two extra units, so stop_app has to clean up all three.
 DISTRIBUTED="${DISTRIBUTED:-}"
+# CUDA MPS. Host-level state like gdm, not an app flag: clients bind to MPS when their CUDA
+# context is created, so the daemon must already be up before the apps start. Verified on this
+# box that two CONTAINERISED clients attach to one MPS server given --ipc=host, --pid=host and
+# the pipe directory mounted in.
+MPS="${MPS:-}"
+MPS_PIPE_DIR=/tmp/nvidia-mps
+MPS_LOG_DIR=/var/log/nvidia-mps
 UNIT_CRIT=ucxx-critical
 UNIT_AI=ucxx-ai
 UNIT_CAM=ucxx-cam
@@ -39,6 +46,32 @@ VIDEO_FPS="${VIDEO_FPS:-30}"
 HOME_DIR="$HOME/determinism-lab"
 mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; must exist
 
+start_mps() {
+  sudo mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
+  if pgrep -f nvidia-cuda-mps-control >/dev/null; then
+    return 0   # already up; leave it alone
+  fi
+  # Pin the daemon to the GPU BY UUID. Clients inherit the server's device, so getting this
+  # wrong is silent and total: a daemon on the Thor iGPU makes every client sm_110, and the
+  # sm_120 TRT engine then fails to deserialize with "expecting compute 11.0 got compute 12.0".
+  # Do NOT use a bare index here -- nvidia-smi and CUDA number these GPUs differently (the dGPU
+  # is nvidia-smi 1 but CUDA 0), which is exactly how this went wrong the first time.
+  local uuid="${MPS_GPU_UUID:-$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader \
+      | awk -F', ' '$2 !~ /Thor/ {print $1; exit}')}"
+  CUDA_VISIBLE_DEVICES="$uuid" \
+  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
+    sudo -E nvidia-cuda-mps-control -d >/dev/null 2>&1
+  echo "MPS daemon pinned to $uuid" >&2
+  sleep 1
+}
+
+stop_mps() {
+  pgrep -f nvidia-cuda-mps-control >/dev/null || return 0
+  echo quit | sudo CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" nvidia-cuda-mps-control >/dev/null 2>&1
+  sleep 1
+  pkill -f nvidia-cuda-mps-control 2>/dev/null || true
+}
+
 stop_app() {
   # Always tear down BOTH topologies: the user can switch between them, and a leftover
   # container from the other one would hold the camera / the RoCE queue pair.
@@ -52,6 +85,7 @@ stop_app() {
 case "$ACTION" in
   stop)
     stop_app
+    stop_mps
     echo "stopped"
     ;;
   start|restart)
@@ -92,6 +126,17 @@ case "$ACTION" in
     [ -n "${DISPATCHER_CORE:-}" ] && APP_FLAGS+=(--dispatcher-core "$DISPATCHER_CORE")
     [ -n "${CRITICAL_SMS:-}" ]    && APP_FLAGS+=(--critical-sms "$CRITICAL_SMS")
     [ -n "${LOAD_SMS:-}" ]        && APP_FLAGS+=(--load-sms "$LOAD_SMS")
+
+    # MPS must be up BEFORE any app creates its CUDA context.
+    MPS_ARGS=()
+    if [ -n "$MPS" ]; then
+      start_mps
+      MPS_ARGS=(-v "$MPS_PIPE_DIR":"$MPS_PIPE_DIR" -v "$MPS_LOG_DIR":"$MPS_LOG_DIR"
+                -e CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR")
+      echo "MPS: enabled (pipe dir $MPS_PIPE_DIR)" >&2
+    else
+      stop_mps
+    fi
 
     # Does this launch want the AI antagonist? The distributed topology needs to know, because
     # the ai role is a separate process it must start (or not).
@@ -163,7 +208,7 @@ case "$ACTION" in
         -v /dev:/dev -v /sys/devices:/sys/devices -v /sys/bus/pci/devices:/sys/bus/pci/devices
         -v /sys/kernel/mm/hugepages:/sys/kernel/mm/hugepages -v "$HOME_DIR":/work
         -e NVIDIA_VISIBLE_DEVICES="$DGPU_UUID" -e CUDA_VISIBLE_DEVICES=0
-        -e UCX_TLS=all)
+        -e UCX_TLS=all "${MPS_ARGS[@]}")
       DIST_BIN=/work/build/apps/critical_ucxx/critical_ucxx
       # role critical: owns the camera, writes the metrics the dashboard tails.
       sudo systemd-run --unit="$UNIT_CRIT" --collect \
@@ -236,6 +281,7 @@ case "$ACTION" in
         -v /sys/kernel/mm/hugepages:/sys/kernel/mm/hugepages -v "$HOME_DIR":/work \
         "${X11_ARGS[@]}" \
         -e NVIDIA_VISIBLE_DEVICES=all -e CUDA_VISIBLE_DEVICES="$GPU" \
+        --ipc=host --pid=host "${MPS_ARGS[@]}" \
         hololink-demo:2.7.0 \
         /work/build/apps/critical_under_load/critical_under_load \
         --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \

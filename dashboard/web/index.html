@@ -604,7 +604,7 @@ function render(msg) {
       const seed = {
         load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
         distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_ucxx)
-        mps: false,                       // CUDA MPS — placeholder, not implemented yet
+        mps: !!h.mps,                     // CUDA MPS (host daemon; restart-gated)
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
@@ -901,7 +901,7 @@ function refresh(hostId) {
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
-  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.rtos}|${d.pin}|${d.greenctx}`
+  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
                + `|${d.kernel}|${d.ai_size}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
@@ -1010,14 +1010,16 @@ function refresh(hostId) {
           "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
         : {disabled: true, tip:
           "Needs the HSB camera path; this machine runs the USB webcam front-end."}),
-        tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
-          "Not implemented yet. CUDA Multi-Process Service lets kernels from DIFFERENT processes " +
+        tog("mps", "MPS", d.mps, "knob-on", {tip:
+          "CUDA Multi-Process Service lets kernels from DIFFERENT processes " +
           "run concurrently on the GPU instead of being time-sliced between contexts.&#10;" +
           "Why it pairs with Process: splitting into two processes gives each its own CUDA " +
           "context, and without MPS the GPU context-switches between them rather than running " +
           "them side by side. MPS is what turns that separation into genuine concurrency.&#10;" +
-          "Expected to compose with Green Context, which partitions SMs; MPS governs whether the " +
-          "partitions can be occupied at the same time."})) +
+          "Composes with Green Context, which partitions SMs; MPS governs whether the " +
+          "partitions can be occupied at the same time.&#10;" +
+          "Host-level, like Graphics: the daemon must be running BEFORE an app creates its CUDA " +
+          "context, so this applies on Restart rather than instantly."})) +
 
       row("CPU",
         tog("rtos", "PREEMPT_RT", d.rtos, "knob-on", cap.rt ? {tip:
@@ -1113,7 +1115,8 @@ function gpuLoadHtml(h) {
 function isDirty(u) {
   const d = u.desired, a = u.applied;
   return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
-      || d.distributed !== a.distributed || d.rtos !== a.rtos || d.pin !== a.pin
+      || d.distributed !== a.distributed || d.mps !== a.mps
+      || d.rtos !== a.rtos || d.pin !== a.pin
       || d.greenctx !== a.greenctx || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size;
 }
 
@@ -1176,6 +1179,7 @@ function toggle(hostId, which) {
   if (which === "greenctx") { d.greenctx = !d.greenctx; }
   // "igpu" is a disabled placeholder — not toggleable yet.
   if (which === "distributed") { d.distributed = !d.distributed; }
+  if (which === "mps")         { d.mps = !d.mps; }
   refresh(hostId);
 }
 
@@ -1214,7 +1218,7 @@ function ctl(hostId, action, d) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({host_id: hostId, action, load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
-                          knobs: ks.join(","), distributed: !!d.distributed,
+                          knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           ai_size: d.ai_size || 714}),
   }).catch(() => {});

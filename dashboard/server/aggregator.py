@@ -54,7 +54,9 @@ HSB = {
 # Per-host green-context (K3) SM split (critical, load). Defaults in the app target the T7000
 # dGPU (188 SMs -> [16,168]). The Spark's GB10 has 48 SMs and realizes 16-SM groups, so it needs
 # [16,32] (composable from 3x16); [8,40] is NOT realizable on GB10's grouping.
-GREENCTX_SMS = {3: (16, 32)}
+# (critical, load) SM split per host; the pair must sum to the device's real SM count, since the
+# UI slider derives "Rest" from that total. T7000 dGPU = 188, Spark GB10 = 48.
+GREENCTX_SMS = {1: (16, 172), 3: (16, 32)}
 
 # nvidia-smi index of the GPU the app actually runs on. NOTE this is NOT the CUDA ordinal:
 # on the T7000, CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
@@ -124,6 +126,7 @@ state = defaultdict(
         "last_frame": None,  # last sensor frame index seen (for drop detection)
         "gap_count": 0,      # frames the pipeline never delivered = it could not keep up
         "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
+        "gpus": [],          # every GPU on the host: [{index, name, util, power, power_max}]
     }
 )
 
@@ -238,9 +241,12 @@ def host_probe(alias, nvsmi_index):
     """
     # Third line: is the MPS control daemon up? Like gdm this is host state the dashboard should
     # reflect rather than assume, so the button can show what is actually true.
+    # Query EVERY GPU, not just the measurement one. The T7000 has two (Thor iGPU + RTX PRO 6000)
+    # and reporting a single anonymous "GPU" hid that entirely -- which matters because the whole
+    # iGPU-graphics plan turns on there being a second device to move work onto.
     cmd = ("systemctl is-active gdm 2>/dev/null || true; "
-           f"nvidia-smi -i {nvsmi_index} "
-           "--query-gpu=utilization.gpu,power.draw,power.max_limit "
+           "nvidia-smi "
+           "--query-gpu=index,name,utilization.gpu,power.draw,power.max_limit "
            "--format=csv,noheader,nounits 2>/dev/null || true; "
            "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off)")
     try:
@@ -254,11 +260,14 @@ def host_probe(alias, nvsmi_index):
         return None, {}
     graphics = out[0].strip() == "active"
     mps_daemon = any(l.strip() == "mps:on" for l in out)
-    gpu = {}
-    if len(out) > 1 and out[1].strip():
-        # Parse field by field: support varies per GPU (the GB10 reports utilization and power
-        # but "[N/A]" for power.max_limit), and one missing field must not discard the rest.
-        parts = [p.strip() for p in out[1].split(",")]
+
+    # One entry per physical GPU, in nvidia-smi order, each carrying its name so the UI can say
+    # WHICH device a number belongs to instead of just "GPU".
+    gpus = []
+    for line in out[1:]:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
 
         def num(i):
             try:
@@ -266,13 +275,23 @@ def host_probe(alias, nvsmi_index):
             except (ValueError, IndexError):
                 return None
 
-        util, power, power_max = num(0), num(1), num(2)
-        if util is not None:
-            gpu = {"util": int(util)}
-            if power is not None:
-                gpu["power"] = round(power)
-            if power_max is not None:
-                gpu["power_max"] = round(power_max)
+        util, power, power_max = num(2), num(3), num(4)
+        if util is None:
+            continue
+        entry = {"index": int(parts[0]), "name": parts[1], "util": int(util)}
+        if power is not None:
+            entry["power"] = int(power)
+        if power_max is not None:
+            entry["power_max"] = int(power_max)
+        gpus.append(entry)
+
+    # Back-compat: `gpu` stays the MEASUREMENT device so existing callers keep working.
+    gpu = {}
+    for g in gpus:
+        if g["index"] == nvsmi_index:
+            gpu = {k: v for k, v in g.items() if k not in ("index", "name")}
+            break
+    gpu["_gpus"] = gpus
     gpu['_mps'] = mps_daemon
     return graphics, gpu
 
@@ -289,9 +308,11 @@ def run_poller(host_id, alias, rdir, switch):
         g, gpu = host_probe(alias, NVSMI_INDEX.get(host_id, 0))
         with _lock:
             state[host_id]["graphics"] = g
-            gpu_clean = {k: v for k, v in (gpu or {}).items() if k != "_mps"}
+            gpu_clean = {k: v for k, v in (gpu or {}).items()
+                         if k not in ("_mps", "_gpus")}
             state[host_id]["gpu"] = gpu_clean
             state[host_id]["mps_daemon"] = (gpu or {}).get("_mps")
+            state[host_id]["gpus"] = (gpu or {}).get("_gpus") or []
         time.sleep(5)
 
 
@@ -473,6 +494,7 @@ def snapshot():
                 # but the measurement app is not running").
                 "reachable": st["graphics"] is not None,
                 "gpu_load": st["gpu"],
+                "gpus": st["gpus"],
                 "kernel": cfg.get("kernel", "roi"),
                 "bodies": cfg.get("bodies", 65536),
                 "ai_input_size": cfg.get("ai_input_size", 714),
@@ -585,8 +607,18 @@ class Handler(BaseHTTPRequestHandler):
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
                f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env
+        # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
+        # per-host default. Clamped server-side too -- an unrealizable split does not fail
+        # politely, it dies at graph activation.
         if host_id in GREENCTX_SMS:
             crit_sms, load_sms = GREENCTX_SMS[host_id]
+            total = crit_sms + load_sms
+            try:
+                req = int(body.get("critical_sms") or 0)
+            except (TypeError, ValueError):
+                req = 0
+            if 0 < req < total:
+                crit_sms, load_sms = req, total - req
             env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
         with _lock:
             state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()

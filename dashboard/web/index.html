@@ -166,6 +166,7 @@
              color: var(--text); border: 1px solid var(--edge); background: #1c2128;
              border-radius: 999px; padding: 5px 12px; white-space: nowrap; }
   .gpuload .lbl { color: var(--muted); font-weight: 600; }
+  .gpuload.dimgpu { opacity: .55; }
   .gpuload.hot { border-color: var(--tran); color: var(--tran); background: #241d0f; }
   /* Light switch, for controls that take effect IMMEDIATELY (no Restart needed) — visually
      distinct from the staged ON/OFF buttons. Uses ::before for the knob so ::after stays free
@@ -323,6 +324,17 @@ const AI_SIZES = [
 ];
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
+// Which nvidia-smi index the measured pipeline actually runs on, per host. NOTE this is the
+// nvidia-smi index, NOT the CUDA ordinal -- on the T7000 the dGPU is nvidia-smi 1 but CUDA 0.
+const MEASURED_GPU_INDEX = {1: 1, 2: 0, 3: 0};
+// Green-context SM geometry per host. `step` is the smallest group the driver will realize:
+// the dGPU splits 188 SMs into 4-SM groups; the GB10 realizes 16-SM groups, which is why [8,40]
+// crashes there while [16,32] works. Hosts whose granularity has NOT been probed get no slider
+// rather than a guess -- an unrealizable split fails at graph activation, not at set-up.
+const GREENCTX_GEOM = {
+  1: {total: 188, step: 4,  min: 4},    // T7000 dGPU, RTX PRO 6000
+  3: {total: 48,  step: 16, min: 16},   // DGX Spark GB10
+};
 // The four measurement spans, in pipeline order for the tab strip. `key` matches the DOM ids
 // created by mkRow and the stats_/chart_ field suffixes from the aggregator.
 // `key` is the DOM/tab id; `field` is the aggregator's stats_/chart_ suffix. These differ, and
@@ -610,6 +622,7 @@ function render(msg) {
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
         ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
         igpu: false,                      // route graphics to the iGPU (placeholder)
+        critical_sms: defaultSms(hostId),  // K3 split; 16 SMs matches the app default
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
       };
@@ -1051,16 +1064,6 @@ function refresh(hostId) {
           "cannot delay it at the dispatch level. Default priority — no RT policy of its own."})) +
 
       row("GPU",
-        tog("greenctx", "CUDA Green Context", d.greenctx, "knob-on",
-          cap.greenctx ? {tip:
-          "Partitions the GPU's SMs so the AI branch physically cannot occupy the critical " +
-          "branch's share.&#10;" +
-          "T7000 dGPU: 16 SMs critical / 168 AI (of 188). Spark GB10: 16 / 32 (of 48).&#10;" +
-          "The trade: the critical kernel is capped at its partition even when the GPU is idle — " +
-          "you give up peak speed for a guaranteed floor.&#10;" +
-          "Works with any critical workload; note that with a GPU-trivial one (ROI Mean) the " +
-          "effect is hard to measure, since that kernel barely uses SMs in the first place."}
-          : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
         tog("igpu", "iGPU Graphics", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:
           "Not implemented yet. Routes the desktop and the Holoviz windows to the Thor iGPU so " +
           "the dGPU stays compute-only.&#10;" +
@@ -1069,7 +1072,37 @@ function refresh(hostId) {
           "get both."}
           : {disabled: true, tip:
           "This machine has a single GPU, so there is no second GPU to move graphics onto. Only the " +
-          "T7000 (dGPU + Thor iGPU) can separate rendering from compute."})) +
+          "T7000 (dGPU + Thor iGPU) can separate rendering from compute."}),
+        tog("greenctx", "CUDA Green Context", d.greenctx, "knob-on",
+          cap.greenctx ? {tip:
+          "Partitions the GPU's SMs so the AI branch physically cannot occupy the critical " +
+          "branch's share.&#10;" +
+          "The trade: the critical kernel is capped at its partition even when the GPU is idle — " +
+          "you give up peak speed for a guaranteed floor.&#10;" +
+          "MEASURED: the split matters enormously for a heavy kernel and not at all for a light " +
+          "one. N-Body @128k costs 76 ms on 16 SMs versus 13 ms unpartitioned, but is fine from " +
+          "~47 SMs up; ROI Mean is flat at ~0.5 ms across the whole range."}
+          : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
+        // The SM slider only appears when the knob is on, mirroring the N-Body bodies dial.
+        (d.greenctx && cap.greenctx && GREENCTX_GEOM[hostId]
+          ? (() => {
+              const geom = GREENCTX_GEOM[hostId];
+              const cur = clampSms(hostId, d.critical_sms);
+              return `<span class="slider tip" data-tip="` +
+                `How many SMs the CRITICAL branch gets; the AI branch gets the rest.&#10;` +
+                `Steps of ${geom.step} because that is the smallest group this driver will ` +
+                `realize on this GPU — an unrealizable split does not fail politely, it dies at ` +
+                `graph activation.&#10;` +
+                `Guidance from measurement: ROI Mean does not care (flat across 16→141). N-Body ` +
+                `needs at least ~47; below that it falls off a cliff.">` +
+                `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
+                `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
+                `step="${geom.step}" value="${cur}" ` +
+                `oninput="setSms(${hostId}, this.value, false)" ` +
+                `onchange="setSms(${hostId}, this.value, true)">` +
+                `Rest: <b id="sms-rest-${hostId}">${geom.total - cur}</b></span>`;
+            })()
+          : "")) +
       `</div></details>`;
   }
 
@@ -1079,7 +1112,8 @@ function refresh(hostId) {
   const glKey = `${gl.util}|${gl.power}`;
   if (p.lastGlKey !== glKey) {
     p.lastGlKey = glKey;
-    document.getElementById(`gpuload-${hostId}`).innerHTML = gpuLoadHtml(h);
+    document.getElementById(`gpuload-${hostId}`).innerHTML =
+      gpuLoadHtml(Object.assign({__hostId: hostId}, h));
   }
 
   // Start/Restart + Stop live up next to the status, not down in the config block — the rows
@@ -1102,18 +1136,41 @@ function refresh(hostId) {
 // direct answer to "is the AI workload actually loading the GPU?" — it is how we found that the
 // antagonist only reaches ~10% because it is frame-rate limited.
 function gpuLoadHtml(h) {
-  const g = h.gpu_load || {};
-  if (g.util === undefined) return "";
+  // One readout PER GPU. The T7000 has two (Thor iGPU + RTX PRO 6000) and a single anonymous
+  // "GPU" figure hid that completely -- which matters, because the iGPU-graphics plan depends on
+  // there being a second device to move rendering onto. Hovering names the device.
+  const gpus = h.gpus || [];
+  if (!gpus.length) {
+    const g = h.gpu_load || {};
+    if (g.util === undefined) return "";
+    return gpuChip("GPU", g, "");
+  }
+  const measured = MEASURED_GPU_INDEX[+h.__hostId] ;
+  return gpus.map(g => {
+    // Short label: the marketing names are far too long for a header chip.
+    const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
+    const isMeasured = measured === undefined || g.index === measured;
+    return gpuChip(short, g, g.name, isMeasured);
+  }).join("");
+}
+
+function gpuChip(label, g, fullName, isMeasured) {
   const heavy = g.util >= 60;
-  return `<span class="gpuload tip${heavy ? " hot" : ""}" data-tip="` +
-    `Live duty cycle of the GPU the pipeline runs on (sampled every 5 s).&#10;` +
-    `utilization.gpu = the fraction of time ANY kernel is resident. The AI workload is fed from ` +
-    `the camera fan-out, so it runs at frame rate: raising its input resolution makes each ` +
-    `inference fill more of the 16.7 ms budget, which is what pushes this number up.&#10;` +
-    `Power is shown against the board's cap as an independent read on real work done.">` +
-    `<span class="lbl">GPU</span> ${g.util}%` +
+  const tip =
+    (fullName ? `${fullName}&#10;` : ``) +
+    (isMeasured === false
+      ? `NOT the measurement device — shown so you can see what the other GPU is doing.&#10;`
+      : `This is the GPU the measured pipeline runs on.&#10;`) +
+    `Live duty cycle, sampled every 5 s. utilization.gpu = the fraction of time ANY kernel is ` +
+    `resident. The AI workload is fed from the camera fan-out, so it runs at frame rate: raising ` +
+    `its input resolution makes each inference fill more of the 16.7 ms budget, which is what ` +
+    `pushes this number up.&#10;` +
+    `Power is shown against the board's cap as an independent read on real work done.`;
+  return `<span class="gpuload tip${heavy ? " hot" : ""}${isMeasured === false ? " dimgpu" : ""}" ` +
+    `data-tip="${tip}">` +
+    `<span class="lbl">${label}</span> ${g.util}%` +
     (g.power === undefined ? ``
-      : g.power_max === undefined ? ` · ${g.power} W`   // GB10 exposes no power cap
+      : g.power_max === undefined ? ` · ${g.power} W`   // Tegra/GB10 expose no power cap
       : ` · ${g.power}/${g.power_max} W`) +
     `</span>`;
 }
@@ -1124,7 +1181,8 @@ function isDirty(u) {
   return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
       || d.distributed !== a.distributed || d.mps !== a.mps
       || d.rtos !== a.rtos || d.pin !== a.pin
-      || d.greenctx !== a.greenctx || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size;
+      || d.greenctx !== a.greenctx || d.critical_sms !== a.critical_sms
+      || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size;
 }
 
 // Remember which control sections are expanded. Deliberately does NOT call refresh(): the
@@ -1139,6 +1197,36 @@ function setSection(hostId, key, open) {
 function setAiSize(hostId, value) {
   ui[hostId].desired.ai_size = +value;
   refresh(hostId);
+}
+
+// Snap a requested SM count onto this host's realizable grid, and keep at least one step for
+// the other partition -- a zero-width partition is not a thing the driver will build.
+// 16 SMs is the app's own default and the value every earlier measurement used, so the slider
+// starts there rather than at the grid minimum.
+function defaultSms(hostId) {
+  const geom = GREENCTX_GEOM[hostId];
+  if (!geom) return 16;
+  return clampSms(hostId, geom.step * Math.max(1, Math.round(16 / geom.step)));
+}
+
+function clampSms(hostId, v) {
+  const geom = GREENCTX_GEOM[hostId];
+  if (!geom) return v;
+  let n = Number.isFinite(+v) ? +v : geom.step * Math.max(1, Math.round(16 / geom.step));
+  n = Math.round(n / geom.step) * geom.step;
+  return Math.min(Math.max(n, geom.min), geom.total - geom.step);
+}
+
+function setSms(hostId, value, live) {
+  const geom = GREENCTX_GEOM[hostId];
+  const n = clampSms(hostId, value);
+  ui[hostId].desired.critical_sms = n;
+  const lbl = document.getElementById(`sms-lbl-${hostId}`);
+  const rest = document.getElementById(`sms-rest-${hostId}`);
+  if (lbl) lbl.textContent = n;
+  if (rest && geom) rest.textContent = geom.total - n;
+  // Only re-render on release: rebuilding the row mid-drag would destroy the slider.
+  if (live) refresh(hostId);
 }
 
 function setKernel(hostId, value) {
@@ -1227,6 +1315,7 @@ function ctl(hostId, action, d) {
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
+                          critical_sms: d.critical_sms,
                           ai_size: d.ai_size || 714}),
   }).catch(() => {});
 }

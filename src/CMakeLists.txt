@@ -40,13 +40,30 @@ if(HAVE_HOLOLINK)
       CACHE PATH "Directory containing HololinkConfig.cmake (full install)")
   list(APPEND CMAKE_MODULE_PATH "${HOLOLINK_CMAKE_DIR}") # provides Findibverbs.cmake
   find_package(Hololink REQUIRED CONFIG PATHS "${HOLOLINK_CMAKE_DIR}" NO_DEFAULT_PATH)
+  # NOTE ON WHAT THIS ACTUALLY DETECTS: hololink only builds its RoCE receiver when libibverbs
+  # was present in the IMAGE at hololink's own build time. So a missing target means "this
+  # container has no RDMA userspace", which is not the same as "this machine has no RDMA NIC".
+  # The DGX Spark has a ConnectX-7 and libibverbs on the host, but its image has neither, so it
+  # lands here despite being RDMA-capable. Cabling has no bearing on it either way.
   if(NOT TARGET hololink::operators::roce_receiver)
-    message(STATUS "hololink has no roce_receiver target here (no RDMA NIC) -- "
-                   "building without the RoCE front-end")
+    message(STATUS "no hololink::operators::roce_receiver in this image (no RDMA userspace at "
+                   "hololink build time) -- building without the RoCE front-end")
     set(HAVE_ROCE OFF)
+  endif()
+  # CoE (P1772B Camera-over-Ethernet) via the Tegra FuSa capture path. Only images built with
+  # the FuSa capture stack ship this; on the bench that is the Thor Mini, whose HSB link is a
+  # Tegra MGBE interface (mgbe0_0) -- exactly what FusaCoeCaptureOp binds to.
+  if(TARGET hololink::operators::fusa_coe_capture)
+    set(HAVE_COE ON)
+    message(STATUS "hololink::operators::fusa_coe_capture found -- CoE front-end available")
+  else()
+    set(HAVE_COE OFF)
+    message(STATUS "no hololink::operators::fusa_coe_capture in this image -- "
+                   "building without the CoE front-end")
   endif()
 else()
   set(HAVE_ROCE OFF)
+  set(HAVE_COE OFF)
 endif()
 
 add_subdirectory(knobs)

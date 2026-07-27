@@ -30,7 +30,10 @@ if(HAVE_HOLOLINK)
         target_link_libraries(capture PRIVATE hololink::operators::roce_receiver)
         target_compile_definitions(capture PUBLIC HAVE_ROCE=1)
     endif()
-    # HAVE_COE is intentionally NOT set yet: FusaCoeCaptureOp needs the sensor bridge's MAC and
-    # a bound interface, neither of which is configured on the bench. The code path is written
-    # and compiles the moment this is enabled.
+    # CoE, where the image ships the FuSa capture stack. The interface and the bridge's MAC are
+    # NOT configuration -- HsbSource reads both from the enumeration metadata it already has.
+    if(HAVE_COE)
+        target_link_libraries(capture PRIVATE hololink::operators::fusa_coe_capture)
+        target_compile_definitions(capture PUBLIC HAVE_COE=1)
+    endif()
 endif()

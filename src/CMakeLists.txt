@@ -60,6 +60,8 @@ add_subdirectory(operators/ai_benchmark)
 # Holoscan-only and used by the load/viz branches on every platform (HSB and USB).
 add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
+# Ingest paths behind the CaptureSource interface (see src/capture/capture_source.hpp).
+add_subdirectory(capture)
 add_subdirectory(apps/critical_under_load)
 # V2, first attempt: the same pipeline split across Holoscan FRAGMENTS (UCX via AppDriver).
 # Measured at ~86x worse than the single-app build because AppDriver force-disables CUDA IPC on

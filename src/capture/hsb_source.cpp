@@ -1,0 +1,221 @@
+/*
+ * HSB / IMX274 ingest. See hsb_source.hpp for why the three transports share one class.
+ *
+ * TWO STAGES, because the transports do not all reach raw Bayer the same way:
+ *
+ *   stage 1  get to raw Bayer
+ *     roce/sockets : <receiver> -> CsiToBayerOp
+ *     coe          : FusaCoeCaptureOp ALONE -- it is declared
+ *                    `public holoscan::Operator, public csi::CsiConverter`, so it is both the
+ *                    receiver and the CSI converter and there is no separate CsiToBayerOp.
+ *   stage 2  identical on every transport
+ *                    ImageProcessorOp -> BayerDemosaicOp
+ *
+ * That difference is real and worth stating plainly: the frame-preparation span (t1 -> tf) on
+ * CoE does not decompose the same way as on the packet transports, so Mini-on-CoE numbers are
+ * not directly comparable with Mini-on-sockets numbers. Same measurement definition, different
+ * work inside it.
+ *
+ * t1 is stamped by the receiver itself in every case (from the FPGA's PTP clock), which is what
+ * makes photon->memory measurable on this front-end at all.
+ *
+ * The ImageProcessorOp built here is THE ONLY ONE in the process. It works in place on the
+ * buffer it is handed and re-emits the same entity, so a second instance downstream silently
+ * corrupts the first one's output -- consumers attach at `tee` and demosaic for themselves,
+ * they must not correct again.
+ */
+#include "capture/hsb_source.hpp"
+
+#include <cstdlib>
+#include <stdexcept>
+#include <sys/stat.h>
+
+#include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
+
+#include <hololink/core/data_channel.hpp>
+#include <hololink/operators/csi_to_bayer/csi_to_bayer.hpp>
+#include <hololink/operators/image_processor/image_processor.hpp>
+#include <hololink/operators/linux_receiver/linux_receiver_op.hpp>
+#include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+#ifdef HAVE_ROCE
+#include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
+#endif
+#ifdef HAVE_COE
+#include <hololink/operators/fusa_coe_capture/fusa_coe_capture.hpp>
+#endif
+
+#include "common/metrics_wire.hpp"
+
+namespace determinism_lab {
+
+bool hsb_transport_built(const std::string& transport)
+{
+    if (transport == "sockets") {
+        return true; // LinuxReceiverOp needs nothing beyond hololink itself
+    }
+#ifdef HAVE_ROCE
+    if (transport == "roce") {
+        return true;
+    }
+#endif
+#ifdef HAVE_COE
+    if (transport == "coe") {
+        return true;
+    }
+#endif
+    return false;
+}
+
+namespace {
+
+// Does this machine have a USABLE RDMA device right now? Existence of the class directory is
+// not enough -- the Spark has a ConnectX-7 whose device only appears once it is cabled and
+// brought up, and selecting RoCE there would wait forever on a link with no sensor behind it.
+bool rdma_device_present()
+{
+    return std::system("test -n \"$(ls -A /sys/class/infiniband 2>/dev/null)\"") == 0;
+}
+
+} // namespace
+
+std::string hsb_probe_transport()
+{
+    // Fastest ingest the machine can ACTUALLY do, decided at startup rather than at build time.
+#ifdef HAVE_COE
+    // CoE rides an ordinary NIC, so availability is a configuration question rather than a
+    // device-node one. Offer it when built; --transport forces otherwise.
+    return "coe";
+#endif
+#ifdef HAVE_ROCE
+    if (rdma_device_present()) {
+        return "roce";
+    }
+#endif
+    return "sockets";
+}
+
+CaptureGraph HsbSource::compose(holoscan::Application& app)
+{
+    using namespace holoscan;
+
+    auto* camera = cfg_.camera;
+    if (camera == nullptr || cfg_.channel == nullptr) {
+        throw std::runtime_error("HsbSource needs a camera and a hololink channel");
+    }
+
+    // ---- stage 1: reach raw Bayer -------------------------------------------------------
+    std::shared_ptr<Operator> bayer;
+
+#ifdef HAVE_COE
+    if (transport_ == "coe") {
+        if (cfg_.coe_mac.size() != 6) {
+            throw std::runtime_error(
+                "CoE needs the sensor bridge's 6-byte MAC address (--coe-mac)");
+        }
+        auto coe = app.make_operator<hololink::operators::FusaCoeCaptureOp>("receiver",
+            cfg_.condition, Arg("interface", cfg_.coe_interface),
+            Arg("mac_addr", cfg_.coe_mac),
+            Arg("out_tensor_name", std::string("")),
+            Arg("hololink_channel", cfg_.channel),
+            Arg("device_start", std::function<void()>([camera] { camera->start(); })),
+            Arg("device_stop", std::function<void()>([camera] { camera->stop(); })));
+        // FusaCoeCaptureOp IS the CsiConverter, so the sensor configures it directly instead of
+        // a downstream CsiToBayerOp.
+        camera->configure_converter(coe);
+        bayer = coe;
+    }
+#endif
+
+    if (!bayer) {
+        auto csi_to_bayer_pool = app.make_resource<BlockMemoryPool>("csi_to_bayer_pool",
+            1, // device memory
+            static_cast<uint64_t>(camera->get_width()) * sizeof(uint16_t) * camera->get_height(),
+            cfg_.pool_blocks);
+        auto csi_to_bayer = app.make_operator<hololink::operators::CsiToBayerOp>("csi_to_bayer",
+            Arg("allocator", csi_to_bayer_pool),
+            Arg("cuda_device_ordinal", cfg_.cuda_device_ordinal));
+        camera->configure_converter(csi_to_bayer);
+
+        // Every packet receiver shares this: same BaseReceiverOp contract, same metadata, same t1.
+        const ArgList receiver_common {
+            Arg("frame_size", csi_to_bayer->get_csi_length()),
+            Arg("frame_context", cfg_.cuda_context),
+            Arg("hololink_channel", cfg_.channel),
+            Arg("device_start", std::function<void()>([camera] { camera->start(); })),
+            Arg("device_stop", std::function<void()>([camera] { camera->stop(); })),
+        };
+
+        std::shared_ptr<Operator> receiver;
+#ifdef HAVE_ROCE
+        if (transport_ == "roce") {
+            receiver = app.make_operator<hololink::operators::RoceReceiverOp>("receiver",
+                cfg_.condition, receiver_common, Arg("ibv_name", cfg_.ibv_name),
+                Arg("ibv_port", cfg_.ibv_port));
+        }
+#endif
+        if (!receiver) {
+            receiver = app.make_operator<hololink::operators::LinuxReceiverOp>(
+                "receiver", cfg_.condition, receiver_common);
+        }
+        app.add_flow(receiver, csi_to_bayer, { { "output", "input" } });
+        bayer = csi_to_bayer;
+    }
+
+    HOLOSCAN_LOG_INFO("capture: {}", description());
+
+    // ---- stage 2: identical on every transport -------------------------------------------
+    // Sensor-owned, never hardcoded. These were literals (bayer 3 = GRBG where the IMX274 is
+    // RGGB = 1; pixel_format 0 = RAW_8 where every 60 fps mode is RAW_10 = 1), which
+    // reconstructs colour from the wrong neighbours and mis-scales the optical-black correction.
+    const auto bayer_format = static_cast<int>(camera->get_bayer_format());
+    const auto pixel_format = static_cast<int>(camera->get_pixel_format());
+
+    auto image_processor = app.make_operator<hololink::operators::ImageProcessorOp>(
+        "image_processor", Arg("optical_black", cfg_.optical_black),
+        Arg("bayer_format", bayer_format), Arg("pixel_format", pixel_format), cfg_.stream);
+
+    auto demosaic_pool = app.make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
+        static_cast<uint64_t>(camera->get_width()) * 4 * sizeof(uint16_t) * camera->get_height(),
+        cfg_.pool_blocks);
+    auto demosaic = app.make_operator<ops::BayerDemosaicOp>("prep_demosaic",
+        Arg("pool", demosaic_pool), Arg("generate_alpha", true), Arg("alpha_value", 65535),
+        Arg("bayer_grid_pos", bayer_format), Arg("interpolation_mode", 0), cfg_.stream);
+
+    app.add_flow(bayer, image_processor, { { "output", "input" } });
+    app.add_flow(image_processor, demosaic, { { "output", "receiver" } });
+
+    // prepared = demosaiced RGBA16 for the measured path.
+    // tee      = CORRECTED BAYER, so consumers demosaic in their own process/branch.
+    return CaptureGraph { demosaic, "transmitter", image_processor, "output" };
+}
+
+int64_t HsbSource::wire_bytes() const
+{
+    // What travels at the tee: one packed 16-bit Bayer frame.
+    return static_cast<int64_t>(cfg_.camera->get_width()) * cfg_.camera->get_height()
+        * static_cast<int64_t>(sizeof(uint16_t));
+}
+
+int64_t HsbSource::source_code() const
+{
+    if (transport_ == "roce") {
+        return static_cast<int64_t>(Source::kRoce);
+    }
+    if (transport_ == "coe") {
+        return static_cast<int64_t>(Source::kCoe);
+    }
+    return static_cast<int64_t>(Source::kLinux);
+}
+
+std::string HsbSource::description() const
+{
+    if (transport_ == "roce") {
+        return "RoCE receiver (RDMA, " + cfg_.ibv_name + ")";
+    }
+    if (transport_ == "coe") {
+        return "CoE receiver (P1772B, " + cfg_.coe_interface + ")";
+    }
+    return "Linux receiver (UDP sockets)";
+}
+
+} // namespace determinism_lab

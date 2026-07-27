@@ -1,0 +1,152 @@
+/*
+ * CaptureSource: how pixels get from a sensor into GPU memory, with t1 stamped on them.
+ *
+ * WHY THIS EXISTS
+ * ---------------
+ * Ingest is the ONLY part of the Determinism Lab that genuinely differs between machines. The
+ * measurement spine (tf, t2, ai_ns), the kernels, the knobs and the dashboard are identical
+ * everywhere. Yet that one axis of variation used to be expressed as `#ifdef HAVE_ROCE` and
+ * `if (source == "v4l2")` scattered through two 1000-line main.cpp files and again through
+ * run_app.sh -- and essentially every defect found on this bench lived in one of those seams:
+ *
+ *   - consumer roles built the Bayer graph because nobody told them the front-end, and
+ *     dereferenced null operators on a host with no hololink
+ *   - bayer_format / pixel_format hardcoded to values that were wrong for the actual sensor
+ *   - the receiver chosen at COMPILE time, so a machine that gains an RDMA NIC keeps the
+ *     decision baked in until someone rebuilds
+ *
+ * Putting the whole ingest chain behind one interface makes those seams disappear: an app asks
+ * for a prepared frame and does not know, or need to know, how it arrived.
+ *
+ * BUILD vs RUNTIME
+ * ----------------
+ * Availability is a BUILD question ("are the libraries here?"). Selection is a RUNTIME question
+ * ("what is actually cabled to this box?"). Conflating them is what made HAVE_ROCE wrong: the
+ * Spark has a ConnectX-7 that simply is not connected to the sensor bridge yet, so a build-time
+ * probe bakes in "no RoCE" and stays wrong the moment the cable goes in. Build every receiver
+ * the libraries permit; choose among them at startup; let the chosen source report what it is.
+ *
+ * This header is deliberately free of hololink types so it compiles on hosts that have no
+ * sensor-bridge stack at all -- only forward declarations and CUDA, both of which exist
+ * everywhere.
+ */
+#ifndef DETERMINISM_LAB_CAPTURE_CAPTURE_SOURCE_HPP
+#define DETERMINISM_LAB_CAPTURE_CAPTURE_SOURCE_HPP
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <cuda.h>
+#include <holoscan/holoscan.hpp>
+
+// Only ever held as pointers here, so a forward declaration is enough and this header stays
+// compilable where the hololink headers do not exist.
+namespace hololink {
+class DataChannel;
+namespace sensors {
+    class NativeImx274Sensor;
+} // namespace sensors
+} // namespace hololink
+
+namespace determinism_lab {
+
+/*
+ * What a CaptureSource hands back.
+ *
+ * `prepared` and `tee` are deliberately allowed to differ. On the HSB path the application
+ * measures a fully demosaiced frame, but the extra consumers (camera viewer, AI branch, the
+ * UCXX tee) want the CORRECTED BAYER instead, so each can do its own demosaic -- which is what
+ * puts that GPU work in the consumer's process once the viewers move to the iGPU. On the webcam
+ * path there is only RGBA and both points coincide.
+ *
+ * Everything downstream of `prepared` is identical on every platform: PrepStampOp (tf), the
+ * critical kernel, InstrumentationOp. That is what makes the cross-platform comparison mean
+ * something -- not a convention that three code paths stamp alike, but one shared spine they
+ * all feed.
+ */
+struct CaptureGraph {
+    std::shared_ptr<holoscan::Operator> prepared;  // feed this into PrepStampOp
+    std::string prepared_port;
+    std::shared_ptr<holoscan::Operator> tee;       // where extra consumers attach
+    std::string tee_port;
+};
+
+/*
+ * Everything a source might need to build itself. A union of the paths' requirements, in ONE
+ * reviewable place rather than threaded through app constructors -- most of the platform bugs
+ * on this bench were wrong VALUES (an engine for the wrong arch, a body count sized for a dGPU,
+ * a Bayer phase that was not the sensor's), not wrong logic.
+ */
+struct CaptureConfig {
+    // Shared by every source.
+    holoscan::ArgList stream;                          // green-context or explicit stream pool
+    std::shared_ptr<holoscan::Condition> condition;    // frame limit / run-forever
+    int pool_blocks = 8;                               // in-flight depth; see the app's note
+
+    // Which ingest to use. "auto" resolves at runtime against what the machine actually has;
+    // the explicit values force a path for bring-up and A/B comparison.
+    //   auto | roce | sockets | coe | v4l2
+    std::string transport = "auto";
+
+    // HSB / IMX274 front-ends.
+    CUcontext cuda_context = nullptr;
+    int cuda_device_ordinal = 0;
+    hololink::DataChannel* channel = nullptr;
+    hololink::sensors::NativeImx274Sensor* camera = nullptr;
+    std::string ibv_name = "roceP4p3s0f1";
+    uint32_t ibv_port = 1;
+    int optical_black = 50;
+
+    // CoE (P1772B Camera-over-Ethernet). FusaCoeCaptureOp binds to a NIC and filters on the
+    // sensor bridge's MAC, so unlike the packet transports it needs to be told both.
+    std::string coe_interface = "mgbe0_0";
+    std::vector<uint8_t> coe_mac; // 6 bytes; empty until configured
+
+    // V4L2 / USB webcam front-end.
+    std::string video_device = "/dev/video0";
+    int video_width = 1920;
+    int video_height = 1080;
+    float video_fps = 30.0F;
+    std::string video_format = "MJPG";
+};
+
+class CaptureSource {
+public:
+    virtual ~CaptureSource() = default;
+
+    // Build the ingest chain into `app` and report where to attach downstream.
+    virtual CaptureGraph compose(holoscan::Application& app) = 0;
+
+    // Payload size of ONE frame as it appears at `tee`, for sizing a UCXX receive buffer.
+    // Belongs here because the source is the only thing that knows its own payload shape --
+    // getting this from the consumer's guess is what sized a webcam frame as 4K Bayer.
+    virtual int64_t wire_bytes() const = 0;
+
+    // Wire code for the run sidecar (metrics_wire.hpp Source). Reported by the source that was
+    // actually SELECTED, so the dashboard can never again label a socket path "RoCE".
+    virtual int64_t source_code() const = 0;
+
+    // For logs and the sidecar; e.g. "RoCE receiver", "Linux receiver (UDP sockets)".
+    virtual std::string description() const = 0;
+};
+
+/*
+ * Build the source this machine should use.
+ *
+ * `cfg.transport` may name one explicitly, or "auto" to probe. Probing prefers the fastest
+ * ingest the machine can actually do RIGHT NOW -- CoE, then RoCE, then sockets -- which is why
+ * it is a runtime decision: the answer changes when a cable moves, without a rebuild.
+ *
+ * Throws std::runtime_error if the requested transport is not available in this build, with a
+ * message naming what IS available, rather than failing later inside graph activation.
+ */
+std::unique_ptr<CaptureSource> make_capture_source(const CaptureConfig& cfg);
+
+// Which transports this BUILD can offer, for diagnostics and for the "auto" message.
+std::string available_transports();
+
+} // namespace determinism_lab
+
+#endif // DETERMINISM_LAB_CAPTURE_CAPTURE_SOURCE_HPP

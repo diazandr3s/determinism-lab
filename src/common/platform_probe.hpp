@@ -44,6 +44,11 @@ enum : int64_t {
  * apps instantiate LinuxReceiverOp instead. So the build flag is the honest answer, and asking
  * it here keeps the label in step with the operator that is actually in the graph.
  */
+// SUPERSEDED by CaptureSource::source_code(); remove once both apps are wired to the capture
+// layer. It answers a RUNTIME question ("which receiver is actually in the graph?") with a
+// BUILD-TIME constant, which is wrong the moment a machine can build more than one transport --
+// the Spark compiles RoCE but is not cabled to the sensor bridge, so this would report roce for
+// a run that is really taking sockets or the webcam.
 inline int64_t hsb_source_code()
 {
 #ifdef HAVE_ROCE

@@ -1,0 +1,104 @@
+---
+name: determinism-lab-troubleshoot
+description: Diagnose Determinism Lab failures from their symptoms - an app that will not start or "keeps restarting", a chart that is empty or lagging, frames that never arrive, a distributed role that dies, a viewer that looks wrong, or a measurement that is implausible. Use whenever something in the lab misbehaves on any device, when an error string like "failed to create out_message", "No sendable buffer found", "std::invalid_argument: stoi", "Deadlock detected", "CoE capture failed", or "engine plan file is generated on an incompatible device" appears, or when a change works on one machine and fails on another. Prefer this over guessing at causes.
+---
+
+# Diagnosing Determinism Lab failures
+
+Start from the symptom, not from what you last changed — in this system the two are usually
+unrelated, and several bugs here were masked by others until the first was fixed.
+
+## First, get the evidence
+
+Almost everything is a systemd unit running a container, so the journal has the real error. The
+dashboard will only ever tell you *that* something failed.
+
+```bash
+# single-process app
+ssh <host> 'systemctl is-active cul-app; sudo journalctl -u cul-app --since "-5 min" --no-pager -o cat | tail -30'
+
+# distributed roles
+ssh <host> 'for u in ucxx-critical ucxx-ai ucxx-cam ucxx-depth; do
+    printf "%-14s %s\n" $u "$(systemctl is-active $u)"; done'
+ssh <host> 'sudo journalctl -u ucxx-critical --since "-5 min" --no-pager -o cat | tail -30'
+```
+
+Is data reaching disk? This separates "the app is broken" from "the dashboard is broken":
+
+```bash
+ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
+  a=$(stat -c%s $F); sleep 5; b=$(stat -c%s $F); \
+  echo "$(( (b-a)/56 )) records in 5s"'
+```
+
+## Symptom → cause
+
+### The app will not start
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `terminate called ... std::invalid_argument: stoi` at startup | An option not in the app's table got prefix-matched to one that is, and swallowed the next argument as its value. glibc only calls a prefix ambiguous when candidates differ in `has_arg`/`flag`/`val` — identical ones resolve silently to the first. Appears only when another flag *follows* the offending one | Declare the flag explicitly; an exact match short-circuits the prefix search |
+| `Invalid file path: ....engine` then the whole app exits | AI engine missing, or built for another GPU architecture | Build one for this machine (`determinism-lab-build-engines`). The app should degrade to critical-path-only rather than die — if it dies, that guard is missing |
+| `engine plan file is generated on an incompatible device, expecting compute X got Y` | Engine built for a different architecture, often copied between machines | Rebuild on the target; check `CUDA_VISIBLE_DEVICES` during the build on multi-GPU hosts |
+| `could not resolve a discrete GPU UUID` | GPU selection excluded every GPU present (e.g. "the one that is not integrated" on an integrated-only host) | Select by what is present, not by exclusion |
+| `unsupported device id: GPU-...` from docker | Integrated GPUs resolve through CDI and reject UUID pinning | Pin by UUID only when there is a choice to make; otherwise use all GPUs |
+| `docker: create "..." includes invalid characters for a local volume name` | A shell lookup matched its own command line (classic `ps \| grep` self-match) and produced garbage | Read `/proc/<pid>/cmdline` instead of parsing `ps` |
+| `unbound variable` under `set -u` | A variable is only assigned inside a loop that did not execute | Initialise before the loop |
+
+### It starts, then dies
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `failed to create out_message`, seconds to minutes in | A `BlockMemoryPool` ran dry. Depth must cover the pipeline's **in-flight** depth, which the *slowest consumer* sets — not the operator owning the pool. A slow kernel, an over-budget AI branch or a newly-working viewer all deepen the queue | Raise the block count. Keep pools consistent — one shallow pool among deep ones is exactly what starves |
+| `Too many chunks allocated, memory of size N not available` every frame | Same cause, non-fatal variant | Same fix |
+| `CudaStreamPool reached capacity(5)` plus huge spikes | Operators fell back to GXF's default stream pool, whose max size is small | Give each branch an explicitly sized stream pool |
+| Roles exit right after "Loading extensions from configs" (`exit 139`) | Segfault building the graph — usually a null operator, e.g. a consumer built the sensor-bridge graph on a host without that stack | Ensure consumers are told which front-end is on the wire |
+
+### It runs but a chart is empty
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| AI chart empty, everything else fine | No engine on this machine, or the AI branch was disabled at startup | Check the launch log for a disabled-AI message |
+| AI chart empty **only when the depth viewer is on** | The operator that closes the AI span was created in the `else` of "is the viewer on", so enabling the viewer removed the measurement from the graph | Create it unconditionally; let the viewer be an *additional* consumer |
+| A span missing on one capture path only | The stamp exists in one compose path and not the other | Stamps belong in shared code, not per-path |
+| `transport` missing on a sensor-bridge host | No hardware timestamp arriving — a capture or PTP problem, not a dashboard one | Check the receiver started and PTP converged |
+| Chart advances in 1 Hz bursts while others are smooth | A `tail` fell back to polling because the file did not exist when it started, and stays polling | Bound the poll interval (`-s`), or start the tail after the file exists |
+| Charts show a stale run | Stale binary, or an old file being replayed | Rebuild on the device; confirm the newest run file is growing |
+
+### Frames never arrive
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Link up, PTP converged, receiver started, **zero frames, no error** | Wrong sensor-bridge expander configuration. Differs per camera and fails completely silently | Set the correct value for that bridge |
+| `No sendable buffer found in input message`, once per frame | A UCXX sender resolves its buffer **by name**; the default is the empty string, which only matches an *unnamed* tensor. Any upstream operator configured with an output tensor name breaks it | Set the sender's `tensor_name` to match what upstream produced |
+| Consumer connects, builds its context, then `Deadlock detected after dispatch due to external event` | Nothing is arriving. Either the producer is dropping (above), or the graph has no async source and the scheduler gave up | Fix the producer first; check the app configures the event-based scheduler rather than the default greedy one |
+| `Message truncated` on receive | Receive buffer sized for a different payload than the sender's | The source must own the payload size; never let the consumer guess |
+| CoE: `CoE capture failed (error = 5)`; kernel shows `CoE capture status failed: -110` and `hw_write_idx=0` | `-110` is `ETIMEDOUT`, `hw_write_idx=0` means the MAC received nothing. If the host log also shows `Enabling 1722 COE`, the host did everything right and **the bridge is not emitting CoE** | Host side is done; take it to the sensor-bridge owners. See `env/capture_paths_and_hsb_findings.md` |
+| Sockets receiver drops frames at high resolution | Kernel receive buffer too small | Raise `net.core.rmem_max`, and persist it in `/etc/sysctl.d` or it reverts on reboot |
+
+### The image looks wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Colours wrong, "almost like the demosaic is broken", worse as more branches are enabled | The image-correction operator works **in place** and re-emits the same entity. Several of them on one fan-out correct the same buffer repeatedly and race. This also corrupts the critical path's own input | Correct once, fan out afterwards. Demosaic consumers are read-only and safe |
+| Colours wrong consistently, independent of branches | Hardcoded CFA phase or CSI pixel format that does not match the sensor | Read both from the sensor, never hardcode |
+
+### Numbers look implausible
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Every span inflated, including ones you did not touch | Over budget → the pipeline is queueing. Preparation going from ~1 ms to tens of ms is queueing, not preparation | Reduce the workload until inside budget, or state explicitly you are measuring the over-budget regime |
+| One machine dramatically slower than a comparable one | A workload dial sized for a different class of GPU | Sweep it down; the knee is usually sharp |
+| Two platforms' AI numbers not comparable | Different model variants, or different engine shape policy | Same model everywhere before comparing |
+| A knob measures flat | Possibly real — some kernels are insensitive to it. Also possibly the knob degraded silently (e.g. RT priority on a non-RT kernel) | Check the knob actually engaged before concluding it does nothing |
+
+## Two habits that save the most time
+
+**Check the platform difference first.** When something works on one machine and not another,
+compare capability before reading code: which receivers are linked (`nm -C` on the binary), what
+the image supports, whether there is a display, whether the kernel is RT. Most bugs here live in
+that seam.
+
+**Expect the second bug.** Fixing one problem routinely exposes an older one it was masking — a
+data path that starts working for the first time adds real load, and load finds shallow buffers.
+After any fix, re-run the smoke test across every host rather than only the case you fixed.

@@ -1,0 +1,105 @@
+---
+name: determinism-lab-dashboard
+description: Run and maintain the Determinism Lab dashboard - the aggregator that tails metrics from every device over SSH and serves the live charts, flow diagram and run controls. Use when starting or restarting the dashboard, adding a newly onboarded machine to it, when a host shows as offline or unreachable, when a chart is empty or lagging or shows stale data, when a run is rejected for wire version, or when someone asks how the UI gets its numbers or what a row means.
+---
+
+# Running the Determinism Lab dashboard
+
+The dashboard runs on a **workstation**, not on the devices. Devices only append to local files;
+the aggregator reaches out over SSH, tails those files, and serves the UI. That asymmetry is
+deliberate — devkits often cannot route back to the workstation, and the measurement host should
+not be running a web server while it is being measured.
+
+```
+device: app → results/run_<ts>_host<N>.bin (+ .json sidecar)
+workstation: aggregator --ssh--> tail -f  →  in-memory windows  →  SSE  →  browser
+```
+
+## Start it
+
+```bash
+cd determinism-lab/dashboard/server
+python3 aggregator.py --hosts 1,2,3
+# then open http://localhost:8000
+```
+
+Stdlib only, no dependencies. To run it detached, `nohup ... &` and keep the log somewhere you
+will actually read.
+
+The aggregator needs passwordless SSH to every host it is given. It spawns one long-lived
+`tail` per stream, so if you kill it uncleanly those can be orphaned on the devices — check for
+strays after repeated restarts.
+
+## Add a machine
+
+Several small tables in `aggregator.py`, each recording one fact. Fill in the ones that apply:
+
+| Table | Holds | Needed when |
+|---|---|---|
+| `HOSTS` | ssh alias + remote results dir | always |
+| `HOST_SOURCE` | front-end, if not the sensor bridge | webcam hosts |
+| `HOST_ENGINE` | **architecture-specific** engine path | any host running the AI workload |
+| `HSB` | bridge IP + expander configuration | sensor-bridge hosts |
+| `GREENCTX_SMS` | (critical, load) SM split | hosts where K3 is used |
+| `NVSMI_INDEX` | nvidia-smi index of the measured GPU | multi-GPU hosts |
+
+Two of these bite if you get them wrong:
+
+- **`HOST_ENGINE`** — engines are architecture-specific. Pointing a host at another machine's
+  engine makes the AI workload refuse to start. There is no sensible shared default.
+- **`HSB` expander configuration** — the value differs per camera. With the wrong one everything
+  looks healthy (link up, PTP converged, receiver started) and then **no frames arrive, silently**.
+  If a bridge host produces nothing and logs nothing, check this first.
+
+Restart the aggregator after editing; these are read at startup.
+
+## The four rows
+
+Same four spans as everywhere else — see `determinism-lab-benchmark` for what they mean and how
+to interpret them. What is dashboard-specific:
+
+- A row is **greyed out** when the measurement cannot exist on that machine, not merely when it
+  has no data yet. Photon→memory is unavailable on the webcam path because there is no hardware
+  timestamp; that is a fact about the platform, not a missing number.
+- Availability is derived from the **source the run actually reported**, not from a static
+  per-host assumption — so a machine that changes front-end starts reporting the new one
+  automatically.
+- The AI row is empty whenever the antagonist is not running, which includes "this machine has
+  no engine". Check the launch log before treating it as a bug.
+
+## Things that look like dashboard bugs but are not
+
+**Host shows `offline` while the app is clearly running.** The aggregator replays a run file from
+the beginning when it (re)attaches, so right after a restart it can be showing older samples
+while it catches up. Give it a moment. `reachable` tells you whether SSH works, which is a
+different question from whether a run is live.
+
+**A run is rejected.** If the app was rebuilt with a different record layout, the aggregator
+refuses the run rather than plotting nonsense, and says so on stdout with the version it
+expected. The fix is to rebuild the app on that device — a stale binary is the usual cause.
+
+**Charts show data that never advances.** Almost always a stale binary or a stale file being
+replayed. Confirm the device is writing: the newest `results/run_*.bin` should be growing at
+roughly 56 bytes per frame.
+
+**One chart advances in visible steps while the others are smooth.** The streams are tailed
+independently; a stream whose `tail` fell back to polling advances in bursts. Same data, worse
+cadence — the fix is in how that tail is started, not in the app.
+
+## Controls
+
+The UI can start, restart and stop runs on each host, and stage configuration (kernel, body
+count, AI resolution, viewers, knobs, topology) before applying it. A "restart" is a warm restart
+— it skips the sensor-bridge reset and PTP re-convergence, which saves a lot of time but assumes
+the bridge is already up. Use a cold start after power-cycling a bridge.
+
+Toggles that change **host** state (like stopping the desktop) apply immediately; toggles that
+change the **pipeline** are staged and applied on the next start. That distinction is worth
+knowing before concluding a control "did nothing".
+
+## Adding a measurement or a chart
+
+The record layout is defined once in `src/common/metrics_wire.hpp` and mirrored in
+`dashboard/server/metrics_wire.py`. Change both together and bump the version — the aggregator's
+rejection of mismatched runs is what stops a layout change from silently producing garbage
+charts.

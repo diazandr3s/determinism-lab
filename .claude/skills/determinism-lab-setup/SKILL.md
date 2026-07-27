@@ -1,0 +1,167 @@
+---
+name: determinism-lab-setup
+description: Install and build the Determinism Lab measurement apps on a device - sync the source, configure cmake with the capabilities that machine actually has, build critical_under_load and critical_ucxx, and verify the right capture receivers got linked in. Use this after onboarding a machine, when someone says the app "won't build" or "won't start" on a device, when a source change needs deploying to devkits, when a rebuild is needed after a container image change, or when a host is running a stale binary (charts empty, wire-version rejected, a fix that "didn't take"). Also use when asked how the apps are deployed or why one host behaves differently from another.
+---
+
+# Building the Determinism Lab apps on a device
+
+Two applications, built from one source tree:
+
+- **`critical_under_load`** — the single-process build. Capture → prepare → critical kernel →
+  instrumentation, with the AI antagonist and viewers as branches of the same graph.
+- **`critical_ucxx`** — the distributed build. The same pipeline split across processes joined
+  by UCXX (roles: `critical`, `ai`, `camviz`, `depthviz`), so the antagonist contends from
+  another process and container.
+
+Both are built by the same cmake project and share the measurement spine, which is what makes
+their numbers comparable.
+
+Run `determinism-lab-onboard` first. This skill assumes you know the machine's GPUs, capture
+path and what its container image supports.
+
+## 1. Sync the source
+
+The device builds from its own copy of the tree, so it must actually be up to date.
+
+```bash
+cd determinism-lab
+rsync -rl --no-times --checksum --exclude '.DS_Store' src/ <host>:~/determinism-lab/src/
+rsync -rl --no-times --checksum scripts/run_app.sh <host>:~/determinism-lab/scripts/
+```
+
+`--no-times --checksum` is not decoration. Plain `rsync -a` preserves modification times, so a
+file whose content changed can land with an *older* mtime than the object built from it — `make`
+then decides there is nothing to do and you spend the next hour debugging a fix that was never
+compiled. Sync by content, always.
+
+`-rl` rather than `-a` for the same reason: `-a` implies `--times`.
+
+## 2. Configure
+
+```bash
+ssh <host> 'docker run --rm -v $HOME/determinism-lab:/work -w /work/build \
+  hololink-demo:2.7.0 cmake /work/src'
+```
+
+Read the configure output. It tells you what this machine can build:
+
+```
+-- no hololink::operators::roce_receiver in this image (no RDMA userspace at hololink
+   build time) -- building without the RoCE front-end
+-- hololink::operators::fusa_coe_capture found -- CoE front-end available
+```
+
+Three capability flags come out of this:
+
+| Flag | Meaning | If it is off |
+|---|---|---|
+| `HAVE_HOLOLINK` | Sensor-bridge stack available | Only the V4L2 webcam path builds |
+| `HAVE_ROCE` | RDMA receiver available | Falls back to UDP sockets |
+| `HAVE_COE` | Tegra FuSa CoE capture available | CoE front-end not built |
+
+A machine with **no** sensor bridge should still configure with `-DHAVE_HOLOLINK=ON` if its
+image supports it. Building a capability you are not using today costs nothing and means
+cabling a bridge later is a config change rather than a rebuild. Only turn it off if the image
+genuinely lacks hololink.
+
+**Do not trust `CMakeCache.txt` for `HAVE_ROCE`/`HAVE_COE`.** The cache holds the *option
+default*; the CMakeLists overrides these internally when a target is missing, without writing
+back. The configure message is authoritative — or check the binary (step 4).
+
+## 3. Build
+
+```bash
+ssh <host> 'docker run --rm -v $HOME/determinism-lab:/work -w /work/build \
+  hololink-demo:2.7.0 cmake --build . -j 6'
+```
+
+**Never build on a machine while it is measuring.** A compile saturates the cores and inflates
+that host's critical-path latency — you will be measuring your own build. Stop the app first:
+
+```bash
+ssh <host> 'bash ~/determinism-lab/scripts/run_app.sh stop'
+```
+
+Build failures that mean something specific, rather than "it broke":
+
+- `'hololink' was not declared in this scope` — a hololink-only operator is referenced outside a
+  `#ifdef HAVE_HOLOLINK` guard. It compiles on machines that have the stack and fails on those
+  that do not, so it will only ever show up on the leanest host.
+- `No rule to make target 'X'` — the build directory predates a new subdirectory. Re-run cmake.
+- `'cuda.h' file not found` in an editor but not on the device — that is the local language
+  server lacking CUDA headers. Only the device build matters.
+
+## 4. Verify what actually got linked
+
+Configure messages describe intent; the binary is the truth. This catches the case where a link
+line changed but the compile definition did not, which is silent and produces a working binary
+with the wrong front-end.
+
+```bash
+ssh <host> 'B=~/determinism-lab/build/apps/critical_under_load/critical_under_load
+  printf "roce=%s coe=%s sockets=%s v4l2=%s\n" \
+    "$(nm -C $B | grep -c RoceReceiverOp)" \
+    "$(nm -C $B | grep -c FusaCoeCapture)" \
+    "$(nm -C $B | grep -c LinuxReceiverOp)" \
+    "$(nm -C $B | grep -c V4L2VideoCaptureOp)"'
+```
+
+A zero where you expected a non-zero means that receiver is not in the binary, whatever cmake
+said. Note the single-process app currently selects its HSB receiver at *compile* time, so
+exactly one of `roce`/`sockets` will be non-zero — that is expected, not a fault.
+
+## 5. Confirm it runs
+
+Start the bare critical path, no AI, no viewers — the smallest thing that proves capture works:
+
+```bash
+ssh <host> 'SOURCE=v4l2 HOST_ID=<n> KERNEL=roi \
+  bash ~/determinism-lab/scripts/run_app.sh start'
+sleep 30
+ssh <host> 'systemctl is-active cul-app'
+```
+
+Use `SOURCE=v4l2` for a webcam host, or `SOURCE=roce` plus the bridge IP and expander setting
+for a sensor-bridge host. Then check that records are being written:
+
+```bash
+ssh <host> 'ls -t ~/determinism-lab/results/run_*.bin | head -1 | xargs stat -c%s'
+```
+
+A growing file means capture, preparation, the kernel and instrumentation all work. Records are
+56 bytes each, so ~3.4 KB/s at 60 fps.
+
+Then run `determinism-lab-smoke-test` for real coverage — a single start proves one path, not
+the platform.
+
+## Deploying a source change to several machines
+
+```bash
+for h in <host1> <host2> <host3>; do
+  ssh $h 'bash ~/determinism-lab/scripts/run_app.sh stop' >/dev/null 2>&1
+  rsync -rl --no-times --checksum --exclude '.DS_Store' src/ $h:~/determinism-lab/src/
+  ssh $h 'docker run --rm -v $HOME/determinism-lab:/work -w /work/build \
+    hololink-demo:2.7.0 cmake --build . -j 6' 2>&1 | grep -E 'error:|Built target'
+done
+```
+
+Build **every** machine after a shared-code change, not just the one you were testing on. Most
+regressions in this project have been code that was correct on the developer's host and wrong on
+a platform with a different capability set — the failure surfaces only where the `#ifdef` goes
+the other way. Then run the smoke test across all of them.
+
+## Which apps and where
+
+```
+~/determinism-lab/
+├── src/                     source tree (rsync target)
+├── build/                   cmake build directory
+│   ├── apps/critical_under_load/critical_under_load
+│   └── apps/critical_ucxx/critical_ucxx
+├── models/                  TensorRT engines (see determinism-lab-build-engines)
+├── results/                 run_<ts>_host<N>.bin + .json, ai_host<N>.bin
+└── scripts/run_app.sh       launcher (start | stop), driven by the dashboard
+```
+
+`results/` grows unbounded — a long-lived host accumulates hundreds of megabytes. Nothing prunes
+it, so clear old runs when disk matters. Only the newest run is ever read live.

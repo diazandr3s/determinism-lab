@@ -333,11 +333,24 @@ case "$ACTION" in
         return 1
       }
 
+      # The CONSUMER roles need to know the front-end too, not just where to connect. They were
+      # given only host/port, so cfg.source fell back to "roce" and every consumer built the HSB
+      # Bayer graph regardless of what was actually on the wire. On a host with no hololink those
+      # operators are null pointers and add_flow segfaults the role outright (exit 139, right
+      # after "Loading extensions from configs"), which is how distributed mode failed on the
+      # Spark. It also sized the receive buffer for a packed 4K Bayer frame (16.5 MB) instead of
+      # RGBA at capture resolution -- wrong even where it did not crash.
+      CONSUMER_SRC=()
+      if [ "$SOURCE" = "v4l2" ]; then
+        CONSUMER_SRC=(--source v4l2 --video-width "$VIDEO_WIDTH" --video-height "$VIDEO_HEIGHT")
+      fi
+
       if [ -n "${WANT_LOAD:-}" ]; then
         ( wait_for_ucxx_port "$UCXX_PORT" || exit 1
           sudo systemd-run --unit="$UNIT_AI" --collect \
             docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
               "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
+              ${CONSUMER_SRC[@]+"${CONSUMER_SRC[@]}"} \
               ${WANT_DEPTH:+--show-depth} \
               ${KNOBS:+--knobs "$KNOBS"} \
               ${CRITICAL_SMS:+--critical-sms "$CRITICAL_SMS"} \
@@ -355,7 +368,8 @@ case "$ACTION" in
           sudo systemd-run --unit="$UNIT_CAM" --collect \
             docker run --rm --name "$UNIT_CAM" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \
-              "$DIST_BIN" --role camviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT"
+              "$DIST_BIN" --role camviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
+              ${CONSUMER_SRC[@]+"${CONSUMER_SRC[@]}"}
         ) >/dev/null 2>&1 &
       fi
       if [ -n "${WANT_DEPTH:-}" ] && [ -n "${WANT_LOAD:-}" ]; then
@@ -368,6 +382,7 @@ case "$ACTION" in
             docker run --rm --name "$UNIT_DEPTH" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \
               "$DIST_BIN" --role depthviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
+              ${CONSUMER_SRC[@]+"${CONSUMER_SRC[@]}"} \
               --ai-input-size "${AI_SIZE:-714}"
         ) >/dev/null 2>&1 &
       fi

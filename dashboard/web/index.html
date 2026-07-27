@@ -602,8 +602,8 @@ function measureEmptyReason(h, key) {
   const st = h[`stats_${MEASURE_FIELD[key]}`] || {};
   if (st.p50 !== undefined && st.p50 !== null) return null;
   if (key === "a") {
-    return "No Depth Anything samples yet — turn on the Depth Anything workload, or wait for " +
-           "the first frames.";
+    return "No Depth Anything samples yet — pick a model in AI Workload (it is OFF), or wait " +
+           "for the first frames.";
   }
   return "No samples yet — start the app, or wait for the first frames.";
 }
@@ -1078,26 +1078,26 @@ function refresh(hostId) {
           : "") +
 
       row("AI Workload",
-        tog("load", "Depth Anything", d.load, "load-on", {tip:
-          "Runs Depth Anything V3 (Apache-2.0) on the same GPU as the critical path — the " +
-          "antagonist whose contention the determinism knobs are meant to contain.&#10;" +
-          "It is deliberately SOFT real-time: fed from the camera fan-out at 60 fps, so it " +
-          "should keep up but a miss only degrades its own output. The critical path is the HARD " +
-          "real-time one. Raise the resolution until the AI branch misses its deadline while the " +
-          "critical path holds — that contrast is the point."}),
-        // Model picker. Both variants are installed on every host, each built for that host's
-        // GPU architecture, so switching is a restart rather than a rebuild -- and the numbers
-        // stay comparable across machines because every machine runs the same network.
+        // ONE control, not a toggle plus a picker. "off" is just another entry in the model
+        // list, which removes a state that could be expressed but never meant anything -- the
+        // antagonist switched off while a model sat selected beside it.
         `<select class="sel tip" onchange="setAiModel(${hostId}, this.value)" data-tip="` +
-        `Which Depth Anything model the antagonist runs.&#10;` +
+        `The antagonist: Depth Anything V3 (Apache-2.0) on the same GPU as the critical path, ` +
+        `whose contention the determinism knobs are meant to contain.&#10;` +
+        `It is deliberately SOFT real-time — fed from the camera fan-out at 60 fps, so it should ` +
+        `keep up, but a miss degrades only its own output. The critical path is the HARD ` +
+        `real-time one. Raise the resolution until the AI branch misses its deadline while the ` +
+        `critical path holds; that contrast is the point.&#10;&#10;` +
         `BASE (120M) is the heavier load and the default; on an integrated GPU it is over budget ` +
         `at mid resolutions, which is a legitimate thing to show.&#10;` +
-        `SMALL (80M) is what demonstrates a pipeline that is genuinely contended and still ` +
-        `holding its deadline — usually the more useful message on an iGPU.&#10;` +
-        `Both are Apache-2.0. LARGE/GIANT are CC-BY-NC and not shipped. Switching model reloads ` +
-        `the engine, so it applies on the next Start/Restart.">` +
+        `SMALL (80M) demonstrates a pipeline that is genuinely contended and still holding its ` +
+        `deadline — usually the more useful message on an iGPU.&#10;` +
+        `Both are installed on every machine, built for that machine's GPU, so the comparison ` +
+        `stays like for like. LARGE/GIANT are CC-BY-NC and not shipped.&#10;` +
+        `Off also drops the depth view, which has nothing to show without this branch.">` +
+          `<option value="off"${d.load ? "" : " selected"}>AI Workload: OFF</option>` +
           (h.ai_models || ["DA3-SMALL", "DA3-BASE"]).map(m =>
-            `<option value="${m}"${d.ai_model === m ? " selected" : ""}>` +
+            `<option value="${m}"${d.load && d.ai_model === m ? " selected" : ""}>` +
             `${AI_MODEL_LABELS[m] || m}</option>`).join("") +
         `</select>`,
         `<select class="sel tip" onchange="setAiSize(${hostId}, this.value)" data-tip="` +
@@ -1322,8 +1322,19 @@ function setAiSize(hostId, value) {
 
 // Model choice is sticky config like resolution: it stages into `desired` and applies on the
 // next Start/Restart, because swapping the engine means reloading it.
+//
+// This is also the on/off control -- "off" is an entry in the same list. Selecting a model keeps
+// the last choice in `ai_model` even while off, so turning the antagonist back on restores what
+// you had rather than snapping to a default.
 function setAiModel(hostId, value) {
-  ui[hostId].desired.ai_model = value;
+  const d = ui[hostId].desired;
+  if (value === "off") {
+    d.load = false;
+    d.depth = false;   // the depth view is rendered from this branch's output
+  } else {
+    d.load = true;
+    d.ai_model = value;
+  }
   refresh(hostId);
 }
 
@@ -1397,7 +1408,8 @@ function toggleGraphics(hostId) {
 // AI Workload; turning AI Workload off also drops Depth map (depth comes from the AI branch).
 function toggle(hostId, which) {
   const d = ui[hostId].desired;
-  if (which === "load")     { d.load = !d.load; if (!d.load) d.depth = false; }
+  // No "load" case: the AI workload is chosen from the model dropdown, where "off" is one of
+  // the options. See setAiModel.
   if (which === "cam")      { d.cam = !d.cam; }
   if (which === "depth")    { d.depth = !d.depth; if (d.depth) d.load = true; }
   if (which === "rtos")     { d.rtos = !d.rtos; }

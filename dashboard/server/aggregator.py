@@ -52,9 +52,21 @@ HOST_SOURCE = {3: "v4l2"}
 # Measured on the Thor iGPU with this DA3-BASE engine: 294=32% of the 16.7 ms frame budget,
 # 504=64%, 714=116%, 1008=268%, 1400=637% -- roughly 3x the dGPU's numbers, so 714 (the default
 # elsewhere) is already OVER budget here. That is a legitimate demo state, not a fault.
+# All three now run the SAME network (DA3-BASE), differing only in the architecture the engine
+# was built for. That is a precondition for the cross-platform comparison meaning anything: the
+# Spark previously ran a fixed-shape DAv2 ViT-S (25M) while the others ran DA3-BASE (120M), so
+# its AI number was measuring a different model and was not comparable with the other two.
+#
+# Standalone DA3-BASE, measured on each box at build time (% of the 16.7 ms frame budget):
+#   input   T7000 dGPU    Mini Thor iGPU    Spark GB10
+#   294        15%          5.30 ms/32%      4.74 ms/28%
+#   504        21%         10.75 ms/64%      9.02 ms/54%
+#   714        36%         19.30 ms/116%    17.63 ms/106%
+# GB10 and the Thor iGPU land within ~10% of each other, as expected for two integrated parts.
 HOST_ENGINE = {
     1: "/work/models/da3_DA3-BASE_dgpu.engine",
     2: "/work/models/da3_DA3-BASE_igpu.engine",
+    3: "/work/models/da3_DA3-BASE_gb10.engine",
 }
 
 # Per-host HSB facts. Discovered the hard way: with the wrong expander configuration the link

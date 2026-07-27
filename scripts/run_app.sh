@@ -116,26 +116,28 @@ case "$ACTION" in
     # the container's root user connect. Otherwise run headless as before.
     # Per-source app flags: HSB uses the IMX274 test-pattern flag; V4L2 uses the webcam knobs.
     if [ "$SOURCE" = "v4l2" ]; then
-      # Depth Anything engine is GPU-arch-specific; the Spark (GB10/sm_121) needs its own,
-      # not the T7000 dGPU default baked into the app.
-      # --static-engine goes WITH that engine, not separately: the Spark's is a fixed-shape DAv2
-      # ViT-S built at 518, while the HSB hosts run DA3, which exports a dynamic graph. Holoscan
-      # has to be told which, and getting it wrong fails at the first inference, not at load:
-      #   static engine treated as dynamic -> setInputShape "engineDims.nbDims == dims.nbDims"
-      # That is exactly how the Spark's AI branch broke when dynamic_input_dims was introduced
-      # for DA3 -- the engine loaded, then every frame died.
+      # Depth Anything engine is GPU-arch-specific; this host needs its own, not the T7000 dGPU
+      # default baked into the app. DA3 now, same model family as every other platform -- the
+      # benchmark is only meaningful if all three machines run the SAME network. This host used
+      # to run a fixed-shape DAv2 ViT-S, which made its AI numbers incomparable with the others
+      # and forced the --static-engine special case below.
+      #
+      # STATIC_ENGINE is opt-in now (STATIC_ENGINE=1), not the default: DA3 exports a dynamic
+      # graph, so one engine serves every resolution and the dashboard's AI-resolution dial works
+      # here like everywhere else. Getting this backwards fails at the FIRST INFERENCE rather than
+      # at load -- a static engine treated as dynamic dies in setInputShape with
+      # "engineDims.nbDims == dims.nbDims" -- so it must match the engine actually installed.
       APP_FLAGS=(--source v4l2 --video-device "$VIDEO_DEVICE" --video-width "$VIDEO_WIDTH" \
                  --video-height "$VIDEO_HEIGHT" --video-format "$VIDEO_FORMAT" --video-fps "$VIDEO_FPS" \
-                 --engine "${ENGINE:-/work/models/depth_anything_v2_vits_spark.engine}" \
-                 ${STATIC_ENGINE:---static-engine})
-      # A fixed-shape engine accepts exactly the resolution it was built at, so the dashboard's
-      # AI-resolution slider -- the antagonist's intensity dial -- cannot apply here. Pin the size
-      # and say so, rather than forwarding a value TensorRT will reject at the first frame.
-      if [ -z "${STATIC_ENGINE:-}" ] && [ "${AI_SIZE:-518}" != "518" ]; then
-        echo "note: this host has a FIXED-shape engine (518); ignoring AI_SIZE=$AI_SIZE." \
-             "Build a dynamic DA3 engine here to make the resolution dial work." >&2
+                 --engine "${ENGINE:-/work/models/da3_DA3-BASE_gb10.engine}")
+      if [ -n "${STATIC_ENGINE:-}" ]; then
+        APP_FLAGS+=(--static-engine)
+        # A fixed-shape engine accepts exactly the resolution it was built at, so the intensity
+        # dial cannot apply. Pin it rather than forward a value TensorRT will reject per frame.
+        [ "${AI_SIZE:-518}" != "518" ] && \
+          echo "note: STATIC_ENGINE set; ignoring AI_SIZE=$AI_SIZE (fixed-shape engine is 518)." >&2
+        AI_SIZE=518
       fi
-      [ -z "${STATIC_ENGINE:-}" ] && AI_SIZE=518
     else
       # --engine explicitly, per host: engines are GPU-architecture specific and the app's
       # built-in default targets the T7000's dGPU (sm_120). The Mini is a Thor iGPU (sm_110) and

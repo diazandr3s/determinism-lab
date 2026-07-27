@@ -274,14 +274,35 @@ case "$ACTION" in
     # The critical role LISTENS, so it comes up first (it owns the ~40 s FPGA reset + PTP
     # convergence) and measures standalone until the AI role attaches.
     if [ -n "$DISTRIBUTED" ]; then
+      # Which GPU do the distributed roles run on?
+      #
+      # UUID pinning exists to DISAMBIGUATE on a machine with two GPUs: on the T7000 the roles must
+      # land on the discrete part, because leaving the Thor iGPU visible makes NVML memory queries
+      # fail and takes the run down. It is not needed where there is only one device -- and on
+      # Tegra it is actively wrong: the container runtime resolves iGPUs through CDI and rejects a
+      # UUID device id outright with
+      #     unsupported device id: GPU-...: unknown
+      # which is why the single-process path uses `--gpus all` there and works.
+      #
+      # Two bugs stacked here, so distributed mode had never once started on the Mini: the GPU was
+      # selected as "the first one not called Thor", which on a Thor-only machine matched nothing
+      # ("could not resolve a discrete GPU UUID"), and even once resolved, pinning by UUID could
+      # not work on that runtime. So: pin by UUID only when there is genuinely a choice to make.
       DGPU_UUID="${DGPU_UUID:-$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader \
         | awk -F', ' '$2 !~ /Thor/ {print $1; exit}')}"
-      [ -n "$DGPU_UUID" ] || { echo "could not resolve a discrete GPU UUID" >&2; exit 1; }
-      DIST_DOCKER=(--net host --gpus "device=$DGPU_UUID" --runtime=nvidia --privileged
+      if [ -n "$DGPU_UUID" ]; then
+        GPU_SELECT=(--gpus "device=$DGPU_UUID" -e NVIDIA_VISIBLE_DEVICES="$DGPU_UUID")
+        GPU_DESC="$DGPU_UUID"
+      else
+        GPU_SELECT=(--gpus all -e NVIDIA_VISIBLE_DEVICES=all)
+        GPU_DESC="integrated (single-GPU host; no UUID pinning)"
+        echo "no discrete GPU here; running the distributed roles on the integrated GPU" >&2
+      fi
+      DIST_DOCKER=(--net host "${GPU_SELECT[@]}" --runtime=nvidia --privileged
         --ulimit stack=33554432 --ipc=host --pid=host
         -v /dev:/dev -v /sys/devices:/sys/devices -v /sys/bus/pci/devices:/sys/bus/pci/devices
         -v /sys/kernel/mm/hugepages:/sys/kernel/mm/hugepages -v "$HOME_DIR":/work
-        -e NVIDIA_VISIBLE_DEVICES="$DGPU_UUID" -e CUDA_VISIBLE_DEVICES=0
+        -e CUDA_VISIBLE_DEVICES=0
         -e UCX_TLS=all "${MPS_ARGS[@]}")
       DIST_BIN=/work/build/apps/critical_ucxx/critical_ucxx
       # role critical: owns the camera, writes the metrics the dashboard tails.
@@ -348,7 +369,7 @@ case "$ACTION" in
               --ai-input-size "${AI_SIZE:-714}"
         ) >/dev/null 2>&1 &
       fi
-      echo "started distributed (host_id=$HOST_ID gpu=$DGPU_UUID frames=$FRAMES flags=$* load=${WANT_LOAD:-0} cam=${WANT_CAM:-0} depth=${WANT_DEPTH:-0})"
+      echo "started distributed (host_id=$HOST_ID gpu=$GPU_DESC frames=$FRAMES flags=$* load=${WANT_LOAD:-0} cam=${WANT_CAM:-0} depth=${WANT_DEPTH:-0})"
       exit 0
     fi
 

@@ -242,17 +242,22 @@ case "$ACTION" in
       # heuristic (grep the journal for "PTP converged", then sleep) raced: the endpoint is
       # created at the end of compose(), long after that line is printed, so consumers died with
       # "Failed to connect control socket ... (errno: 111)".
+      # wait_for_ucxx_port <port> [tries]. Takes the port EXPLICITLY: the three streams listen on
+      # three different ports, and waiting on the wrong one is not a wait at all. camviz used to
+      # poll the base port -- which the critical role opens for the AI stream -- and then sleep 2
+      # in the hope that base+1 had appeared in the meantime. base+1 is created later in
+      # compose(), so that was a race dressed up as a wait.
       wait_for_ucxx_port() {
-        for _ in $(seq 180); do
-          (exec 3<>/dev/tcp/127.0.0.1/"$UCXX_PORT") 2>/dev/null && { exec 3>&-; return 0; }
+        for _ in $(seq "${2:-180}"); do
+          (exec 3<>/dev/tcp/127.0.0.1/"$1") 2>/dev/null && { exec 3>&-; return 0; }
           sleep 1
         done
-        echo "timed out waiting for the critical role to listen on $UCXX_PORT" >&2
+        echo "timed out waiting for a producer to listen on $1" >&2
         return 1
       }
 
       if [ -n "${WANT_LOAD:-}" ]; then
-        ( wait_for_ucxx_port || exit 1
+        ( wait_for_ucxx_port "$UCXX_PORT" || exit 1
           sudo systemd-run --unit="$UNIT_AI" --collect \
             docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
               "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
@@ -269,8 +274,7 @@ case "$ACTION" in
       # camviz consumes from critical, depthviz from ai. Both need the X11 mounts, which the
       # producers do not (they are headless), so DIST_DOCKER + X11_ARGS.
       if [ -n "${WANT_CAM:-}" ]; then
-        ( wait_for_ucxx_port || exit 1
-          sleep 2
+        ( wait_for_ucxx_port $((UCXX_PORT + 1)) || exit 1
           sudo systemd-run --unit="$UNIT_CAM" --collect \
             docker run --rm --name "$UNIT_CAM" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \
@@ -278,10 +282,11 @@ case "$ACTION" in
         ) >/dev/null 2>&1 &
       fi
       if [ -n "${WANT_DEPTH:-}" ] && [ -n "${WANT_LOAD:-}" ]; then
-        ( for _ in $(seq 240); do
-            (exec 3<>/dev/tcp/127.0.0.1/$((UCXX_PORT + 2))) 2>/dev/null && { exec 3>&-; break; }
-            sleep 1
-          done
+        # 240 tries, not 180: this one waits on the AI role, which is itself waiting on the
+        # critical role's ~40 s FPGA reset + PTP convergence. And it must EXIT on timeout -- the
+        # open-coded loop this replaces only `break`ed, so after giving up it went on to launch a
+        # viewer that could not possibly connect.
+        ( wait_for_ucxx_port $((UCXX_PORT + 2)) 240 || exit 1
           sudo systemd-run --unit="$UNIT_DEPTH" --collect \
             docker run --rm --name "$UNIT_DEPTH" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \

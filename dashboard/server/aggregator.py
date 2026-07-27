@@ -180,6 +180,18 @@ def ai_tail_worker(host_id, alias, rdir):
 
     `tail -F` (not -f) so the tail survives the file being cleared and recreated at the start of
     each run -- with -f it would keep following the old, unlinked inode and go silent forever.
+
+    `-s 0.05` is what keeps this chart moving at the same rate as the others, and it is NOT
+    cosmetic. GNU tail normally follows via inotify and wakes on every append, but when the file
+    does not exist at the moment tail starts, -F falls back to POLLING at --sleep-interval and
+    stays there even after the file appears. That is the normal case here: this worker starts
+    with the aggregator, long before any run has created ai_host<N>.bin. The default interval is
+    1 s, so the AI samples arrived in one burst of ~60 per second while the critical stream --
+    which is `tail -f` on a file latest_run has already found, so it always gets inotify --
+    arrived smoothly. Same data either way, but the chart advanced in visible 1 Hz steps while
+    every other chart moved at the SSE rate. Measured at the tail's own file offset:
+    default -> `0 0 0 0 53 0 0 0 0 ...`, with -s 0.05 -> `6 5 5 6 5 5 ...`.
+    Harmless when inotify is in use, because then the interval is never consulted.
     """
     path = f"{rdir}/ai_host{host_id}.bin"
     rec = metrics_wire.RECORD_SIZE
@@ -189,7 +201,7 @@ def ai_tail_worker(host_id, alias, rdir):
              # {path} is deliberately UNQUOTED: rdir starts with '~', which only the remote
              # shell can expand. Quoting it makes '~' a literal directory and the file is never
              # found -- the AI chart then shows nothing at all.
-             f"tail -F -c +1 {path} 2>/dev/null"],
+             f"tail -F -s 0.05 -c +1 {path} 2>/dev/null"],
             stdout=subprocess.PIPE,
         )
         _LIVE_TAILS.add(proc)

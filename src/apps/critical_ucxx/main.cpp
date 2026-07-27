@@ -812,8 +812,21 @@ int main(int argc, char** argv)
         { "critical-sms", required_argument, nullptr, 0 },
         { "load-sms", required_argument, nullptr, 0 },
         // Accepted and ignored: run_app.sh passes the single-process build's flags to both
-        // topologies, and getopt already tolerates unknown ones. Listing the harmless ones
-        // explicitly keeps that intent visible rather than accidental.
+        // topologies. "getopt already tolerates unknown ones" is NOT true for --load, and
+        // assuming it was cost a hard launch failure -- these must be declared, not left to
+        // chance.
+        //
+        // --load is meaningless here (the antagonist is its own process, started by run_app.sh)
+        // but it MUST still appear in this table. glibc resolves an unrecognised long option by
+        // prefix, and only calls a prefix ambiguous when the candidates differ in
+        // has_arg/flag/val. "load-core" and "load-sms" are identical in all three, so --load was
+        // silently resolved to --load-core -- a required_argument option -- which then ate the
+        // NEXT argv token as its value and handed it to std::stoi. With --load last on the line
+        // that was harmless (no value to take, getopt just errored out), which is exactly why
+        // plain distributed runs worked; add --show-camera after it and the critical role died
+        // with "std::invalid_argument: stoi" before opening a single socket.
+        // An exact match short-circuits glibc's prefix search, so this one line closes it.
+        { "load", no_argument, nullptr, 0 },
         { "show-camera", no_argument, nullptr, 0 },
         { "show-depth", no_argument, nullptr, 0 },
         { "pattern", required_argument, nullptr, 0 },

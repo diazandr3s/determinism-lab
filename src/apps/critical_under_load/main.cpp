@@ -411,11 +411,18 @@ public:
                 make_resource<CudaStreamPool>("sp_load_default", 0, 0, 0, 1, 24)));
         }
 
+        // Block counts have to cover the pipeline's in-flight depth, and that depth is set by the
+        // SLOWEST consumer, not by this operator. On the Thor iGPU with the AI branch and both
+        // viewers running, a frame takes ~55 ms (max 678 ms) instead of ~2 ms, so buffers pile up
+        // and an allocation eventually fails -- which surfaces as
+        //     failed to create out_message
+        // and kills the app outright, a few seconds in. Deeper pools let an over-budget host
+        // degrade into latency (which the charts then show honestly) instead of crashing.
+        constexpr int kPoolBlocks = 8;
         auto csi_to_bayer_pool = make_resource<BlockMemoryPool>("csi_to_bayer_pool",
             1, // storage_type: device memory
             camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), // block_size
-            4 // num_blocks
-        );
+            kPoolBlocks);
         auto csi_to_bayer_operator = make_operator<hololink::operators::CsiToBayerOp>(
             "csi_to_bayer", Arg("allocator", csi_to_bayer_pool),
             Arg("cuda_device_ordinal", cuda_device_ordinal_));
@@ -464,7 +471,8 @@ public:
         const auto prep_bayer_format = camera_->get_bayer_format();
         auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
             "prep_image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0),
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)),
+            Arg("pixel_format", static_cast<int>(camera_->get_pixel_format())),
             crit_stream);
         // 8 blocks, not 3: the block count has to cover the pipeline's in-flight depth, and that
         // depth is set by how slow the CRITICAL KERNEL is. Three was sized against the 0.5 ms
@@ -474,7 +482,7 @@ public:
         auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
             static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
                 * camera_->get_height(),
-            8);
+            kPoolBlocks);
         auto prep_demosaic = make_operator<ops::BayerDemosaicOp>("prep_demosaic",
             Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
             Arg("alpha_value", 65535),
@@ -530,7 +538,7 @@ public:
                 1, // device memory
                 camera_->get_width() * rgba_components_per_pixel * sizeof(uint16_t)
                     * camera_->get_height(),
-                4);
+                kPoolBlocks);
             auto demosaic_camera = make_operator<ops::BayerDemosaicOp>("demosaic_camera",
                 Arg("pool", demosaic_camera_pool), Arg("generate_alpha", true),
                 Arg("alpha_value", 65535), Arg("bayer_grid_pos", int(bayer_format_viz)),
@@ -570,7 +578,7 @@ public:
             1, // device memory
             camera_->get_width() * rgba_components_per_pixel * sizeof(uint16_t)
                 * camera_->get_height(),
-            3);
+            kPoolBlocks);
         auto demosaic_load = make_operator<ops::BayerDemosaicOp>("demosaic_load",
             Arg("pool", demosaic_pool), Arg("generate_alpha", true), Arg("alpha_value", 65535),
             Arg("bayer_grid_pos", int(bayer_format)), Arg("interpolation_mode", 0), load_stream);

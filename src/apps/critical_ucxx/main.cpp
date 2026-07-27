@@ -218,6 +218,21 @@ struct Config {
     {
         return source == "v4l2" ? video_width * video_height * 4 : frame_bytes;
     }
+
+    // CFA phase and CSI packing of the frames arriving over UCXX.
+    //
+    // The consumer roles (ai, camviz) are separate PROCESSES with no camera object to ask, and
+    // these were hardcoded to bayer=3 / pixel_format=0. Both are wrong for the IMX274:
+    // hololink::csi::BayerFormat is RGGB=1 (the enum is deliberately aligned with NPP's
+    // NppiBayerGridPosition, which is what BayerDemosaicOp's bayer_grid_pos takes), and 3 is
+    // GRBG -- a different phase, so colours are reconstructed from the wrong neighbours and the
+    // camera view looks subtly but definitely wrong. PixelFormat is RAW_8=0, RAW_10=1, RAW_12=2,
+    // and every IMX274 60 fps mode is RAW_10, so 0 mis-describes the packing as well.
+    //
+    // Defaults are the IMX274's real values; overridable for a different sensor or the 12-bit
+    // mode. NativeImx274Sensor reports RGGB for every mode, so only pixel_format varies.
+    int bayer_format = 1; // hololink::csi::BayerFormat::RGGB
+    int pixel_format = 1; // hololink::csi::PixelFormat::RAW_10
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -478,7 +493,8 @@ public:
         const auto prep_bayer_format = camera_->get_bayer_format();
         auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
             "prep_image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0));
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)),
+            Arg("pixel_format", static_cast<int>(camera_->get_pixel_format())));
         // 8 blocks, not 3: the block count has to cover the pipeline's in-flight depth, and that
         // depth is set by how slow the CRITICAL KERNEL is. Three was sized against the 0.5 ms
         // ROI kernel; N-Body at 128k takes ~10 ms per frame, so buffers pile up and the pool
@@ -595,8 +611,9 @@ public:
 #ifdef HAVE_HOLOLINK
         if (!usb) {
             image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-                "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
-                Arg("pixel_format", 0));
+                "image_processor", Arg("optical_black", 50),
+                Arg("bayer_format", cfg_.bayer_format),
+                Arg("pixel_format", cfg_.pixel_format));
         }
 #endif
 
@@ -606,7 +623,8 @@ public:
             auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
                 3840UL * 4 * sizeof(uint16_t) * 2160UL, 8);
             demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
-                Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
+                Arg("generate_alpha", true), Arg("alpha_value", 65535),
+                Arg("bayer_grid_pos", cfg_.bayer_format),
                 Arg("interpolation_mode", 0), ai_stream);
             fc1 = make_operator<ops::FormatConverterOp>("fc1",
                 Arg("in_dtype", std::string("rgba16161616")),
@@ -740,12 +758,14 @@ public:
 
 #ifdef HAVE_HOLOLINK
         auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-            "image_processor", Arg("optical_black", 50), Arg("bayer_format", 3),
-            Arg("pixel_format", 0));
+            "image_processor", Arg("optical_black", 50),
+            Arg("bayer_format", cfg_.bayer_format),
+            Arg("pixel_format", cfg_.pixel_format));
         auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
-            3840UL * 4 * sizeof(uint16_t) * 2160UL, 3);
+            3840UL * 4 * sizeof(uint16_t) * 2160UL, 8);
         auto demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
-            Arg("generate_alpha", true), Arg("alpha_value", 65535), Arg("bayer_grid_pos", 3),
+            Arg("generate_alpha", true), Arg("alpha_value", 65535),
+            Arg("bayer_grid_pos", cfg_.bayer_format),
             Arg("interpolation_mode", 0));
 
         for (auto& op : { std::static_pointer_cast<Operator>(receiver),
@@ -836,6 +856,9 @@ int main(int argc, char** argv)
         { "source", required_argument, nullptr, 0 },
         { "expander-configuration", required_argument, nullptr, 0 },
         { "camera-mode", required_argument, nullptr, 0 },
+        // CFA phase / CSI packing of the frames on the wire, for the consumer roles.
+        { "bayer-format", required_argument, nullptr, 0 },
+        { "csi-pixel-format", required_argument, nullptr, 0 },
         { "video-device", required_argument, nullptr, 0 },
         { "video-width", required_argument, nullptr, 0 },
         { "video-height", required_argument, nullptr, 0 },
@@ -918,6 +941,10 @@ int main(int argc, char** argv)
             cfg.source = arg;
         } else if (name == "expander-configuration") {
             cfg.expander_configuration = std::stoi(arg);
+        } else if (name == "bayer-format") {
+            cfg.bayer_format = std::stoi(arg);
+        } else if (name == "csi-pixel-format") {
+            cfg.pixel_format = std::stoi(arg);
         } else if (name == "camera-mode") {
             cfg.camera_mode_index = std::stoi(arg);
         } else if (name == "video-device") {

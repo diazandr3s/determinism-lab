@@ -48,7 +48,9 @@ Two of these bite if you get them wrong:
 - **`HOST_ENGINE`** — engines are architecture-specific. Pointing a host at another machine's
   engine makes the AI workload refuse to start. There is no sensible shared default. It is a map
   per host, keyed by model (`DA3-SMALL`, `DA3-BASE`), because the UI lets you switch antagonist
-  model at runtime — every host should carry both so the comparison stays like for like.
+  model at runtime — every host should carry both so the comparison stays like for like. The AI
+  Workload control is a single dropdown whose first entry is `OFF`, so "no antagonist" and
+  "which antagonist" are one choice rather than two.
 - **`HSB` expander configuration** — the value differs per camera. With the wrong one everything
   looks healthy (link up, PTP converged, receiver started) and then **no frames arrive, silently**.
   If a bridge host produces nothing and logs nothing, check this first.

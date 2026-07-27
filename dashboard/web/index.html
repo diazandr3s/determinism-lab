@@ -100,7 +100,9 @@
   /* Run controls sit inline with the status in the pane header. */
   .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
   .actions .hint { margin: 0; color: #f0883e; font-weight: 700; }
-  .flow { margin: 4px 0 10px; }
+  /* Breathing room above (controls) and below (measurement tabs). The diagram had 4px on top and
+     read as if it were part of the button block; it is a separate thing and should look like one. */
+  .flow { margin: 16px 0 18px; }
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
   .measured b { color: var(--crit); font-weight: 650; }

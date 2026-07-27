@@ -64,8 +64,11 @@ One entry in `HOSTS` in `scripts/smoke_test.py`, describing the machine by what 
 ```
 
 - `frontend`: `"hsb"` (sensor bridge, any transport) or `"v4l2"` (USB webcam)
-- `has_display`: whether Holoviz viewers can run; a headless host legitimately ignores the
-  viewer flags and that is not a failure
+- `has_display`: a *fallback* only. Display presence is probed at run time, because it is not a
+  fixed property of a machine — the lab has a control that stops the desktop to free the
+  measurement GPU, so a host that had a display an hour ago may legitimately not have one now.
+  The launcher drops the viewer flags in that case and measures anyway; the test agrees with it
+  rather than calling it a regression
 - `bodies` / `ai_size`: **platform-appropriate** workload sizes, not global defaults
 
 If you find yourself wanting to add `if alias == "<something>"` to a check, that is a bug in the

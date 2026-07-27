@@ -63,7 +63,11 @@ class Host:
     alias: str                 # ssh alias
     host_id: int
     frontend: str              # "hsb" (IMX274 over RoCE/sockets/CoE) | "v4l2" (USB webcam)
-    has_display: bool          # can Holoviz present? headless hosts cannot run the viewers
+    has_display: bool          # FALLBACK only -- display presence is probed at run time, because
+    #                            it is not a fixed property of the machine: the lab itself has a
+    #                            control that stops the desktop to free the measurement GPU. A
+    #                            static flag here reports a failure when an operator has
+    #                            deliberately turned graphics off.
     env: dict = field(default_factory=dict)   # per-host launch environment
     # Platform-appropriate workload sizes. NOT cosmetic: the N-body default of 32768 is a
     # dGPU number, and on the Thor iGPU it blows the frame budget so hard that every span
@@ -149,9 +153,24 @@ def expected_spans(host: Host, case: Case) -> set:
     return spans
 
 
+def has_display_now(alias) -> bool:
+    """Is there an X server on this host RIGHT NOW?
+
+    Probed rather than assumed. Graphics is host state the dashboard can toggle -- stopping the
+    desktop is one of the things the lab measures the effect of -- so a machine that had a
+    display an hour ago may legitimately not have one now. The launcher already drops the viewer
+    flags in that case and measures anyway; the test needs to agree with it rather than call it
+    a regression.
+    """
+    rc, out = sh(alias, 'ls /tmp/.X11-unix/ 2>/dev/null | head -1', timeout=30)
+    return rc == 0 and bool(out.strip())
+
+
 def viewers_possible(host: Host, case: Case) -> bool:
-    """A headless host legitimately ignores the viewer flags; that is not a failure."""
-    return host.has_display or not (case.cam or case.depth)
+    """A host with no display legitimately ignores the viewer flags; that is not a failure."""
+    if not (case.cam or case.depth):
+        return True
+    return has_display_now(host.alias) if host.has_display else False
 
 
 def launch(host: Host, case: Case) -> str:

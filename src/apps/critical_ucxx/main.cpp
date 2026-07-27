@@ -304,8 +304,16 @@ public:
         auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
             Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
             Arg("listen", true));
+        // tensor_name MUST match what the upstream operator named its output. UcxxSenderOp
+        // resolves the buffer BY NAME (resolveEntityBuffer) and its default is "", which only
+        // works for an unnamed tensor. The HSB path emits unnamed tensors so it never noticed;
+        // FormatConverterOp here is configured with out_tensor_name="frame" because the
+        // downstream kernels need a named TensorMap, so the sender found nothing and logged
+        //     No sendable buffer found in input message
+        // once per frame while dropping every one. The consumer then sat waiting forever.
         auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
             Arg("tag", cfg_.ucxx_tag), Arg("blocking", false),
+            Arg("tensor_name", std::string("frame")),
             Arg("max_in_flight", uint64_t { 1 }));
         sender->enable_metadata(false);
 
@@ -330,7 +338,8 @@ public:
                 Arg("listen", true));
             auto cam_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_cam",
                 Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
-                Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
+                Arg("blocking", false), Arg("tensor_name", std::string("frame")),
+                Arg("max_in_flight", uint64_t { 1 }));
             cam_sender->enable_metadata(false);
             add_flow(format_converter, cam_sender, { { "tensor", "in" } });
         }
@@ -429,8 +438,13 @@ public:
                 make_resource<CudaStreamPool>("sp_critical", 0, 0, 0, 1, 24)));
         }
 
+        // 8, not 4, and for the same reason every other pool here is 8: block count has to cover
+        // the pipeline's in-flight depth, which is set by the SLOWEST consumer rather than by this
+        // operator. This one was missed when the others were raised, and it starved as soon as the
+        // depth viewer started doing real work -- "failed to create out_message", which aborts the
+        // role outright instead of degrading.
         auto csi_pool = make_resource<BlockMemoryPool>("csi_pool", 1,
-            camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), 4);
+            camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), 8);
         auto csi_to_bayer = make_operator<hololink::operators::CsiToBayerOp>("csi_to_bayer",
             Arg("allocator", csi_pool), Arg("cuda_device_ordinal", 0));
         camera_->configure_converter(csi_to_bayer);
@@ -675,9 +689,12 @@ public:
             auto depth_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_depth",
                 Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 2),
                 Arg("listen", true));
+            // Same naming contract: InferenceOp emits its result under the name declared in
+            // inference_map, so the sender has to be told it rather than defaulting to "".
             depth_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_depth",
                 Arg("endpoint", depth_endpoint), Arg("tag", cfg_.ucxx_tag + 4),
-                Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
+                Arg("blocking", false), Arg("tensor_name", std::string("inference_output")),
+                Arg("max_in_flight", uint64_t { 1 }));
         }
 
         for (auto& op : { std::static_pointer_cast<Operator>(ai_stamp),

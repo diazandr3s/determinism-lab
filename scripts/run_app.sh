@@ -214,7 +214,10 @@ case "$ACTION" in
           # match came first and hid it; on the headless Spark it was the only match, and produced
           #     docker: create "\([^" includes invalid characters for a local volume name
           # /proc/<pid>/cmdline cannot self-match, since we only look at actual Xorg processes.
-          if [ -z "${VIZ_XAUTH:-}" ]; then
+          # Initialise explicitly: with no Xorg running the loop body never executes, and under
+          # `set -u` the test below would then die on an unbound variable.
+          VIZ_XAUTH="${VIZ_XAUTH:-}"
+          if [ -z "$VIZ_XAUTH" ]; then
             for xpid in $(pgrep -x Xorg 2>/dev/null); do
               # cmdline is NUL-separated; turn it into lines and take the token after -auth.
               VIZ_XAUTH=$(tr '\0' '\n' < "/proc/$xpid/cmdline" 2>/dev/null \

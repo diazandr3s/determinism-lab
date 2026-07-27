@@ -1010,7 +1010,14 @@ function refresh(hostId) {
           "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
         : {disabled: true, tip:
           "Needs the HSB camera path; this machine runs the USB webcam front-end."}),
-        tog("mps", "MPS", d.mps, "knob-on", {tip:
+        tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
+          "DISABLED: on this bench the MPS daemon reliably WEDGES DOCKER. Twice now, after a run " +
+          "left it up, every subsequent container hung in Created forever — docker start and even " +
+          "docker rm -f hanging — while dockerd reported active and nvidia-smi answered normally. " +
+          "Only SIGKILL on the daemon cleared it.&#10;" +
+          "The plumbing is complete and verified (two containerised clients do attach to one MPS " +
+          "server), so this is a one-line re-enable once the wedge is understood. Until then it is " +
+          "not worth risking the bench.&#10;" +
           "CUDA Multi-Process Service lets kernels from DIFFERENT processes " +
           "run concurrently on the GPU instead of being time-sliced between contexts.&#10;" +
           "Why it pairs with Process: splitting into two processes gives each its own CUDA " +

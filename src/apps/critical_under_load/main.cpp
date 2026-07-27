@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -89,6 +90,18 @@ struct WorkloadConfig {
     // 714=36%, 1008=82%, 1400=209% (deliberately over budget, so the soft-real-time
     // AI branch misses its deadline while the hard-real-time critical path holds).
     int32_t ai_input_size = 714; // must be a multiple of 14 (ViT patch size)
+    // Does the engine take a DYNAMIC input shape? This must agree with the engine actually
+    // loaded, and there is no safe universal default -- the two settings fail in opposite ways:
+    //
+    //   dynamic engine + false -> "Input tensor preprocessed has rank: 3, Model expects rank 4"
+    //   static engine  + true  -> setInputShape "engineDims.nbDims == dims.nbDims" check fails
+    //
+    // DA3 exports a dynamic graph (one engine serves every ai_input_size), so true is right for
+    // the T7000/Mini. The Spark still runs a STATIC DAv2 ViT-S engine built at a fixed 518, and
+    // when dynamic_input_dims was introduced for DA3 it silently broke that host's AI branch --
+    // the engine loaded fine and then every inference died. run_app.sh sets this next to the
+    // engine it picks, because the two choices are really one choice.
+    bool dynamic_input_dims = true;
 };
 
 // Build the selected critical kernel, or nullptr for "off". Both options take the frame as
@@ -187,24 +200,37 @@ public:
         // Selectable critical kernel (off / ROI mean / N-body).
         auto critical_op = make_critical_op(*this, workload_, crit_stream);
 
+        // Frame-preparation boundary (tf). This path had NO prep stamp, so on the webcam hosts
+        // the Frame Preparation chart was permanently empty while the other rows filled -- and
+        // "critical compute" silently included the RGBA conversion, exactly the conflation the
+        // separate span exists to remove. The HSB path has stamped tf since the four-measurement
+        // work; this one was simply never updated to match.
+        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
+
+        // AI-branch latency channel (ai_ns). Also absent here, which is the other half of the
+        // same omission: with --load the antagonist ran and loaded the GPU, but nothing measured
+        // it, so the AI Workload chart stayed empty on this front-end too.
+        auto ai_channel = make_resource<determinism_lab::AiLatencyChannel>("ai_channel");
+
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>(
             "instrumentation", Arg("record_capacity", record_capacity),
             Arg("print_every", int64_t { 30 }), Arg("metrics_file", metrics_.metrics_file),
-            Arg("result_sync", metrics_.result_sync));
+            Arg("result_sync", metrics_.result_sync), Arg("ai_channel", ai_channel));
 
         add_flow(source, stamp, { { "signal", "input" } });
         add_flow(stamp, format_converter, { { "output", "source_video" } });
+        add_flow(format_converter, prep_stamp, { { "tensor", "input" } });
         if (critical_op) {
-            add_flow(format_converter, critical_op, { { "tensor", "input" } });
+            add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation, { { "output", "input" } });
         } else {
             // "off": measure the bare pipeline with no critical compute at all.
-            add_flow(format_converter, instrumentation, { { "tensor", "input" } });
+            add_flow(prep_stamp, instrumentation, { { "output", "input" } });
         }
 
         std::vector<std::shared_ptr<Operator>> critical_ops {
-            source, stamp, format_converter, instrumentation,
+            source, stamp, format_converter, prep_stamp, instrumentation,
         };
         if (critical_op) {
             critical_ops.push_back(critical_op);
@@ -251,7 +277,7 @@ public:
             // as fixed-rank and rejects Holoscan's rank-3 HWC tensor with "Input tensor
             // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
             // static DA2 engines worked and the dynamic DA3 one did not.
-            Arg("dynamic_input_dims", true),
+            Arg("dynamic_input_dims", workload_.dynamic_input_dims),
             // CUDA Graphs (on by default) are incompatible with this dynamic-shape path: TRT
             // reports "CUDA Graphs enabled but allocated blocking CUDA stream; falling back to
             // internally-created non-blocking stream", then enqueueV3 dies inside the capture
@@ -270,7 +296,14 @@ public:
             op->enable_metadata(false);
         }
 
-        add_flow(stamp, fc_load, { { "output", "source_video" } });
+        // AiStampOp opens the AI span at the same place the HSB path does: where the frame enters
+        // the branch, BEFORE any preprocessing, so ai_ns is the branch end to end rather than
+        // just the inference call.
+        auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
+            "ai_stamp", Arg("channel", ai_channel));
+        ai_stamp->enable_metadata(false);
+        add_flow(stamp, ai_stamp, { { "output", "input" } });
+        add_flow(ai_stamp, fc_load, { { "output", "source_video" } });
         add_flow(fc_load, da_inference, { { "tensor", "receivers" } });
 
         if (show_depth_) {
@@ -285,9 +318,12 @@ public:
             add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
             add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
         } else {
-            auto null_sink = make_operator<determinism_lab::NullSinkOp>("null_sink");
-            null_sink->enable_metadata(false);
-            add_flow(da_inference, null_sink, { { "transmitter", "input" } });
+            // AiBenchmarkOp instead of the bare discard sink: it consumes the inference output
+            // the same way, but syncs the stream and closes the ai_ns span before dropping it.
+            auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
+                "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
+            ai_bench->enable_metadata(false);
+            add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
         }
         }  // end if (enable_load_)
 
@@ -578,7 +614,7 @@ public:
             // as fixed-rank and rejects Holoscan's rank-3 HWC tensor with "Input tensor
             // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
             // static DA2 engines worked and the dynamic DA3 one did not.
-            Arg("dynamic_input_dims", true),
+            Arg("dynamic_input_dims", workload_.dynamic_input_dims),
             // CUDA Graphs (on by default) are incompatible with this dynamic-shape path: TRT
             // reports "CUDA Graphs enabled but allocated blocking CUDA stream; falling back to
             // internally-created non-blocking stream", then enqueueV3 dies inside the capture
@@ -817,6 +853,8 @@ int main(int argc, char** argv)
         { "critical-kernel", required_argument, nullptr, 0 },
         { "bodies", required_argument, nullptr, 0 },
         { "ai-input-size", required_argument, nullptr, 0 },
+        // Must match the engine: dynamic-shape (DA3) vs fixed-shape (the Spark's DAv2 ViT-S).
+        { "static-engine", no_argument, nullptr, 0 },
         { "no-result-sync", no_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "critical-core", required_argument, nullptr, 0 },
@@ -879,6 +917,8 @@ int main(int argc, char** argv)
                 workload.kernel = argument;
             } else if (name == "bodies") {
                 workload.bodies = std::stoi(argument);
+            } else if (name == "static-engine") {
+                workload.dynamic_input_dims = false;
             } else if (name == "ai-input-size") {
                 workload.ai_input_size = std::stoi(argument);
                 if (workload.ai_input_size % 14 != 0) {
@@ -993,6 +1033,32 @@ int main(int argc, char** argv)
     const auto camera_mode
         = static_cast<hololink::sensors::imx274_mode::Mode>(camera_mode_index);
 #endif
+    // The AI antagonist needs a TensorRT engine, and engines are GPU-architecture specific -- one
+    // built for the T7000's dGPU is useless on the Thor iGPU or the GB10. When the file is simply
+    // absent, InferenceOp fails parameter validation and takes the WHOLE APPLICATION down:
+    //
+    //   Error in Inference Operator ... Invalid file path: /work/models/da3_DA3-BASE_dgpu.engine
+    //
+    // That is how the Mini behaved -- it has no engine at all, so asking for the AI workload made
+    // the app refuse to start rather than start without it, and the critical path (which needs no
+    // engine and is the actual headline measurement) was lost along with it.
+    //
+    // The antagonist is optional by construction, so treat a missing engine as "cannot run the
+    // antagonist" and carry on measuring, loudly. Silently continuing would be worse: the demo
+    // would look like it was running under load when it was not.
+    if (enable_load) {
+        std::ifstream engine_probe(engine_path, std::ios::binary);
+        if (!engine_probe.good()) {
+            std::cerr << "\n*** AI workload DISABLED: no TensorRT engine at " << engine_path
+                      << "\n*** Engines are GPU-architecture specific and must be built on (or "
+                         "for) this machine."
+                      << "\n*** Continuing with the critical path only -- the AI Workload chart "
+                         "will stay empty.\n"
+                      << std::endl;
+            enable_load = false;
+            show_depth = false;
+        }
+    }
     // The depth-map viz shows the Depth Anything output, which only exists on the load
     // branch; without --load there is nothing to display, so ignore --show-depth.
     if (show_depth && !enable_load) {

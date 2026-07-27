@@ -80,6 +80,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -1013,6 +1014,20 @@ int main(int argc, char** argv)
     }
 
     if (cfg.role == "ai") {
+        // Same exposure as the single-process build: TensorRT engines are GPU-architecture
+        // specific, and when the file is missing InferenceOp fails parameter validation and takes
+        // the process down. Here that is less destructive (the critical role is a SEPARATE
+        // process and keeps measuring) but it still produces a silent, confusing dead role, so
+        // say plainly what is wrong and exit clean rather than dying inside graph activation.
+        std::ifstream engine_probe(cfg.engine_path, std::ios::binary);
+        if (!engine_probe.good()) {
+            std::cerr << "\n*** AI role NOT STARTED: no TensorRT engine at " << cfg.engine_path
+                      << "\n*** Engines are GPU-architecture specific and must be built on (or "
+                         "for) this machine."
+                      << "\n*** The critical role is unaffected and keeps measuring.\n"
+                      << std::endl;
+            return EXIT_SUCCESS;
+        }
         auto app = holoscan::make_application<AiApp>(cfg);
         app->run();
     } else if (cfg.role == "camviz") {

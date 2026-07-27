@@ -749,7 +749,20 @@ function drawFlow(hostId, h, u) {
     <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
     <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     ${dist ? `
-    <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
+    <!-- STEPPED, not a rectangle. Process 1 straddles two rows: the sensor row (y=66..108,
+         x<=386) and the critical-compute row (y=19..61, x>=436). No rectangle holds both without
+         hitting something -- deep enough for the sensor row (y=114) and it clips the AI nodes that
+         start at y=111; shallow enough to clear them (y=84) and it slices through the sensor
+         boxes, which is what it used to do. So it steps: deep on the left where nothing sits
+         below, shallow on the right where the AI branch passes underneath on its way out.
+         The right leg stops at y=70, not y=86, to clear the camera-viz edge running along y=87 --
+         at 86 the dashed line and that solid edge would be 1px apart and read as one doubled line.
+         The step is at x=410 rather than 386 so the prep->kernel curve, which bulges to y~80
+         around x=400, stays inside instead of briefly popping out and back in.
+         Corners are r=9 to match the rx=9 on the other three envelopes; the one at (410,70) is
+         concave, hence sweep=0 there and sweep=1 everywhere else. -->
+    <path class="proc proc-crit" d="M11,4 H693 A9,9 0 0 1 702,13 V61 A9,9 0 0 1 693,70
+      H419 A9,9 0 0 0 410,79 V105 A9,9 0 0 1 401,114 H11 A9,9 0 0 1 2,105 V13 A9,9 0 0 1 11,4 Z"/>
     <text class="proclabel proc-crit" x="10" y="17" fill="var(--crit)" stroke="none">process 1</text>
     <rect class="proc proc-ai" x="424" y="92" width="310" height="${loadOn ? 120 : 66}" rx="9"/>
     <text class="proclabel proc-ai" x="432" y="${loadOn ? 205 : 151}" fill="var(--load)"

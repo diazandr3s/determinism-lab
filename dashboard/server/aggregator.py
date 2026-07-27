@@ -44,6 +44,13 @@ HOSTS = {
 # via Holoscan's V4L2 op (same critical-path measurement). Others default to roce.
 HOST_SOURCE = {3: "v4l2"}
 
+# Per-host HSB facts. Discovered the hard way: with the wrong expander configuration the link
+# comes up, PTP converges, the receiver starts and then no frames arrive, silently.
+HSB = {
+    1: {"ip": "192.168.0.3", "expander": 1},   # T7000, RoCE receiver
+    2: {"ip": "192.168.0.2", "expander": 0},   # Mini, LinuxReceiverOp (no RDMA NIC)
+}
+
 # Per-host green-context (K3) SM split (critical, load). Defaults in the app target the T7000
 # dGPU (188 SMs -> [16,168]). The Spark's GB10 has 48 SMs and realizes 16-SM groups, so it needs
 # [16,32] (composable from 3x16); [8,40] is NOT realizable on GB10's grouping.
@@ -533,9 +540,13 @@ class Handler(BaseHTTPRequestHandler):
         # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
         # server when their CUDA context is created -- the daemon must be up before the app starts.
         mps = "1" if body.get("mps") else ""
+        hsb = HSB.get(host_id, {})
+        hsb_env = ""
+        if hsb:
+            hsb_env = f" HOLOLINK_IP={hsb['ip']} EXPANDER={hsb['expander']}"
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-               f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}")
+               f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env
         if host_id in GREENCTX_SMS:
             crit_sms, load_sms = GREENCTX_SMS[host_id]
             env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"

@@ -449,8 +449,7 @@ public:
         const auto prep_bayer_format = camera_->get_bayer_format();
         auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
             "prep_image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0),
-            crit_stream);
+            Arg("bayer_format", static_cast<int>(prep_bayer_format)), Arg("pixel_format", 0));
         // 8 blocks, not 3: the block count has to cover the pipeline's in-flight depth, and that
         // depth is set by how slow the CRITICAL KERNEL is. Three was sized against the 0.5 ms
         // ROI kernel; N-Body at 128k takes ~10 ms per frame, so buffers pile up and the pool
@@ -787,6 +786,8 @@ int main(int argc, char** argv)
         { "metrics-dir", required_argument, nullptr, 0 },
         { "ai-metrics-file", required_argument, nullptr, 0 },
         { "source", required_argument, nullptr, 0 },
+        { "expander-configuration", required_argument, nullptr, 0 },
+        { "camera-mode", required_argument, nullptr, 0 },
         { "video-device", required_argument, nullptr, 0 },
         { "video-width", required_argument, nullptr, 0 },
         { "video-height", required_argument, nullptr, 0 },
@@ -854,6 +855,10 @@ int main(int argc, char** argv)
             cfg.ai_metrics_file = arg;
         } else if (name == "source") {
             cfg.source = arg;
+        } else if (name == "expander-configuration") {
+            cfg.expander_configuration = std::stoi(arg);
+        } else if (name == "camera-mode") {
+            cfg.camera_mode_index = std::stoi(arg);
         } else if (name == "video-device") {
             cfg.video_device = arg;
         } else if (name == "video-width") {

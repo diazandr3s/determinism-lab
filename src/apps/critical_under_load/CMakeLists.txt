@@ -24,7 +24,7 @@ target_link_libraries(critical_under_load
 )
 
 # HSB/RoCE front-end (IMX274 capture + Bayer). T7000 / Mini only.
-if(HAVE_HOLOLINK AND HAVE_ROCE)
+if(HAVE_HOLOLINK)
   target_compile_definitions(critical_under_load PRIVATE HAVE_HOLOLINK=1)
   target_link_libraries(critical_under_load
     PRIVATE
@@ -32,7 +32,7 @@ if(HAVE_HOLOLINK AND HAVE_ROCE)
       hololink::core
       hololink::operators::csi_to_bayer
       hololink::operators::image_processor
-      hololink::operators::roce_receiver
+      hololink::operators::linux_receiver_op
       hololink::sensors::native_imx274_camera_sensor
       holoscan::ops::bayer_demosaic
   )

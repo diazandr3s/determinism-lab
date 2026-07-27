@@ -34,6 +34,11 @@ FRAMES="${FRAMES:-0}"
 # Camera source: "off" = real IMX274 sensor pixels (default); a number N = built-in test
 # pattern N (11 = color bars) for lighting-independent bring-up. Latency is identical either way.
 PATTERN="${PATTERN:-off}"
+# Per-host HSB facts. The two cameras are NOT interchangeable: the T7000's needs
+# expander_configuration=1 and the Mini's needs 0 -- with the wrong value the link comes up, PTP
+# converges, the receiver starts, and then ZERO frames arrive with no error at all.
+HOLOLINK_IP="${HOLOLINK_IP:-192.168.0.3}"
+EXPANDER="${EXPANDER:-1}"
 # Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline).
 SOURCE="${SOURCE:-roce}"
 VIDEO_DEVICE="${VIDEO_DEVICE:-/dev/video0}"
@@ -114,7 +119,8 @@ case "$ACTION" in
                  --video-height "$VIDEO_HEIGHT" --video-format "$VIDEO_FORMAT" --video-fps "$VIDEO_FPS" \
                  --engine "${ENGINE:-/work/models/depth_anything_v2_vits_spark.engine}")
     else
-      APP_FLAGS=(--pattern "$PATTERN")
+      APP_FLAGS=(--pattern "$PATTERN" --hololink "$HOLOLINK_IP"
+                 --expander-configuration "$EXPANDER")
     fi
 
     # Fast restart: skip the FPGA reset + PTP re-convergence (~30-40s) on a WARM restart, where

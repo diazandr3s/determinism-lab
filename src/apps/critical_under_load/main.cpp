@@ -30,7 +30,10 @@
 #include <hololink/core/logging.hpp>
 #include <hololink/operators/csi_to_bayer/csi_to_bayer.hpp>
 #include <hololink/operators/image_processor/image_processor.hpp>
+#include <hololink/operators/linux_receiver/linux_receiver_op.hpp>
+#ifdef HAVE_ROCE
 #include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
+#endif
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
 #endif
 
@@ -382,12 +385,23 @@ public:
         camera_->configure_converter(csi_to_bayer_operator);
 
         const size_t frame_size = csi_to_bayer_operator->get_csi_length();
-        auto receiver_operator = make_operator<hololink::operators::RoceReceiverOp>("receiver",
-            condition, Arg("frame_size", frame_size), Arg("frame_context", cuda_context_),
-            Arg("ibv_name", ibv_name_), Arg("ibv_port", ibv_port_),
+        // RoCE needs an RDMA NIC. The Mini has none, so it takes the same HSB stream through
+        // LinuxReceiverOp (sockets) -- same BaseReceiverOp, same metadata, same t1 stamp.
+        const ArgList receiver_common {
+            Arg("frame_size", frame_size), Arg("frame_context", cuda_context_),
             Arg("hololink_channel", &hololink_channel_),
             Arg("device_start", std::function<void()>([this] { camera_->start(); })),
-            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })));
+            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })),
+        };
+        std::shared_ptr<Operator> receiver_operator;
+#ifdef HAVE_ROCE
+        receiver_operator = make_operator<hololink::operators::RoceReceiverOp>("receiver",
+            condition, receiver_common, Arg("ibv_name", ibv_name_), Arg("ibv_port", ibv_port_));
+#else
+        receiver_operator = make_operator<hololink::operators::LinuxReceiverOp>(
+            "receiver", condition, receiver_common);
+        std::cout << "receiver: LinuxReceiverOp (sockets; no RDMA NIC here)" << std::endl;
+#endif
 
         // Selectable critical kernel (off / ROI mean / N-body).
         auto critical_op = make_critical_op(*this, workload_, crit_stream);

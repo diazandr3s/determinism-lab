@@ -289,7 +289,7 @@ const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
 // compute GPU can stay clean; only true where there are two GPUs (T7000 = dGPU + Thor iGPU).
 const HOST_CAPS = {
   1: {rt: true,  greenctx: true,  igpu: true,  distributed: true},   // T7000: PREEMPT_RT, dGPU + Thor iGPU
-  2: {rt: true,  greenctx: true,  igpu: false, distributed: true},   // Mini: PREEMPT_RT, iGPU only — nothing to offload to
+  2: {rt: true,  greenctx: true,  igpu: false, distributed: true},   // Mini: PREEMPT_RT, Thor iGPU only; HSB via LinuxReceiverOp (no RDMA NIC)
   3: {rt: false, greenctx: true,  igpu: false, distributed: false},  // Spark: stock DGX-OS (non-RT), GB10 iGPU only
 };
 // distributed: critical_ucxx is only built where the HSB stack is (HAVE_HOLOLINK), so the Spark's

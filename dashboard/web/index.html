@@ -753,14 +753,16 @@ function drawFlow(hostId, h, u) {
     <text class="proclabel proc-ai" x="432" y="${loadOn ? 205 : 151}" fill="var(--load)"
       stroke="none">process 2</text>
     ${camOn ? `
-    <rect class="proc proc-cam" x="706" y="10" width="160" height="60" rx="9"/>
-    <!-- Label at the BOTTOM of the envelope: the viewer node fills y=19..61, so a top-inside
-         label landed on top of it and was invisible. Same reason process 2 sits at its bottom. -->
-    <text class="proclabel proc-cam" x="714" y="66" fill="#39c5cf" stroke="none">process 3</text>` : ""}
+    <rect class="proc proc-cam" x="706" y="10" width="160" height="68" rx="9"/>
+    <!-- The envelope is 8px taller than the node it wraps so the label has somewhere to live.
+         The viewer node fills y=19..61; at 8px the glyphs sit ~6px above the baseline, so a
+         baseline of 66 still clipped it. 74 clears the node and stays inside the box (10..78). -->
+    <text class="proclabel proc-cam" x="714" y="74" fill="#39c5cf" stroke="none">process 3</text>` : ""}
     ${depthOn ? `
-    <rect class="proc proc-depth" x="740" y="102" width="152" height="60" rx="9"/>
-    <!-- Bottom of the envelope, for the same reason: the depth viewer fills y=111..153. -->
-    <text class="proclabel proc-depth" x="748" y="158" fill="#a371f7" stroke="none">process 4</text>` : ""}
+    <rect class="proc proc-depth" x="740" y="102" width="152" height="68" rx="9"/>
+    <!-- Same treatment: the depth viewer fills y=111..153, so the baseline goes to 166 inside a
+         box extended to 102..170. -->
+    <text class="proclabel proc-depth" x="748" y="166" fill="#a371f7" stroke="none">process 4</text>` : ""}
 ` : ""}
     <path class="edge" d="M136,87 L152,87"/>
     <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->

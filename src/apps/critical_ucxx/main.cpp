@@ -354,8 +354,20 @@ public:
             hololink->reset(); // resets the FPGA, which DROPS the PTP lock
             std::cout << "Waiting for PTP sync." << std::endl;
             if (!hololink->ptp_synchronize()) {
-                throw std::runtime_error(
-                    "Failed to synchronize PTP; is ptp4l running on this machine?");
+                // Same fallback as the single-process build: PTP_SYNC_STAT only reports that sync
+                // messages were recently SEEN, and after a reset it can read 0 while the servo is
+                // actually tracking. Observed here as a cold start refusing to launch with
+                // PTP_SYNC_STAT=0x0 while FPGA_PTP_OFM read -8 ns. Trust the offset, which is the
+                // thing the measurement depends on, rather than the status bit.
+                const auto offset_ns
+                    = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
+                if (std::abs(offset_ns) < 100000) {
+                    std::cout << "PTP_SYNC_STAT is clear, but offset-from-master is " << offset_ns
+                              << " ns -- the clock is tracking; continuing." << std::endl;
+                } else {
+                    throw std::runtime_error("Failed to synchronize PTP (offset-from-master "
+                        + std::to_string(offset_ns) + " ns); is ptp4l running on this machine?");
+                }
             }
             std::cout << "PTP sync messages seen; waiting for offset convergence." << std::endl;
             wait_for_ptp_convergence(hololink);

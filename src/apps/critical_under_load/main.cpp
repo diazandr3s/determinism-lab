@@ -1136,8 +1136,26 @@ int main(int argc, char** argv)
             // (mirrors examples/imx274_latency.py).
             std::cout << "Waiting for PTP sync." << std::endl;
             if (!hololink->ptp_synchronize()) {
-                throw std::runtime_error(
-                    "Failed to synchronize PTP; is ptp4l running on the host?");
+                // PTP_SYNC_STAT reports only that the FPGA has SEEN sync messages recently, and
+                // after a reset it can stay 0 even while the servo is in fact tracking. Observed
+                // on this bench: a cold start failed here with PTP_SYNC_STAT=0x0 while
+                // FPGA_PTP_OFM read -8 ns, i.e. locked to within nanoseconds. Throwing on the
+                // status bit alone therefore refuses to start a perfectly synchronised rig -- and
+                // from the dashboard that is an app which just will not launch.
+                //
+                // So fall back to the measurement that actually matters: the offset from master.
+                const auto offset_ns
+                    = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
+                if (std::abs(offset_ns) < 100000) { // 100 us: far looser than the 10 us we
+                                                    // converge to, but decisively "not garbage"
+                    std::cout << "PTP_SYNC_STAT is clear, but offset-from-master is " << offset_ns
+                              << " ns -- the clock is tracking; continuing." << std::endl;
+                } else {
+                    throw std::runtime_error(
+                        "Failed to synchronize PTP (offset-from-master "
+                        + std::to_string(offset_ns)
+                        + " ns); is ptp4l running on the host?");
+                }
             }
             // SYNC_STAT only reports that sync messages are seen; the FPGA servo
             // keeps converging for tens of seconds. Poll offset-from-master so t0

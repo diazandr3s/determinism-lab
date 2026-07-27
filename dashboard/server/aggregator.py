@@ -95,6 +95,7 @@ state = defaultdict(
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
+        "ai_inline": False,    # does the critical stream carry ai_ns itself (single-process)?
         "mps": False,          # was the last launch under CUDA MPS?
         "distributed": False,  # was the last launch the critical_ucxx two-process build? The
         #                        app's sidecar does not carry this, so we remember what WE
@@ -158,10 +159,17 @@ def ai_stream_tail(alias, rdir, host_id, n_records=600):
     Reads a whole number of records from the END, so the slice is always record-aligned.
     """
     nbytes = n_records * metrics_wire.RECORD_SIZE
+    # FRESHNESS GUARD. The AI stream has a fixed filename, so it outlives the run that wrote it.
+    # Without this check the dashboard happily replays a dead run's AI latencies forever: the row
+    # shows plausible numbers that never move, while the app is not even running. Only accept the
+    # file if it was modified in the last few seconds, i.e. something is still writing to it.
+    max_age_s = 15
     try:
         out = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias,
-             f"tail -c {nbytes} {rdir}/ai_host{host_id}.bin 2>/dev/null | base64 -w0"],
+             f"f={rdir}/ai_host{host_id}.bin; "
+             f"[ -f $f ] && [ $(( $(date +%s) - $(stat -c %Y $f) )) -le {max_age_s} ] && "
+             f"tail -c {nbytes} $f | base64 -w0"],
             capture_output=True, timeout=10).stdout.decode().strip()
         if not out:
             return []
@@ -242,11 +250,16 @@ def run_poller(host_id, alias, rdir, switch):
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
         g, gpu = host_probe(alias, NVSMI_INDEX.get(host_id, 0))
-        # Only bother when the critical stream carries no AI samples of its own -- i.e. the
-        # distributed topology, where the AI branch is a separate process.
+        # Poll the AI branch's own stream EVERY cycle when the critical stream carries no ai_ns
+        # of its own -- i.e. the distributed topology, where the AI branch is a separate process.
+        #
+        # This used to be gated on "the series is currently empty", which read the file exactly
+        # ONCE: after the first read the series was non-empty forever, so it was never refreshed
+        # and the AI chart populated and then froze. The gate must be "is the AI branch in THIS
+        # process" (a property of the topology), not "do we already have samples".
         ai_ext = []
         with _lock:
-            need_ext = not state[host_id]["ai"]
+            need_ext = not state[host_id].get("ai_inline")
         if need_ext:
             ai_ext = ai_stream_tail(alias, rdir, host_id)
         with _lock:
@@ -257,6 +270,7 @@ def run_poller(host_id, alias, rdir, switch):
             if ai_ext:
                 st = state[host_id]
                 st["ai"].clear()
+                st["ai_inline"] = False
                 st["ai"].extend(ai_ext[-st["ai"].maxlen:])
                 st["run_max_ai"] = max(st["run_max_ai"], max(ai_ext))
         time.sleep(5)
@@ -284,6 +298,7 @@ def host_worker(host_id, alias, rdir):
                 st["transport"].clear()
                 st["prep"].clear()
                 st["ai"].clear()
+                st["ai_inline"] = False
                 st["frames"].clear()
                 st["run_id"] = cfg.get("run_id")
                 st["config"] = cfg
@@ -356,6 +371,7 @@ def host_worker(host_id, alias, rdir):
                         if pr > st["run_max_prep"]:
                             st["run_max_prep"] = pr
                     if ai > 0:
+                        st["ai_inline"] = True
                         a = ai / 1e6
                         st["ai"].append(a)
                         if a > st["run_max_ai"]:

@@ -106,6 +106,9 @@ case "$ACTION" in
     ;;
   start|restart)
     stop_app
+    # The AI stream has a fixed name and would otherwise survive into the next run, where the
+    # dashboard would replay it as if it were live. Clear it on every launch.
+    rm -f "$HOME_DIR/results/ai_host${HOST_ID}.bin" 2>/dev/null || true
     sleep 2   # let the RoCE receiver / camera release before relaunch
 
     # When either Holoviz viz flag is passed (--show-camera / --show-depth), the container

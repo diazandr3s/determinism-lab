@@ -110,8 +110,14 @@
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
   /* NOTE: font-size is set as an SVG attribute (user units), not here — a CSS px size is
      resolved in screen pixels and would stay fixed while the diagram scales with its viewBox. */
-  .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif; }
-  .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; }
+  /* Font sizes live in CSS, NOT as SVG presentation attributes.
+     Inside an SVG with a viewBox a CSS px IS a user unit, so these still scale when the diagram
+     is resized by the window. The difference is that CSS sizes also respond to the browser's
+     text zoom (Ctrl +/-, and Firefox's "zoom text only"), which a attribute
+     silently ignores -- the graph was the one part of the page that would not grow. */
+  .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif;
+                 font-size: 11px; }
+  .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; font-size: 9px; }
   .flow .n-shared { stroke: var(--tran); }   /* sensor -> memory stage */
   .flow .n-critical { stroke: var(--crit); }
   /* Frame preparation gets its own colour, matching the Frame Preparation measurement row.
@@ -130,7 +136,8 @@
   .flow .edge-load-off { stroke: #30363d; }
   .flow .edge-cam-on { stroke: #2a8a91; }
   .flow .edge-depth-on { stroke: #6f42c1; }
-  .flow .band { font-weight: 600; font-family: sans-serif; letter-spacing: .04em; }
+  .flow .band { font-weight: 600; font-family: sans-serif; letter-spacing: .04em;
+                font-size: 9px; }
   /* Distributed mode: dashed envelopes showing which operators live in which PROCESS, plus the
      UCXX hop between them. Only drawn when the Distributed (UCXX) toggle is on. */
   .flow .proc { fill: none; stroke-dasharray: 4 3; stroke-width: 1.2; opacity: .75; }
@@ -695,8 +702,8 @@ function fillRow(hostId, key, s, chart, plot, hist, color, lockScale) {
 function fnode(x, y, w, h, cls, label, sub) {
   const dim = cls === "n-load-off";
   return `<rect class="node ${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/>` +
-    `<text class="label${dim ? " load-off-txt" : ""}" font-size="11" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
-    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" font-size="9" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
+    `<text class="label${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
+    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
 }
 
 function drawFlow(hostId, h, u) {
@@ -731,12 +738,12 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 ${loadOn ? 212 : 168}" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" font-size="9" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
-    <text class="band" font-size="9" x="288" y="57" fill="#3fb950">frame preparation</text>
-    <text class="band" font-size="9" x="436" y="12" fill="#58a6ff">critical compute</text>
-    <text class="band" font-size="9" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
-    <text class="band" font-size="9" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
-    <text class="band" font-size="9" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
+    <text class="band" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
+    <text class="band" x="288" y="57" fill="#3fb950">frame preparation</text>
+    <text class="band" x="436" y="12" fill="#58a6ff">critical compute</text>
+    <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
+    <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     ${dist ? `
     <rect class="proc proc-crit" x="2" y="4" width="700" height="80" rx="9"/>
     <text class="proclabel proc-crit" x="10" y="17" fill="var(--crit)" stroke="none">process 1</text>
@@ -745,10 +752,13 @@ function drawFlow(hostId, h, u) {
       stroke="none">process 2</text>
     ${camOn ? `
     <rect class="proc proc-cam" x="706" y="10" width="160" height="60" rx="9"/>
-    <text class="proclabel proc-cam" x="714" y="23" fill="#39c5cf" stroke="none">process 3</text>` : ""}
+    <!-- Label at the BOTTOM of the envelope: the viewer node fills y=19..61, so a top-inside
+         label landed on top of it and was invisible. Same reason process 2 sits at its bottom. -->
+    <text class="proclabel proc-cam" x="714" y="66" fill="#39c5cf" stroke="none">process 3</text>` : ""}
     ${depthOn ? `
     <rect class="proc proc-depth" x="740" y="102" width="152" height="60" rx="9"/>
-    <text class="proclabel proc-depth" x="748" y="115" fill="#a371f7" stroke="none">process 4</text>` : ""}
+    <!-- Bottom of the envelope, for the same reason: the depth viewer fills y=111..153. -->
+    <text class="proclabel proc-depth" x="748" y="158" fill="#a371f7" stroke="none">process 4</text>` : ""}
 ` : ""}
     <path class="edge" d="M136,87 L152,87"/>
     <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->

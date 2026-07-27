@@ -132,9 +132,12 @@ void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
         r.frame_idx = static_cast<uint64_t>(frames_);
         r.ai_ns = latency_ns;
         pending_.push_back(r);
-        // Batch the writes: this runs on the AI branch, which is soft real-time, but there is no
-        // reason to do a syscall per frame.
-        if (pending_.size() >= 30) {
+        // Write every frame. This was batched 30-deep to avoid a syscall per frame, which sounded
+        // frugal and was actually the wrong trade: at 60 fps it flushed only every ~0.5 s, so the
+        // dashboard's AI chart advanced 6x more slowly than every other chart (61 updates per 30 s
+        // against 358). One 56-byte fwrite per frame is nothing next to the ~8 ms of inference
+        // this branch already does, and the branch is soft real-time by design anyway.
+        if (!pending_.empty()) {
             std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_);
             std::fflush(file_);
             pending_.clear();

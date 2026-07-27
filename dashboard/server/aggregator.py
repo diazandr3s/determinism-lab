@@ -67,6 +67,26 @@ _lock = threading.Lock()
 _LIVE_TAILS = set()
 
 
+def _supervised(fn, name):
+    """Run a worker thread so that a crash is LOUD.
+
+    run_poller died on a NameError and took the GPU readout, graphics state and run detection
+    with it -- silently, because a dead daemon thread looks exactly like an idle one. Anything
+    long-lived gets wrapped so the failure is visible and the thread restarts.
+    """
+    def wrapper(*args, **kwargs):
+        while True:
+            try:
+                fn(*args, **kwargs)
+                return
+            except Exception:
+                import traceback
+                print(f"[{name}] worker crashed; restarting in 5s:", flush=True)
+                traceback.print_exc()
+                time.sleep(5)
+    return wrapper
+
+
 def _reap_tails(*_args):
     for proc in list(_LIVE_TAILS):
         try:
@@ -163,6 +183,9 @@ def ai_tail_worker(host_id, alias, rdir):
     while True:
         proc = subprocess.Popen(
             ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", alias,
+             # {path} is deliberately UNQUOTED: rdir starts with '~', which only the remote
+             # shell can expand. Quoting it makes '~' a literal directory and the file is never
+             # found -- the AI chart then shows nothing at all.
              f"tail -F -c +1 {path} 2>/dev/null"],
             stdout=subprocess.PIPE,
         )
@@ -269,20 +292,16 @@ def run_poller(host_id, alias, rdir, switch):
             gpu_clean = {k: v for k, v in (gpu or {}).items() if k != "_mps"}
             state[host_id]["gpu"] = gpu_clean
             state[host_id]["mps_daemon"] = (gpu or {}).get("_mps")
-            if ai_ext:
-                st = state[host_id]
-                st["ai"].clear()
-                st["ai_inline"] = False
-                st["ai"].extend(ai_ext[-st["ai"].maxlen:])
-                st["run_max_ai"] = max(st["run_max_ai"], max(ai_ext))
         time.sleep(5)
 
 
 def host_worker(host_id, alias, rdir):
     """Reader: only reads the tail pipe (no ssh calls here), so it stays smooth."""
     switch = {"pending": None}
-    threading.Thread(target=run_poller, args=(host_id, alias, rdir, switch), daemon=True).start()
-    threading.Thread(target=ai_tail_worker, args=(host_id, alias, rdir), daemon=True).start()
+    threading.Thread(target=_supervised(run_poller, 'run_poller'),
+                     args=(host_id, alias, rdir, switch), daemon=True).start()
+    threading.Thread(target=_supervised(ai_tail_worker, 'ai_tail'),
+                     args=(host_id, alias, rdir), daemon=True).start()
     tail = None
     buf = b""
     rec = metrics_wire.RECORD_SIZE

@@ -308,11 +308,16 @@ const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
 const HOST_CAPS = {
   1: {rt: true,  greenctx: true,  igpu: true,  distributed: true},   // T7000: PREEMPT_RT, dGPU + Thor iGPU
   2: {rt: true,  greenctx: true,  igpu: false, distributed: true},   // Mini: PREEMPT_RT, Thor iGPU only; HSB via LinuxReceiverOp (no RDMA NIC)
-  3: {rt: false, greenctx: true,  igpu: false, distributed: false},  // Spark: stock DGX-OS (non-RT), GB10 iGPU only
+  3: {rt: false, greenctx: true,  igpu: false, distributed: true},   // Spark: stock DGX-OS (non-RT), GB10 iGPU only
 };
-// distributed: critical_ucxx is only built where the HSB stack is (HAVE_HOLOLINK), so the Spark's
-// USB-webcam front-end has no distributed build to run.
-const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true, distributed: false};
+// `distributed` here is only a FALLBACK for the moment before the host has been probed. The
+// authoritative answer is h.distributed_built, which the aggregator reads off the machine.
+//
+// This entry used to be hardcoded false with the note "critical_ucxx is only built where the HSB
+// stack is". That was true when written and later simply wrong: the webcam host got the
+// distributed build, runs both distributed smoke cases, and still had the button greyed out --
+// the UI was refusing a capability the machine actually had. Ask the host, do not assume.
+const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true, distributed: true};
 // Critical kernel options — what actually runs between frame-received and
 // result-ready. The measurement is identical for all of them, so they are directly comparable.
 // The row is already labelled "Critical Workload", so the options only need the state itself.
@@ -964,7 +969,10 @@ function refresh(hostId) {
   const cap = caps(hostId);
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this machine -> never enable/send k3
   if (!cap.rt) d.rtos = false;            // no PREEMPT_RT kernel -> never enable/send k1
-  if (!cap.distributed) d.distributed = false;  // no critical_ucxx build on this machine
+  // Probe wins; the static table only covers the gap before the first probe lands.
+  const distOk = (h.distributed_built === null || h.distributed_built === undefined)
+    ? cap.distributed : h.distributed_built;
+  if (!distOk) d.distributed = false;  // no critical_ucxx build on this machine
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
   const primaryLabel = running ? "Restart" : "Start";
@@ -1072,7 +1080,7 @@ function refresh(hostId) {
       `ontoggle="setSection(${hostId},'knobs',this.open)">` +
       `<summary>Knobs</summary><div class="ctlrows">` +
       row("Process",
-        tog("distributed", "Distributed (UCXX)", d.distributed, "knob-on", cap.distributed ? {tip:
+        tog("distributed", "Distributed (UCXX)", d.distributed, "knob-on", distOk ? {tip:
           "Runs the pipeline as TWO SEPARATE PROCESSES instead of one, joined by the UCXX " +
           "operators from holohub (UcxxSenderOp / UcxxReceiverOp / UcxxEndpoint).&#10;" +
           "• process 1 — the critical path: receiver → CSI→Bayer → kernel → benchmark&#10;" +

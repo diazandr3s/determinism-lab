@@ -152,6 +152,7 @@ state = defaultdict(
         "gap_count": 0,      # frames the pipeline never delivered = it could not keep up
         "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
         "gpus": [],          # every GPU on the host: [{index, name, util, power, power_max}]
+        "distributed_built": None,  # is critical_ucxx present? None = not probed yet
     }
 )
 
@@ -285,7 +286,14 @@ def host_probe(alias, nvsmi_index):
            "nvidia-smi "
            "--query-gpu=index,name,utilization.gpu,power.draw,power.max_limit "
            "--format=csv,noheader,nounits 2>/dev/null || true; "
-           "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off)")
+           "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off); "
+           # Is the two-process build actually present on this machine? The UI used to decide
+           # this from a hardcoded per-host table whose comment said critical_ucxx only exists
+           # where the HSB stack is. That stopped being true the moment the webcam host built
+           # it, and the button stayed greyed out on a machine that runs the topology fine.
+           # Ask the host instead -- it costs nothing, this ssh already happens every 5 s.
+           "(test -x ~/determinism-lab/build/apps/critical_ucxx/critical_ucxx "
+           "&& echo dist:yes || echo dist:no)")
     try:
         out = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
@@ -297,6 +305,7 @@ def host_probe(alias, nvsmi_index):
         return None, {}
     graphics = out[0].strip() == "active"
     mps_daemon = any(l.strip() == "mps:on" for l in out)
+    distributed_built = any(l.strip() == "dist:yes" for l in out)
 
     # One entry per physical GPU, in nvidia-smi order, each carrying its name so the UI can say
     # WHICH device a number belongs to instead of just "GPU".
@@ -330,6 +339,7 @@ def host_probe(alias, nvsmi_index):
             break
     gpu["_gpus"] = gpus
     gpu['_mps'] = mps_daemon
+    gpu['_dist'] = distributed_built
     return graphics, gpu
 
 
@@ -346,10 +356,11 @@ def run_poller(host_id, alias, rdir, switch):
         with _lock:
             state[host_id]["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items()
-                         if k not in ("_mps", "_gpus")}
+                         if k not in ("_mps", "_gpus", "_dist")}
             state[host_id]["gpu"] = gpu_clean
             state[host_id]["mps_daemon"] = (gpu or {}).get("_mps")
             state[host_id]["gpus"] = (gpu or {}).get("_gpus") or []
+            state[host_id]["distributed_built"] = (gpu or {}).get("_dist")
         time.sleep(5)
 
 
@@ -527,6 +538,10 @@ def snapshot():
                 "show_camera": bool(cfg.get("show_camera", False)),
                 "show_depth": bool(cfg.get("show_depth", False)),
                 "distributed": st["distributed"],
+                # Whether the two-process build EXISTS here, probed from the host rather than
+                # assumed. None while unprobed, so the UI can fall back instead of greying out a
+                # capability the machine may well have.
+                "distributed_built": st["distributed_built"],
                 "mps": st["mps"],
                 "mps_running": st.get("mps_daemon"),
                 "knobs": knobs,

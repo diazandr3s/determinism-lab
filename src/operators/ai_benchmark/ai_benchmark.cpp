@@ -62,6 +62,10 @@ void AiStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputContex
 
 void AiBenchmarkOp::setup(holoscan::OperatorSpec& spec)
 {
+    // Terminal consumer, deliberately: it syncs the inference stream and closes the ai_ns span.
+    // When the depth viewer is also running it becomes a SECOND consumer of the inference output
+    // (a fan-out), which keeps this operator's measurement point identical whether or not the
+    // viewer is on -- see the call sites in both apps.
     spec.input<holoscan::gxf::Entity>("input");
     spec.param(channel_, "channel", "Channel", "Shared AI latency channel");
     spec.param(print_every_, "print_every", "Print every", "Frames between summaries",

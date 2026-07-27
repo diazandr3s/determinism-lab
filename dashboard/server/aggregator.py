@@ -44,6 +44,19 @@ HOSTS = {
 # via Holoscan's V4L2 op (same critical-path measurement). Others default to roce.
 HOST_SOURCE = {3: "v4l2"}
 
+# Per-host TensorRT engine. Engines are GPU-ARCHITECTURE specific, so there is no shared default
+# that works: the T7000's is built for the RTX PRO 6000 (sm_120) and the Mini's for the Thor iGPU
+# (sm_110). Pointing the Mini at the T7000's engine is what made it refuse to start with the AI
+# workload at all. The Spark is left to run_app.sh's v4l2 default (a fixed-shape DAv2 ViT-S).
+#
+# Measured on the Thor iGPU with this DA3-BASE engine: 294=32% of the 16.7 ms frame budget,
+# 504=64%, 714=116%, 1008=268%, 1400=637% -- roughly 3x the dGPU's numbers, so 714 (the default
+# elsewhere) is already OVER budget here. That is a legitimate demo state, not a fault.
+HOST_ENGINE = {
+    1: "/work/models/da3_DA3-BASE_dgpu.engine",
+    2: "/work/models/da3_DA3-BASE_igpu.engine",
+}
+
 # Per-host HSB facts. Discovered the hard way: with the wrong expander configuration the link
 # comes up, PTP converges, the receiver starts and then no frames arrive, silently.
 HSB = {
@@ -616,9 +629,12 @@ class Handler(BaseHTTPRequestHandler):
         hsb_env = ""
         if hsb:
             hsb_env = f" HOLOLINK_IP={hsb['ip']} EXPANDER={hsb['expander']}"
+        engine_env = ""
+        if host_id in HOST_ENGINE:
+            engine_env = f" ENGINE={HOST_ENGINE[host_id]}"
         env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
                f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-               f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env
+               f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
         # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
         # per-host default. Clamped server-side too -- an unrealizable split does not fail
         # politely, it dies at graph activation.

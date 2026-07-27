@@ -137,8 +137,14 @@ case "$ACTION" in
       fi
       [ -z "${STATIC_ENGINE:-}" ] && AI_SIZE=518
     else
+      # --engine explicitly, per host: engines are GPU-architecture specific and the app's
+      # built-in default targets the T7000's dGPU (sm_120). The Mini is a Thor iGPU (sm_110) and
+      # needs its own, so leaving this to the default is what made the AI workload unstartable
+      # there. The distributed path already passed --engine; this one did not, so the ENGINE env
+      # var was silently ignored for single-process HSB runs.
       APP_FLAGS=(--pattern "$PATTERN" --hololink "$HOLOLINK_IP"
-                 --expander-configuration "$EXPANDER")
+                 --expander-configuration "$EXPANDER"
+                 --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}")
     fi
 
     # Fast restart: skip the FPGA reset + PTP re-convergence (~30-40s) on a WARM restart, where
@@ -202,7 +208,20 @@ case "$ACTION" in
             done
           fi
           # Xorg's -auth argument is the authoritative location; fall back to the usual spots.
-          VIZ_XAUTH="${VIZ_XAUTH:-$(ps -eo command | sed -n 's/.*Xorg.*-auth \([^ ]*\).*/\1/p' | head -1)}"
+          # Read it from /proc rather than `ps -eo command | sed ...`: that pipeline MATCHED ITS
+          # OWN COMMAND LINE, because the sed script text contains both "Xorg" and "-auth ", and
+          # captured the literal "\([^" out of its own regex. On a host with a real Xorg the true
+          # match came first and hid it; on the headless Spark it was the only match, and produced
+          #     docker: create "\([^" includes invalid characters for a local volume name
+          # /proc/<pid>/cmdline cannot self-match, since we only look at actual Xorg processes.
+          if [ -z "${VIZ_XAUTH:-}" ]; then
+            for xpid in $(pgrep -x Xorg 2>/dev/null); do
+              # cmdline is NUL-separated; turn it into lines and take the token after -auth.
+              VIZ_XAUTH=$(tr '\0' '\n' < "/proc/$xpid/cmdline" 2>/dev/null \
+                          | awk 'prev=="-auth"{print; exit} {prev=$0}')
+              [ -n "$VIZ_XAUTH" ] && break
+            done
+          fi
           [ -n "$VIZ_XAUTH" ] || VIZ_XAUTH="/run/user/$UID/gdm/Xauthority"
           DISPLAY="$VIZ_DISPLAY" XAUTHORITY="$VIZ_XAUTH" \
             sudo -E xhost +si:localuser:root >/dev/null 2>&1 || true
@@ -218,6 +237,23 @@ case "$ACTION" in
           ;;
       esac
     done
+
+    # No X server at all (the Spark is headless): the Holoviz viewers cannot run here. Drop them
+    # and say so, instead of launching a container with an empty DISPLAY and failing obscurely.
+    if [ ${#X11_ARGS[@]} -gt 0 ] && [ -z "${VIZ_DISPLAY:-}" ]; then
+      echo "note: no X display on this host; ignoring --show-camera/--show-depth." \
+           "The measurement itself is unaffected." >&2
+      X11_ARGS=()
+      WANT_CAM=""; WANT_DEPTH=""
+      viz_filtered=()
+      for a in "$@"; do
+        case "$a" in
+          --show-camera|--show-depth) ;;
+          *) viz_filtered+=("$a") ;;
+        esac
+      done
+      set -- ${viz_filtered[@]+"${viz_filtered[@]}"}
+    fi
 
     # ---------------- distributed (UCXX) topology ----------------
     # Two processes in two containers. Requirements learned the hard way, all load-bearing:

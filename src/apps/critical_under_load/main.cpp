@@ -306,6 +306,13 @@ public:
         add_flow(ai_stamp, fc_load, { { "output", "source_video" } });
         add_flow(fc_load, da_inference, { { "tensor", "receivers" } });
 
+        // Unconditional, for the same reason as the HSB path: gated on !show_depth_ it vanished
+        // from the graph whenever the depth viewer was on, taking the AI measurement with it.
+        auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
+            "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
+        ai_bench->enable_metadata(false);
+        add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
+
         if (show_depth_) {
             auto depth_colorize = make_operator<determinism_lab::DepthColorizeOp>("depth_colorize");
             auto holoviz_depth = make_operator<ops::HolovizOp>("holoviz_depth",
@@ -317,13 +324,6 @@ public:
             }
             add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
             add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
-        } else {
-            // AiBenchmarkOp instead of the bare discard sink: it consumes the inference output
-            // the same way, but syncs the stream and closes the ai_ns span before dropping it.
-            auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
-                "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
-            ai_bench->enable_metadata(false);
-            add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
         }
         }  // end if (enable_load_)
 
@@ -656,6 +656,19 @@ public:
         add_flow(fc2, format_converter_load, { { "tensor", "source_video" } });
         add_flow(format_converter_load, da_inference, { { "tensor", "receivers" } });
 
+        // AiBenchmarkOp consumes the inference output, syncs the stream and publishes the AI
+        // branch's end-to-end latency (the fourth measurement) before dropping it. It is created
+        // UNCONDITIONALLY: it used to live in the else-branch below, so enabling --show-depth
+        // removed it from the graph entirely and nothing closed the ai_ns span -- the AI Workload
+        // chart went blank on every machine the moment the depth viewer was turned on.
+        // With the viewer on it simply becomes a second consumer of the same output, which is
+        // what critical_ucxx's ai role already does, and which keeps the measurement point
+        // identical either way (terminal consumer, same stream sync, both cases).
+        auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
+            "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
+        ai_bench->enable_metadata(false);
+        add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
+
         if (show_depth_) {
             // Optional depth-map Holoviz (--show-depth, requires --load): route the Depth
             // Anything output to a colorize op that min-max normalizes the 1x518x518 float32
@@ -672,15 +685,6 @@ public:
             }
             add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
             add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
-        } else {
-            // No depth viz: discard the inference output (pure antagonist).
-            // AiBenchmarkOp replaces the discard sink: it consumes the inference output the
-            // same way, but syncs the stream and publishes the AI branch's end-to-end latency
-            // (the fourth measurement) before dropping it.
-            auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
-                "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
-            ai_bench->enable_metadata(false);
-            add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
         }
         }  // end if (enable_load_)
 

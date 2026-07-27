@@ -28,6 +28,7 @@
 
 #include <cstdlib>
 #include <stdexcept>
+#include <vector>
 #include <sys/stat.h>
 
 #include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
@@ -76,6 +77,26 @@ bool rdma_device_present()
     return std::system("test -n \"$(ls -A /sys/class/infiniband 2>/dev/null)\"") == 0;
 }
 
+// "aa:bb:cc:dd:ee:ff" -> 6 bytes. Returns empty on anything malformed so the caller can report
+// what it actually received rather than feeding garbage to the capture operator.
+std::vector<uint8_t> parse_mac_address(const std::string& mac_str)
+{
+    std::vector<uint8_t> out;
+    std::string hex;
+    for (char c : mac_str) {
+        if (c != ':' && c != '-') {
+            hex.push_back(c);
+        }
+    }
+    if (hex.size() != 12) {
+        return {};
+    }
+    for (size_t i = 0; i < 12; i += 2) {
+        out.push_back(static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    }
+    return out;
+}
+
 } // namespace
 
 std::string hsb_probe_transport()
@@ -108,13 +129,25 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
 
 #ifdef HAVE_COE
     if (transport_ == "coe") {
-        if (cfg_.coe_mac.size() != 6) {
-            throw std::runtime_error(
-                "CoE needs the sensor bridge's 6-byte MAC address (--coe-mac)");
+        // The NIC and the bridge's MAC come from the ENUMERATION METADATA we already hold from
+        // discovering the bridge -- the same source hololink's own fusa_coe_imx274_player uses.
+        // Asking a human for them would be asking for something the machine already knows, and
+        // a hand-typed MAC is a silent-wrong-answer waiting to happen.
+        auto metadata = cfg_.channel->enumeration_metadata();
+        const std::string interface = cfg_.coe_interface.empty()
+            ? metadata.get<std::string>("interface").value_or("")
+            : cfg_.coe_interface;
+        const std::string mac_str = metadata.get<std::string>("mac_id").value_or("");
+        const std::vector<uint8_t> mac = parse_mac_address(mac_str);
+        if (interface.empty() || mac.size() != 6) {
+            throw std::runtime_error("CoE: enumeration metadata did not supply a usable "
+                                     "interface/mac_id (got interface='"
+                + interface + "', mac_id='" + mac_str + "')");
         }
+        HOLOSCAN_LOG_INFO("CoE: interface={} bridge mac={}", interface, mac_str);
+
         auto coe = app.make_operator<hololink::operators::FusaCoeCaptureOp>("receiver",
-            cfg_.condition, Arg("interface", cfg_.coe_interface),
-            Arg("mac_addr", cfg_.coe_mac),
+            cfg_.condition, Arg("interface", interface), Arg("mac_addr", mac),
             Arg("out_tensor_name", std::string("")),
             Arg("hololink_channel", cfg_.channel),
             Arg("device_start", std::function<void()>([camera] { camera->start(); })),

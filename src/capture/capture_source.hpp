@@ -100,9 +100,11 @@ struct CaptureConfig {
     int optical_black = 50;
 
     // CoE (P1772B Camera-over-Ethernet). FusaCoeCaptureOp binds to a NIC and filters on the
-    // sensor bridge's MAC, so unlike the packet transports it needs to be told both.
-    std::string coe_interface = "mgbe0_0";
-    std::vector<uint8_t> coe_mac; // 6 bytes; empty until configured
+    // sensor bridge's MAC -- but NEITHER is something a human should have to supply. Both come
+    // out of the enumeration metadata the app already has from discovering the bridge
+    // ("interface", "mac_id"), exactly as hololink's own fusa_coe_imx274_player does. Leave this
+    // empty and HsbSource reads them; set it only to force a specific NIC for bring-up.
+    std::string coe_interface;
 
     // V4L2 / USB webcam front-end.
     std::string video_device = "/dev/video0";

@@ -36,4 +36,11 @@ if(HAVE_HOLOLINK)
       hololink::sensors::native_imx274_camera_sensor
       holoscan::ops::bayer_demosaic
   )
+  # RDMA receive, where the hardware has it. WITHOUT this block the app silently falls back to
+  # LinuxReceiverOp on a host that has a ConnectX -- sockets cannot sustain 4K@60, so the receiver
+  # drops packets and the app dies, which from the dashboard looks like an endless "restarting".
+  if(HAVE_ROCE)
+    target_link_libraries(critical_under_load PRIVATE hololink::operators::roce_receiver)
+    target_compile_definitions(critical_under_load PRIVATE HAVE_ROCE=1)
+  endif()
 endif()

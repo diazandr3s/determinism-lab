@@ -349,12 +349,18 @@ const AI_MODEL_LABELS = {
   "DA3-SMALL": "DA3 SMALL · 80M",
   "DA3-BASE":  "DA3 BASE · 120M",
 };
+// Labels carry a QUALITATIVE tier, not a percentage. They used to quote a measured duty cycle,
+// but that figure was only ever true for one model on one GPU: the same resolution costs about
+// half as much under SMALL as under BASE, and roughly twice as much on an integrated part as on
+// the discrete one. With the model selectable a fixed number would be wrong for most
+// model x platform combinations, so the measured reference moved to the tooltip, where it can
+// say what it was measured on.
 const AI_SIZES = [
-  [294,  "294² · 15% budget"],
-  [504,  "504² · 21%"],
-  [714,  "714² · 36%"],
-  [1008, "1008² · 82% — near saturation"],
-  [1400, "1400² · 209% — over budget"],
+  [294,  "294² · light"],
+  [504,  "504² · moderate"],
+  [714,  "714² · heavy"],
+  [1008, "1008² · near saturation"],
+  [1400, "1400² · over budget"],
 ];
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
@@ -1100,7 +1106,13 @@ function refresh(hostId) {
         `it occupies. Depth Anything V3 exports a genuinely dynamic-shape graph, so ONE engine ` +
         `covers every size here: changing it is a restart, not a rebuild.&#10;` +
         `Sizes are multiples of 14 (ViT patch size). Watch the GPU readout beside the status to ` +
-        `see the duty cycle move.">` +
+        `see the duty cycle move.&#10;&#10;` +
+        `Measured share of the 16.7 ms budget for one inference (BASE / SMALL):&#10;` +
+        `  discrete GPU   294²  15% / 13%   714²  36% / 18%   1400² 209% / 98%&#10;` +
+        `  Thor iGPU      294²  32% / 20%   714² 116% / 66%   1400² 637% / 353%&#10;` +
+        `Note 714² on the iGPU: BASE is over budget and SMALL is not — that pair is the clearest ` +
+        `demonstration of a contended pipeline that still holds. Your machine will differ; the ` +
+        `engine build prints its own table.">` +
           AI_SIZES.map(([v, l]) =>
             `<option value="${v}"${d.ai_size === v ? " selected" : ""}>Input Res: ${l}</option>`).join("") +
         `</select>`) +

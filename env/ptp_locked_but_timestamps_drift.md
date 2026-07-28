@@ -54,9 +54,21 @@ And the host cannot be holding them either: the app's own frame pool is **8 bloc
 overrun we would see `failed to create out_message` every frame -- which is the exact symptom that
 pool depth was raised to fix, and it is not happening. Nothing in the chain has room for 41 frames.
 
-Zhijin's point is decisive here: **the Lattice CPNX100 has no on-chip memory unit.** It cannot hold
-363 MB, or anything close. It streams pixels as they are read out — which the `transmit ≈ 0`
-measurement on a freshly-synced clock independently confirms.
+Zhijin's point rules out the FPGA itself: **the CertusPro-NX has no on-chip memory unit** capable of
+this. Its internal block RAM is on the order of a few megabits — well under 1 MB — which cannot hold
+even *one* 16.6 MB frame, let alone 41. It streams pixels as it reads them out, which the
+`transmit ≈ 0` measurement on a freshly-synced clock independently confirms.
+
+> **THE GAP IN THIS ARGUMENT — do not skip.** "No on-chip memory" is not the same as "no memory on
+> the board". If the HSB carrier has a **separate DRAM chip** — a 512 MB or 1 GB DDR3/DDR4 part
+> beside the FPGA — then holding tens of frames becomes physically possible and **this entire
+> elimination collapses**; buffering goes straight back to being the leading explanation.
+>
+> This has **not** been checked. It is the difference between a proven conclusion and a plausible
+> one, and it is cheap to settle: look for a BGA package near the FPGA that is physically separate
+> from it, and read the marking (DRAM is typically Micron `MT41K…`/`MT40A…`, Winbond, or Nanya), or
+> check the board schematic/BOM for a DDR part. Until someone does, the timestamp explanation is
+> *the best fit for the evidence*, not a fact.
 
 Every other observation fits a frame-timestamp counter that the PTP servo does not discipline:
 
@@ -86,8 +98,12 @@ instantly, only the timestamp is late.
 
 ## What to report, and to whom
 
-Not "the bridge is buffering" — it cannot be, and saying so sends people looking for memory that
-does not exist. The precise question is:
+Two questions, and the order matters — the second is only worth asking if the first comes back "no
+DRAM on the board":
+
+> Does the HSB carrier have external DRAM beside the FPGA? If so, how deep is the frame queue?
+
+Then, and only then:
 
 > The FPGA's PTP servo reports offset-from-master of 1–4 ns continuously (register 0x18C). Over
 > the same 32 minutes, the frame timestamps in the metadata (`timestamp_s/ns`, `metadata_s/ns`)

@@ -25,15 +25,34 @@ moving, it is not the FPGA's PTP clock relative to the host's.
 
 Rate over the full run: **+35.03 ppm** = 126 ms/hour = **3.0 s/day**.
 
+## Confirmed over three hours
+
+Re-run at 177 minutes, 10,608 offset samples:
+
+```
+over 177 min:  t1-t0 moved +389.337 ms
+               PTP offset moved +0.000 ms
+offset over the whole window:  min -29 ns, max +29 ns
+samples with |offset| > 1 us:  0
+```
+
+Rate steady at **~36.6 ppm** (132 ms/hour). photon->memory is now **685 ms** and still climbing
+linearly. The PTP servo never left a +/-29 ns band.
+
 ## Why it is almost certainly the timestamp, not the frames
 
 Holding that latency as real frames in flight would require:
 
 ```
-365 ms = 21.9 frames at 60 fps
+685 ms = 41.1 frames at 60 fps
 one 4K frame (3840x2160, 16-bit container) = 16.6 MB
-                                    -> 363 MB of buffering
+                                    -> 682 MB of buffering
 ```
+
+And the host cannot be holding them either: the app's own frame pool is **8 blocks = 133 MB**
+(`kPoolBlocks`). Forty-one frames do not fit in an eight-deep pool, and if the pool were being
+overrun we would see `failed to create out_message` every frame -- which is the exact symptom that
+pool depth was raised to fix, and it is not happening. Nothing in the chain has room for 41 frames.
 
 Zhijin's point is decisive here: **the Lattice CPNX100 has no on-chip memory unit.** It cannot hold
 363 MB, or anything close. It streams pixels as they are read out — which the `transmit ≈ 0`

@@ -101,9 +101,21 @@ def main(run_path, ptp_path):
         print("         as the latency did -- the FPGA is losing and regaining lock. Look for link")
         print("         bounces and ptp4l re-elections around app restarts.")
     else:
-        print("VERDICT: REAL LATENCY. The clocks stayed together while photon->memory grew, so the")
-        print("         bridge really is delivering later. This one IS worth taking to the")
-        print("         sensor-bridge team.")
+        frames = lat[keys[-1]] / (1000 / 60)
+        mb = frames * 16.6                        # 4K, 16-bit container
+        print("VERDICT: NOT THE CLOCKS. The PTP servo held while photon->memory grew, so the two")
+        print("         clocks are not separating. Two possibilities remain, and this script")
+        print("         cannot tell them apart -- the arithmetic below can:")
+        print()
+        print(f"         Frames would have to be genuinely late by {lat[keys[-1]]:.0f} ms, i.e.")
+        print(f"         {frames:.0f} frames = {mb:.0f} MB held somewhere in flight.")
+        print("         If nothing in the chain has that much memory -- the Lattice CPNX100 has no")
+        print("         on-chip memory at all, and the app's frame pool is 8 blocks -- then the")
+        print("         frames are NOT late and the TIMESTAMPS are wrong: a frame-timestamp")
+        print("         counter that the PTP servo does not discipline.")
+        print()
+        print("         Ten-second confirmation: wave a hand at the camera and watch the viewer.")
+        print("         Visible lag = frames really are late. Instant = only the stamp is.")
     return 0
 
 

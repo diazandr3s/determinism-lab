@@ -212,7 +212,7 @@ did not touch.
 | **Distributed costs ~nothing** | UCXX hands the frame over by CUDA IPC (same GPU, pointer handover, no host round trip): p50 1.06 ms vs 1.05 ms single-process |
 | **An engine benchmark is a floor, not a forecast** | The AI span also covers its branch's own demosaic, conversion and resize — roughly double the engine's own number on an integrated GPU |
 | **CoE is blocked on the bridge** | Host stack verified end to end; the MAC receives nothing (`-110 ETIMEDOUT`, `hw_write_idx=0`). [`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md) |
-| **Photon→memory is a bridge health check** | It sat at 305 ms (T7000) and ~210 ms (Mini) — eighteen frame periods of hidden backlog inside the bridge, with every host-side span healthy and zero frames dropped. A power cycle took it to ~10 ms. [`env/hsb_transport_power_cycle.md`](env/hsb_transport_power_cycle.md) |
+| **Photon→memory is a bridge health check** | After days of bridge uptime it sat at ~330 ms — twenty frame periods of hidden backlog — with every host-side span healthy and zero frames dropped. A host-initiated FPGA reset does *not* clear it; only a power cycle does. The dashboard now warns above one frame period. [`env/hsb_transport_power_cycle.md`](env/hsb_transport_power_cycle.md) |
 | **Green context works on the Thor iGPU** | All nine even splits from 2/18 to 18/2 launch and run at 60 fps. GB10's realizable set is *not* a uniform grid — 4, 12, 16, 24 work but 8 fails |
 
 Representative healthy operating point — T7000 dGPU, N-Body 64k, DA3-BASE @714, clocks locked,

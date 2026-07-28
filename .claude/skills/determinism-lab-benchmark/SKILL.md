@@ -30,6 +30,14 @@ definition it used.
 Photon→memory is reported because users care about glass-to-algorithm latency, but treat its
 absolute value as the bridge's, not the machine's.
 
+**It is also the lab's only bridge health check, so read it even when it is not what you are
+measuring.** The bridge accumulates delivery latency over its uptime — measured at ~330 ms, about
+twenty frame periods — and nothing else reveals it: every host-side span stays healthy, the
+pipeline runs at full frame rate and drops nothing. It is simply late. Above roughly one frame
+period the bridge is buffering; power cycle it (a restart will not do, and neither will a cold
+start with a full FPGA reset). The dashboard warns automatically. See
+`env/hsb_transport_power_cycle.md`.
+
 ## What you can vary
 
 **Application configuration**

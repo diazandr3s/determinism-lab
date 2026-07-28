@@ -633,9 +633,16 @@ def clock_health(st):
     if not a or not b:
         return {}
     span_fpga, span_host = b[0] - a[0], b[1] - a[1]
-    MIN_SPAN_NS = 120 * 1_000_000_000     # 2 minutes
+    # Ten minutes, not two. The estimate is a ratio of two endpoint timestamps, so a stamp jitter
+    # of j over a span T shows up as a rate error of j/T: ~0.1 ms of jitter over 2 minutes is
+    # ~0.8 ppm, which is LARGER than the effect being measured. Shipped at 2 minutes first and the
+    # reading flipped sign between 2 and 22 minutes on the same run -- pure estimator noise
+    # presented as a measurement, which is the failure this whole investigation was about.
+    # 10 minutes puts the noise floor near 0.13 ppm, comfortably under the 0.36-2.6 ppm seen here.
+    MIN_SPAN_NS = 600 * 1_000_000_000
     if span_fpga < MIN_SPAN_NS:
-        return {"ppm": None, "span_s": round(span_fpga / 1e9, 1), "ready": False}
+        return {"ppm": None, "span_s": round(span_fpga / 1e9, 1), "ready": False,
+                "needs_s": 600}
     ppm = (span_host / span_fpga - 1.0) * 1e6
     return {
         "ppm": round(ppm, 3),

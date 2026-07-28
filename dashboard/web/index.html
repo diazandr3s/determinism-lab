@@ -1637,10 +1637,12 @@ function bridgeChip(h) {
   if (!c.ready) {
     return `<span class="gpuload tip" data-tip="` +
       `Measuring how fast this host's clock runs relative to the sensor bridge's.&#10;` +
-      `A part-per-million rate difference needs a couple of minutes of frames before it can be ` +
-      `separated from ordinary timestamp jitter. ${c.span_s} s so far.&#10;` +
-      `Until then, treat photon→memory as unverified.` +
-      `"><span class="lbl">CLOCK</span> measuring… ${Math.round(c.span_s)} s</span>`;
+      `The estimate is a ratio of two endpoint timestamps, so stamp jitter j over a span T shows ` +
+      `up as a rate error of j/T. At two minutes that floor is ~0.8 ppm — larger than the effect ` +
+      `— so it waits for ${c.needs_s || 600} s, where the floor is ~0.13 ppm.&#10;` +
+      `${Math.round(c.span_s)} s so far. Until then, treat photon→memory as unverified and read ` +
+      `the Readout row instead — that one cannot drift.` +
+      `"><span class="lbl">CLOCK</span> measuring… ${Math.round(c.span_s)}/${c.needs_s || 600} s</span>`;
   }
   const ppm = c.ppm, perDay = c.ms_per_day;
   // 0.05 ppm is ~4 ms/day — below the point where drift can be confused with a real change in a

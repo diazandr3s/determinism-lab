@@ -1322,9 +1322,14 @@ function refresh(hostId) {
   // machine that loses its lock would keep showing "LOCKED" until its utilisation happened to
   // move, which is exactly the wrong failure mode for a warning.
   const ck = h.clocks || {};
+  // The bridge-buffering warning renders here too. Keyed on whether it WOULD show rather than on
+  // the raw p50, so it repaints the moment the state crosses the threshold without repainting on
+  // every sub-millisecond wobble underneath it.
+  const bridgeBad = !!(h.transport_available && (h.stats_transport || {}).p50 > 1000 / 60);
   const glKey = ((h.gpus && h.gpus.length)
     ? h.gpus.map(g => `${g.index}:${g.util}:${g.power}`).join("|")
-    : `${gl.util}|${gl.power}`) + `|${ck.locked}:${ck.sm_mhz}:${ck.mem_mhz}`;
+    : `${gl.util}|${gl.power}`) + `|${ck.locked}:${ck.sm_mhz}:${ck.mem_mhz}`
+    + `|${bridgeBad}:${bridgeBad ? (h.stats_transport || {}).p50 : ""}`;
   if (p.lastGlKey !== glKey) {
     p.lastGlKey = glKey;
     document.getElementById(`gpuload-${hostId}`).innerHTML =
@@ -1608,7 +1613,44 @@ function gpuLoadHtml(h) {
     const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
     const isMeasured = measured === undefined || g.index === measured;
     return gpuChip(short, g, g.name, isMeasured);
-  }).join("") + clockChip(h.clocks);
+  }).join("") + clockChip(h.clocks) + bridgeChip(h);
+}
+
+// The sensor bridge accumulates delivery latency over its uptime and hands over frames it captured
+// many frame periods ago. Nothing downstream can see it: every host-side span stays healthy, the
+// pipeline is fed at a perfect 60 fps and drops nothing — it is just late. Photon→memory is the
+// only span that reveals it, and measured, it went to 330 ms while the rest of the dashboard
+// looked perfect. So this is a warning at HOST level rather than a note on the Photon→Memory row:
+// that row is one of four tabs and only one is visible at a time, so a warning living there is
+// invisible in exactly the case that matters — someone watching Critical Compute, about to give a
+// demo carrying a third of a second of hidden glass-to-algorithm latency.
+//
+// A software reset of the bridge does NOT clear it (measured: a cold start with a full FPGA reset
+// and PTP re-convergence still read 330 ms). Only a power cycle does, which is why the tooltip
+// says so — the obvious remedy is the one that does not work.
+function bridgeChip(h) {
+  if (!h.transport_available) return "";          // webcam path has no bridge timestamp
+  const s = h.stats_transport || {};
+  if (!s.n || s.p50 === undefined || s.p50 === null) return "";
+  // One frame period is the principled line: above it, more than one frame is in flight between
+  // the sensor and host memory, which is the definition of the bridge holding onto frames.
+  const budget = 1000 / 60;
+  if (s.p50 <= budget) return "";
+  const frames = (s.p50 / budget).toFixed(1);
+  const tip =
+    `SENSOR BRIDGE IS BUFFERING.&#10;` +
+    `Photon→memory p50 is ${s.p50} ms — about ${frames} frame periods. The bridge is handing ` +
+    `over frames it captured that long ago.&#10;` +
+    `Nothing else on this dashboard can show you this: every host-side span stays healthy and no ` +
+    `frames are dropped, because the pipeline is still fed at a full 60 fps — just late. A demo ` +
+    `given in this state carries that much hidden glass-to-algorithm latency with every other ` +
+    `number on screen looking perfect.&#10;` +
+    `Restarting the app does NOT fix it, and neither does a cold start with a full FPGA reset — ` +
+    `measured. POWER CYCLE the bridge.&#10;` +
+    `It accumulates over the bridge's uptime, so expect it to return; see ` +
+    `env/hsb_transport_power_cycle.md.`;
+  return `<span class="gpuload tip clkbad" data-tip="${tip}">` +
+    `<span class="lbl">BRIDGE BUFFERING</span> ${s.p50} ms · ${frames} frames</span>`;
 }
 
 // Clock-lock state of the MEASUREMENT GPU, beside its utilisation.

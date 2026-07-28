@@ -740,8 +740,9 @@ function render(msg) {
         ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
         ai_model: h.ai_model || "DA3-BASE", // which Depth Anything model the antagonist runs
         igpu: false,                      // route graphics to the iGPU (placeholder)
-        critical_sms: defaultSms(hostId),  // K3 split; 16 SMs matches the app default
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
+        // K3 split. Kernel-dependent, because the measured floor is: see defaultSms.
+        critical_sms: defaultSms(hostId, h.kernel || "roi"),
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
       };
       ui[hostId] = {
@@ -1219,7 +1220,7 @@ function refresh(hostId) {
           "context, so this applies on Restart rather than instantly."})) +
 
       row("CPU",
-        tog("rtos", "PREEMPT_RT", d.rtos, "knob-on", cap.rt ? {tip:
+        tog("rtos", "Scheduler", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
           "• critical operators run SCHED_FIFO at priority 80&#10;" +
           "• the Holoscan EBS dispatcher runs SCHED_FIFO prio 80 on core " +
@@ -1229,9 +1230,12 @@ function refresh(hostId) {
           "Priority only — it sets no CPU affinity. Use with Pin Cores & Threads: on its own, the " +
           "AI branch stays on the shared workers and can still collide (measured: a 40 ms outlier)."}
           : {disabled: true, tip:
-          "No PREEMPT_RT kernel on this machine (stock DGX-OS), so SCHED_FIFO real-time priority is " +
-          "unavailable. This is the point of the Spark as a counter-example: the same hardware " +
-          "story without the real-time OS. Pin Cores & Threads still works here."}),
+          "Real-time scheduling policy — unavailable here. This machine runs a stock DGX-OS " +
+          "kernel, not PREEMPT_RT, so SCHED_FIFO priority and the PM-QoS C-state inhibit have " +
+          "nothing to act on. The scheduler itself is fine; the real-time POLICY is what is " +
+          "missing.&#10;" +
+          "This is the point of the Spark as a counter-example: the same hardware story without " +
+          "the real-time OS. Pin Cores & Threads still works here."}),
         tog("pin", "Pin Cores & Threads", d.pin, "knob-on", {tip:
           "Dedicated Holoscan worker threads with CPU affinity:&#10;" +
           "• critical branch → its own thread pool, pinned to core " + CORES.critical + "&#10;" +
@@ -1277,8 +1281,13 @@ function refresh(hostId) {
                 `Steps of ${geom.step} because that is the smallest group this driver will ` +
                 `realize on this GPU — an unrealizable split does not fail politely, it dies at ` +
                 `graph activation.&#10;` +
-                `Guidance from measurement: ROI Mean does not care (flat across 16→141). N-Body ` +
-                `needs at least ~47; below that it falls off a cliff.">` +
+                `The slider starts at the measured default for the selected kernel — 16 for ROI, ` +
+                `which is flat across 16→141, and ${NBODY_CRITICAL_SMS[hostId] ? "~47" : "16"} ` +
+                `for N-Body. Move it and it stays where you put it, including across a kernel ` +
+                `change.&#10;` +
+                `Below its floor N-Body does not fall off a cliff, it hits a CEILING: the cost is ` +
+                `there at every body count (2x even at 16k) and saturates at ~6x rather than ` +
+                `appearing suddenly when the kernel gets heavy.">` +
                 `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
                 `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
                 `step="${geom.step}" value="${cur}" ` +
@@ -1688,14 +1697,32 @@ function setAiModel(hostId, value) {
   refresh(hostId);
 }
 
-// Snap a requested SM count onto this host's realizable grid, and keep at least one step for
-// the other partition -- a zero-width partition is not a thing the driver will build.
-// 16 SMs is the app's own default and the value every earlier measurement used, so the slider
-// starts there rather than at the grid minimum.
-function defaultSms(hostId) {
+// Measured floor for the critical partition, per host, for the N-Body kernel.
+//
+// From env/nbody_knee_sweep.md (T7000 dGPU, 188 SMs, 2000 samples/point): N-Body needs ~47 SMs and
+// gets nothing measurable from more — 47 matches unpartitioned across the whole 16k–192k range,
+// while 16 costs 2x even at 16k and ~6x from 64k up, and drops the workload the pipeline can carry
+// from ~128k bodies to ~64k. So 16 was the wrong default for this kernel, everywhere, not just at
+// the one body count where the cliff was first noticed.
+//
+// Deliberately NOT extrapolated to the other GPUs. "47 of 188" could generalise as an absolute SM
+// count or as roughly a quarter of the device, and on the Spark's 48-SM GB10 those give 47
+// (unrealizable) and 16 (what it already uses) — a 3x disagreement with nothing to break the tie.
+// Hosts with no measurement keep 16 until they have one. A guess wearing a measured value's
+// clothes is worse than an unchanged default, because nobody re-checks it.
+const NBODY_CRITICAL_SMS = {1: 47};   // host_id -> measured floor, in SMs
+
+// Where the slider starts for a given kernel. ROI Mean is flat across the whole SM range (0.45–0.52
+// ms from 16 to 141 SMs), so 16 is genuinely free there and leaves the most for the antagonist,
+// which is what the demo is about.
+function defaultSms(hostId, kernel) {
+  const want = kernel === "nbody" ? (NBODY_CRITICAL_SMS[hostId] ?? 16) : 16;
   const geom = GREENCTX_GEOM[hostId];
-  if (!geom) return 16;
-  return clampSms(hostId, geom.step * Math.max(1, Math.round(16 / geom.step)));
+  if (!geom) return want;
+  // Snapped onto the host's realizable grid, so e.g. the measured 47 lands on 48 on the dGPU's
+  // 4-SM grid. Rounding UP past the floor is the safe direction; an unrealizable split does not
+  // fail politely, it dies at graph activation.
+  return clampSms(hostId, want);
 }
 
 function clampSms(hostId, v) {
@@ -1709,6 +1736,10 @@ function clampSms(hostId, v) {
 function setSms(hostId, value, live) {
   const geom = GREENCTX_GEOM[hostId];
   const n = clampSms(hostId, value);
+  // Once the slider has been moved by hand, the kernel-dependent default stops applying: the
+  // point of a sweep is to sit on a value the default disagrees with, and having it snap back
+  // when you change kernel would make that impossible.
+  ui[hostId].smsTouched = true;
   ui[hostId].desired.critical_sms = n;
   const lbl = document.getElementById(`sms-lbl-${hostId}`);
   const rest = document.getElementById(`sms-rest-${hostId}`);
@@ -1719,7 +1750,13 @@ function setSms(hostId, value, live) {
 }
 
 function setKernel(hostId, value) {
-  ui[hostId].desired.kernel = value;
+  const u = ui[hostId];
+  u.desired.kernel = value;
+  // The right SM split is a property of the kernel, so it follows the kernel — unless the slider
+  // has been moved by hand, in which case that choice wins. Without this the default would only
+  // ever apply to whatever kernel happened to be selected at page load, which is the same class
+  // of bug as a per-host constant: correct once, then quietly wrong.
+  if (!u.smsTouched) u.desired.critical_sms = defaultSms(hostId, value);
   refresh(hostId);
 }
 

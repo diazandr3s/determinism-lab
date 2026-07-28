@@ -39,7 +39,16 @@ struct KnobConfig {
     int critical_core = 7;    // isolated core for the critical worker(s)
     int load_core = 9;        // isolated core for the load worker(s)
     int dispatcher_core = 5;  // EBS dispatcher core (env-pinned; not a worker core)
-    int critical_sms = 16;    // green-context SM split (dGPU 188 SMs: [16, 168])
+    // Green-context SM split (dGPU 188 SMs: [16, 168]). 16 is right for the ROI kernel, which is
+    // flat across the whole SM range, and WRONG for N-Body, which needs ~47 on this GPU -- 16
+    // costs it 2x even at 16k bodies and ~6x from 64k up (env/nbody_knee_sweep.md).
+    //
+    // Not made kernel-dependent here, because the right value is a property of the GPU as well as
+    // the kernel and this default is compiled once for every platform: 47 of 188 SMs has no
+    // meaningful analogue on a 48-SM GB10. The launcher passes --critical-sms per host, so the
+    // dashboard and run_app.sh already override this; it only applies to a hand-run app that asks
+    // for K3 and names no split. If you are doing that with N-Body, name one.
+    int critical_sms = 16;
     int load_sms = 168;
     int dev_id = 0;           // CUDA device ordinal for the green context
 

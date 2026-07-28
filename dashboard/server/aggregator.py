@@ -94,6 +94,19 @@ HSB = {
 # UI slider derives "Rest" from that total. T7000 dGPU = 188, Spark GB10 = 48.
 GREENCTX_SMS = {1: (16, 172), 3: (16, 32)}
 
+# Measured floor for the critical partition with the N-BODY kernel, per host, in SMs. Applied when
+# a caller asks for K3 without naming a split -- the dashboard always names one, so this is the
+# default an API caller or a script gets.
+#
+# env/nbody_knee_sweep.md (T7000 dGPU, 188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
+# nothing measurable above it, while 16 costs 2x even at 16k bodies and ~6x from 64k up, and drops
+# the workload the pipeline can carry from ~128k bodies to ~64k. ROI is flat across the whole SM
+# range, so it keeps 16 -- genuinely free, and it leaves the most for the antagonist.
+#
+# Not extrapolated to hosts without their own measurement: "47 of 188" generalises either as an
+# absolute count or as a quarter of the device, and on the Spark's 48-SM GB10 those disagree by 3x.
+NBODY_CRITICAL_SMS = {1: 47}
+
 # nvidia-smi index of the GPU the app actually runs on. NOTE this is NOT the CUDA ordinal:
 # on the T7000, CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
 NVSMI_INDEX = {1: 1, 2: 0, 3: 0}
@@ -940,6 +953,9 @@ def launch(host_id, action, body):
     if host_id in GREENCTX_SMS:
         crit_sms, load_sms = GREENCTX_SMS[host_id]
         total = crit_sms + load_sms
+        if kernel == "nbody":
+            crit_sms = NBODY_CRITICAL_SMS.get(host_id, crit_sms)
+            load_sms = total - crit_sms
         try:
             req = int(body.get("critical_sms") or 0)
         except (TypeError, ValueError):

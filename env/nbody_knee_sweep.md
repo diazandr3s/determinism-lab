@@ -130,8 +130,24 @@ with body count". **The scaling part is now unnecessary.** 47 is flat-out suffic
 A table with one number per kernel is a much easier thing to defend than a formula fitted to a
 surface, and this sweep is the evidence that the simpler thing is correct.
 
-Not implemented — the K3 default is still 16, and per Zhijin the slider stays the interface for
-now. This is the measurement that would justify changing it.
+**Implemented 2026-07-28.** The dashboard's K3 slider now starts at the measured default for the
+selected kernel, and follows a kernel change — unless the slider has been moved by hand, in which
+case that choice wins, because sitting on a value the default disagrees with is the whole point of
+a sweep. The aggregator applies the same rule when a caller asks for K3 without naming a split.
+
+Two boundaries worth stating:
+
+- On the T7000's 4-SM grid the measured 47 snaps to **48**. Rounding up past the floor is the safe
+  direction; an unrealizable split dies at graph activation rather than failing politely.
+- **Only the T7000 changed.** "47 of 188" generalises either as an absolute SM count or as roughly
+  a quarter of the device, and on the Spark's 48-SM GB10 those give 47 (unrealizable) and 16 (what
+  it already uses) — a 3× disagreement with nothing to break the tie. Hosts without their own
+  measurement keep 16. A guess wearing a measured value's clothes is worse than an unchanged
+  default, because nobody goes back to re-check it.
+
+The C++ default in `src/knobs/knobs.hpp` is deliberately unchanged at 16: it is compiled once for
+every platform, and the right value depends on the GPU as well as the kernel. It now carries a
+comment saying so. It only applies to a hand-run app that asks for K3 and names no split.
 
 ## Caveats
 

@@ -1,0 +1,88 @@
+# The PTP servo is locked to nanoseconds. The frame timestamps drift anyway.
+
+Measured 2026-07-28 on the T7000, RoCE, ROI kernel, no AI, no viewers, 32 min, 115,123 frames.
+**This supersedes both `hsb_transport_power_cycle.md` (bridge buffering) and
+`clock_drift_not_bridge_backlog.md` (host/FPGA clock drift). Both were wrong.**
+
+## The measurement that settles it
+
+`--ptp-monitor` samples the FPGA's offset-from-master register once a second *during* the run, so
+the offset and the latency sit on one timeline:
+
+```
+ min |  t1-t0 ms |  PTP offset ns
+   0 |   299.365 |              1
+  10 |   319.863 |              2
+  20 |   340.957 |              2
+  30 |   361.434 |              2
+
+over 30 min:  t1-t0 moved +62.068 ms
+              PTP offset moved +0.000 ms   (full range 0.000 ms)
+```
+
+**The PTP servo is locked to 1–4 nanoseconds while photon→memory climbs 62 ms.** Whatever is
+moving, it is not the FPGA's PTP clock relative to the host's.
+
+Rate over the full run: **+35.03 ppm** = 126 ms/hour = **3.0 s/day**.
+
+## Why it is almost certainly the timestamp, not the frames
+
+Holding that latency as real frames in flight would require:
+
+```
+365 ms = 21.9 frames at 60 fps
+one 4K frame (3840x2160, 16-bit container) = 16.6 MB
+                                    -> 363 MB of buffering
+```
+
+Zhijin's point is decisive here: **the Lattice CPNX100 has no on-chip memory unit.** It cannot hold
+363 MB, or anything close. It streams pixels as they are read out — which the `transmit ≈ 0`
+measurement on a freshly-synced clock independently confirms.
+
+Every other observation fits a frame-timestamp counter that the PTP servo does not discipline:
+
+| observation | fits |
+|---|---|
+| PTP offset 1–4 ns while `t1−t0` grows | servo locked; the stamp comes from elsewhere |
+| `tm − t0` constant to 0.1 µs (15.848 ms) | both stamps from the *same* undisciplined counter, so internally consistent |
+| `hololink->reset()` + PTP re-converge does **not** clear it; a **power cycle** does | a free-running counter resets on power, not on a soft reset |
+| one run measured a **negative** rate, `t1−t0` shrinking | a counter can run either side of true time; a queue cannot drain while frames keep arriving |
+| `t1 − tm` went **negative** (−1.3 ms) earlier | the stamp had drifted past the host clock; a real transmit time cannot be negative |
+| host-side spans (prep, compute, AI) unaffected throughout | they never touch this counter |
+
+## What is not excluded
+
+Frames genuinely queueing **host-side**, in the receiver or NIC path rather than on the FPGA. The
+argument above rules out the *bridge* holding them; it does not rule out the *host* holding them.
+
+Two things make it less likely: this run is the lightest configuration in the lab (ROI kernel, no
+AI, no viewers), so a consumer-side backlog should be at its smallest here, not its largest; and
+the measured rate varies from 0.36 to 35 ppm across runs, which is a wider range than a crystal's
+temperature coefficient would explain but is quite plausible for a queue.
+
+**The decisive test is physical and takes ten seconds:** wave a hand in front of the camera and
+watch the live camera viewer. 365 ms is a third of a second — obvious to the naked eye. If the
+image visibly lags, the frames really are late and the queue is host-side. If it tracks your hand
+instantly, only the timestamp is late.
+
+## What to report, and to whom
+
+Not "the bridge is buffering" — it cannot be, and saying so sends people looking for memory that
+does not exist. The precise question is:
+
+> The FPGA's PTP servo reports offset-from-master of 1–4 ns continuously (register 0x18C). Over
+> the same 32 minutes, the frame timestamps in the metadata (`timestamp_s/ns`, `metadata_s/ns`)
+> advance ~35 ppm slower than the PTP-disciplined host clock — 3 seconds per day. `metadata_s −
+> timestamp_s` stays constant at 15.848 ms, so the two stamps are consistent with each other and
+> inconsistent with PTP. Is the frame-timestamp counter disciplined by the PTP servo, or is it a
+> free-running counter that only the servo's own registers track? A soft reset does not re-align
+> it; a power cycle does.
+
+## Method note, because this took four attempts
+
+Four conclusions preceded this one — a static buffer, a growing backlog, a plateau (an artefact of
+a stale-file bug in my own soak script), and host/FPGA clock drift. Each rested on `t1 − t0` alone,
+and `t1 − t0` cannot distinguish them: a growth rate is not a cause. The measurement that worked
+put a second, independent signal (the PTP offset) on the same timeline, and it took one afternoon
+and about forty lines of code. Sampling the register we already read at startup, continuously,
+should have been the first move rather than the fifth.

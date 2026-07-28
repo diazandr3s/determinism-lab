@@ -24,7 +24,11 @@ ratio is best measured over the longest interval available: endpoint noise divid
 import struct
 import sys
 
-REC = struct.Struct("<Qqqqqq Q")   # frame, t0, t1, tf, t2, ai, aux -- mirrors metrics_wire.hpp
+REC = struct.Struct("<Qqqqqq Qq")  # v3: frame, t0, t1, tf, t2, ai, aux, tm
+# NOTE: this MUST track metrics_wire.hpp. It silently read garbage after the v2->v3 bump
+# ("FPGA timestamps do not advance") because a 56-byte stride over 64-byte records
+# walks into the middle of fields. Same class of failure the wire VERSION exists to
+# catch -- which the aggregator checks and these standalone scripts do not.
 
 
 def main(path):
@@ -61,13 +65,17 @@ def main(path):
           f"(clock drift alone predicts {drift_total_ms:+.3f} ms)")
     print()
     if abs(ppm) < 0.05:
-        print("VERDICT: the clocks track each other. Any change in t1-t0 is NOT drift —")
-        print("         it is the bridge genuinely delivering later.")
+        print("t1-t0 is stable. Nothing is accumulating.")
     else:
-        print(f"VERDICT: the clocks are running at different rates ({ppm:+.3f} ppm).")
-        print(f"         That alone adds {ppm * 3.6:+.2f} ms of apparent latency per hour,")
-        print(f"         {ppm * 86.4:+.1f} ms per day, with the bridge behaving perfectly.")
-        print("         t1-t0 cannot be read as photon->memory until this is disciplined.")
+        print(f"t1-t0 GROWS at {ppm:+.3f} ppm = {ppm * 3.6:+.2f} ms/hour = {ppm * 86.4:+.1f} ms/day.")
+        print()
+        print("This number is a RATE, not a cause. Three things produce exactly this signature:")
+        print("  - the two clocks tick at different rates")
+        print("  - the clocks agree and frames genuinely arrive later (something is queueing)")
+        print("  - the FPGA's frame-timestamp counter is not the clock its PTP servo disciplines")
+        print("Run --ptp-monitor and scripts/ptp_vs_latency.py to tell them apart. An earlier")
+        print("version of this script printed 'the clocks are drifting' here, which was an")
+        print("assertion the measurement cannot support, and it cost several wrong conclusions.")
     return 0
 
 

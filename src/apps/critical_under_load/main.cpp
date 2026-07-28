@@ -9,6 +9,7 @@
 #include <getopt.h>
 #include <sys/utsname.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -724,6 +725,56 @@ private:
 // after hololink->reset() the FPGA PTP servo still needs tens of seconds to
 // pull its clock onto the master. Poll the offset-from-master register until
 // it stays small, so t0 and the host clock really share a time domain.
+/*
+ * Sample the FPGA's PTP offset-from-master DURING the run, not just once before it.
+ *
+ * This settles a question three separate investigations failed to answer: photon->memory (t1 - t0)
+ * grows over a long run, and there are three candidate explanations that a growth RATE alone
+ * cannot tell apart, because they all produce the same signature.
+ *
+ *   1. the two clocks are drifting        -> offset grows in step with t1 - t0
+ *   2. the bridge really is getting later -> offset stays flat while t1 - t0 grows
+ *   3. PTP keeps getting knocked over     -> offset jumps at app restarts / link bounces
+ *
+ * Putting the offset next to t1 - t0 on the same timeline distinguishes all three in one run.
+ * Suspicion for (3) is concrete: ptp4l was observed to have assumed the grand-master role only
+ * ~96 s before it was inspected, on a host up for four days -- something bounces that link, and
+ * run_app.sh resets the bridge on every cold start.
+ *
+ * Register reads are serialised inside hololink by execute_mutex_ ("protects command/response
+ * transactions with the device"), so this is safe to call from its own thread. It is still OPT-IN
+ * (--ptp-monitor) and slow (1 Hz): the whole point of this application is that nothing perturbs
+ * the measured path, and an unrequested extra transaction per second is exactly the kind of thing
+ * that would quietly widen a tail and be blamed on something else.
+ */
+void start_ptp_monitor(const std::shared_ptr<hololink::Hololink>& hololink,
+    const std::string& path, std::shared_ptr<std::atomic<bool>> stop)
+{
+    std::thread([hololink, path, stop] {
+        std::FILE* f = std::fopen(path.c_str(), "a");
+        if (!f) {
+            std::cerr << "ptp-monitor: cannot open " << path << std::endl;
+            return;
+        }
+        // Header only for a fresh file, so repeated runs append into one continuous timeline.
+        if (std::ftell(f) == 0) {
+            std::fprintf(f, "host_unix_ns,ofm_ns\n");
+        }
+        while (!stop->load(std::memory_order_relaxed)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            const int64_t now_ns = int64_t(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+            // Signed: the FPGA can be ahead of or behind the master, and the sign is what says
+            // which way an accumulated offset is pushing t1 - t0.
+            const int32_t ofm = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
+            std::fprintf(f, "%lld,%d\n", static_cast<long long>(now_ns), ofm);
+            std::fflush(f);
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        std::fclose(f);
+    }).detach();
+}
+
 bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
     int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
 {
@@ -814,6 +865,11 @@ int main(int argc, char** argv)
     // Front-end selection. "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK);
     // "v4l2" = USB webcam via Holoscan's V4L2 op (the DGX Spark baseline).
     std::string source = "roce";
+    // Sample the FPGA PTP offset once a second into results/ptp_host<N>.csv, to tell
+    // clock drift from real latency growth from PTP being knocked over. Off by default:
+    // an unrequested device transaction per second is exactly the kind of thing that
+    // quietly widens a tail and gets blamed on something else.
+    bool ptp_monitor = false;
     std::string scheduler_mode = "busypoll"; // busypoll (default) | simple  -- for A/B testing
     int scheduler_workers = 3; // EBS worker_thread_number (--workers); 1 = single-thread chain
     WorkloadConfig workload; // --critical-kernel / --bodies
@@ -836,6 +892,7 @@ int main(int argc, char** argv)
     const struct option long_options[] = {
         { "help", no_argument, nullptr, 'h' },
         { "source", required_argument, nullptr, 0 },
+        { "ptp-monitor", no_argument, nullptr, 0 },
         { "scheduler", required_argument, nullptr, 0 },
         { "workers", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
@@ -892,6 +949,8 @@ int main(int argc, char** argv)
         try {
             if (name == "source") {
                 source = argument;
+            } else if (name == "ptp-monitor") {
+                ptp_monitor = true;
             } else if (name == "scheduler") {
                 scheduler_mode = argument;
             } else if (name == "workers") {
@@ -1233,8 +1292,21 @@ int main(int argc, char** argv)
             camera->test_pattern(static_cast<uint8_t>(pattern));
         }
 
+        // Started AFTER PTP settles (or after a warm restart declines to wait), so the first
+        // sample is the state the run actually begins in -- which is itself the interesting
+        // number on a warm restart, where nothing re-checked the clock at all.
+        auto ptp_stop = std::make_shared<std::atomic<bool>>(false);
+        if (ptp_monitor) {
+            const std::string ptp_csv
+                = metrics.metrics_dir + "/ptp_host" + std::to_string(metrics.host_id) + ".csv";
+            std::cout << "ptp-monitor: sampling FPGA offset-from-master 1 Hz -> " << ptp_csv
+                      << std::endl;
+            start_ptp_monitor(hololink, ptp_csv, ptp_stop);
+        }
+
         std::cout << "Calling run" << std::endl;
         application->run();
+        ptp_stop->store(true, std::memory_order_relaxed);
         hololink->stop();
 
         CudaCheck(cuDevicePrimaryCtxRelease(cu_device));

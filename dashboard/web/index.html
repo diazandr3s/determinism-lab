@@ -1220,7 +1220,7 @@ function refresh(hostId) {
           "context, so this applies on Restart rather than instantly."})) +
 
       row("CPU",
-        tog("rtos", "Scheduler", d.rtos, "knob-on", cap.rt ? {tip:
+        tog("rtos", "RT Scheduler", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
           "• critical operators run SCHED_FIFO at priority 80&#10;" +
           "• the Holoscan EBS dispatcher runs SCHED_FIFO prio 80 on core " +
@@ -1230,10 +1230,8 @@ function refresh(hostId) {
           "Priority only — it sets no CPU affinity. Use with Pin Cores & Threads: on its own, the " +
           "AI branch stays on the shared workers and can still collide (measured: a 40 ms outlier)."}
           : {disabled: true, tip:
-          "Real-time scheduling policy — unavailable here. This machine runs a stock DGX-OS " +
-          "kernel, not PREEMPT_RT, so SCHED_FIFO priority and the PM-QoS C-state inhibit have " +
-          "nothing to act on. The scheduler itself is fine; the real-time POLICY is what is " +
-          "missing.&#10;" +
+          "This machine runs a stock DGX-OS kernel, not PREEMPT_RT, so SCHED_FIFO priority and " +
+          "the PM-QoS C-state inhibit have nothing to act on.&#10;" +
           "This is the point of the Spark as a counter-example: the same hardware story without " +
           "the real-time OS. Pin Cores & Threads still works here."}),
         tog("pin", "Pin Cores & Threads", d.pin, "knob-on", {tip:

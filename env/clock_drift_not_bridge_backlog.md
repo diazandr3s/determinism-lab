@@ -1,5 +1,30 @@
 # The "bridge latency accumulation" is clock drift. There is no backlog.
 
+> **CAVEAT ADDED 2026-07-28, LATER THE SAME DAY — READ THIS FIRST.**
+>
+> The ratio test below **cannot distinguish clock drift from genuinely growing latency.** If the
+> host clock runs fast by rate r, `Δt1/Δt0 = 1+r`. If the clocks agree perfectly but the delivery
+> latency grows linearly at rate r, `Δt1/Δt0 = 1+r` as well. Identical signature. The test measures
+> *the rate at which `t1−t0` grows*, which is a real and useful quantity, but it does **not** name
+> the cause — and this document names the cause.
+>
+> It matters because PTP turns out to be **running and healthy on the T7000**: `hsb-ptp4l` is grand
+> master and `hsb-phc2sys` is locked with a ~16 ns offset. Earlier text here said PTP was inactive;
+> that was wrong, and came from checking the unit names `ptp4l`/`phc2sys` when ours are
+> `hsb-ptp4l`/`hsb-phc2sys`. With the host chain disciplined, the drift explanation is weaker than
+> stated below, and a genuinely growing delivery latency is back in contention.
+>
+> **The decisive test, not yet run:** sample the FPGA's offset-from-master register
+> (`FPGA_PTP_OFM`) periodically *during* a run and compare it against `t1−t0` over the same window.
+> If the offset stays small while `t1−t0` grows, the clocks agree and the growth is real latency.
+> If the offset grows in step, it is drift. The app already reads this register once at startup;
+> it needs to read it continuously. Until that is done, treat everything below as **the measured
+> growth rate plus an unproven attribution**.
+>
+> What does survive unchanged: `readout` (`tm−t0`) is FPGA-only and drift-free; the three host-side
+> spans are single-domain and unaffected; and one run measured a *negative* rate, which a simple
+> monotonic backlog still cannot explain.
+
 Measured 2026-07-28. **This supersedes `hsb_transport_power_cycle.md`, which concluded the sensor
 bridge was buffering ~20 frames. That conclusion was wrong.** Nothing was queued anywhere.
 

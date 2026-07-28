@@ -766,9 +766,25 @@ void start_ptp_monitor(const std::shared_ptr<hololink::Hololink>& hololink,
             const int64_t now_ns = int64_t(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
             // Signed: the FPGA can be ahead of or behind the master, and the sign is what says
             // which way an accumulated offset is pushing t1 - t0.
-            const int32_t ofm = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-            std::fprintf(f, "%lld,%d\n", static_cast<long long>(now_ns), ofm);
-            std::fflush(f);
+            //
+            // NEVER let this throw. hololink::TimeoutError comes out of read_uint32 whenever the
+            // control channel is busy -- notably when the OTHER host attached to this bridge is
+            // configuring it, which is a routine event on a two-host bench. Uncaught, it reached
+            // std::terminate and killed the whole application: a DIAGNOSTIC took down the
+            // measurement it was there to observe, which is the worst possible failure mode for
+            // an instrument. Skip the sample and carry on; a gap in the offset trace costs
+            // nothing, a dead run costs the experiment.
+            try {
+                const int32_t ofm
+                    = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
+                std::fprintf(f, "%lld,%d\n", static_cast<long long>(now_ns), ofm);
+                std::fflush(f);
+            } catch (const std::exception& e) {
+                std::fprintf(f, "%lld,NaN\n", static_cast<long long>(now_ns));
+                std::fflush(f);
+                std::cerr << "ptp-monitor: read failed (" << e.what() << "); continuing"
+                          << std::endl;
+            }
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
         std::fclose(f);

@@ -43,6 +43,10 @@ def load_ptp(path):
     with open(path) as fh:
         for rec in csv.DictReader(fh):
             try:
+                # "NaN" marks a sample the monitor skipped because the control
+                # channel was busy (the other host configuring the bridge).
+                if rec["ofm_ns"] == "NaN":
+                    continue
                 rows.append((int(rec["host_unix_ns"]), int(rec["ofm_ns"])))
             except (KeyError, ValueError):
                 continue

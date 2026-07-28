@@ -78,20 +78,25 @@ elapsed   p50     p99
 ```
 
 Monotone, against a per-sample std of 0.11 — so the rise from 12.0 to 12.2 is real and not noise.
-That is roughly **0.25–0.35 ms/hour**, and the last four samples are flat at 12.2.
 
-**This rate cannot explain the 330 ms.** 0.3 ms/h is ~7 ms/day; three days is ~20 ms, not 330. So
-the accumulation is *not* a smooth linear creep, and one of these must be true:
+**Then it stopped.** Sampling continued for another hour and stayed flat at 12.2 / 12.5 / 13.0,
+unchanged to the decimal. So across ~1.4 hours of continuous streaming the span rose 0.2 ms over
+the first half hour and has not moved since.
 
-- the rate accelerates with accumulated latency, or
+**Continuous accumulation is therefore not supported by this window**, and the 0.2 ms rise is as
+easily warmup as it is the phenomenon. Whatever produces 330 ms over days is not visible as a
+steady climb over 1.4 hours. That leaves:
+
 - most of the 330 ms arrives in **steps** tied to events rather than to elapsed time — a stall, a
-  receiver that stops reading, an expander reconfiguration, a host disappearing mid-stream — and
-  the slow creep seen here is a minor component, or
-- it depends on something not varied in this window (both cameras streaming, a particular
-  transport, load).
+  receiver that stops reading, an expander reconfiguration, a host disappearing mid-stream; or
+- it depends on a condition not present in this window: both cameras streaming at once, a
+  particular transport, a restart pattern, sustained load; or
+- it needs far longer than 1.4 hours to become visible at all.
 
-Fifty minutes is also not enough to tell a plateau at 12.2 from a slower climb. A longer soak is
-the only way to separate these, and it is the single most useful thing to bring the bridge team.
+This is a genuinely useful negative result: it says "do not go looking for a slow leak", which is
+the first thing anyone would assume. The soak now runs **on the device** under `nohup`
+(`scripts/transport_soak.py --local`), so it survives laptop sessions and can accumulate over days
+— which is what separating these actually needs.
 
 ## What this does not establish
 
@@ -119,6 +124,11 @@ however healthy everything downstream looks. The dashboard warns automatically n
 expect it to come back.
 
 For the bridge team, the report worth sending is: it accumulates over uptime and reaches ~20 frame
-periods; a host-initiated FPGA reset does not clear it and a power cycle does; it is not a PTP
-artifact and here is the gate that proves it; the measured creep at ~0.3 ms/h does not account for
-the total, so what event-driven step are we missing? That last question is the useful one.
+periods; a host-initiated FPGA reset does not clear it and only a power cycle does; it is not a PTP
+artifact, and here is the gate that proves it. Then the question that is actually worth their time:
+**1.4 hours of continuous streaming shows no ongoing accumulation at all, so what event puts it
+there?** That framing is better than another measurement of how big it got, because it rules out
+the explanation everyone reaches for first.
+
+The soak is collecting on the device (`results/transport_soak.csv` on the T7000). Send the message
+once it has enough elapsed time to either show a step or rule one out.

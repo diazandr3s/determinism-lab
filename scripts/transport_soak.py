@@ -29,7 +29,19 @@ import time
 REC = struct.Struct("<Qqqqqq Q")   # frame, t0, t1, tf, t2, ai, aux  -- mirrors metrics_wire.hpp
 
 
+LOCAL = False
+
+
 def ssh(host, cmd, timeout=60):
+    """Run a shell command on the target, or locally with --local.
+
+    Local mode exists because this is a multi-DAY measurement and anything anchored to a laptop
+    session is one sleep, VPN drop or terminal close away from a gap in the curve -- which is
+    exactly the part of the curve that matters. Run it on the device under nohup and it outlives
+    all of that; the CSV can be collected whenever.
+    """
+    if LOCAL:
+        return subprocess.run(["bash", "-lc", cmd], capture_output=True, timeout=timeout)
     return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
                           capture_output=True, timeout=timeout)
 
@@ -64,7 +76,12 @@ def main():
     ap.add_argument("--interval", type=float, default=300.0, help="seconds between samples")
     ap.add_argument("--samples", type=int, default=600, help="records to read per sample")
     ap.add_argument("--out", default="transport_soak.csv")
+    ap.add_argument("--local", action="store_true",
+                    help="read the file directly instead of over ssh (run this ON the device, "
+                         "under nohup, for a soak that outlives your laptop session)")
     args = ap.parse_args()
+    global LOCAL
+    LOCAL = args.local
 
     cols = ["wall", "elapsed_s", "run_id", "run_changed", "n",
             "t1t0_min", "t1t0_p50", "t1t0_p99", "t1t0_max", "t1t0_std", "frames_per_s"]

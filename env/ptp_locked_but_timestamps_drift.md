@@ -39,6 +39,34 @@ samples with |offset| > 1 us:  0
 Rate steady at **~36.6 ppm** (132 ms/hour). photon->memory is now **685 ms** and still climbing
 linearly. The PTP servo never left a +/-29 ns band.
 
+## PROVEN: the frames are on time. Measured from the pixels, not the timestamps.
+
+Every argument below is now superseded by a direct measurement. `--latency-probe` steps the
+sensor's digital gain at a known host time; `roi_mean` (recorded per frame already) moves when the
+change lands. That measures true end-to-end latency **without trusting any timestamp** -- which
+matters, because the timestamp is the thing under suspicion. It is the hand-wave test, automated.
+
+```
+gain -> 8 |  31.9 ms | 1.9 frames | roi 292.2 -> 580.4
+gain -> 4 |  22.4 ms | 1.3 frames | roi 587.3 -> 290.7
+gain -> 8 |  22.1 ms | 1.3 frames | roi 293.2 -> 585.3
+gain -> 4 |  29.7 ms | 1.8 frames | roi 586.3 -> 295.7
+gain -> 8 |  31.1 ms | 1.9 frames | roi 292.1 -> 594.7
+
+median 29.7 ms = 1.8 frames
+```
+
+**A real change at the sensor reaches host memory in under two frames, while photon→memory was
+simultaneously reading ~690 ms.** A 23x separation, five for five.
+
+Nothing is buffering. **The frames are on time; the timestamps are wrong.** The DRAM question is
+moot -- whether or not the carrier has memory, it is demonstrably not holding video.
+
+And the numbers reconcile exactly: the gain applies at the next frame boundary (up to 16.7 ms) plus
+readout (15.85 ms) plus a negligible transport, which is the ~30 ms measured. True photon→memory is
+therefore **~16 ms, essentially all sensor readout** -- exactly what Zhijin said at the start, when
+he pointed out that a span containing a 16 ms readout cannot be 12 ms.
+
 ## Why it is almost certainly the timestamp, not the frames
 
 Holding that latency as real frames in flight would require:
@@ -59,7 +87,7 @@ this. Its internal block RAM is on the order of a few megabits — well under 1 
 even *one* 16.6 MB frame, let alone 41. It streams pixels as it reads them out, which the
 `transmit ≈ 0` measurement on a freshly-synced clock independently confirms.
 
-> **THE GAP IN THIS ARGUMENT — do not skip.** "No on-chip memory" is not the same as "no memory on
+> **GAP, NOW CLOSED BY THE PIXEL PROBE ABOVE — kept for the record.** "No on-chip memory" is not the same as "no memory on
 > the board". If the HSB carrier has a **separate DRAM chip** — a 512 MB or 1 GB DDR3/DDR4 part
 > beside the FPGA — then holding tens of frames becomes physically possible and **this entire
 > elimination collapses**; buffering goes straight back to being the leading explanation.

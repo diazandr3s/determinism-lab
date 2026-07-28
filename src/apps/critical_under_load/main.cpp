@@ -775,6 +775,61 @@ void start_ptp_monitor(const std::shared_ptr<hololink::Hololink>& hololink,
     }).detach();
 }
 
+/*
+ * Measure TRUE end-to-end latency by changing something at the sensor and finding out which frame
+ * the change arrives in. The software equivalent of waving a hand in front of the lens.
+ *
+ * This exists because the whole photon->memory question reduces to one thing that timestamps
+ * cannot answer: are the frames actually late, or is only the label on them late? A stamp can lie.
+ * The arrival of a real change in the PIXELS cannot.
+ *
+ * Step the digital gain at a known host time and watch roi_mean, which InstrumentationOp already
+ * records for every frame. Then:
+ *
+ *     change appears ~1-3 frames later (under ~50 ms)   -> frames are ON TIME, the stamp is wrong
+ *     change appears ~40 frames later  (~700 ms)        -> frames really ARE that late
+ *
+ * A 40x separation needs no statistics to read, and it settles the question without inspecting the
+ * board or trusting any timestamp -- including the ones under suspicion.
+ */
+void start_latency_probe(const std::shared_ptr<hololink::sensors::NativeImx274Sensor>& camera,
+    const std::string& path, std::shared_ptr<std::atomic<bool>> stop)
+{
+    std::thread([camera, path, stop] {
+        std::FILE* f = std::fopen(path.c_str(), "a");
+        if (!f) {
+            std::cerr << "latency-probe: cannot open " << path << std::endl;
+            return;
+        }
+        if (std::ftell(f) == 0) {
+            std::fprintf(f, "host_unix_ns,gain\n");
+        }
+        // 4 is the value the app sets at startup; 8 is one stop brighter, which moves roi_mean far
+        // enough to find unambiguously without saturating the sensor.
+        const int gains[2] = { 4, 8 };
+        int i = 0;
+        while (!stop->load(std::memory_order_relaxed)) {
+            // Sleep FIRST so the pipeline is settled before the first step, and in short slices so
+            // stopping the app does not wait 20 s for this thread.
+            for (int s = 0; s < 200 && !stop->load(std::memory_order_relaxed); ++s) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (stop->load(std::memory_order_relaxed)) {
+                break;
+            }
+            i ^= 1;
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            const int64_t now_ns = int64_t(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+            camera->set_digital_gain_reg(gains[i]);
+            std::fprintf(f, "%lld,%d\n", static_cast<long long>(now_ns), gains[i]);
+            std::fflush(f);
+            std::cout << "latency-probe: gain -> " << gains[i] << std::endl;
+        }
+        std::fclose(f);
+    }).detach();
+}
+
 bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
     int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
 {
@@ -870,6 +925,9 @@ int main(int argc, char** argv)
     // an unrequested device transaction per second is exactly the kind of thing that
     // quietly widens a tail and gets blamed on something else.
     bool ptp_monitor = false;
+    // Step the sensor gain periodically and record when, so the frame the change
+    // ARRIVES in gives true end-to-end latency -- independent of every timestamp.
+    bool latency_probe = false;
     std::string scheduler_mode = "busypoll"; // busypoll (default) | simple  -- for A/B testing
     int scheduler_workers = 3; // EBS worker_thread_number (--workers); 1 = single-thread chain
     WorkloadConfig workload; // --critical-kernel / --bodies
@@ -893,6 +951,7 @@ int main(int argc, char** argv)
         { "help", no_argument, nullptr, 'h' },
         { "source", required_argument, nullptr, 0 },
         { "ptp-monitor", no_argument, nullptr, 0 },
+        { "latency-probe", no_argument, nullptr, 0 },
         { "scheduler", required_argument, nullptr, 0 },
         { "workers", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
@@ -951,6 +1010,8 @@ int main(int argc, char** argv)
                 source = argument;
             } else if (name == "ptp-monitor") {
                 ptp_monitor = true;
+            } else if (name == "latency-probe") {
+                latency_probe = true;
             } else if (name == "scheduler") {
                 scheduler_mode = argument;
             } else if (name == "workers") {
@@ -1302,6 +1363,13 @@ int main(int argc, char** argv)
             std::cout << "ptp-monitor: sampling FPGA offset-from-master 1 Hz -> " << ptp_csv
                       << std::endl;
             start_ptp_monitor(hololink, ptp_csv, ptp_stop);
+        }
+        if (latency_probe) {
+            const std::string probe_csv
+                = metrics.metrics_dir + "/probe_host" + std::to_string(metrics.host_id) + ".csv";
+            std::cout << "latency-probe: stepping digital gain every 20 s -> " << probe_csv
+                      << std::endl;
+            start_latency_probe(camera, probe_csv, ptp_stop);
         }
 
         std::cout << "Calling run" << std::endl;

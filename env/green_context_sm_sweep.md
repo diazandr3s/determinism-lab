@@ -63,6 +63,10 @@ numbers, rather than inventing a continuous formula from four points.
 
 ## Still to measure
 
-- Body count at fixed 47 SMs, to place the knee (is 47 the floor for 128k specifically, or for
-  N-body generally?).
+- ~~Body count at fixed 47 SMs, to place the knee (is 47 the floor for 128k specifically, or for
+  N-body generally?).~~ **Done 2026-07-28 — see `nbody_knee_sweep.md`.** There is no knee: 47 SMs
+  is free from 16k to 192k, and 16 SMs is a fixed ceiling that costs 2× even at 16k. Two things
+  above need amending in light of it: the proposed default does **not** need to scale with body
+  count (47 flat is enough, so the rule is one constant per kernel), and the "≥47 is enough, more
+  does not clearly help" conclusion now rests on 2000 samples per point rather than 30.
 - DA3 resolution against load SMs, inside budget, to confirm the AI side really is insensitive.

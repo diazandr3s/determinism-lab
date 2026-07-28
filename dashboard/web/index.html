@@ -1256,9 +1256,16 @@ function refresh(hostId) {
           "branch's share.&#10;" +
           "The trade: the critical kernel is capped at its partition even when the GPU is idle — " +
           "you give up peak speed for a guaranteed floor.&#10;" +
-          "MEASURED: the split matters enormously for a heavy kernel and not at all for a light " +
-          "one. N-Body @128k costs 76 ms on 16 SMs versus 13 ms unpartitioned, but is fine from " +
-          "~47 SMs up; ROI Mean is flat at ~0.5 ms across the whole range."}
+          "MEASURED (2000 samples/point, 16k–192k bodies): 47 SMs is FREE across the whole range " +
+          "— within 5% of unpartitioned at every body count. 16 SMs is a hard ceiling that costs " +
+          "2x even at 16k bodies and ~6x from 64k up, and it halves the workload the pipeline can " +
+          "carry: over budget from 64k instead of 128k.&#10;" +
+          "There is no body count at which 16 SMs becomes acceptable — it is not a cliff you fall " +
+          "off when the kernel gets heavy, it is a ceiling that is always there.&#10;" +
+          "One real trade, at 16k only: 16 SMs is 2x slower at p50 but tighter in the tail " +
+          "(p99 2.55 vs 3.05) — the knob converting variance into latency, exactly as advertised. " +
+          "By 32k its p99 is worse too.&#10;" +
+          "ROI Mean does not care at all: flat at ~0.5 ms across the whole SM range."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
         // The SM slider only appears when the knob is on, mirroring the N-Body bodies dial.
         (d.greenctx && cap.greenctx && GREENCTX_GEOM[hostId]

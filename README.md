@@ -82,7 +82,7 @@ on a theme.
 | GPUs | RTX PRO 6000 (dGPU, 188 SMs) + Thor iGPU | Thor iGPU | GB10 (48 SMs) |
 | Kernel | IGX OS, PREEMPT_RT | IGX OS, PREEMPT_RT | DGX OS, stock non-RT **by design** |
 | Default capture | RoCE (RDMA) | UDP sockets | USB webcam (V4L2) |
-| Green context | yes, 4-SM groups | yes, granularity not yet probed | yes, 16-SM groups |
+| Green context | yes, 4-SM steps | yes, 2-SM steps (20 SMs) | yes, but 16-SM steps only — its realizable set is not uniform |
 
 The Spark is the counter-example: the same hardware story *without* the real-time OS, and without
 a sensor bridge. That is what makes the K1 column mean something.
@@ -212,6 +212,8 @@ did not touch.
 | **Distributed costs ~nothing** | UCXX hands the frame over by CUDA IPC (same GPU, pointer handover, no host round trip): p50 1.06 ms vs 1.05 ms single-process |
 | **An engine benchmark is a floor, not a forecast** | The AI span also covers its branch's own demosaic, conversion and resize — roughly double the engine's own number on an integrated GPU |
 | **CoE is blocked on the bridge** | Host stack verified end to end; the MAC receives nothing (`-110 ETIMEDOUT`, `hw_write_idx=0`). [`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md) |
+| **Photon→memory is a bridge health check** | It sat at 305 ms (T7000) and ~210 ms (Mini) — eighteen frame periods of hidden backlog inside the bridge, with every host-side span healthy and zero frames dropped. A power cycle took it to ~10 ms. [`env/hsb_transport_power_cycle.md`](env/hsb_transport_power_cycle.md) |
+| **Green context works on the Thor iGPU** | All nine even splits from 2/18 to 18/2 launch and run at 60 fps. GB10's realizable set is *not* a uniform grid — 4, 12, 16, 24 work but 8 fails |
 
 Representative healthy operating point — T7000 dGPU, N-Body 64k, DA3-BASE @714, clocks locked,
 graphics off, n=2000:

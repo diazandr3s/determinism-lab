@@ -92,7 +92,13 @@ HSB = {
 # [16,32] (composable from 3x16); [8,40] is NOT realizable on GB10's grouping.
 # (critical, load) SM split per host; the pair must sum to the device's real SM count, since the
 # UI slider derives "Rest" from that total. T7000 dGPU = 188, Spark GB10 = 48.
-GREENCTX_SMS = {1: (16, 172), 3: (16, 32)}
+#
+# The Mini was MISSING from this table, and the consequence was silent: with no CRITICAL_SMS in
+# the environment the app fell back to its compiled default of [16, 172], which does not fit a
+# 20-SM Thor iGPU, so it logged "requested SM split exceeds device SM count; skipping green
+# context" and ran on. K3 looked enabled in the UI and did nothing at all. A knob that degrades
+# quietly is worse than one that is greyed out.
+GREENCTX_SMS = {1: (16, 172), 2: (4, 16), 3: (16, 32)}
 
 # Measured floor for the critical partition with the N-BODY kernel, per host, in SMs. Applied when
 # a caller asks for K3 without naming a split -- the dashboard always names one, so this is the

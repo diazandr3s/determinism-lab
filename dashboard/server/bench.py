@@ -455,11 +455,16 @@ def describe(cfg):
         bits.append(f"{cfg.get('ai_model', 'AI')} @{cfg.get('ai_size', '?')}")
     else:
         bits.append("no AI")
-    knobs = [n for n, on in (("K1", cfg.get("rtos")), ("K2", cfg.get("pin")),
-                             ("K3", cfg.get("greenctx"))) if on]
+    # Spelled out, not K1/K2/K3. These labels end up in the results table, in exported CSVs and in
+    # whatever gets pasted into a report, where "K1+K2" means nothing to anyone who has not read
+    # our spec -- and the names are the same ones on the buttons that set them, so a row can be
+    # traced back to the control that produced it without a decoder ring.
+    knobs = [n for n, on in (("RT Scheduler", cfg.get("rtos")),
+                             ("Pinned Cores", cfg.get("pin")),
+                             ("Green Context", cfg.get("greenctx"))) if on]
     if cfg.get("greenctx") and cfg.get("critical_sms"):
-        knobs[-1] = f"K3/{cfg['critical_sms']}sm"
-    bits.append("+".join(knobs) if knobs else "no knobs")
+        knobs[-1] = f"Green Context {cfg['critical_sms']} SM"
+    bits.append(" + ".join(knobs) if knobs else "no knobs")
     if cfg.get("distributed"):
         bits.append("distributed")
     if cfg.get("cam") or cfg.get("depth"):

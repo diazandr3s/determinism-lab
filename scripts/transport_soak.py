@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Track photon→memory (t1−t0) over hours or days, to characterise the sensor bridge's latency creep.
+
+The bridge accumulates delivery latency slowly: after days of uptime it reached ~330 ms, and a
+power cycle returned it to ~10 ms. That is a rate, and a rate cannot be read off two points taken a
+day apart — you need the curve. This samples it.
+
+Deliberately passive. It reads the metrics file the running app is already writing and computes the
+span itself; it never restarts anything, because a restart is one of the things under test and
+would destroy the measurement it was meant to inform.
+
+Each sample records the full distribution, not just a median, because the two candidate mechanisms
+look different in the spread: a steadily growing queue moves p50 and p99 together and keeps std
+small, whereas intermittent stalls move p99 and max while leaving p50 alone.
+
+    ./transport_soak.py <host> <host_id> [--interval 300] [--samples 600] [--out FILE]
+
+Leave it running. Ctrl-C is safe; the CSV is flushed every sample.
+"""
+
+import argparse
+import csv
+import statistics
+import struct
+import subprocess
+import sys
+import time
+
+REC = struct.Struct("<Qqqqqq Q")   # frame, t0, t1, tf, t2, ai, aux  -- mirrors metrics_wire.hpp
+
+
+def ssh(host, cmd, timeout=60):
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
+                          capture_output=True, timeout=timeout)
+
+
+def newest_run(host, host_id):
+    out = ssh(host, f"ls -t ~/determinism-lab/results/run_*_host{host_id}.bin 2>/dev/null | head -1")
+    return out.stdout.decode().strip() or None
+
+
+def tail_records(host, path, n):
+    """Last n records of the run file, read over ssh as base64 so the binary survives the pipe."""
+    nbytes = n * REC.size
+    out = ssh(host, f"tail -c {nbytes} {path} | base64 -w0")
+    import base64
+    raw = base64.b64decode(out.stdout.decode().strip() or "")
+    usable = len(raw) // REC.size * REC.size
+    return [REC.unpack_from(raw, i) for i in range(0, usable, REC.size)]
+
+
+def summarize(vals):
+    s = sorted(vals)
+    n = len(s)
+    q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
+    return {"n": n, "min": round(s[0], 3), "p50": round(q(0.50), 3), "p99": round(q(0.99), 3),
+            "max": round(s[-1], 3), "std": round(statistics.pstdev(s), 3) if n > 1 else 0.0}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("host")
+    ap.add_argument("host_id", type=int)
+    ap.add_argument("--interval", type=float, default=300.0, help="seconds between samples")
+    ap.add_argument("--samples", type=int, default=600, help="records to read per sample")
+    ap.add_argument("--out", default="transport_soak.csv")
+    args = ap.parse_args()
+
+    cols = ["wall", "elapsed_s", "run_id", "run_changed", "n",
+            "t1t0_min", "t1t0_p50", "t1t0_p99", "t1t0_max", "t1t0_std", "frames_per_s"]
+    fh = open(args.out, "a", newline="")
+    w = csv.DictWriter(fh, fieldnames=cols)
+    if fh.tell() == 0:
+        w.writeheader()
+        fh.flush()
+
+    t_start = time.time()
+    last_run = None
+    print(f"sampling {args.host} every {args.interval:.0f}s -> {args.out}   (Ctrl-C to stop)")
+    print(f"{'elapsed':>9s} | {'p50 ms':>8s} | {'p99 ms':>8s} | {'max ms':>8s} | {'std':>6s} | run")
+    while True:
+        try:
+            path = newest_run(args.host, args.host_id)
+            if not path:
+                print("  (no run file — is the app running?)")
+                time.sleep(args.interval)
+                continue
+            recs = tail_records(args.host, path, args.samples)
+            # t0 == 0 means this front-end has no bridge timestamp (webcam path); nothing to track.
+            vals = [(r[2] - r[1]) / 1e6 for r in recs if r[1] > 0 and r[2] > r[1]]
+            if not vals:
+                print("  (no bridge-timestamped records)")
+                time.sleep(args.interval)
+                continue
+            s = summarize(vals)
+            run_id = path.rsplit("/", 1)[-1]
+            changed = last_run is not None and run_id != last_run
+            last_run = run_id
+            elapsed = time.time() - t_start
+            row = {"wall": time.strftime("%Y-%m-%d %H:%M:%S"), "elapsed_s": round(elapsed),
+                   "run_id": run_id, "run_changed": int(changed), "n": s["n"],
+                   "t1t0_min": s["min"], "t1t0_p50": s["p50"], "t1t0_p99": s["p99"],
+                   "t1t0_max": s["max"], "t1t0_std": s["std"],
+                   "frames_per_s": ""}
+            w.writerow(row)
+            fh.flush()
+            print(f"{elapsed/3600:8.2f}h | {s['p50']:8.1f} | {s['p99']:8.1f} | {s['max']:8.1f} | "
+                  f"{s['std']:6.2f} | {run_id}{'  <-- RUN CHANGED' if changed else ''}", flush=True)
+        except subprocess.TimeoutExpired:
+            print("  (ssh timeout; continuing)", flush=True)
+        except Exception as exc:                       # never let one bad sample end a multi-day soak
+            print(f"  (sample failed: {exc}; continuing)", flush=True)
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

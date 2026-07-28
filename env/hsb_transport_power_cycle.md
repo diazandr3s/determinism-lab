@@ -60,12 +60,34 @@ Two follow-ups worth doing:
   bridge power cycle in its setup checklist, and the dashboard should warn when the span exceeds a
   frame period rather than merely displaying it.
 
-## Caveat
+## Ruling out the alternative: was it just a clock offset?
 
-`metrics_wire.hpp` already notes that `t0` in absolute terms is bench-unreliable, because it
-depends on PTP convergence between the FPGA and the host. A constant PTP offset would look exactly
-like a constant transport latency. That is *not* what this was — a clock offset would not have been
-cleared by power-cycling the bridge and re-converging PTP to a similar state, and would not have
-shown the same magnitude on two hosts with different receivers and different PTP paths. But it is
-the reason this span should be read as an order-of-magnitude health indicator rather than a
-precise figure.
+This mattered enough to check properly, because it decides whether there is anything to report at
+all. `t0` is stamped by the FPGA and `t1` by the host, so **a constant PTP offset between the two
+clocks is indistinguishable from a constant transport latency** by looking at the span alone. Both
+produce a large, very stable `t1 − t0`, and both would be cleared by a power cycle followed by PTP
+re-convergence. `metrics_wire.hpp` already warns that `t0` in absolute terms is bench-unreliable
+for exactly this reason.
+
+The discriminator is that the app verifies the offset before it measures anything.
+`wait_for_ptp_convergence()` polls the FPGA's own offset-from-master register (`FPGA_PTP_OFM`) and
+refuses to proceed until `|offset| < 10 µs` on six consecutive reads. "PTP converged." in the log
+means that gate passed.
+
+From the T7000's journal:
+
+```
+2026-07-28T01:15:30   PTP converged.            <- offset from master verified < 10 µs
+2026-07-28T01:16:08   photon->memory  p50 304.888 ms   std 0.086   (n=2000)
+2026-07-28T01:32:07   PTP converged.
+2026-07-28T01:32ff    photon->memory  ~304.9 ms throughout the A2 sweep
+```
+
+So the two clocks were confirmed to agree within 10 µs, and 38 seconds later the span read 305 ms.
+A clock-offset explanation needs the timebase to be wrong by **30,000× what had just been
+measured**. It was real latency.
+
+(Worth noting for anyone repeating this: most of last night's runs were warm restarts, which log
+"Skipping reset (fast restart); assuming PTP already converged" and skip the gate. The evidence
+above comes from the cold starts that did run it — including the one immediately preceding the
+measurement.)

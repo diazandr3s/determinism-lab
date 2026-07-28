@@ -91,7 +91,7 @@ expected. The fix is to rebuild the app on that device — a stale binary is the
 
 **Charts show data that never advances.** Almost always a stale binary or a stale file being
 replayed. Confirm the device is writing: the newest `results/run_*.bin` should be growing at
-roughly 56 bytes per frame.
+roughly 64 bytes per frame (wire v3).
 
 **One chart advances in visible steps while the others are smooth.** The streams are tailed
 independently; a stream whose `tail` fell back to polling advances in bursts. Same data, worse

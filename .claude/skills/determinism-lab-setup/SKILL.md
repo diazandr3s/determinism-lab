@@ -174,7 +174,7 @@ ssh <host> 'ls -t ~/determinism-lab/results/run_*.bin | head -1 | xargs stat -c%
 ```
 
 A growing file means capture, preparation, the kernel and instrumentation all work. Records are
-56 bytes each, so ~3.4 KB/s at 60 fps.
+64 bytes each (wire v3), so ~3.8 KB/s at 60 fps.
 
 Then run `determinism-lab-smoke-test` for real coverage — a single start proves one path, not
 the platform.

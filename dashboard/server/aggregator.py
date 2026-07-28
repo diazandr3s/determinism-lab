@@ -157,6 +157,14 @@ START_GRACE = 60.0  # after a start/restart request, show "starting" until data 
 
 state = defaultdict(
     lambda: {
+        # Drift anchors: the FIRST and most recent (t0, t1) pair of this run. The frequency ratio
+        # between the FPGA's clock and the host's is (dt1/dt0) over the longest interval available,
+        # and it is what says whether photon->memory is a latency or an accumulating clock error.
+        # Measured on this bench at 0.36-2.6 ppm, i.e. 30-220 ms of fake latency per day.
+        "clock_anchor": None,   # (t0, t1) of the first post-warmup record
+        "clock_last": None,     # (t0, t1) of the most recent record
+        "readout": deque(maxlen=WINDOW),    # tm-t0, FPGA clock only -> drift-free
+        "xmit": deque(maxlen=WINDOW),       # t1-tm, crosses clocks -> NOT drift-free
         "compute": deque(maxlen=WINDOW),    # tf-t2 (the application kernel alone)
         "transport": deque(maxlen=WINDOW),  # t1-t0 (photon->memory); HSB only (needs FPGA t0)
         "prep": deque(maxlen=WINDOW),       # t1-tf (CSI unpack + demosaic; ingestion work)
@@ -499,6 +507,10 @@ def host_worker(host_id, alias, rdir):
                 st["run_started_at"] = None
                 st["last_frame"] = None
                 st["gap_count"] = 0
+                st["clock_anchor"] = None
+                st["clock_last"] = None
+                st["readout"].clear()
+                st["xmit"].clear()
             # A wire-format mismatch does NOT fail loudly -- it silently misaligns every record
             # and produces plausible-looking nonsense (epoch timestamps read as latencies). So
             # check the version the app recorded before trusting a byte of it.
@@ -546,7 +558,7 @@ def host_worker(host_id, alias, rdir):
                 if cap is not None and (now - st["run_started_at"]) < bench.SETTLE_SECONDS:
                     cap = None
                 for i in range(n):
-                    _f, t0, t1, tf, t2, ai, _aux = metrics_wire._RECORD.unpack_from(
+                    _f, t0, t1, tf, t2, ai, _aux, tm = metrics_wire._RECORD.unpack_from(
                         buf, i * rec)
                     # Sensor frame indices are consecutive; a jump means frames the pipeline
                     # never processed -- i.e. the critical path could not keep up with the
@@ -585,10 +597,57 @@ def host_worker(host_id, alias, rdir):
                         st["transport"].append(tr)
                         if tr > st["run_max_transport"]:
                             st["run_max_transport"] = tr
+                        # Drift anchors. Deliberately the FIRST and LAST record rather than a
+                        # per-frame average: a frequency ratio is best measured over the longest
+                        # interval available, because endpoint noise divides away.
+                        if st["clock_anchor"] is None:
+                            st["clock_anchor"] = (t0, t1)
+                        st["clock_last"] = (t0, t1)
+                    # tm shares t0's clock, so tm-t0 is a real elapsed time no matter how far the
+                    # host has drifted. t1-tm is the one hop that crosses clocks -- and a NEGATIVE
+                    # value there is not a fast transport, it is proof of clock skew.
+                    if tm > 0 and t0 > 0:
+                        st["readout"].append((tm - t0) / 1e6)
+                        st["xmit"].append((t1 - tm) / 1e6)
                     if cap is not None:
                         cap.feed(_f, prev_f, c, pr, tr, a, now)
                 st["last_rx"] = now
             buf = buf[n * rec :]
+
+
+def clock_health(st):
+    """How fast the host's clock is running relative to the sensor bridge's, in ppm.
+
+    photon->memory subtracts an FPGA stamp from a host stamp, so it is only a latency if the two
+    clocks agree. They are aligned once at startup and nothing keeps them aligned afterwards. The
+    camera emits at a fixed rate, so between any two frames the FPGA advances by dt0 and the host
+    by dt1; if the clocks ticked alike that ratio would be exactly 1, HOWEVER far apart they are
+    set. So the ratio isolates the rate error from the offset.
+
+    1 ppm = 1 us/second = 86 ms/day of latency that is not there. Measured here: 0.36-2.6 ppm.
+
+    Needs a long baseline to be meaningful -- over a few seconds, ordinary stamp jitter swamps a
+    part-per-million effect -- so this stays None until the run has enough span.
+    """
+    a, b = st.get("clock_anchor"), st.get("clock_last")
+    if not a or not b:
+        return {}
+    span_fpga, span_host = b[0] - a[0], b[1] - a[1]
+    MIN_SPAN_NS = 120 * 1_000_000_000     # 2 minutes
+    if span_fpga < MIN_SPAN_NS:
+        return {"ppm": None, "span_s": round(span_fpga / 1e9, 1), "ready": False}
+    ppm = (span_host / span_fpga - 1.0) * 1e6
+    return {
+        "ppm": round(ppm, 3),
+        "span_s": round(span_fpga / 1e9, 1),
+        "ready": True,
+        # The headline consequence, which is what makes a part-per-million number mean anything.
+        "ms_per_day": round(ppm * 86.4, 1),
+        # How much of the CURRENT photon->memory reading is accumulated clock error rather than
+        # latency, counting only from this run's start. The offset inherited from before the run
+        # began is not knowable from here, so this is a floor, not the whole error.
+        "drift_this_run_ms": round((span_host - span_fpga) / 1e6, 3),
+    }
 
 
 def host_view(host_id):
@@ -728,6 +787,10 @@ def snapshot():
                 # genuinely has. Same class of assumption as the hardcoded source/gpu_target
                 # that made the Mini claim RoCE.
                 "transport_available": transport_available,
+                # Clock health, and the drift-free decomposition of photon->memory.
+                "clock": clock_health(st),
+                "stats_readout": stats(list(st["readout"])),   # tm-t0, FPGA clock only
+                "stats_xmit": stats(list(st["xmit"])),         # t1-tm, crosses clocks
                 # Frame preparation exists wherever the app stamps tf (any current build).
                 "prep_available": True,
                 # Available from either source: the in-process channel (single-process build)

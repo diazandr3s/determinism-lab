@@ -1325,11 +1325,11 @@ function refresh(hostId) {
   // The bridge-buffering warning renders here too. Keyed on whether it WOULD show rather than on
   // the raw p50, so it repaints the moment the state crosses the threshold without repainting on
   // every sub-millisecond wobble underneath it.
-  const bridgeBad = !!(h.transport_available && (h.stats_transport || {}).p50 > 1000 / 60);
+  const clk = h.clock || {};
   const glKey = ((h.gpus && h.gpus.length)
     ? h.gpus.map(g => `${g.index}:${g.util}:${g.power}`).join("|")
     : `${gl.util}|${gl.power}`) + `|${ck.locked}:${ck.sm_mhz}:${ck.mem_mhz}`
-    + `|${bridgeBad}:${bridgeBad ? (h.stats_transport || {}).p50 : ""}`;
+    + `|${clk.ready}:${clk.ppm}:${clk.ready ? "" : Math.round(clk.span_s || 0)}`;
   if (p.lastGlKey !== glKey) {
     p.lastGlKey = glKey;
     document.getElementById(`gpuload-${hostId}`).innerHTML =
@@ -1616,41 +1616,53 @@ function gpuLoadHtml(h) {
   }).join("") + clockChip(h.clocks) + bridgeChip(h);
 }
 
-// The sensor bridge accumulates delivery latency over its uptime and hands over frames it captured
-// many frame periods ago. Nothing downstream can see it: every host-side span stays healthy, the
-// pipeline is fed at a perfect 60 fps and drops nothing — it is just late. Photon→memory is the
-// only span that reveals it, and measured, it went to 330 ms while the rest of the dashboard
-// looked perfect. So this is a warning at HOST level rather than a note on the Photon→Memory row:
-// that row is one of four tabs and only one is visible at a time, so a warning living there is
-// invisible in exactly the case that matters — someone watching Critical Compute, about to give a
-// demo carrying a third of a second of hidden glass-to-algorithm latency.
+// Photon→memory subtracts an FPGA timestamp from a host timestamp, so it is a latency only while
+// the two clocks agree. They are aligned once at startup and nothing keeps them aligned, and two
+// free-running crystals differ by parts per million — 1 ppm being 86 ms PER DAY of latency that is
+// not there. This bench measures 0.36–2.6 ppm, which is what made photon→memory read 330 ms while
+// the sensor bridge was behaving perfectly.
 //
-// A software reset of the bridge does NOT clear it (measured: a cold start with a full FPGA reset
-// and PTP re-convergence still read 330 ms). Only a power cycle does, which is why the tooltip
-// says so — the obvious remedy is the one that does not work.
+// So the honest thing to put on screen is not the span, it is the CLOCK. This pill reports the
+// measured rate difference and what it costs per day, and it lives at host level beside the other
+// host-level state rather than on the Photon→Memory row — that row is one of four tabs and only
+// one is visible at a time, so a warning there is invisible in exactly the case that matters.
+//
+// This replaced a "SENSOR BRIDGE IS BUFFERING — power cycle it" warning. The advice worked (a
+// power cycle re-syncs the clocks) but the explanation was wrong, and wrong explanations send
+// people hunting queues that do not exist. See env/clock_drift_not_bridge_backlog.md.
 function bridgeChip(h) {
   if (!h.transport_available) return "";          // webcam path has no bridge timestamp
-  const s = h.stats_transport || {};
-  if (!s.n || s.p50 === undefined || s.p50 === null) return "";
-  // One frame period is the principled line: above it, more than one frame is in flight between
-  // the sensor and host memory, which is the definition of the bridge holding onto frames.
-  const budget = 1000 / 60;
-  if (s.p50 <= budget) return "";
-  const frames = (s.p50 / budget).toFixed(1);
-  const tip =
-    `SENSOR BRIDGE IS BUFFERING.&#10;` +
-    `Photon→memory p50 is ${s.p50} ms — about ${frames} frame periods. The bridge is handing ` +
-    `over frames it captured that long ago.&#10;` +
-    `Nothing else on this dashboard can show you this: every host-side span stays healthy and no ` +
-    `frames are dropped, because the pipeline is still fed at a full 60 fps — just late. A demo ` +
-    `given in this state carries that much hidden glass-to-algorithm latency with every other ` +
-    `number on screen looking perfect.&#10;` +
-    `Restarting the app does NOT fix it, and neither does a cold start with a full FPGA reset — ` +
-    `measured. POWER CYCLE the bridge.&#10;` +
-    `It accumulates over the bridge's uptime, so expect it to return; see ` +
-    `env/hsb_transport_power_cycle.md.`;
-  return `<span class="gpuload tip clkbad" data-tip="${tip}">` +
-    `<span class="lbl">BRIDGE BUFFERING</span> ${s.p50} ms · ${frames} frames</span>`;
+  const c = h.clock || {};
+  if (!c.span_s) return "";
+  if (!c.ready) {
+    return `<span class="gpuload tip" data-tip="` +
+      `Measuring how fast this host's clock runs relative to the sensor bridge's.&#10;` +
+      `A part-per-million rate difference needs a couple of minutes of frames before it can be ` +
+      `separated from ordinary timestamp jitter. ${c.span_s} s so far.&#10;` +
+      `Until then, treat photon→memory as unverified.` +
+      `"><span class="lbl">CLOCK</span> measuring… ${Math.round(c.span_s)} s</span>`;
+  }
+  const ppm = c.ppm, perDay = c.ms_per_day;
+  // 0.05 ppm is ~4 ms/day — below the point where drift can be confused with a real change in a
+  // measurement anyone reads off this dashboard.
+  const bad = Math.abs(ppm) >= 0.05;
+  const tip = bad
+    ? `HOST AND BRIDGE CLOCKS ARE RUNNING AT DIFFERENT RATES: ${ppm > 0 ? "+" : ""}${ppm} ppm.&#10;` +
+      `That adds ${perDay > 0 ? "+" : ""}${perDay} ms per day to photon→memory with the bridge ` +
+      `behaving perfectly — ${Math.abs(c.drift_this_run_ms)} ms of it has accumulated during this ` +
+      `run alone.&#10;` +
+      `Photon→memory subtracts an FPGA stamp from a host stamp, so it measures elapsed time only ` +
+      `while the clocks agree. They are aligned once at startup and nothing keeps them aligned.&#10;` +
+      `Frame preparation, critical compute and the AI branch are UNAFFECTED — those are host-clock ` +
+      `differences taken in a single clock domain.&#10;` +
+      `Readout (the FPGA-only part of photon→memory) is also unaffected and is the number to ` +
+      `trust. A bridge power cycle re-syncs the clocks and resets the accumulated error.`
+    : `Host and bridge clocks are tracking each other (${ppm > 0 ? "+" : ""}${ppm} ppm, ` +
+      `${perDay > 0 ? "+" : ""}${perDay} ms/day).&#10;` +
+      `Photon→memory can be read as a latency while this holds. Measured over ${Math.round(c.span_s)} s.`;
+  return `<span class="gpuload tip${bad ? " clkbad" : ""}" data-tip="${tip}">` +
+    `<span class="lbl">CLOCK DRIFT</span> ${ppm > 0 ? "+" : ""}${ppm} ppm` +
+    (bad ? ` · ${perDay > 0 ? "+" : ""}${perDay} ms/day` : ``) + `</span>`;
 }
 
 // Clock-lock state of the MEASUREMENT GPU, beside its utilisation.

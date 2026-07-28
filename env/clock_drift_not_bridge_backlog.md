@@ -68,20 +68,75 @@ it. The ratio test does it retrospectively from data we already had.
 - **Photon→memory is unusable as an absolute latency** until the clocks are disciplined. Its
   *short-window* behaviour is still meaningful — over a minute, drift contributes microseconds.
 
-## What to do
+## What the number really is
 
-1. **Discipline the clocks, or stop reporting the span as latency.** Either run continuous PTP so
-   the FPGA stays locked to the host, or subtract the measured drift, or report photon→memory only
-   over windows short enough for drift to be negligible.
-2. **Show clock health on the dashboard.** The ratio is computable live from the same stream. A
-   host whose clocks are 2 ppm apart should say so, because every photon→memory number it reports is
-   accumulating error.
-3. **Fix the existing warning.** The dashboard currently says "SENSOR BRIDGE BUFFERING — power
-   cycle". The advice happens to work (a power cycle re-syncs the clocks) but the explanation is
-   wrong and would send someone hunting a queue that does not exist.
-4. **Do not send the bridge team a backlog report.** There is no bridge defect here. The one
-   question still worth asking them is what `received_s/ns` marks on the RoCE receiver versus the
-   sockets receiver, since the two differ by ~4 ms in a way drift does not explain.
+Wire v3 carries `tm` — the bridge's own end-of-frame stamp — which splits photon→memory into a part
+that cannot drift and a part that is nothing but drift:
+
+| component | stamps | clock | drift-free? |
+|---|---|---|---|
+| **readout** `tm − t0` | FPGA → FPGA | one | **yes** |
+| **transmit** `t1 − tm` | FPGA → host | two | no |
+
+Measured on the T7000 immediately after a cold start (PTP freshly converged):
+
+```
+readout   (tm-t0)  p50 15.85 ms   std 0.00      <- drift-free, and exactly constant
+transmit  (t1-tm)  p50 -0.07 ms   std 0.11      <- ~zero, as it should be
+photon->memory     p50 15.78 ms
+```
+
+**So the true photon→memory is ~15.8 ms, and it is almost entirely sensor readout.** That is what
+the arithmetic demanded all along: the span cannot be less than the readout it contains. The 12 ms
+and 14 ms figures were the readout with accumulated *negative* clock offset subtracted from it.
+
+`readout` has **std 0.00** — the FPGA reads a 4K frame out in exactly the same time every frame,
+which is what you would expect of dedicated hardware and is a good sign the stamps are sound.
+`transmit ≈ 0` says the bridge streams during readout rather than buffering a whole frame first, so
+the frame lands in host memory essentially as readout completes.
+
+## Compensating for the drift
+
+Three levels, cheapest first. All three are honest; they differ in what they can recover.
+
+**1. Report what cannot drift, and separate what can. (Done.)** `readout` is exact and needs no
+correction. `transmit` is where all the clock error lands, so it doubles as the drift gauge:
+physically it must be ≥ 0 and small, so a negative or growing `transmit` *is* the skew, visible
+directly. Nothing is fudged and nothing is hidden.
+
+**2. Remove the rate. (Ready to do.)** The measured ppm predicts the accumulating error exactly —
+that is the whole finding — so `corrected(τ) = observed(τ) − ppm × (τ − τ_start)` holds
+photon→memory flat within a run. This fixes *growth*. It cannot fix the constant offset the run
+inherited, because a frequency ratio says nothing about where the clocks were set.
+
+**3. Anchor the offset.** For an absolute number you need one moment when the offset is known.
+Options, in order of preference:
+
+- **Discipline the clocks continuously.** Run PTP so the FPGA stays locked to the host instead of
+  being aligned once and left to free-run. This is the actual fix; everything else is
+  compensation. Note `ptp4l`/`phc2sys` are currently **inactive** on these hosts, so whatever
+  alignment happens today is hololink's one-shot at startup.
+- **Measure the offset by round trip.** Read an FPGA clock register bracketed by host stamps
+  (`t_a`; read; `t_b`), giving offset ≈ `fpga − (t_a+t_b)/2` with uncertainty `(t_b−t_a)/2` — the
+  same trick NTP and PTP use. Needs a readable FPGA time register; worth checking hololink for one.
+- **Anchor on physics.** `transmit` cannot be negative. Its minimum over a window is therefore an
+  upper bound on how far the host clock has run ahead, which is a usable correction that needs no
+  new hardware access at all.
+
+Until one of those is in place, quote **readout** as the sensor number and photon→memory only from a
+freshly synced run.
+
+## What to do next
+
+1. ~~Show clock health on the dashboard~~ — **done**, live ppm and ms/day per host.
+2. ~~Fix the "SENSOR BRIDGE BUFFERING" warning~~ — **done**, replaced by the clock-drift pill. The
+   old advice worked (a power cycle re-syncs the clocks) but the explanation was wrong, and wrong
+   explanations send people hunting queues that do not exist.
+3. ~~Carry `tm` in the wire record~~ — **done**, wire v3.
+4. Decide on compensation level 2 or 3 above.
+5. **Do not send the bridge team a backlog report.** There is no bridge defect here. The question
+   still worth asking is what `received_s/ns` marks on the RoCE receiver versus the sockets
+   receiver, since those differ in a way drift alone does not explain.
 
 ## Method note
 

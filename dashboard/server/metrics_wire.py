@@ -6,15 +6,20 @@ One UDP datagram = Header (16 B) + N * Record (40 B), little-endian.
 import struct
 
 MAGIC = 0x31424C44  # 'DLB1'
-VERSION = 2
+VERSION = 3
 DEFAULT_PORT = 55123
 
 # <  little-endian
 # I  magic (u32)   B ver  B host_id  B source  B knobs
 # I  seq (u32)     H n_records       B gpu_target  B reserved
 _HEADER = struct.Struct("<IBBBBIHBB")
-# v2: frame_idx u64, t0 t1 tf t2 ai i64, aux u64
-_RECORD = struct.Struct("<Qqqqqq Q")
+# v3: frame_idx u64, t0 t1 tf t2 ai i64, aux u64, tm i64
+#
+# WHICH CLOCK: t0 and tm are the FPGA's, t1/tf/t2 are the host's. A span within one clock is a real
+# elapsed time; a span across the two also carries however far the clocks have drifted apart, which
+# on this bench is 0.36-2.6 ppm = 30-220 ms PER DAY. So tm-t0 (readout) is trustworthy and t1-t0
+# (photon->memory) is not. See env/clock_drift_not_bridge_backlog.md.
+_RECORD = struct.Struct("<Qqqqqq Qq")
 HEADER_SIZE = _HEADER.size  # 16
 RECORD_SIZE = _RECORD.size  # 56
 

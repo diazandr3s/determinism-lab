@@ -30,13 +30,21 @@ definition it used.
 Photon→memory is reported because users care about glass-to-algorithm latency, but treat its
 absolute value as the bridge's, not the machine's.
 
-**It is also the lab's only bridge health check, so read it even when it is not what you are
-measuring.** The bridge accumulates delivery latency over its uptime — measured at ~330 ms, about
-twenty frame periods — and nothing else reveals it: every host-side span stays healthy, the
-pipeline runs at full frame rate and drops nothing. It is simply late. Above roughly one frame
-period the bridge is buffering; power cycle it (a restart will not do, and neither will a cold
-start with a full FPGA reset). The dashboard warns automatically. See
-`env/hsb_transport_power_cycle.md`.
+**It is the one span that crosses clock domains, and therefore the one that can be wrong while
+everything looks fine.** `t0` is stamped by the FPGA and `t1` by the host; the clocks are aligned
+once at startup and then free-run. At 1 ppm that is **86 ms/day** of latency that does not exist,
+and this bench measures 0.36–2.6 ppm — enough to have produced a convincing 330 ms "bridge
+backlog" that was nothing but drift. It goes both ways: a negative drift can push the span *below*
+the sensor readout time, which is impossible and is the clearest tell.
+
+So before quoting it: check the **CLOCK DRIFT** pill on the dashboard, and prefer the **readout**
+component (`tm − t0`), which is stamped entirely by the FPGA and cannot drift — ~15.85 ms with
+std 0.00 on the IMX274 at 4K60. Quote photon→memory only from a freshly synced run.
+`scripts/clock_ratio.py` measures the drift from any run file.
+See `env/clock_drift_not_bridge_backlog.md`.
+
+The other three spans are immune: all are differences between two host stamps in a single clock
+domain.
 
 ## What you can vary
 

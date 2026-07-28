@@ -124,6 +124,42 @@ watch the live camera viewer. 365 ms is a third of a second — obvious to the n
 image visibly lags, the frames really are late and the queue is host-side. If it tracks your hand
 instantly, only the timestamp is late.
 
+## Exact definitions, from hololink's own headers
+
+Quoted rather than paraphrased, because a report to another team should use their words:
+
+| field | hololink's comment (`module/frame_metadata.hpp`) | our name |
+|---|---|---|
+| `timestamp_s/ns` | *"Time when the **first sample data** for the frame was received."* | `t0` |
+| `metadata_s/ns` | *"Time the **metadata block itself** was emitted."* | `tm` |
+
+So `t0` is frame start **as seen at the bridge** — the first pixel data arriving from the sensor,
+not the exposure instant. Our span name "photon→memory" is therefore slightly generous: it is
+really *first-sample-at-bridge → frame-in-host-memory*, and excludes exposure.
+
+And the crux, from `operators/sub_frame_visualizer/sub_frame_visualizer.hpp`:
+
+> *"sensor frame start from timestamp_s/ns when present (**PTP-aligned**...)"*
+
+**Hololink's own code documents these stamps as PTP-aligned. We measure them running 36.6 ppm slow
+against PTP.** That is the whole report in one sentence.
+
+## What is fixed and what drifts — they are different things
+
+Easy to conflate, so stated plainly:
+
+- **`metadata_s − timestamp_s` = 15.848 ms, fixed.** Both stamps come from the FPGA. Their
+  difference is the readout time and it never varies. **This is not what drifts.**
+- **`t1 − t0` and `t1 − tm` both grow**, at the same rate. Those cross from the FPGA's stamps to
+  the host's arrival stamp.
+
+So the two FPGA stamps are perfectly consistent *with each other* and both increasingly wrong
+*relative to the host clock*. They move together.
+
+That is precisely why the fixed 15.848 ms is worth quoting: if only one field were faulty the gap
+would change. It doesn't. So this is not a bad field — it is a **single FPGA time source running
+slow**, with both stamps read from it.
+
 ## What to report, and to whom
 
 Two questions, and the order matters — the second is only worth asking if the first comes back "no

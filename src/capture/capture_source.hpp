@@ -71,6 +71,16 @@ struct CaptureGraph {
     std::string prepared_port;
     std::shared_ptr<holoscan::Operator> tee;       // where extra consumers attach
     std::string tee_port;
+
+    // Every operator the source built, in composition order.
+    //
+    // Needed because K1/K2 pin the CRITICAL BRANCH to its own worker and core, and ingest is part
+    // of that branch -- the receiver and the CSI converter run per frame on the measured path. An
+    // interface that exposed only the two attachment points would have quietly dropped them from
+    // the pinning set the moment the app stopped constructing them itself, and the symptom would
+    // have been "K2 stopped doing as much as it used to" with nothing to point at. A source knows
+    // what it built; it should say so.
+    std::vector<std::shared_ptr<holoscan::Operator>> operators;
 };
 
 /*

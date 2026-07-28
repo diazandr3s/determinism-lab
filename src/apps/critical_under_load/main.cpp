@@ -59,6 +59,7 @@
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
+#include "capture/capture_source.hpp"
 #include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
 
@@ -356,8 +357,10 @@ public:
         std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera,
         hololink::sensors::imx274_mode::Mode camera_mode, int64_t frame_limit, bool enable_load,
         const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
-        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload)
+        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload,
+        const std::string& transport)
         : cuda_context_(cuda_context)
+        , transport_(transport)
         , cuda_device_ordinal_(cuda_device_ordinal)
         , hololink_channel_(hololink_channel)
         , ibv_name_(ibv_name)
@@ -419,33 +422,36 @@ public:
         // and kills the app outright, a few seconds in. Deeper pools let an over-budget host
         // degrade into latency (which the charts then show honestly) instead of crashing.
         constexpr int kPoolBlocks = 8;
-        auto csi_to_bayer_pool = make_resource<BlockMemoryPool>("csi_to_bayer_pool",
-            1, // storage_type: device memory
-            camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), // block_size
-            kPoolBlocks);
-        auto csi_to_bayer_operator = make_operator<hololink::operators::CsiToBayerOp>(
-            "csi_to_bayer", Arg("allocator", csi_to_bayer_pool),
-            Arg("cuda_device_ordinal", cuda_device_ordinal_));
-        camera_->configure_converter(csi_to_bayer_operator);
 
-        const size_t frame_size = csi_to_bayer_operator->get_csi_length();
-        // RoCE needs an RDMA NIC. The Mini has none, so it takes the same HSB stream through
-        // LinuxReceiverOp (sockets) -- same BaseReceiverOp, same metadata, same t1 stamp.
-        const ArgList receiver_common {
-            Arg("frame_size", frame_size), Arg("frame_context", cuda_context_),
-            Arg("hololink_channel", &hololink_channel_),
-            Arg("device_start", std::function<void()>([this] { camera_->start(); })),
-            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })),
-        };
-        std::shared_ptr<Operator> receiver_operator;
-#ifdef HAVE_ROCE
-        receiver_operator = make_operator<hololink::operators::RoceReceiverOp>("receiver",
-            condition, receiver_common, Arg("ibv_name", ibv_name_), Arg("ibv_port", ibv_port_));
-#else
-        receiver_operator = make_operator<hololink::operators::LinuxReceiverOp>(
-            "receiver", condition, receiver_common);
-        std::cout << "receiver: LinuxReceiverOp (sockets; no RDMA NIC here)" << std::endl;
-#endif
+        // INGEST, behind one interface. Everything from "reach the sensor" to "hand over a
+        // prepared frame" now lives in CaptureSource, which is the only part of this application
+        // that genuinely differs between machines. What used to be here -- a pool, a CSI
+        // converter, an `#ifdef HAVE_ROCE` picking the receiver at COMPILE time, an image
+        // processor and a demosaic -- was duplicated in critical_ucxx and partly again in
+        // run_app.sh, and nearly every platform defect on this bench lived in one of those seams.
+        //
+        // The `#ifdef` is the part worth being glad to see go: it baked the transport choice into
+        // the binary, so the Spark could not select RoCE when its ConnectX is finally cabled
+        // without someone rebuilding. `transport` is a runtime string now; "auto" picks the
+        // fastest ingest the machine can actually do right now.
+        determinism_lab::CaptureConfig cap_cfg;
+        cap_cfg.stream = crit_stream;
+        cap_cfg.condition = condition;
+        cap_cfg.pool_blocks = kPoolBlocks;
+        cap_cfg.transport = transport_;
+        cap_cfg.cuda_context = cuda_context_;
+        cap_cfg.cuda_device_ordinal = cuda_device_ordinal_;
+        cap_cfg.channel = &hololink_channel_;
+        cap_cfg.camera = camera_.get();
+        cap_cfg.ibv_name = ibv_name_;
+        cap_cfg.ibv_port = ibv_port_;
+        auto capture = determinism_lab::make_capture_source(cap_cfg);
+        const auto capture_graph = capture->compose(*this);
+        // The sidecar's `source` was already settled in main() by asking this same factory the
+        // same question -- it has to be, because the sidecar is written before the graph is built.
+        // Printing the description here is the confirmation that the two agree, in the one place
+        // where the choice is actually acted on.
+        std::cout << "capture: " << capture->description() << std::endl;
 
         // Selectable critical kernel (off / ROI mean / N-body).
         auto critical_op = make_critical_op(*this, workload_, crit_stream);
@@ -468,6 +474,7 @@ public:
         // Cost: the headline t1->t2 number gets split, and the prep half is not small. That is
         // the honest trade: a representative pipeline with a visible ingestion cost, rather than
         // a flattering number that quietly excluded work every real system does.
+        // Kept for the viewer and AI branches below, which build their own demosaic off the tee.
         const auto prep_bayer_format = camera_->get_bayer_format();
         // ONE ImageProcessorOp for the whole application, shared by every branch.
         //
@@ -483,31 +490,23 @@ public:
         // Correcting once and fanning out AFTER is both correct and cheaper: BayerDemosaicOp
         // reads this buffer and writes into its own pool, so the three demosaics are read-only
         // consumers and cannot interfere with each other.
-        auto image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-            "image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)),
-            Arg("pixel_format", static_cast<int>(camera_->get_pixel_format())),
-            crit_stream);
+        // The correct-once-then-fan-out shape now lives inside HsbSource, which is where the
+        // reasoning belongs -- it is a property of the ingest chain, not of this application.
+        // `capture_graph.tee` IS that single corrected-Bayer frame; consumers below attach there
+        // and demosaic for themselves, exactly as before.
+        auto image_processor = capture_graph.tee;
         // 8 blocks, not 3: the block count has to cover the pipeline's in-flight depth, and that
         // depth is set by how slow the CRITICAL KERNEL is. Three was sized against the 0.5 ms
         // ROI kernel; N-Body at 128k takes ~10 ms per frame, so buffers pile up and the pool
         // runs dry with "Too many chunks allocated, memory of size 66355200 not available" --
         // every frame, which looked like N-Body simply refusing to start.
-        auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
-            static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
-                * camera_->get_height(),
-            kPoolBlocks);
-        auto prep_demosaic = make_operator<ops::BayerDemosaicOp>("prep_demosaic",
-            Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
-            Arg("alpha_value", 65535),
-            Arg("bayer_grid_pos", static_cast<int>(prep_bayer_format)),
-            Arg("interpolation_mode", 0), crit_stream);
         auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
 
-        add_flow(receiver_operator, csi_to_bayer_operator, { { "output", "input" } });
-        add_flow(csi_to_bayer_operator, image_processor, { { "output", "input" } });
-        add_flow(image_processor, prep_demosaic, { { "output", "receiver" } });
-        add_flow(prep_demosaic, prep_stamp, { { "transmitter", "input" } });
+        // Ingest is already wired internally; the app only has to say where the measured spine
+        // begins. Everything from here down -- PrepStampOp (tf), the critical kernel,
+        // InstrumentationOp -- is identical on every platform, which is what makes the
+        // cross-platform comparison mean anything.
+        add_flow(capture_graph.prepared, prep_stamp, { { capture_graph.prepared_port, "input" } });
         if (critical_op) {
             add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation_operator, { { "output", "input" } });
@@ -518,14 +517,12 @@ public:
 
         // Critical branch operators (K1/K2 pin these to their own worker/core). The camera-view
         // Holoviz fan-out (below) is deliberately excluded — it is a separate rendering load.
-        std::vector<std::shared_ptr<Operator>> critical_ops {
-            std::static_pointer_cast<Operator>(image_processor),
-            std::static_pointer_cast<Operator>(prep_demosaic),
-            std::static_pointer_cast<Operator>(prep_stamp),
-            std::static_pointer_cast<Operator>(receiver_operator),
-            std::static_pointer_cast<Operator>(csi_to_bayer_operator),
-            std::static_pointer_cast<Operator>(instrumentation_operator),
-        };
+        // The ingest operators come from the source rather than being named here: which ones
+        // exist depends on the transport (CoE is its own converter and has no CsiToBayerOp), so
+        // a hand-maintained list would go stale the first time a transport was added.
+        std::vector<std::shared_ptr<Operator>> critical_ops = capture_graph.operators;
+        critical_ops.push_back(std::static_pointer_cast<Operator>(prep_stamp));
+        critical_ops.push_back(std::static_pointer_cast<Operator>(instrumentation_operator));
         if (critical_op) {
             critical_ops.push_back(critical_op);
         }
@@ -704,6 +701,7 @@ public:
 
 private:
     const CUcontext cuda_context_;
+    const std::string transport_;   // "auto" | roce | sockets | coe | v4l2 -- resolved at runtime
     const int cuda_device_ordinal_;
     hololink::DataChannel& hololink_channel_;
     const std::string ibv_name_;
@@ -814,6 +812,10 @@ int main(int argc, char** argv)
     // Front-end selection. "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK);
     // "v4l2" = USB webcam via Holoscan's V4L2 op (the DGX Spark baseline).
     std::string source = "roce";
+    // Which ingest to use, resolved at RUNTIME rather than baked in by an #ifdef. "auto" picks the
+    // fastest the machine can actually do now, so cabling an RDMA NIC changes a config value
+    // instead of requiring a rebuild.
+    std::string transport = "auto";
     std::string scheduler_mode = "busypoll"; // busypoll (default) | simple  -- for A/B testing
     int scheduler_workers = 3; // EBS worker_thread_number (--workers); 1 = single-thread chain
     WorkloadConfig workload; // --critical-kernel / --bodies
@@ -836,6 +838,7 @@ int main(int argc, char** argv)
     const struct option long_options[] = {
         { "help", no_argument, nullptr, 'h' },
         { "source", required_argument, nullptr, 0 },
+        { "transport", required_argument, nullptr, 0 },
         { "scheduler", required_argument, nullptr, 0 },
         { "workers", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
@@ -892,6 +895,8 @@ int main(int argc, char** argv)
         try {
             if (name == "source") {
                 source = argument;
+            } else if (name == "transport") {
+                transport = argument;
             } else if (name == "scheduler") {
                 scheduler_mode = argument;
             } else if (name == "workers") {
@@ -1060,10 +1065,24 @@ int main(int argc, char** argv)
     // and row titles, and the HSB branch used to be hardcoded to roce/dgpu -- so the Mini, which
     // has neither an RDMA NIC nor a discrete GPU, drew a "ROCE receiver" box and titled its first
     // chart "sensor readout + HSB->RoCE transport". See src/common/platform_probe.hpp.
+    // Ask the capture layer which ingest it will actually select, and record THAT.
+    //
+    // It has to be settled here rather than in compose(), because the .json sidecar the dashboard
+    // reads is written before the graph is built. Constructing a source is side-effect-free -- only
+    // compose() touches the camera or the channel -- so this asks the same factory the same
+    // question the app will ask, against the same build on the same machine, and gets the same
+    // answer. Replaces platform_probe's hsb_source_code(), which guessed from what was installed
+    // rather than from what was chosen.
     if (source == "v4l2") {
-        metrics.source = determinism_lab::kSourceUsb;
-    } else {
-        metrics.source = determinism_lab::hsb_source_code();
+        transport = "v4l2";
+    }
+    try {
+        determinism_lab::CaptureConfig probe;
+        probe.transport = transport;
+        metrics.source = determinism_lab::make_capture_source(probe)->source_code();
+    } catch (const std::exception& e) {
+        std::cerr << "capture: " << e.what() << std::endl;
+        return 1;
     }
     metrics.gpu_target = determinism_lab::gpu_target_code();
     if (enable_load) {
@@ -1177,7 +1196,8 @@ int main(int argc, char** argv)
 
         auto application = holoscan::make_application<CriticalUnderLoadApp>(cu_context,
             cu_device_ordinal, hololink_channel, ibv_name, ibv_port, camera, camera_mode,
-            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs, workload);
+            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs,
+            workload, transport);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
         determinism_lab::configure_scheduler(*application, scheduler_mode, scheduler_workers);

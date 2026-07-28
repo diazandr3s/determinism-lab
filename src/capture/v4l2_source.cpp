@@ -52,7 +52,8 @@ CaptureGraph V4l2Source::compose(holoscan::Application& app)
 
     // Both attachment points are the same operator here: there is only one representation of
     // the frame on this path, so consumers share exactly what the critical path measures.
-    return CaptureGraph { format_converter, "tensor", format_converter, "tensor" };
+    return CaptureGraph { format_converter, "tensor", format_converter, "tensor",
+        { source, stamp, format_converter } };
 }
 
 int64_t V4l2Source::wire_bytes() const

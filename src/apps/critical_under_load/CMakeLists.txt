@@ -11,6 +11,7 @@ target_link_libraries(critical_under_load
     holoscan::ops::v4l2
     holoscan::ops::inference
     holoscan::ops::holoviz
+    capture
     roi_reduce
     nbody
     instrumentation

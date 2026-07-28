@@ -101,12 +101,17 @@ std::vector<uint8_t> parse_mac_address(const std::string& mac_str)
 
 std::string hsb_probe_transport()
 {
-    // Fastest ingest the machine can ACTUALLY do, decided at startup rather than at build time.
-#ifdef HAVE_COE
-    // CoE rides an ordinary NIC, so availability is a configuration question rather than a
-    // device-node one. Offer it when built; --transport forces otherwise.
-    return "coe";
-#endif
+    // The best ingest this machine can actually do, decided at startup rather than at build time.
+    //
+    // "Best" means PROVEN, not theoretically fastest. CoE is deliberately excluded from auto even
+    // where the image ships it: on this bench the bridge has never emitted a single CoE frame
+    // (host stack verified end to end, MAC receives nothing, -110 ETIMEDOUT with hw_write_idx=0 --
+    // see env/capture_paths_and_hsb_findings.md). Auto-selecting it turned the Mini, which had
+    // been happily running sockets, into a machine that started up and then received no frames.
+    //
+    // Availability in the BUILD is not evidence that a transport works on the WIRE, and auto is
+    // the wrong place to discover the difference. CoE stays opt-in via --transport coe until it
+    // delivers a frame; then it belongs at the top of this list.
 #ifdef HAVE_ROCE
     if (rdma_device_present()) {
         return "roce";
@@ -126,6 +131,10 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
 
     // ---- stage 1: reach raw Bayer -------------------------------------------------------
     std::shared_ptr<Operator> bayer;
+    // Collected as they are built, so the app can pin the whole ingest chain with the rest of the
+    // critical branch. Which operators exist differs by transport -- CoE is its own converter and
+    // has no CsiToBayerOp -- which is exactly why the app should not be maintaining this list.
+    std::vector<std::shared_ptr<Operator>> built;
 
 #ifdef HAVE_COE
     if (transport_ == "coe") {
@@ -156,6 +165,7 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
         // a downstream CsiToBayerOp.
         camera->configure_converter(coe);
         bayer = coe;
+        built.push_back(coe);
     }
 #endif
 
@@ -192,6 +202,8 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
         }
         app.add_flow(receiver, csi_to_bayer, { { "output", "input" } });
         bayer = csi_to_bayer;
+        built.push_back(receiver);
+        built.push_back(csi_to_bayer);
     }
 
     HOLOSCAN_LOG_INFO("capture: {}", description());
@@ -217,9 +229,12 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
     app.add_flow(bayer, image_processor, { { "output", "input" } });
     app.add_flow(image_processor, demosaic, { { "output", "receiver" } });
 
+    built.push_back(image_processor);
+    built.push_back(demosaic);
+
     // prepared = demosaiced RGBA16 for the measured path.
     // tee      = CORRECTED BAYER, so consumers demosaic in their own process/branch.
-    return CaptureGraph { demosaic, "transmitter", image_processor, "output" };
+    return CaptureGraph { demosaic, "transmitter", image_processor, "output", std::move(built) };
 }
 
 int64_t HsbSource::wire_bytes() const

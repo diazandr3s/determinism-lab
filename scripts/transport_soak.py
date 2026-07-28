@@ -51,6 +51,14 @@ def newest_run(host, host_id):
     return out.stdout.decode().strip() or None
 
 
+def file_size(host, path):
+    out = ssh(host, f"stat -c%s {path} 2>/dev/null || echo 0")
+    try:
+        return int(out.stdout.decode().strip() or 0)
+    except ValueError:
+        return 0
+
+
 def tail_records(host, path, n):
     """Last n records of the run file, read over ssh as base64 so the binary survives the pipe."""
     nbytes = n * REC.size
@@ -93,6 +101,8 @@ def main():
 
     t_start = time.time()
     last_run = None
+    last_path = None
+    last_size = None
     print(f"sampling {args.host} every {args.interval:.0f}s -> {args.out}   (Ctrl-C to stop)")
     print(f"{'elapsed':>9s} | {'p50 ms':>8s} | {'p99 ms':>8s} | {'max ms':>8s} | {'std':>6s} | run")
     while True:
@@ -102,6 +112,20 @@ def main():
                 print("  (no run file — is the app running?)")
                 time.sleep(args.interval)
                 continue
+            # A run file that has STOPPED GROWING means the app died or the run ended. Without
+            # this check, tail keeps returning the same bytes and every subsequent sample reports
+            # identical statistics -- which reads exactly like a stable measurement and is not one.
+            # That is not hypothetical: it produced a convincing "plateau at 12.2 ms" that was
+            # nothing but the same 2000 records re-summarised every five minutes for an hour.
+            size = file_size(args.host, path)
+            if last_size is not None and size == last_size and path == last_path:
+                print(f"  STALE: {path} has not grown since the last sample -- the app is not "
+                      f"writing. Not recording a sample.", flush=True)
+                last_size = size
+                time.sleep(args.interval)
+                continue
+            last_size = size
+            last_path = path
             recs = tail_records(args.host, path, args.samples)
             # t0 == 0 means this front-end has no bridge timestamp (webcam path); nothing to track.
             vals = [(r[2] - r[1]) / 1e6 for r in recs if r[1] > 0 and r[2] > r[1]]

@@ -1,34 +1,263 @@
 # Act 1 — The Determinism Lab
 
-HSB determinism-under-load demonstration across IGX Thor Mini, IGX Thor T7000, and DGX Spark.
-Full spec: [ACT1_DETERMINISM_LAB.md](ACT1_DETERMINISM_LAB.md).
+A field-enablement demo that proves, with live measurement rather than assertion, that a
+latency-critical sensor→compute path holds its deadline while a heavy AI model saturates the same
+GPU — and decomposes *why* into individually switchable determinism knobs.
 
-**Status: Stage 0 (environment provisioning) in progress.**
+The narrow claim the lab exists to test:
+
+> A latency-critical sensor→compute path holds its deadline, with low jitter, while a heavy AI
+> model saturates the same GPU — and the determinism knobs are what make that true.
+
+Everything here is in service of testing that honestly, **including the parts that make the
+numbers look worse.** The lab is built so that the over-budget regime, the knob that measures
+flat, and the platform that lacks a real-time kernel are all reachable and visible, because a demo
+that can only succeed teaches nothing.
+
+Full design spec and rationale: [`ACT1_DETERMINISM_LAB.md`](ACT1_DETERMINISM_LAB.md).
+
+---
+
+## The four measurements
+
+Every run stamps four timestamps per frame and derives four spans. This split is the core payload
+— before it existed, "critical compute" silently included ingestion work, which made the headline
+number mean something other than what it said.
+
+| Span | Stamps | What it is | Who owns it |
+|---|---|---|---|
+| **Photon → memory** | `t0 → t1` | Sensor readout + transport to host memory | The sensor bridge. Largely outside our control, and only measurable where the bridge stamps `t0` |
+| **Frame preparation** | `t1 → tf` | CSI unpack, optical-black correction, demosaic | Ingestion. Every camera app pays it |
+| **Critical compute** | `tf → t2` | The application kernel | **The headline.** This is what must hold its deadline |
+| **AI workload** | `ai_ns` | The antagonist, end to end | Soft real-time *by design*; it is allowed to miss |
+
+At 60 fps the whole host-side path (`t1 → t2`) has **16.67 ms** before the next frame arrives. The
+dashboard and the benchmark both report what fraction of frames exceeded it, and how many frames
+the pipeline never delivered at all.
+
+Record layout is defined once in `src/common/metrics_wire.hpp` and mirrored in
+`dashboard/server/metrics_wire.py`. It carries a version; the aggregator refuses a run written by
+a different one, because a silent layout mismatch produces plausible-looking nonsense rather than
+an error.
+
+---
+
+## What you can vary
+
+**Workload**
+
+| Dial | Range | Purpose |
+|---|---|---|
+| Critical kernel | `off` / `roi` / `nbody` | Bare pipeline floor, a GPU-trivial reduction, or an all-pairs N² physics step |
+| N-body body count | 16k – 256k | The critical path's difficulty dial. Work is N², so latency roughly quadruples per doubling |
+| AI model | DA3-SMALL / DA3-BASE | Depth Anything V3 (Apache-2.0). Both built for every machine's GPU so comparisons stay like-for-like |
+| AI input resolution | 98 – 1400, ×14 | The antagonist's intensity dial. One dynamic-shape engine covers the range, so changing it is a restart, not a rebuild |
+| Viewers | camera / depth | Real Holoviz windows — genuine graphics load on the measurement GPU |
+| Topology | single-process / distributed | One graph, or the antagonist in its own process and CUDA context joined by UCXX |
+| Graphics | on / off | Runs or stops the desktop, which renders on the same GPU we measure |
+
+**Determinism knobs** (independently switchable at runtime, `src/knobs/`)
+
+| Knob | What it does | Honest caveat |
+|---|---|---|
+| **K1** RT Scheduler | SCHED_FIFO priority for critical operators + the EBS dispatcher, PM-QoS C-state inhibit | Needs a PREEMPT_RT kernel. Degrades to nothing elsewhere — an A/B on a stock kernel measures something else |
+| **K2** Pin Cores & Threads | A dedicated, core-pinned Holoscan worker pool per branch | Default priority; no RT policy of its own |
+| **K3** CUDA Green Context | Reserves an SM partition per branch, so the antagonist physically cannot occupy the critical branch's SMs | The critical kernel is then capped even when the GPU is idle. You trade peak speed for a floor |
+| **K4** GPU-resident graph | — | Deferred, not wired |
+| CUDA MPS | Lets kernels from different processes run concurrently rather than time-sliced | **Disabled.** Reliably wedges Docker on this bench; plumbing is complete and verified, re-enable is one line once the wedge is understood |
+
+The knobs are built regardless of whether they measure flat on a given workload — that is
+deliberate. A knob that does nothing for a memory-bound kernel and everything for a compute-bound
+one is precisely the lesson a field team needs.
+
+---
+
+## Platforms
+
+Three machines, chosen so the comparison has a counter-example in it rather than three variations
+on a theme.
+
+| | IGX Thor T7000 | IGX Thor Mini | DGX Spark |
+|---|---|---|---|
+| GPUs | RTX PRO 6000 (dGPU, 188 SMs) + Thor iGPU | Thor iGPU | GB10 (48 SMs) |
+| Kernel | IGX OS, PREEMPT_RT | IGX OS, PREEMPT_RT | DGX OS, stock non-RT **by design** |
+| Default capture | RoCE (RDMA) | UDP sockets | USB webcam (V4L2) |
+| Green context | yes, 4-SM groups | yes, granularity not yet probed | yes, 16-SM groups |
+
+The Spark is the counter-example: the same hardware story *without* the real-time OS, and without
+a sensor bridge. That is what makes the K1 column mean something.
+
+### Capture paths
+
+"Built" = the receiver is linked into the binary, verified with `nm -C` rather than inferred from
+cmake's intent. "Runs" = frames measured end to end.
+
+| Platform | RoCE | UDP sockets | CoE (P1772B) | V4L2 webcam |
+|---|---|---|---|---|
+| T7000 | **runs (default)** | built | not in image | built |
+| Mini | no hardware | **runs (default)** | built — *bridge sends nothing* | built |
+| Spark | built, **not yet cabled** | built | not in image | **runs (default)** |
+
+Full detail and the open questions for the sensor-bridge team:
+[`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md).
+
+---
+
+## Layout
+
+```
+determinism-lab/
+├── src/
+│   ├── common/          wire format (metrics_wire.hpp) + platform probes
+│   ├── knobs/           K1/K2/K3 implementation + shared scheduler config
+│   ├── operators/       roi_reduce, nbody, instrumentation, arrival_stamp,
+│   │                    prep_stamp, ai_benchmark, gpu_load, depth_colorize
+│   └── apps/
+│       ├── critical_under_load/   single-process build — capture → prepare →
+│       │                          kernel → instrumentation, AI + viewers as branches
+│       ├── critical_ucxx/         distributed build — roles: critical | ai |
+│       │                          camviz | depthviz, joined by holohub's UCXX operators
+│       ├── critical_distributed/  SUPERSEDED: Holoscan fragments. Kept as the record of
+│       │                          why — cross-fragment flow round-trips each 16.6 MB frame
+│       │                          device→host→device even on one GPU
+│       └── spike_greenctx_pinning/  Python spike used to establish green-context geometry
+├── dashboard/
+│   ├── server/aggregator.py   runs on your laptop, pulls from every device over SSH
+│   ├── server/bench.py        registered experiments, fixed-N capture, benchmark driver
+│   └── web/index.html         single-file UI (uPlot), no build step
+├── scripts/           run_app.sh (launcher), smoke_test.py, engine builds,
+│                      GPU clock locking, settle_profile.py
+├── env/               provisioning + every measurement write-up (see below)
+└── results/           per-run metrics files and benchmark results (gitignored)
+```
+
+Both apps are built by one cmake project and share the measurement spine — that is what makes
+their numbers comparable at all.
+
+**The dashboard runs on your machine, not on a device.** Devices cannot route back over the VPN,
+so each device writes a per-run metrics file and the aggregator `ssh … tail -f`s it. All
+aggregation and rendering happen locally; the device only appends to a file from a thread already
+off the isolated cores. Zero dependencies beyond the Python standard library.
+
+---
+
+## Quick start
+
+```bash
+# 1. Dashboard (on your laptop; SSH alias + key auth per device already configured)
+cd dashboard/server && python3 aggregator.py --hosts 1,2,3
+#    then open http://localhost:8000
+
+# 2. Everything else is driven from the UI: pick a configuration, press Start.
+```
+
+To drive a device directly instead:
+
+```bash
+ssh <host> 'SOURCE=<roce|v4l2> HOST_ID=<n> KERNEL=nbody BODIES=65536 AI_SIZE=714 \
+   KNOBS=k1,k2 ENGINE=<path> bash ~/determinism-lab/scripts/run_app.sh start --load'
+ssh <host> 'bash ~/determinism-lab/scripts/run_app.sh stop'
+```
+
+Bringing up a new machine, building the apps or the TensorRT engines, running the smoke test,
+benchmarking, and diagnosing failures each have a dedicated skill under
+[`.claude/skills/`](../.claude/skills/) — start with `determinism-lab-onboard`.
+
+**Before trusting any number, lock the GPU clocks.** An unlocked GPU changes clock with load and
+temperature, so an A/B can be measuring a clock difference rather than your change. The dashboard
+shows the lock state per machine beside its GPU utilisation; `scripts/lock_gpu_clocks.sh` and
+`scripts/install_clock_lock_service.sh` apply and persist it. Locks are runtime-only and lost on
+reboot, which is exactly why it is on screen.
+
+---
+
+## Benchmarking
+
+The live charts answer *"what is this machine doing right now"*. The **Benchmark** section answers
+the other question: *"what does this configuration measure, reproducibly, so it can go in a table
+next to another one"*.
+
+Register the configuration staged in the controls, change one thing, register again — the queue
+becomes your matrix — then run it. Each point is launched, given a settle window, and sampled to a
+fixed target. Results carry their full config, source, GPU and **the clock-lock state at the time
+they were taken**, and export to CSV or JSON.
+
+Defaults, with the reasoning that produced them (`dashboard/server/bench.py`):
+
+- **2000 samples per point.** A percentile needs roughly `n ≥ 10/(1−p)` before it stops being
+  decided by which particular frames happened to be slow: 1000 for p99, 10000 for p99.9. So p99 is
+  the 20th worst sample, not the 2nd — and this is deliberately *not* enough for p99.9, which is
+  why nothing here reports one.
+- **10 s settle.** Measured, not guessed: the startup transient is confined to ~2 s. An earlier
+  estimate of 30 s was wrong by more than 10×. `scripts/settle_profile.py` re-measures it.
+- **Every point is a warm restart**, including the first — otherwise point 1 pays a bridge reset
+  and PTP re-convergence that no other point pays.
+
+Interpretation rules that have actually prevented wrong conclusions here live in the
+`determinism-lab-benchmark` skill. The short version: change one thing, quote spread rather than
+p50 alone, state `n`, re-measure the baseline in the same session, and check whether the
+configuration is inside budget at all — once it is not, *every* span inflates, including ones you
+did not touch.
+
+---
+
+## What has been measured
+
+| Finding | Detail |
+|---|---|
+| **Graphics is the dominant spike source** | With the desktop running, compute spiked to 70 ms under AI load; stopped, max 3.15 ms and zero spikes over 5 ms. This is why the graphics switch is a first-class control, not a workaround |
+| **Green context: the split matters enormously for a heavy kernel, not at all for a light one** | ROI Mean is flat at ~0.5 ms across 16→141 SMs. N-Body needs ~47 of 188 and gains nothing above it. [`env/green_context_sm_sweep.md`](env/green_context_sm_sweep.md) |
+| **The 16-SM default was a ceiling, not a cliff** | It costs N-Body 2× even at 16k bodies and ~6× from 64k up, and halves the workload the pipeline can carry. There is no body count at which it becomes acceptable. [`env/nbody_knee_sweep.md`](env/nbody_knee_sweep.md) |
+| **A real determinism trade, at one point** | At 16k bodies, a 16-SM partition is 2× slower at p50 but *tighter* in the tail (p99 2.55 vs 3.05) — the knob converting variance into latency, exactly as advertised |
+| **Distributed costs ~nothing** | UCXX hands the frame over by CUDA IPC (same GPU, pointer handover, no host round trip): p50 1.06 ms vs 1.05 ms single-process |
+| **An engine benchmark is a floor, not a forecast** | The AI span also covers its branch's own demosaic, conversion and resize — roughly double the engine's own number on an integrated GPU |
+| **CoE is blocked on the bridge** | Host stack verified end to end; the MAC receives nothing (`-110 ETIMEDOUT`, `hw_write_idx=0`). [`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md) |
+
+Representative healthy operating point — T7000 dGPU, N-Body 64k, DA3-BASE @714, clocks locked,
+graphics off, n=2000:
+
+```
+critical compute   p50 3.10   p99  8.40  ms      AI workload   p50 10.3 ms
+frame preparation  p50 1.14   p99  1.93  ms      frames dropped        0
+                                                 over 16.67 ms budget  0.0%
+```
+
+The critical path is at 19% of its p99 budget while the antagonist occupies 62% of the frame
+period on the same GPU, and nothing is dropped. That is the claim, in one line.
+
+Other write-ups: [`env/gpu_clock_locks.md`](env/gpu_clock_locks.md),
+[`env/distributed_ucx_findings.md`](env/distributed_ucx_findings.md),
+[`env/igpu_graphics_separation.md`](env/igpu_graphics_separation.md).
+
+---
+
+## Status
+
+| Area | State |
+|---|---|
+| Measurement spine (4 spans, wire v2) | Done, shared by both apps |
+| Single-process app | Done, running on all three machines |
+| Distributed (UCXX) app | Done, running on all three machines |
+| Knobs K1 / K2 / K3 | Implemented and switchable at runtime |
+| Knob K4, CUDA MPS | Deferred / parked (MPS wedges Docker) |
+| Dashboard + benchmark driver | Done |
+| Smoke test | 15/15 across all machines |
+| GPU clock locking | Applied and persisted on all three |
+| CoE capture | Blocked on the sensor bridge |
+| Spark RoCE | Built and ready; awaiting a cable |
+| Capture-source refactor | In progress on a branch — puts the ingest path behind an interface so front-end choice becomes runtime, not `#ifdef` |
+
+---
 
 ## Pinned versions
 
 | Component | Version |
 |---|---|
-| hololink (HSB) | 2.7.0 (`external/hololink` submodule) |
+| hololink (sensor bridge stack) | 2.7.0 (`external/hololink` submodule) |
 | Holoscan SDK | ≥ 4.4.0 |
 | CUDA | ≥ 13.1 |
-| NVIDIA driver | ≥ R560 (CUDA Green Context requirement) |
-| IGX OS (Thor boxes) | 2.0, PREEMPT_RT kernel |
+| NVIDIA driver | ≥ R560 (CUDA green context requirement) |
+| IGX OS (Thor machines) | 2.0, PREEMPT_RT kernel |
 | DGX OS (Spark) | stock, non-RT (by design) |
 
-## Layout
-
-- `env/` — provisioning: host inventory, NIC/PTP setup, container builds, version gates
-- `src/` — Holoscan apps + operators (`critical` branch = latency-critical path, `gpu_load` branch = Depth Anything GPU pressure)
-- `hostagent/` — per-host supervisor (launch / fast-restart with knob flags)
-- `dashboard/` — Mac-side metrics aggregator (FastAPI) + web UI (uPlot)
-- `scripts/` — `labctl.py` orchestration, demo sequence, stage gates
-- `results/` — captured per-configuration statistics
-
-## Bring-up (Stage 0)
-
-```sh
-# one-time per bench: SSH aliases t7000/mini/spark in ~/.ssh/config, key auth, NOPASSWD sudo
-./env/inventory.sh            # collect per-host facts -> env/inventory/*.txt
-# then: env/nic_setup.sh, env/ptp/ptp_up.sh, env/containers/build.sh (per host)
-```
+Mismatches do not fail loudly. `env/check_versions.sh` gates them.

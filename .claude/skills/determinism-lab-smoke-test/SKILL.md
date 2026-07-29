@@ -54,16 +54,20 @@ Expected spans are derived from **platform capability**, never from a host name:
 
 ## Adding a machine
 
-One entry in `HOSTS` in `scripts/smoke_test.py`, describing the machine by what it can do:
+**Nothing, if the dashboard already knows about it.** `HOSTS` is derived from
+`dashboard/server/platform_profile.py` — one description per machine, two views of it. Add the
+machine there and the test matrix picks it up.
 
-```python
-4: Host("<ssh-alias>", 4, "hsb", True,
-        {"HOLOLINK_IP": "<bridge-ip>", "EXPANDER": "<0|1>",
-         "ENGINE": "/work/models/<engine-for-this-arch>.engine"},
-        bodies=16384, ai_size=294),
-```
+That was two hand-written tables overlapping in six fields. A smoke test that disagrees with the
+dashboard about which engine or which expander a host uses reports failures the operator cannot
+reproduce from the UI, or passes a host the UI cannot start.
 
-- `frontend`: `"hsb"` (sensor bridge, any transport) or `"v4l2"` (USB webcam)
+The test keeps its own `Host` dataclass, though, because the questions differ: the test asks
+"should this platform produce a transport span?", the dashboard asks "what is the SM geometry?".
+Collapsing them would make each carry the other's fields.
+
+- `frontend` here is coarser than the dashboard's `source`: `"hsb"` (a sensor bridge exists, so
+  expect a `t0`) or `"v4l2"` (no hardware clock, so photon→memory is legitimately absent)
 - `has_display`: a *fallback* only. Display presence is probed at run time, because it is not a
   fixed property of a machine — the lab has a control that stops the desktop to free the
   measurement GPU, so a host that had a display an hour ago may legitimately not have one now.

@@ -56,7 +56,14 @@ quantity instead of the instrument (`--latency-probe` steps the sensor gain; the
 `check_versions.sh`, `inventory.sh`, `nic_setup.sh`, `ptp/` (grandmaster config + bring-up), and
 the CSVs backing the sweeps above.
 
-`hosts.example.yaml` documents the inventory's shape. The real `hosts.yaml` is gitignored and
-lives outside this repository: it carries management IPs, sensor-bridge MAC addresses and a devkit
-serial, and this repo is public. Nothing reads either file — the launcher takes per-host values
-from the environment and the capture layer reads the bridge's MAC from enumeration metadata.
+**There is no `hosts.yaml` any more, and no example of one.** It carried management IPs,
+sensor-bridge MACs and a devkit serial into a public repo, and — the part that decided it —
+*nothing read it*. A hand-maintained inventory that no tool consults is a file that goes stale
+without anyone noticing.
+
+Machines are described in **`dashboard/server/platform_profile.py`**, which the dashboard and
+`scripts/smoke_test.py` both load. Python rather than YAML on purpose: PyYAML is not installed on
+a bare laptop, the reasoning behind each value belongs next to it as a comment, and dataclasses
+give the fields names and defaults. Nothing sensitive lives there — ssh aliases resolve through
+`~/.ssh/config`, and the capture layer reads the bridge's MAC from enumeration metadata rather
+than from configuration.

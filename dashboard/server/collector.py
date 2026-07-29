@@ -685,6 +685,10 @@ def host_view(host_id):
 # Benchmark results land next to the run files, on the Mac: determinism-lab/results/benchmarks.
 BENCH = bench.Bench(launch=lambda hid, act, cfg: launch(hid, act, cfg),
                     host_state=host_view,
+                    # Resolved per export, not cached: the registry is the one place a device's
+                    # name lives, and renaming one in Settings has to reach the CSV too.
+                    host_name=lambda hid: getattr(platform_profile.profiles().get(hid), "name",
+                                                  f"host {hid}"),
                     store_dir=Path(__file__).resolve().parents[2] / "results" / "benchmarks")
 
 

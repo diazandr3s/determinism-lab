@@ -209,8 +209,8 @@
      text zoom (Ctrl +/-, and Firefox's "zoom text only"), which a attribute
      silently ignores -- the graph was the one part of the page that would not grow. */
   .flow .label { fill: var(--text); font-weight: 600; font-family: -apple-system, sans-serif;
-                 font-size: 11px; }
-  .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; font-size: 9px; }
+                 font-size: 9px; }
+  .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; font-size: 7.5px; }
   .flow .n-shared { stroke: var(--tran); }   /* sensor -> memory stage */
   .flow .n-critical { stroke: var(--crit); }
   /* Frame preparation gets its own colour, matching the Frame Preparation measurement row.
@@ -308,6 +308,16 @@
   table.res tr:hover td { background: #161b22; }
   table.res td.na { color: var(--muted); }
   /* ---------------- experiments page ---------------- */
+  /* Deliberately NOT .homecard: that one is capped at 860px because prose stops being readable
+     past about 90 characters a line. A results table is the opposite -- every column you cannot
+     see is a comparison you cannot make -- so this one takes the full window and follows a resize.
+     Only the outer margin is fixed; everything inside flexes. */
+  .expcard { margin: 16px 18px; border: 1px solid var(--edge); border-radius: 10px;
+             background: var(--panel); padding: 16px 18px; }
+  /* With the whole window to play with, let a long label be a long label rather than ellipsis. */
+  .expcard table.res td.lbl { max-width: none; }
+  .expcard table.res th, .expcard table.res td { padding: 6px 12px; }
+  .expcard table.res { font-size: 12.5px; }
   /* Start/Stop, the statistic selector and the exports live on one line above the table, because
      they are the only three things you do here and none of them is worth a section. */
   .exphead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
@@ -329,10 +339,14 @@
   .rflag { font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 999px;
            border: 1px solid var(--tran); color: var(--tran); margin-left: 6px; }
   .rflag.bad { border-color: #f85149; color: #f85149; }
-  /* Clock drift, shown beside the Photon->Memory row title. Amber when drift makes p50/std
-     unusable on that row -- it is the only span that subtracts across two clocks. */
+  /* Clock drift, in the Photon->Memory row header. The pill is the same component as the GPU
+     chips, scaled down: it sits inside an h3 between the yellow title and the grey subtitle, so
+     it has to read as an inline badge rather than as a header-strip chip. */
+  .driftpill { margin: 0 8px; }
+  .driftpill .gpuload { font-size: 10.5px; padding: 3px 9px; vertical-align: middle; }
+  .driftpill .gpuload .lbl { font-size: 9.5px; }
+  /* The consequence line in the grey subtitle, when drift makes p50/std unusable on this row. */
   .driftbad { color: var(--tran); font-weight: 700; }
-  .driftok  { color: var(--muted); }
   /* Live GPU duty-cycle readout. Deliberately NOT red: this is information, not an error.
      Neutral at rest, amber once the GPU is genuinely busy (notable, still not a fault). */
   .gpuload { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
@@ -372,6 +386,10 @@
   .tip:hover::after { opacity: 1; visibility: visible; }
   /* Controls near the right edge flip the panel so it cannot run off the pane. */
   .tip.tip-left::after { left: auto; right: 0; }
+  /* A .tip inside a .tip -- the clock-drift pill sits inside the row title, which has its own
+     "what is measured here" panel. Hovering the pill hovers the title too, so both panels would
+     open on top of each other. The inner one is the more specific answer, so the outer yields. */
+  .tip:has(.tip:hover)::after { opacity: 0; visibility: hidden; }
   /* Section divider introducing the determinism-knob rows. */
   .knobsep { display: flex; align-items: center; gap: 10px; margin: 10px 0 3px;
              font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
@@ -810,7 +828,15 @@ function mkRow(hostId, key, cls, title, sub) {
   // permanent body text — it is reference material, not something to read every time.
   return `
     <div class="mrow" id="mrow-${key}-${hostId}">
-      <h3 class="rowtitle tip ${cls}" id="rowtitle-${key}-${hostId}">${title}<span class="rowsub" id="rowsub-${key}-${hostId}">${sub}</span></h3>
+      <h3 class="rowtitle tip ${cls}" id="rowtitle-${key}-${hostId}">${title}` +
+        // The clock-drift pill sits between this row's title and its grey subtitle, and only on
+        // this row. Photon→memory is the ONE span that subtracts an FPGA stamp from a host stamp,
+        // so it is the only one drift can corrupt -- the other three are host-clock differences
+        // taken in a single domain and are unaffected. Up in the status strip it was a claim about
+        // the whole machine, which is not what it means.
+        (key === "t" ? `<span class="driftpill" id="driftpill-${hostId}"></span>` : ``) + `
+        <span class="rowsub" id="rowsub-${key}-${hostId}">${sub}</span>` +
+        (key === "t" ? `<span class="rowsub" id="driftnote-${hostId}"></span>` : ``) + `</h3>
       <div class="mbody">
         <div class="stats" id="stats-${key}-${hostId}"></div>
         <div class="charts">
@@ -889,6 +915,22 @@ function mkPane(hostId) {
 // question a few minutes apart. Columns are the four spans; the metric shown across all of them
 // is one choice (p50 / p99 / std / max), because comparing p50 on one row against p99 on another
 // is the mistake this page exists to prevent.
+// "<device> · <label>", resolved against the registry every repaint.
+//
+// One table now holds points from every machine, and "nbody 32k · K1+K2" says nothing about which
+// box produced it -- which is exactly the comparison the table exists to make. Doing it here rather
+// than at registration means the name is always the CURRENT one, so renaming a device in Settings
+// relabels its rows instead of splitting them across two names.
+//
+// Unconditional, with no attempt to detect a name already in the label. Labels stored by the
+// build that DID bake the name in are migrated once, server-side, by Bench._strip_baked_host_names
+// -- see the reasoning there. A render-time guess cannot be made correct: after a rename the old
+// name is gone, so there is nothing left to match against.
+function expLabel(hid, label) {
+  const nm = hostName(hid);
+  return label ? `${nm} · ${label}` : nm;
+}
+
 function renderExperiments(hosts) {
   const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
   const run = ids.map(h => (hosts[h].bench || {}).run).find(r => r && r.active) || null;
@@ -916,7 +958,11 @@ function renderExperiments(hosts) {
 
   const anyQueued = ids.some(h => ((hosts[h].bench || {}).queue || []).length);
   const el = document.getElementById("experiments-body");
+  // Names are in the key because they are resolved at render time: renaming a device in Settings
+  // has to relabel its rows, and without this the table would keep the old name until the next
+  // time something else about it changed.
   const key = JSON.stringify([rows.map(r => [r.hid, r.exp.id, r.rep, !!r.res]),
+                              ids.map(h => hostName(h)),
                               run && [run.phase, run.index, run.repeat, run.captured, run.message],
                               expStat]);
   if (el.dataset.key === key) return;
@@ -981,7 +1027,7 @@ function renderExperiments(hosts) {
     : 0;
 
   el.innerHTML =
-    `<div class="homecard">
+    `<div class="expcard">
       <div class="exphead">
         ${run
           ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
@@ -1010,7 +1056,8 @@ function renderExperiments(hosts) {
       </tr></thead><tbody>` +
       rows.map(r =>
         `<tr${running(r) ? ` class="rrun"` : ``}>` +
-        `<td class="lbl" title="${esc(JSON.stringify((r.res || r.exp).config || {}))}">${esc(r.exp.label)}</td>` +
+        `<td class="lbl" title="${esc(JSON.stringify((r.res || r.exp).config || {}))}">` +
+        `${esc(expLabel(r.hid, r.exp.label))}</td>` +
         `<td class="na">${r.rep}/${r.exp.repeats}</td>` +
         cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
         `<td>${statusOf(r)}</td>` +
@@ -1375,6 +1422,9 @@ function render(msg) {
                   + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.ai_model}|${d.distributed}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
+    // Every tick, not on the flow key: the drift estimate keeps moving while the diagram does not.
+    updateDrift(hostId, h);
+
     // Measurement rows, one shown at a time via the tab strip. Availability is computed in one
     // place so the tab, the row and the explanation never disagree.
     const avail = measureAvailability(h);
@@ -1603,31 +1653,45 @@ function drawFlow(hostId, h, u) {
 
   // Row subtitles are source-specific too (the USB path has no HSB in it at all, and the HSB
   // hosts do not all use RoCE -- the Mini carries the same stream over UDP sockets).
+  // Only the part of the subtitle that depends on the SOURCE is written here — the clock-drift
+  // pill and its consequence line are updated every tick by updateDrift(), because ppm moves while
+  // the flow diagram does not, and this function only runs when the diagram's key changes.
   const subT = document.getElementById(`rowsub-t-${hostId}`);
   if (subT) {
-    // The clock-drift readout belongs HERE, beside this row's title, not only in the header.
-    // This is the one span that subtracts an FPGA stamp from a host stamp, so it is the only one
-    // drift can corrupt -- and when it does, it corrupts the STANDARD DEVIATION too: a linear ramp
-    // of amplitude A across the window contributes ~A/sqrt(12) to the std, which at 236 ppm over a
-    // 33 s window is ~2 ms of pure artefact sitting on top of ~0.1 ms of real jitter. Someone
-    // reading determinism off this row needs to see that in the same glance, not two panels away.
-    const base = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
-                       : `sensor readout + HSB→${sl.how} transport`;
-    const c = h.clock || {};
-    let note = "";
-    if (!isUsb && c.ready && Math.abs(c.ppm) >= 0.05) {
-      const ramp = Math.abs(c.ppm) * 33 / 1000;          // ms across the ~33 s live window
-      note = `  ·  CLOCK DRIFT ${c.ppm > 0 ? "+" : ""}${c.ppm} ppm — ` +
-             `p50 and std are NOT usable here (≈${ramp.toFixed(1)} ms of ramp in this window)`;
-    } else if (!isUsb && c.ready) {
-      note = `  ·  clock ${c.ppm > 0 ? "+" : ""}${c.ppm} ppm — this span is trustworthy`;
-    } else if (!isUsb && c.span_s) {
-      note = `  ·  clock: measuring… ${Math.round(c.span_s)}/${c.needs_s || 600} s`;
-    }
-    subT.innerHTML = esc(base)
-      + (note ? `<span class="${c.ready && Math.abs(c.ppm) >= 0.05 ? "driftbad" : "driftok"}">`
-                + esc(note) + `</span>` : "");
+    subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
+                             : `sensor readout + HSB→${sl.how} transport`;
   }
+}
+
+// The clock-drift pill, between the Photon→Memory row's title and its grey subtitle, plus the
+// consequence line after that subtitle.
+//
+// Only this row: photon→memory is the one span that subtracts an FPGA stamp from a host stamp, so
+// it is the only one drift can corrupt. The other three are host-clock differences taken in a
+// single domain. It is a tab, so it is not always on screen — that is the cost of putting the
+// warning where it actually applies rather than over all four rows.
+//
+// The pill carries the number and the full explanation on hover; the consequence line carries what
+// it means for THIS row, and only when there is something to say, because a warning that is always
+// on screen stops being read. Worth spelling out because drift corrupts the STANDARD DEVIATION as
+// well as p50: a linear ramp of amplitude A across the window contributes ~A/sqrt(12) to the std,
+// which at 236 ppm over a 33 s window is ~2 ms of pure artefact on top of ~0.1 ms of real jitter.
+function updateDrift(hostId, h) {
+  const pill = document.getElementById(`driftpill-${hostId}`);
+  const note = document.getElementById(`driftnote-${hostId}`);
+  if (!pill || !note) return;
+  const c = h.clock || {};
+  const key = `${h.transport_available}|${c.ready}|${c.ppm}|${c.span_s}|${c.ms_per_day}` +
+              `|${c.drift_this_run_ms}`;
+  if (pill.dataset.k === key) return;
+  pill.dataset.k = key;
+  pill.innerHTML = bridgeChip(h);
+  const bad = h.transport_available && c.ready && Math.abs(c.ppm) >= 0.05;
+  const ramp = bad ? Math.abs(c.ppm) * 33 / 1000 : 0;    // ms across the ~33 s live window
+  note.innerHTML = bad
+    ? `<span class="driftbad">  ·  p50 and std are NOT usable here ` +
+      `(≈${ramp.toFixed(1)} ms of ramp in this window)</span>`
+    : ``;
 }
 
 // What status to SHOW. The real pipeline restart lags ~20-40 s; when we've just asked for a
@@ -2038,13 +2102,11 @@ function registerExperiment(hostId) {
                   // Carried for the label and the exported table, not for the launcher.
                   rtos: !!d.rtos, pin: !!d.pin, greenctx: !!d.greenctx,
                   cam: !!d.cam, depth: !!d.depth};
-  // The host's name goes in front of every label, always. One table now holds points from every
-  // device, and "nbody 32k · K1+K2" says nothing about which machine produced it -- which is
-  // exactly the comparison the table exists to make. Prepending here rather than at render time
-  // means the name travels with the row into the CSV export too.
-  const prefix = hostName(hostId);
-  const label = f.label ? `${prefix} · ${f.label}` : prefix;
-  benchPost(hostId, {action: "register", config, label,
+  // The device's name is NOT baked in here -- see expLabel(), which prepends it at render time
+  // from the registry. Storing it would freeze the name as it was on the day you registered, so a
+  // rename in Settings would leave a table half-labelled with the old one, and every point queued
+  // before this feature existed would stay anonymous forever.
+  benchPost(hostId, {action: "register", config, label: f.label,
                      repeats: f.repeats || 1, samples: f.samples || 0});
   f.label = "";
   const el = document.getElementById(`blabel-${hostId}`);
@@ -2202,7 +2264,7 @@ function gpuLoadHtml(h) {
     const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
     const isMeasured = measured === undefined || g.index === measured;
     return gpuChip(short, g, g.name, isMeasured);
-  }).join("") + clockChip(h.clocks) + bridgeChip(h);
+  }).join("") + clockChip(h.clocks);
 }
 
 // Photon→memory subtracts an FPGA timestamp from a host timestamp, so it is a latency only while
@@ -2212,9 +2274,12 @@ function gpuLoadHtml(h) {
 // the sensor bridge was behaving perfectly.
 //
 // So the honest thing to put on screen is not the span, it is the CLOCK. This pill reports the
-// measured rate difference and what it costs per day, and it lives at host level beside the other
-// host-level state rather than on the Photon→Memory row — that row is one of four tabs and only
-// one is visible at a time, so a warning there is invisible in exactly the case that matters.
+// measured rate difference and what it costs per day, and it lives in the Photon→Memory row's
+// header — that is the only span it can corrupt. It used to sit in the status strip beside GPU
+// utilisation and clock lock, where it read as a statement about the whole machine; frame prep,
+// critical compute and the AI branch are single-clock-domain differences and are unaffected, so
+// up there it implicated three rows it has nothing to do with. All four rows are on screen at
+// once, so nothing is hidden by moving it down.
 //
 // This replaced a "SENSOR BRIDGE IS BUFFERING — power cycle it" warning. The advice worked (a
 // power cycle re-syncs the clocks) but the explanation was wrong, and wrong explanations send

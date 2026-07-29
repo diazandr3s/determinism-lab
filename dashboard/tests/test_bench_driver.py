@@ -1,0 +1,135 @@
+"""Drive Bench across two fake hosts and assert the multi-host run behaves.
+
+No device is touched: `launch` and `host_state` are stubs, and the timing constants are collapsed
+so a run that would take minutes on the bench finishes in under a second here.
+"""
+import json
+import pathlib
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
+import bench as B
+
+B.SETTLE_SECONDS = 0.0
+B.CAPTURE_TIMEOUT = 3.0
+B.LAUNCH_TIMEOUT_COLD = 2.0
+B.LAUNCH_TIMEOUT_WARM = 2.0
+
+launches = []          # (host_id, action)
+runs = {1: None, 2: None}
+started = {1: None, 2: None}
+seq = [0]
+
+
+def launch(host_id, action, config):
+    launches.append((host_id, action))
+    seq[0] += 1
+    runs[host_id] = f"run{seq[0]}"
+    started[host_id] = time.time()
+
+
+def host_state(host_id):
+    return {"run_id": runs[host_id], "status": "live" if runs[host_id] else "down",
+            "run_started_at": started[host_id], "clocks": {"locked": True},
+            "source": "roce", "gpu": "fake", "graphics_enabled": False}
+
+
+tmp = tempfile.mkdtemp()
+b = B.Bench(launch, host_state, tmp)
+b.register(1, {"kernel": "roi"}, "T7000 · base", repeats=2, samples=4)
+b.register(2, {"kernel": "roi"}, "Mini · base", repeats=1, samples=4)
+
+ok, err = b.start([1, 2])
+assert ok, err
+assert b.run["total"] == 3, b.run["total"]
+
+# Feed samples for whichever host is capturing, the way collector.py does.
+deadline = time.time() + 25
+while b.run["active"] and time.time() < deadline:
+    for hid in (1, 2):
+        cap = b.capture_for(hid, runs[hid])
+        if cap:
+            cap.feed(1, 0, 1.0, 0.5, None, None, time.time())
+    time.sleep(0.02)
+
+assert not b.run["active"], "run never finished"
+assert b.run["phase"] == "done", b.run
+
+# Both machines were primed cold once and then only warm-restarted.
+per_host = {}
+for hid, action in launches:
+    per_host.setdefault(hid, []).append(action)
+assert per_host[1][0] == "start" and set(per_host[1][1:]) == {"restart"}, per_host[1]
+assert per_host[2][0] == "start" and set(per_host[2][1:]) == {"restart"}, per_host[2]
+assert per_host[1].count("start") == 1 and per_host[2].count("start") == 1, per_host
+print("ok  one cold priming per host, everything else warm")
+
+# Three rows: two repeats on host 1, one on host 2.
+assert len(b.results) == 3, [r["label"] for r in b.results]
+assert sorted((r["host_id"], r["repeat"]) for r in b.results) == [(1, 1), (1, 2), (2, 1)]
+print("ok  three result rows across two hosts")
+
+# snapshot() hands each host only its own rows, which is what the per-host pane reads.
+assert len(b.snapshot(1)["results"]) == 2 and len(b.snapshot(2)["results"]) == 1
+print("ok  per-host snapshot partitions results")
+
+# A second start while one is active must be refused, not queued behind it.
+b.run["active"] = True
+ok2, err2 = b.start([1])
+assert not ok2 and "already running" in err2, (ok2, err2)
+b.run["active"] = False
+print("ok  concurrent start refused")
+
+# Empty queues -> a clear error rather than an empty run.
+b.clear_queue(1)
+b.clear_queue(2)
+ok3, err3 = b.start([1, 2])
+assert not ok3 and "no experiments" in err3, (ok3, err3)
+print("ok  empty queue refused")
+
+print("ok  empty queue refused")
+
+# --- the one-time label migration -------------------------------------------------------------
+# A queue written by the build that baked the device name into the label must come back clean, so
+# the UI's unconditional prepend does not print the machine twice.
+names = {1: "Bench T7000", 2: "Mini"}
+old = tempfile.mkdtemp()
+p = pathlib.Path(old)
+p.mkdir(parents=True, exist_ok=True)
+(p / "queue.json").write_text(json.dumps({
+    "queue": {"1": [{"id": 1, "label": "Bench T7000 · nbody 32k", "repeats": 1, "samples": 100,
+                     "config": {}}],
+              "2": [{"id": 2, "label": "Mini · baseline", "repeats": 1, "samples": 100,
+                     "config": {}}]},
+    "next_id": 3}))       # no label_v -> pre-migration
+(p / "results.json").write_text(json.dumps([
+    {"host_id": 1, "experiment_id": 1, "label": "Bench T7000 · nbody 32k", "repeat": 1,
+     "spans": {}, "config": {}},
+    {"host_id": 2, "experiment_id": 2, "label": "already clean", "repeat": 1,
+     "spans": {}, "config": {}},
+]))
+
+b2 = B.Bench(launch, host_state, old, host_name=lambda hid: names[hid])
+assert b2.queue[1][0]["label"] == "nbody 32k", b2.queue[1][0]["label"]
+assert b2.queue[2][0]["label"] == "baseline", b2.queue[2][0]["label"]
+assert b2.results[0]["label"] == "nbody 32k", b2.results[0]["label"]
+assert b2.results[1]["label"] == "already clean", b2.results[1]["label"]
+print("ok  stored labels are stripped of the baked-in device name")
+
+# It is a ONE-TIME migration: reloading must not strip a second time, and a label that legitimately
+# starts with the device name after the migration has to survive.
+assert json.loads((p / "queue.json").read_text())["label_v"] == B.LABEL_VERSION
+b2.queue[1][0]["label"] = "Bench T7000 · deliberate"
+b2._save()
+b3 = B.Bench(launch, host_state, old, host_name=lambda hid: names[hid])
+assert b3.queue[1][0]["label"] == "Bench T7000 · deliberate", b3.queue[1][0]["label"]
+print("ok  the migration does not run twice")
+
+# CSV carries the device name in its own column, since the label no longer does.
+csv_text = b.csv()
+assert csv_text.splitlines()[0].split(",")[:3] == ["at", "host_id", "host"], csv_text.splitlines()[0]
+print("ok  csv export carries a host name column")
+
+print("\nall bench driver checks passed")

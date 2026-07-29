@@ -1,0 +1,28 @@
+# Dashboard tests
+
+Headless checks for the parts of the dashboard that are easy to break and expensive to notice.
+**No device is touched** — every input is fabricated JSON in the same shape the aggregator sends,
+so these are safe to run from anywhere, including while the bench is measuring.
+
+```bash
+cd determinism-lab/dashboard
+node tests/test_experiments_ui.js      # the Experiments table
+python3 tests/test_bench_driver.py     # the multi-host benchmark driver
+python3 tests/test_benchmark_routes.py # /benchmark routing
+```
+
+No dependencies: Node's `vm` with a ~20-line DOM stub, and Python's stdlib. Nothing to install,
+which is the same rule the dashboard itself follows.
+
+Each check exists because something was actually wrong:
+
+| File | Caught |
+|---|---|
+| `test_experiments_ui.js` | a label prefix that stacked device names after a rename; a `n/a` span rendering as if it had been measured |
+| `test_bench_driver.py` | the cold priming start being done once per run rather than once per host, which would have left every machine after the first with an incomparable first row |
+| `test_benchmark_routes.py` | whole-lab actions 400-ing because they were checked after the per-host lookup |
+
+The UI test loads `web/index.html`'s scripts into a `vm` context. That means it also fails on a
+plain syntax error or an undefined top-level reference anywhere in the page — which is worth more
+than the assertions on some days, because the page has no build step and a typo is otherwise found
+by opening the browser.

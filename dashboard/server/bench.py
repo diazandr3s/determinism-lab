@@ -64,6 +64,11 @@ FRAME_BUDGET_MS = 1000.0 / 60.0
 
 SPANS = ("compute", "prep", "transport", "ai")
 
+# Bumped when the MEANING of a stored label changes, so a persisted queue can be migrated rather
+# than silently reinterpreted. v2: the device name is no longer part of the label -- the UI adds it
+# from the registry when it draws the table, which is what makes a rename relabel old rows.
+LABEL_VERSION = 2
+
 
 def summarize(vals):
     """Percentile summary of a sample set. The single percentile implementation in this server."""
@@ -155,11 +160,16 @@ class Bench:
     `launch(host_id, action, config)` and `host_state(host_id)` are injected so this module never
     imports the aggregator -- the aggregator owns ssh and the live state, this owns the schedule.
     `host_state` must return a dict with at least run_id, status and clocks.
+
+    `host_name(host_id)` is injected for the same reason and used only for the export. The UI puts
+    the device's name in front of every label at render time so a rename is picked up everywhere;
+    a CSV has no render time, so the name is resolved into a column as the file is written.
     """
 
-    def __init__(self, launch, host_state, store_dir):
+    def __init__(self, launch, host_state, store_dir, host_name=None):
         self._launch = launch
         self._host_state = host_state
+        self._host_name = host_name or (lambda hid: f"host {hid}")
         self.dir = Path(store_dir)
         self._lock = threading.Lock()
         self._captures = {}        # host_id -> Capture, armed. Read lock-free by the reader.
@@ -175,23 +185,55 @@ class Bench:
     # tab is one refresh away from having to be re-run, and re-running is minutes of bench time.
 
     def _load(self):
+        label_v = 1
         try:
             q = json.loads((self.dir / "queue.json").read_text())
             self.queue = {int(k): v for k, v in q.get("queue", {}).items()}
             self._next_id = int(q.get("next_id", 1))
+            label_v = int(q.get("label_v", 1))
         except (OSError, ValueError):
             pass
         try:
             self.results = json.loads((self.dir / "results.json").read_text())
         except (OSError, ValueError):
             self.results = []
+        if label_v < LABEL_VERSION:
+            self._strip_baked_host_names()
+            self._save()
+
+    def _strip_baked_host_names(self):
+        """One-time: drop the device name that used to be baked into stored labels.
+
+        The UI now prepends the device's name when it draws the table, so a name in the stored
+        label would print twice. Stripping is done HERE, once, rather than guessed at render time,
+        because after a rename the old name is simply gone -- there is no string left to match
+        against, and a table reading "Bench T7000 · T7000 · baseline" is the best a heuristic can
+        do. Migrating the data has no such ambiguity: right now the stored prefix still equals the
+        registry name, so this is the last moment the two can be matched with certainty.
+        """
+        n = 0
+        for host_id, exps in self.queue.items():
+            for exp in exps:
+                n += self._strip_one(host_id, exp)
+        for row in self.results:
+            n += self._strip_one(row.get("host_id"), row)
+        if n:
+            print(f"[bench] removed the device name from {n} stored label(s); the UI adds it now",
+                  flush=True)
+
+    def _strip_one(self, host_id, obj):
+        prefix = f"{self._host_name(host_id)} · "
+        if isinstance(obj.get("label"), str) and obj["label"].startswith(prefix):
+            obj["label"] = obj["label"][len(prefix):] or obj["label"]
+            return 1
+        return 0
 
     def _save(self):
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             (self.dir / "queue.json").write_text(json.dumps(
                 {"queue": {str(k): v for k, v in self.queue.items()},
-                 "next_id": self._next_id}, indent=1))
+                 "next_id": self._next_id, "label_v": LABEL_VERSION}, indent=1))
             (self.dir / "results.json").write_text(json.dumps(self.results, indent=1))
         except OSError as exc:
             print(f"[bench] could not persist to {self.dir}: {exc}", flush=True)
@@ -435,7 +477,7 @@ class Bench:
 
     def csv(self, host_id=None):
         rows = [r for r in self.results if host_id is None or r["host_id"] == host_id]
-        cols = ["at", "host_id", "label", "repeat", "run_id", "samples_target", "short",
+        cols = ["at", "host_id", "host", "label", "repeat", "run_id", "samples_target", "short",
                 "gaps", "deadline_miss_pct", "budget_ms", "seconds", "clocks_locked",
                 "clocks_sm_mhz", "source", "gpu", "graphics_enabled"]
         cfg_keys = sorted({k for r in rows for k in (r.get("config") or {})})
@@ -447,6 +489,7 @@ class Bench:
         w.writeheader()
         for r in rows:
             flat = {c: r.get(c) for c in cols}
+            flat["host"] = self._host_name(r["host_id"])
             flat["clocks_locked"] = (r.get("clocks") or {}).get("locked")
             flat["clocks_sm_mhz"] = (r.get("clocks") or {}).get("sm_mhz")
             for k in cfg_keys:

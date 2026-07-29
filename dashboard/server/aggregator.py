@@ -41,10 +41,73 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # in two languages, describing the same machines. Two of them had to agree ACROSS that boundary
 # and nothing checked it, which is how the Mini ended up missing from the green-context table and
 # K3 became a silent no-op on that host.
+import platform_profile
 from platform_profile import PROFILES, greenctx_split
 
-# Derived, not duplicated: keeps the (alias, results dir) call sites reading as they did.
-HOSTS = {hid: (p.alias, p.results_dir) for hid, p in PROFILES.items()}
+
+class _HostAddrs(dict):
+    """host_id -> (ssh alias, remote results dir), resolved LIVE from the registry.
+
+    Live rather than a snapshot because a host can now be onboarded from the UI while the
+    aggregator is running. A dict built at import time would have the new machine's controls
+    fail with a KeyError until someone restarted the server.
+    """
+
+    def __getitem__(self, k):
+        p = platform_profile.profiles()[k]
+        return (p.alias, p.results_dir)
+
+    def get(self, k, default=None):
+        p = platform_profile.profiles().get(k)
+        return (p.alias, p.results_dir) if p else default
+
+    def __contains__(self, k):
+        return k in platform_profile.profiles()
+
+    def __iter__(self):
+        return iter(platform_profile.profiles())
+
+    def items(self):
+        return {k: (p.alias, p.results_dir)
+                for k, p in platform_profile.profiles().items()}.items()
+
+
+HOSTS = _HostAddrs()
+
+
+def _ssh_probe(alias):
+    """Ask a machine what GPU and board it is. Read-only, short timeout, never raises.
+
+    Used by onboarding so an operator supplies an address and nothing else. A box that is off,
+    unreachable or has no nvidia-smi returns a non-zero rc and an empty answer, which the caller
+    reports as "unrecognised" rather than treating as an error -- an unknown platform is still a
+    usable one, just with K3 off.
+    """
+    # Four facts, each on its own labelled line so a missing one is distinguishable from an empty
+    # one. Order matches recognise()'s tiers: board SKU, product name, model, GPUs.
+    #
+    # /proc/device-tree/* is NUL-separated and NUL-terminated, hence the tr. It does not exist at
+    # all on an ACPI-booted machine -- the DGX Spark has no device tree, which is exactly why DMI
+    # is collected too rather than relying on the Tegra path alone.
+    cmd = (
+        "echo \"compatible=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\\000' ',')\"; "
+        "echo \"product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)\"; "
+        "echo \"model=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\\000')\"; "
+        "echo \"gpus=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null "
+        "| paste -sd'|' -)\""
+    )
+    try:
+        p = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
+            capture_output=True, text=True, timeout=20)
+    except (subprocess.SubprocessError, OSError) as e:
+        return 1, {"error": f"{type(e).__name__}: {e}"}
+    fields = {}
+    for line in p.stdout.splitlines():
+        k, _, v = line.partition("=")
+        if k:
+            fields[k.strip()] = v.strip()
+    return p.returncode, fields
 
 # Per-host TensorRT engines, keyed by MODEL. Engines are GPU-ARCHITECTURE specific, so there is
 # no shared default that works -- pointing a host at another machine's engine makes the AI
@@ -781,7 +844,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ("/control", "/benchmark"):
+        if self.path not in ("/control", "/benchmark", "/hosts"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", 0))
@@ -790,6 +853,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400)
             return
+        if self.path == "/hosts":
+            return self._hosts(body)
         host_id = int(body.get("host_id", 1))
         if self.path == "/benchmark":
             return self._benchmark(host_id, body)
@@ -824,6 +889,114 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
+
+    def _hosts(self, body):
+        """Onboard / rename / remove a machine. The write side of the runtime registry.
+
+        Only IDENTITY is settable here -- name, address, what is cabled to it. Platform character
+        (SM geometry, the measured N-body floor, engine architecture) comes from FAMILIES, in git,
+        because every value there has a reason attached and several were measured over hours. A UI
+        that could overwrite them would strip the reasoning on the first save.
+        """
+        op = body.get("op", "")
+        entries = platform_profile.load_registry()
+        by_id = {e.host_id: e for e in entries}
+
+        if op == "probe":
+            # Ask the machine what it is, so the operator does not have to know our vocabulary.
+            # Read-only and safe against a box that is off or unreachable: an unknown family is a
+            # perfectly good answer, and the host is still usable with K3 disabled.
+            alias = str(body.get("alias", ""))[:120]
+            if not alias:
+                return self._json({"ok": False, "error": "no address given"})
+            rc, fields = _ssh_probe(alias)
+            fam = platform_profile.recognise(fields) if rc == 0 else None
+            return self._json({
+                "ok": rc == 0, "reachable": rc == 0,
+                # Everything the probe saw, so an operator can tell "unrecognised platform" from
+                # "the box answered but has no GPU" without reading the server's log.
+                "probe": fields,
+                "family": fam,
+                "families": [{"slug": s, "label": f.label}
+                             for s, f in sorted(platform_profile.FAMILIES.items(),
+                                                key=lambda kv: kv[1].label)],
+            })
+
+        if op == "add":
+            alias = str(body.get("alias", ""))[:120]
+            name = str(body.get("name", "") or alias)[:60]
+            family = str(body.get("family", ""))[:60]
+            if not alias:
+                return self._json({"ok": False, "error": "no address given"})
+
+            # FAMILY IS THE OPERATOR'S CALL, and "auto" is a legitimate one meaning "you work it
+            # out". Naming a family explicitly is trusted -- someone who knows the box is a T5000
+            # should not be blocked because it is powered off or its ssh key is not set up yet.
+            #
+            # An unrecognised platform is a normal outcome, not an error. It is onboarded as
+            # unknown, which is honest: K3 off, conservative sizing, no engines. Better than
+            # inheriting another platform's SM geometry on the strength of a shared word.
+            probe = {}
+            if family in ("", "auto", "unknown"):
+                rc, probe = _ssh_probe(alias)
+                family = (platform_profile.recognise(probe) or "") if rc == 0 else ""
+            # Lowest free id. Host ids are small integers because they go into the wire record's
+            # host_id byte and into run filenames; reusing a freed one is fine and keeps them
+            # dense rather than climbing forever.
+            host_id = next(i for i in range(1, 256) if i not in by_id)
+            # Keep what the board called itself even when we recognised it: it is the display name
+            # for a platform we do NOT know, and the tooltip's corroboration for one we do.
+            reported = (probe.get("product") or probe.get("model") or "")[:120]
+            entries.append(platform_profile.HostEntry(
+                host_id=host_id, name=name, alias=alias, family=family,
+                reported_product=reported,
+                source=str(body.get("source", "roce"))[:16],
+                hsb_ip=(str(body.get("hsb_ip", ""))[:64] or None),
+                expander=(int(body["expander"]) if str(body.get("expander", "")).strip() != ""
+                          else None)))
+            platform_profile.save_registry(entries)
+            with _lock:
+                state[host_id]  # defaultdict: materialise the row so the UI can render it
+            # The controls work immediately (they resolve the address live), but nothing is
+            # TAILING the new host yet -- the per-host `ssh tail -f` workers are spawned once at
+            # startup from --hosts. Say so rather than letting the operator wonder why a machine
+            # they just added shows no data.
+            return self._json({"ok": True, "host_id": host_id,
+                               "family": family or None, "probe": probe,
+                               "restart_required": True,
+                               "note": "Added. Restart the aggregator with this host in --hosts "
+                                       "to start streaming its metrics."})
+
+        if op == "update":
+            host_id = int(body.get("host_id", 0))
+            e = by_id.get(host_id)
+            if not e:
+                return self._json({"ok": False, "error": f"no host {host_id}"})
+            for k, cap in (("name", 60), ("alias", 120), ("family", 60), ("source", 16)):
+                if k in body:
+                    setattr(e, k, str(body[k])[:cap])
+            platform_profile.save_registry(entries)
+            return self._json({"ok": True})
+
+        if op == "remove":
+            host_id = int(body.get("host_id", 0))
+            remaining = [e for e in entries if e.host_id != host_id]
+            if len(remaining) == len(entries):
+                return self._json({"ok": False, "error": f"no host {host_id}"})
+            platform_profile.save_registry(remaining)
+            with _lock:
+                state.pop(host_id, None)
+            return self._json({"ok": True})
+
+        return self._json({"ok": False, "error": f"unknown op '{op}'"})
+
+    def _json(self, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _benchmark(self, host_id, body):
         """Registry + driver control. One endpoint, an `action` field, same shape as /control."""

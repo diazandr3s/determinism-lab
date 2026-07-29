@@ -7,6 +7,12 @@ env/inventory/*.txt
 # The real bench inventory: management IPs, sensor-bridge MACs, a devkit serial. Not secret, but
 # a public repository is the wrong place for it. env/hosts.example.yaml documents the shape.
 env/hosts.yaml
+# The runtime host registry: which machines are in this lab, what they are called and how to
+# reach them. Written by the dashboard when a host is onboarded, so it holds ADDRESSES -- the
+# same reason hosts.yaml above had to go. Seeded automatically on first run; see
+# dashboard/server/platform_profile.py.
+env/registry.json
+env/registry.json.tmp
 results/*
 !results/.gitkeep
 __pycache__/

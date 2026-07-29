@@ -40,9 +40,25 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HPP = ROOT / "src" / "common" / "metrics_wire.hpp"
-sys.path.insert(0, str(ROOT / "dashboard" / "server"))
+PY = ROOT / "dashboard" / "server" / "metrics_wire.py"
 
-import metrics_wire as py  # noqa: E402
+
+def _load_from_source(path):
+    """Execute the mirror's SOURCE in a fresh namespace, bypassing __pycache__ entirely.
+
+    A plain `import` would consult the bytecode cache, and Python validates that cache on
+    (mtime, size). An edit that changes neither -- `VERSION = 3` to `VERSION = 2` is the same
+    length -- can leave a stale .pyc in place, and then this check would compare the C++ against
+    bytecode nobody wrote. Found exactly that way: a restored file read as its pre-restore value.
+    Worth knowing that the DASHBOARD would load the same stale .pyc, so this is not only a
+    testing artefact.
+    """
+    ns = {"__name__": "metrics_wire_src", "__file__": str(path)}
+    exec(compile(path.read_text(), str(path), "exec"), ns)  # noqa: S102
+    return ns
+
+
+py = type("Mirror", (), _load_from_source(PY))
 
 
 def fail(msg):
@@ -99,6 +115,21 @@ def main() -> int:
     if cpp_codes != py_codes:
         bad |= fail(f"record layout: C++ is '{cpp_codes}' "
                     f"({', '.join(n for _, n in fields)}), Python is '{py_codes}'")
+
+    # --- stale bytecode -------------------------------------------------------------------------
+    # The source is authoritative above; this asks whether an ordinary `import` -- what the
+    # dashboard and every script actually do -- would see something DIFFERENT. It can, because the
+    # .pyc cache is validated on (mtime, size) and an edit that changes neither slips through.
+    sys.path.insert(0, str(PY.parent))
+    try:
+        import metrics_wire as imported
+        if (imported.VERSION, imported.RECORD_SIZE) != (py.VERSION, py.RECORD_SIZE):
+            bad |= fail(
+                f"STALE BYTECODE: {PY.name} on disk is v{py.VERSION}/{py.RECORD_SIZE}B, but "
+                f"`import metrics_wire` yields v{imported.VERSION}/{imported.RECORD_SIZE}B. "
+                f"Delete {PY.parent / '__pycache__'} -- readers are using the cached version.")
+    except Exception as e:  # noqa: BLE001 - an unimportable mirror is itself the finding
+        bad |= fail(f"the mirror does not import: {type(e).__name__}: {e}")
 
     if bad:
         print("\nThe Python mirror no longer matches the C++ that writes the records.")

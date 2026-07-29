@@ -21,6 +21,7 @@ target_link_libraries(critical_path
     # build question and selection is a runtime one; this is the same conflation HAVE_ROCE made.
     holoscan::ops::bayer_demosaic
     capture
+    workload
     common
     roi_reduce
     nbody

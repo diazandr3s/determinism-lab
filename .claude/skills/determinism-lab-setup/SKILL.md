@@ -19,6 +19,23 @@ their numbers comparable.
 Run `determinism-lab-onboard` first. This skill assumes you know the machine's GPUs, capture
 path and what its container image supports.
 
+## Work from the laptop, over SSH — not on the device
+
+The builds RUN on the device; they have to, since binaries and engines are architecture-specific.
+But drive them from your workstation and keep the source there. Three reasons, in order of how
+badly they bite:
+
+1. **The laptop's tree is the source of truth and the sync is one-way.** Deployment is
+   `rsync --checksum src/ <host>:~/determinism-lab/src/`. Edit on the device and the next sync
+   silently reverts it — no conflict, no warning, just a confusing hour wondering why a fix
+   "didn't take".
+2. **A compile on a measurement host inflates that host's own latency.** Cores are not isolated
+   here, so building while it measures means measuring your own build.
+3. The dashboard, the registry and these skills all live on the laptop. Splitting a session
+   across two machines is how an edit ends up in the one place nothing reads.
+
+Agent session on the laptop; `ssh` / `rsync` / `docker run` out to the device.
+
 ## 1. Sync the source
 
 The device builds from its own copy of the tree, so it must actually be up to date.

@@ -13,11 +13,21 @@ establishes.
 Work in this order. Each step's output decides the next one, so resist the urge to skip ahead
 to building.
 
-## 0. Is it registered in the dashboard? Check FIRST
+**Run this from a laptop or workstation, reaching the device over SSH — not from a session on
+the device itself.** The image build runs there, but everything that decides what to build lives
+on the workstation: the source tree that gets rsynced out (one-way, so an edit made on the device
+is silently reverted by the next sync), the dashboard, the registry, and these skills. A devkit
+is also frequently headless or remote, and a compile on a host that is measuring inflates that
+host's own latency.
 
-The dashboard holds the lab's device registry. A machine that is not in it will never appear in
-the UI no matter how perfectly the rest of this goes — thirty seconds here saves discovering that
-after an hour of building.
+## 0. Which machine, and is the dashboard holding it?
+
+**The prompt wins.** If the request names an address — "set up 10.21.11.106", "onboard
+igx-thor-t5000 at 10.0.0.7" — that is the machine, and any family named with it is the
+operator's call. Do not go looking in the registry for what to work on; look there only to find
+out whether it is already known.
+
+Only when no address was given does the registry answer "what needs onboarding":
 
 ```bash
 python3 - <<'PY'
@@ -29,11 +39,28 @@ for h in pp.load_registry():
 PY
 ```
 
-- **Present?** Note its `host_id`. Everything downstream uses it — `--host-id`, run filenames, and
-  the wire record's host byte. Carry on to step 1.
-- **Absent?** Register it before continuing, preferably the way a user would: start the dashboard
-  (`cd determinism-lab/dashboard/server && python3 server.py`) and use **Settings → Add New Host
-  Device**. Adding the entry to `env/registry.json` directly works too — same file.
+Either way the order does not change: **the dashboard first, then the device.** It holds the
+registry, so a machine onboarded without it is a machine that never appears in the UI — and you
+find that out after an hour of building rather than in the first minute.
+
+### If the address came from the prompt and is not registered
+
+Start the dashboard if it is not up (`cd determinism-lab/dashboard/server && python3 server.py`),
+then register the machine before touching it:
+
+```bash
+curl -s -X POST http://localhost:8000/hosts \
+  -d '{"op":"add","alias":"<ip-or-alias>","name":"<short name>","family":"<slug-or-auto>"}'
+```
+
+`family` is a slug from `FAMILIES` (`igx-thor-t7000`, `igx-thor-t5000`, `dgx-spark`) when the
+prompt named one — that is trusted and needs no probe, so a box that is powered off can still be
+registered as what the operator says it is. Use `"auto"` when they did not: the dashboard asks the
+machine over SSH. Anything it cannot place is registered as unrecognised, which is a legitimate
+state (K3 off, conservative sizing), not a failure to fix.
+
+Note the returned `host_id`. Everything downstream uses it — `--host-id`, run filenames, and the
+wire record's host byte.
 
 Do **not** set `setup_complete` by hand. It flips on its own the first time the machine produces
 records, and that is the only version of the flag that stays honest: data is the proof that the

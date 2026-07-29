@@ -39,6 +39,41 @@ receiver the image supports:
 **Availability is a build question, selection is a runtime one.** Conflating them is what made
 the Spark permanently "not RoCE-capable" (below) and what a compile-time `#ifdef` cannot express.
 
+## CoE, properly tested at last (2026-07-29)
+
+The earlier CoE conclusion was reached from a run that **could not have received a frame either
+way**: `FusaCoeCaptureOp` declares `Parameter<uint32_t> timeout_` with no default, `HsbSource`
+never set it, and the graph died at activation with `MetaParameter: value for 'timeout' is not
+set`. The bridge was never asked for anything.
+
+With that fixed (`Arg("timeout", 1000)`), the host stack now completes end to end:
+
+```
+CoE: interface=mgbe0_0 bridge mac=00:00:5e:00:53:01     <- read from enumeration metadata
+configure: start=41152, bytes_per_line=5120, width=3840, height=2160, format=1
+Opened NvFusaCapture channel 4
+configure_coe: Enabling 1722 COE: channel=4, frame_size=11100352, pixel_width=5120
+[error] CoE capture failed (error = 5)
+```
+
+and the kernel:
+
+```
+capture-coe-channel coe-chan-0: CoE capture status failed: -110
+[RCE] CoE: close mgbe=0 chan=4 irq=154
+```
+
+**So the original conclusion survives a fair test.** Everything host-side works — the NIC and bridge
+MAC come out of enumeration automatically, the FuSa channel opens, DMA and IRQ are allocated, the
+1722 CoE enable is written to the bridge — and then `-110` (`ETIMEDOUT`): nothing arrives.
+
+The difference is that it is now *evidence* rather than an assumption. Previously we could not
+distinguish "the bridge sends nothing" from "our graph never started". Now the host side is
+demonstrably complete and the bridge is demonstrably silent.
+
+Incidental confirmation: the bridge MAC here (`00:00:5e:00:53:01`) is the same one observed
+answering PTP on this port, so enumeration and the PTP client agree about which device this is.
+
 ## What we learned
 
 ### 1. `HAVE_ROCE` was never detecting what its message claimed

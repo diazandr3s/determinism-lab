@@ -170,6 +170,10 @@ case "$ACTION" in
     [ -n "${CRITICAL_SMS:-}" ]    && APP_FLAGS+=(--critical-sms "$CRITICAL_SMS")
     # PTP_MONITOR=1 samples the FPGA's offset-from-master once a second alongside the run, which
     # is what separates clock drift from real latency growth from PTP being knocked over.
+    # TRANSPORT selects the ingest at RUNTIME (auto|roce|sockets|coe|v4l2) instead of the
+    # old compile-time #ifdef. "coe" is opt-in: auto deliberately never picks it, because
+    # availability in the build is not evidence it works on the wire.
+    [ -n "${TRANSPORT:-}" ]       && APP_FLAGS+=(--transport "$TRANSPORT")
     [ -n "${PTP_MONITOR:-}" ]     && APP_FLAGS+=(--ptp-monitor)
     # LATENCY_PROBE=1 steps the sensor gain periodically; the frame the change lands in
     # gives TRUE end-to-end latency, independent of any timestamp.

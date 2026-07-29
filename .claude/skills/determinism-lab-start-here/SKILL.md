@@ -55,11 +55,19 @@ of those five sentences describes your symptom is most of the diagnosis.
 
 ## The two pages
 
-**Hosts** — one tab per device: status, device family, controls, flow diagram, the four charts.
-**Experiments** — the benchmark queue and results, all devices at once (comparing what is queued
-on two machines is the usual reason to be there). A **flashing dot** on the Experiments button
-means something is registered and *not running* — i.e. you queued it and never pressed Run. A
-queue that is actively running does not light it.
+**Hosts** — one tab per device: status, device family, controls, flow diagram, the four charts, and
+**Register Experiment** directly beneath them. Registering lives here rather than on the
+Experiments page because what you register is the configuration *staged in the controls above it* —
+put that button anywhere else and it is no longer obvious what "this configuration" refers to.
+
+**Experiments** — one table for the whole lab, a row per registered point per repeat and a column
+per span, with a **Start Experiment** button that runs every device's queue. A **flashing dot** on
+the Experiments button means something is registered and *not running* — i.e. you queued it and
+never pressed Start. A queue that is actively running does not light it.
+
+Runs are sequential across devices, one machine at a time. They contend for nothing physical, so
+parallel would be faster — but a measurement nobody is watching is a measurement nobody trusts, and
+two progress bars advancing at once is how a failed launch on the second machine goes unnoticed.
 
 The aggregator needs passwordless SSH to every host it is given. It spawns one long-lived
 `tail` per stream, so if you kill it uncleanly those can be orphaned on the devices — check for
@@ -183,12 +191,14 @@ knowing before concluding a control "did nothing".
 The charts show what a machine is doing now. The **Benchmark** section answers the other question
 — what a configuration measures, reproducibly, so it can go in a table next to another one.
 
-- **Register Experiment** adds the configuration currently *staged in the controls* — not what is
-  running — to that host's queue, with a label, a repeat count and a sample target. Dial in a
-  config, register, change one thing, register again: the queue is your matrix. Registering never
-  disturbs a run in progress, and the queue is persisted, so it survives an aggregator restart.
-- **Run Benchmark** runs the queue in order. Each point is launched, given a settle window, then
-  sampled to its target, and the results table fills in as it goes.
+- **Register Experiment** (Hosts page) adds the configuration currently *staged in the controls* —
+  not what is running — to that host's queue, with a label, a repeat count and a sample target. The
+  device's name is prepended to the label automatically, because one table now holds points from
+  every machine and a bare label does not say which box produced it. Dial in a config, register,
+  change one thing, register again: the queue is your matrix. Registering never disturbs a run in
+  progress, and the queue is persisted, so it survives an aggregator restart.
+- **Start Experiment** (Experiments page) runs every device's queue in order. Each point is
+  launched, given a settle window, then sampled to its target, and the table fills in as it goes.
 
 Two decisions inside that loop are worth knowing, because they are what make the rows comparable:
 

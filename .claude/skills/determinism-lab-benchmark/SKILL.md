@@ -146,14 +146,24 @@ mechanical ones for you: a fixed sample count per point, a settle window discard
 a warm restart for every point including the first, and a capture bound to one run id so two runs
 can never blend into one row.
 
-Set the controls to a configuration, click **Register Experiment**, change one thing, register
-again — the queue is your matrix. Then **Run Benchmark**. Defaults are 2000 samples and a 10 s
-settle per point (~40 s each), both configurable per experiment; repeats default to 1.
+Registering happens **on the Hosts page**, directly under the controls you just set: configure the
+device, click **Register Experiment**, change one thing, register again — the queue is your matrix.
+The label is automatically prefixed with the device's name, because every point from every machine
+ends up in one table and "nbody 32k · K1+K2" does not say which box produced it. Defaults are 2000
+samples and a 10 s settle per point (~40 s each), both configurable per experiment; repeats default
+to 1.
 
-Each result row carries its full configuration, source, GPU and **the clock-lock state at the time
-it was taken**, and is flagged if the GPU was unlocked or the capture came up short. Export to CSV
-or JSON from the table. Results are also written to `results/benchmarks/` beside the aggregator as
-they are collected.
+Running happens **on the Experiments page**, which is one table for the whole lab: a row per
+registered point per repeat, a column per span. **Start Experiment** runs every device's queue, one
+machine at a time, and the cells fill in as the driver reaches them. The p50 / p99 / std / max
+selector applies to the whole table at once — deliberately, because reading p50 on one row against
+p99 on another is the mistake the page exists to prevent.
+
+Each row carries its full configuration, source, GPU and **the clock-lock state at the time it was
+taken**, and is flagged `ABORTED`, `SHORT` or `UNLOCKED` when it is not comparable with its
+neighbours. Hover a label for the config it ran with, and the `done` pill for sample count, dropped
+frames, share over budget and when it was measured. Export to CSV or JSON from the table. Results
+are also written to `results/benchmarks/` beside the aggregator as they are collected.
 
 What the driver does *not* decide for you is still yours: whether the comparison is one variable,
 whether the configuration is inside budget, whether n supports the percentile you are about to

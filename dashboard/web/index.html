@@ -291,17 +291,10 @@
   .bbar > i { display: block; height: 100%; background: var(--crit); transition: width .25s; }
   /* Results. A wide table in a narrow pane is worse than a scrollable one -- the numbers must
      stay on one line each or they cannot be compared down a column. */
-  .rtabs { display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0 4px; }
   .rtab { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
           cursor: pointer; border: 1px solid var(--edge); background: #21262d; color: var(--muted);
           text-decoration: none; display: inline-block; line-height: 1.5; }
   .rtab:hover { border-color: #58a6ff; }
-  .rtab.on { color: var(--bg); }
-  .rtab.on.r-c { background: var(--crit); border-color: var(--crit); }
-  .rtab.on.r-p { background: var(--ok); border-color: var(--ok); }
-  .rtab.on.r-t { background: var(--tran); border-color: var(--tran); }
-  .rtab.on.r-a { background: var(--load); border-color: var(--load); }
-  .rtab.on.r-s { background: var(--text); border-color: var(--text); }
   .rwrap { overflow-x: auto; }
   table.res { border-collapse: collapse; font-size: 11.5px; width: 100%;
               font-variant-numeric: tabular-nums; }
@@ -314,6 +307,22 @@
                      text-overflow: ellipsis; }
   table.res tr:hover td { background: #161b22; }
   table.res td.na { color: var(--muted); }
+  /* ---------------- experiments page ---------------- */
+  /* Start/Stop, the statistic selector and the exports live on one line above the table, because
+     they are the only three things you do here and none of them is worth a section. */
+  .exphead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .expmeasure { display: flex; align-items: center; gap: 4px; margin-left: auto;
+                font-size: 11px; color: var(--muted); }
+  .mbtn { font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
+          cursor: pointer; border: 1px solid var(--edge); background: #21262d; color: var(--muted);
+          font-variant-numeric: tabular-nums; }
+  .mbtn:hover { border-color: #58a6ff; }
+  .mbtn.on { background: var(--text); border-color: var(--text); color: var(--bg); }
+  table.res th .unit { display: block; font-weight: 600; color: var(--crit); letter-spacing: 0;
+                       text-transform: none; font-size: 10px; }
+  /* The point being measured right now, so the eye lands on it without hunting the progress bar. */
+  table.res tr.rrun td { background: #172033; }
+  .exphead + .bprog { margin-bottom: 10px; }
   /* A row measured on an unlocked GPU, or one that never reached its sample target, is not
      comparable with the rest. Flagged in the table itself rather than in a footnote nobody
      reads once the numbers are on screen. */
@@ -839,10 +848,11 @@ function mkPane(hostId) {
     <div id="panebody-${hostId}">
       <div class="tags" id="tags-${hostId}"></div>
       <div class="controls" id="controls-${hostId}"></div>
-      <!-- The benchmark section used to sit here. It now lives on the Experiments page:
-           registering a sweep and watching a live latency chart are different activities, and
-           having the form between the controls and the flow diagram meant scrolling past a
-           thing you were not using to reach the thing you were. -->
+      <!-- REGISTERING belongs here, directly under the config and knobs you just set: the whole
+           gesture is "dial in a configuration, then capture it". Only the results table and the
+           run controls moved to the Experiments page, because reading numbers and comparing
+           devices is a different activity from configuring one. -->
+      <div id="bench-${hostId}"></div>
       <div class="flow" id="flow-${hostId}"></div>
       <div class="mtabs" id="mtabs-${hostId}"></div>
       ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
@@ -872,13 +882,173 @@ function mkPane(hostId) {
 // All devices are shown at once rather than following the Hosts tab selection: comparing what is
 // queued on one machine with what is queued on another is the normal reason to be on this page,
 // and a tab strip here would hide exactly that.
-function mkExpBlock(hostId) {
-  const el = document.createElement("section");
-  el.className = "expblock";
-  el.id = `expblock-${hostId}`;
-  el.innerHTML = `<h3 id="expname-${hostId}">${hostName(hostId)}</h3>` +
-                 `<div id="bench-${hostId}"></div>`;
-  document.getElementById("experiments-body").appendChild(el);
+// THE EXPERIMENTS PAGE: one table, every device, one row per registered point.
+//
+// Rows appear the moment something is registered and fill in as the driver reaches them, so the
+// same table answers "what have I queued" and "what did it measure" -- which are the same
+// question a few minutes apart. Columns are the four spans; the metric shown across all of them
+// is one choice (p50 / p99 / std / max), because comparing p50 on one row against p99 on another
+// is the mistake this page exists to prevent.
+function renderExperiments(hosts) {
+  const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
+  const run = ids.map(h => (hosts[h].bench || {}).run).find(r => r && r.active) || null;
+
+  // Flatten: every queued point from every host, with its results (one per repeat) attached.
+  const rows = [];
+  for (const hid of ids) {
+    const b = hosts[hid].bench || {queue: [], results: []};
+    for (const exp of (b.queue || [])) {
+      const done = (b.results || []).filter(r => r.experiment_id === exp.id);
+      for (let rep = 1; rep <= exp.repeats; rep++) {
+        rows.push({hid, exp, rep, res: done.find(r => r.repeat === rep) || null});
+      }
+    }
+    // Results whose experiment has since been unregistered still belong in the table: the run
+    // happened, and silently dropping measured rows because the queue was tidied would be the
+    // worst kind of quiet data loss.
+    for (const r of (b.results || [])) {
+      if (!(b.queue || []).some(e => e.id === r.experiment_id)) {
+        rows.push({hid, exp: {id: r.experiment_id, label: r.label, repeats: r.repeats,
+                              samples: r.samples_target}, rep: r.repeat, res: r, orphan: true});
+      }
+    }
+  }
+
+  const anyQueued = ids.some(h => ((hosts[h].bench || {}).queue || []).length);
+  const el = document.getElementById("experiments-body");
+  const key = JSON.stringify([rows.map(r => [r.hid, r.exp.id, r.rep, !!r.res]),
+                              run && [run.phase, run.index, run.repeat, run.captured, run.message],
+                              expStat]);
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+
+  if (!rows.length) {
+    el.innerHTML = `<div class="homecard"><h3>No registered experiments</h3>
+      <p>Go to a device on the <b>Hosts</b> page, set the app configuration and knobs you want to
+         measure, then press <b>Register Experiment</b> underneath them.</p>
+      <p class="qmeta">Register again with one thing changed and you have a comparison; the
+         queue becomes your matrix. Every point is labelled with the device it came from.</p></div>`;
+    return;
+  }
+
+  const M = expStat;   // p50 | p99 | std | max, chosen by the selector above the table
+  const cell = (r, span) => {
+    if (!r.res) return `<td class="na">—</td>`;
+    const s = (r.res.spans || {})[span];
+    // "n/a" and "—" are different facts and the table must not blur them: n/a means this machine
+    // cannot produce that span at all (no hardware timestamp on the webcam path), — means it has
+    // simply not been measured yet.
+    if (!s) return `<td class="na">n/a</td>`;
+    return `<td>${s[M] != null ? s[M].toFixed(2) : "—"}</td>`;
+  };
+  const running = (r) => run && run.host_id === r.hid && run.point === r.exp.label
+                         && run.repeat === r.rep;
+  const statusOf = (r) => {
+    // A row that aborted, fell short of its sample target, or was taken on an unlocked GPU is not
+    // comparable with its neighbours, and that has to be visible where the numbers are rather than
+    // in a footnote nobody reads once there is a table on screen.
+    //
+    // The rest of the provenance -- sample count, dropped frames, share over budget, when -- hangs
+    // off the "done" pill as a tooltip instead of its own columns. Those numbers say whether the
+    // row can be TRUSTED, which is a question you ask about one row at a time; the four spans are
+    // what you compare DOWN a column, and giving both equal width would bury the comparison.
+    if (r.res) {
+      const g = (r.res.spans || {}).compute || {};
+      const why =
+        `n = ${g.n ?? 0} of ${r.res.samples_target ?? "?"} samples\n` +
+        `dropped: ${r.res.gaps ?? 0} frames\n` +
+        `over budget: ${r.res.deadline_miss_pct == null ? "n/a"
+          : r.res.deadline_miss_pct + "% of " + (r.res.budget_ms ?? 16.67) + " ms"}\n` +
+        `measured: ${r.res.at || "?"}`;
+      return (r.res.aborted
+                ? `<span class="rflag bad" title="${esc(r.res.aborted)}">ABORTED</span>`
+                : `<span class="okpill" title="${esc(why)}">done</span>`) +
+        (r.res.short && !r.res.aborted
+          ? `<span class="rflag" title="The capture stopped before reaching its sample target — ` +
+            `usually the pipeline dropping frames because it is over budget.">SHORT</span>` : ``) +
+        (r.res.clocks && r.res.clocks.locked === false
+          ? `<span class="rflag" title="GPU clocks were NOT locked for this run, so it is not ` +
+            `comparable with a locked one — the governor was free to move underneath it.">` +
+            `UNLOCKED</span>` : ``);
+    }
+    if (running(r)) return `<span class="qmeta">${esc(run.phase)}…</span>`;
+    return `<span class="qmeta">queued</span>`;
+  };
+
+  const total = run ? run.total : 0;
+  const doneFrac = run
+    ? Math.min(1, (run.index + (run.target ? run.captured / run.target : 0)) / Math.max(1, total))
+    : 0;
+
+  el.innerHTML =
+    `<div class="homecard">
+      <div class="exphead">
+        ${run
+          ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
+          : `<button class="btn start" ${anyQueued ? "" : "disabled"}
+               onclick="benchRunAll('run_all')" title="Runs every queued point on every device, in order, repeats included. Each point is launched, allowed to settle, then sampled to its target.">Start Experiment</button>`}
+        <span class="expmeasure">show
+          ${["p50", "p99", "std", "max"].map(m =>
+            `<button class="mbtn${m === M ? " on" : ""}" onclick="setExpStat('${m}')">${m}</button>`).join("")}
+        </span>
+        <a class="rtab" href="/benchmark/export?fmt=csv" download>Export CSV</a>
+        <a class="rtab" href="/benchmark/export?fmt=json" download>Export JSON</a>
+        ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
+      </div>
+      ${run ? `<div class="bprog"><span class="phase">${run.phase}</span>
+          <span>${run.point ? esc(run.point) : ""}</span>
+          ${run.total ? `<span class="qmeta">point ${Math.min(run.index + 1, run.total)}/${run.total}${run.repeat ? ` · repeat ${run.repeat}` : ""}${run.phase === "capturing" ? ` · ${run.captured}/${run.target} samples` : ""}</span>` : ""}
+          <span class="bbar"><i style="width:${(doneFrac * 100).toFixed(1)}%"></i></span>
+          ${run.message ? `<span class="qmeta">${esc(run.message)}</span>` : ""}</div>` : ""}
+      <div class="rwrap"><table class="res"><thead><tr>
+        <th>Experiment</th><th>Rep</th>
+        <th title="sensor readout + transport; unavailable on webcam hosts">Photon→Memory<br><span class="unit">${M} ms</span></th>
+        <th title="CSI unpack + demosaic">Frame Prep<br><span class="unit">${M} ms</span></th>
+        <th title="the application kernel">Critical Compute<br><span class="unit">${M} ms</span></th>
+        <th title="Depth Anything, end to end">AI Workload<br><span class="unit">${M} ms</span></th>
+        <th>Status</th><th></th>
+      </tr></thead><tbody>` +
+      rows.map(r =>
+        `<tr${running(r) ? ` class="rrun"` : ``}>` +
+        `<td class="lbl" title="${esc(JSON.stringify((r.res || r.exp).config || {}))}">${esc(r.exp.label)}</td>` +
+        `<td class="na">${r.rep}/${r.exp.repeats}</td>` +
+        cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
+        `<td>${statusOf(r)}</td>` +
+        // Removing a queued point mid-run would reshuffle the schedule under the driver's feet,
+        // so the control is simply absent while anything is running.
+        `<td>${r.orphan || run ? "" :
+          `<button class="qdel" title="remove" onclick="benchPost(${r.hid},{action:'unregister',id:${r.exp.id}})">✕</button>`}</td>` +
+        `</tr>`).join("") +
+      `</tbody></table></div>
+    </div>`;
+}
+
+// Start every device's queue, or stop whatever is running. The driver runs one host at a time --
+// two machines measuring at once would contend for nothing shared, but the operator's attention
+// is shared, and a sequential run is the one whose progress bar means something.
+function benchRunAll(action) {
+  fetch("/benchmark", {method: "POST", headers: {"Content-Type": "application/json"},
+                       body: JSON.stringify({action})}).catch(() => {});
+}
+
+// Results are also written to results/benchmarks/ on this machine, so clearing here loses the
+// table, not the measurements — but a table someone spent bench minutes on still deserves the ask.
+function clearAllResults() {
+  if (confirm("Delete all benchmark results, on every device?")) benchRunAll("clear_results_all");
+}
+
+// Which STATISTIC the experiments table shows, across all four span columns at once.
+//
+// The spans are the columns, so the only choice left is p50 / p99 / std / max -- and it is
+// deliberately ONE choice for the whole table, because reading p50 on one row against p99 on
+// another is precisely the error this page exists to prevent. p50 by default: it is the number
+// people mean by "how fast is it", and the tail lives one click away.
+let expStat = "p50";
+
+function setExpStat(m) {
+  expStat = m;
+  const el = document.getElementById("experiments-body");
+  if (el) el.dataset.key = "";     // force a repaint with the new statistic
 }
 
 function mkTab(hostId) {
@@ -1058,9 +1228,14 @@ function drawHist(canvas, vals, p99, color) {
 // A RUNNING queue does not count as pending: it is already doing what you asked, and a flashing
 // reminder for something in progress is noise.
 function updatePendingDot(hosts) {
-  const pending = Object.values(hosts).some(h => {
+  // "Registered and not running" is a fact about the LAB, not about one device. A run spans every
+  // device's queue but only the machine currently being measured carries `run` in its snapshot, so
+  // asking each host in isolation would light the dot for the two that are merely waiting their
+  // turn -- the dot would flash hardest exactly while the driver is working.
+  const active = Object.values(hosts).some(h => h.bench && h.bench.run && h.bench.run.active);
+  const pending = !active && Object.values(hosts).some(h => {
     const b = h.bench;
-    return b && b.queue && b.queue.length && !(b.run && b.run.active);
+    return b && b.queue && b.queue.length;
   });
   const dot = document.getElementById("pending-dot");
   if (dot && dot.hidden === pending) dot.hidden = !pending;
@@ -1141,10 +1316,11 @@ image, build the apps and engines, then run the smoke test.</pre>
 
 function render(msg) {
   renderHome(msg.hosts);
+  renderExperiments(msg.hosts);
   updatePendingDot(msg.hosts);
   for (const [hid, h] of Object.entries(msg.hosts)) {
     const hostId = +hid;
-    if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); mkExpBlock(hostId); }
+    if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); }
     if (activeHost === null) setActive(hostId);
     const p = panes[hostId];
     // Keep showing what the user asked for until the probe confirms it (or we time out and let
@@ -1159,9 +1335,6 @@ function render(msg) {
     // from Settings shows up -- the next payload carries the new name and the tab follows.
     const tn = document.getElementById(`tab-name-${hostId}`);
     if (tn && tn.textContent !== hostName(hostId)) tn.textContent = hostName(hostId);
-    // The Experiments heading carries the same name, so a rename shows in both places.
-    const en = document.getElementById(`expname-${hostId}`);
-    if (en && en.textContent !== hostName(hostId)) en.textContent = hostName(hostId);
     if (!ui[hostId]) {
       // first sight: seed the desired config from whatever's actually running. `desired` is what
       // the buttons show (sticky); `applied` is what the running pipeline was last (re)started
@@ -1825,22 +1998,9 @@ function refresh(hostId) {
 // the lot — the driver launches each point, waits out the settle window and takes a fixed number
 // of samples, so every row is comparable with every other.
 
-// Which measurement the results table is showing. Global rather than per-host for the same reason
-// the chart tabs are: comparing machines means looking at the same span on each. Starts on the
-// summary because the first question of a results table is "did these configurations hold", which
-// needs all four spans at once; the per-span tabs are for when you already know which one moved.
-let benchMeasure = "s";
 // Per-host registration form state, kept out of the DOM so a stream tick cannot wipe what is
 // half-typed in it.
 const benchForm = {};
-
-const RES_TABS = [
-  {key: "s", label: "Summary"},
-  {key: "c", field: "compute",   label: "Critical Compute"},
-  {key: "p", field: "prep",      label: "Frame Preparation"},
-  {key: "t", field: "transport", label: "Photon → Memory"},
-  {key: "a", field: "ai",        label: "AI Workload"},
-];
 
 function bform(hostId) {
   return benchForm[hostId] || (benchForm[hostId] = {label: "", repeats: 1, samples: 0});
@@ -1851,12 +2011,6 @@ function setBench(hostId, field, value) {
   f[field] = field === "label" ? value : Math.max(0, parseInt(value, 10) || 0);
   // Deliberately no re-render: these are text inputs and rebuilding the row would take the
   // caret with it.
-}
-
-function setBenchMeasure(key) {
-  benchMeasure = key;
-  for (const hid of Object.keys(panes)) { const p = panes[hid]; if (p) p.lastBenchKey = null; }
-  if (activeHost !== null) refreshBench(activeHost);
 }
 
 function benchPost(hostId, body) {
@@ -1884,7 +2038,13 @@ function registerExperiment(hostId) {
                   // Carried for the label and the exported table, not for the launcher.
                   rtos: !!d.rtos, pin: !!d.pin, greenctx: !!d.greenctx,
                   cam: !!d.cam, depth: !!d.depth};
-  benchPost(hostId, {action: "register", config, label: f.label,
+  // The host's name goes in front of every label, always. One table now holds points from every
+  // device, and "nbody 32k · K1+K2" says nothing about which machine produced it -- which is
+  // exactly the comparison the table exists to make. Prepending here rather than at render time
+  // means the name travels with the row into the CSV export too.
+  const prefix = hostName(hostId);
+  const label = f.label ? `${prefix} · ${f.label}` : prefix;
+  benchPost(hostId, {action: "register", config, label,
                      repeats: f.repeats || 1, samples: f.samples || 0});
   f.label = "";
   const el = document.getElementById(`blabel-${hostId}`);
@@ -1900,13 +2060,19 @@ function refreshBench(hostId) {
   // Repaint key: the queue, the driver's progress, and the result count. Without this the whole
   // section would be replaced 15 times a second and the inputs would be untypeable — the same
   // failure that made the measurement tabs unclickable.
+  // A run covers every device's queue, but only the machine currently being measured carries it in
+  // its snapshot -- so "is a benchmark running" has to be asked of the whole lab. Otherwise the two
+  // machines waiting their turn would let you delete points the driver has already scheduled.
+  const active = Object.values(last).some(x => x && x.bench && x.bench.run && x.bench.run.active);
+  // Repaint key: the queue, the driver's progress, and the result count. Without this the whole
+  // section would be replaced 15 times a second and the inputs would be untypeable — the same
+  // failure that made the measurement tabs unclickable.
   const key = [b.queue.map(e => `${e.id}:${e.repeats}:${e.samples}`).join(","),
                run ? `${run.phase}|${run.index}|${run.repeat}|${run.captured}|${run.message}` : "-",
-               b.results.length, benchMeasure, activeHost].join("~");
+               b.results.length, active, activeHost].join("~");
   if (p.lastBenchKey === key) return;
   p.lastBenchKey = key;
 
-  const active = !!(run && run.active);
   const settle = b.settle_s ?? 10;
   const dflt = b.default_samples ?? 2000;
 
@@ -1971,85 +2137,16 @@ function refreshBench(hostId) {
       `Registering never disturbs a run in progress.">Register Experiment</button>` +
     `</div>` +
 
+    // Registered points for THIS host, so you can see what you have already queued without
+    // leaving the page you are configuring on. Running them, and reading the numbers, is the
+    // Experiments page's job.
     queueHtml +
-
-    `<div class="cfgrow"><span class="rowlabel">Run</span>` +
-      (active
-        ? `<button class="btn stop" onclick="benchPost(${hostId},{action:'stop'})">Stop Benchmark</button>`
-        : `<button class="btn start tip" ${b.queue.length ? "" : "disabled"} ` +
-          `onclick="benchPost(${hostId},{action:'run'})" data-tip="` +
-          `Runs every registered point, in order, repeats included.&#10;` +
-          `Each point is launched, given ${settle} s to settle, then sampled to its target. Every ` +
-          `measured point is a WARM restart, including the first — if the app is not already up, ` +
-          `one cold start is done first and thrown away, so no point is penalised by an FPGA ` +
-          `reset the others did not pay.&#10;` +
-          `The last configuration is left running when it finishes.&#10;` +
-          `Lock the GPU clocks before trusting any of it — see the pill next to the status.` +
-          `">Run Benchmark</button>`) +
-      `<button class="btn sm" ${active || !b.queue.length ? "disabled" : ""} ` +
-      `onclick="benchPost(${hostId},{action:'clear_queue'})">Clear Queue</button>` +
-      progress +
-    `</div>` +
-
-    (b.results.length ? benchResultsHtml(hostId, b) : "") +
+    `<div class="cfgrow"><span class="qmeta">` +
+      (b.queue.length
+        ? `Queued here. Run them from the <b>Experiments</b> page — it drives every device.`
+        : ``) +
+    `</span></div>` +
     `</div></details>`;
-}
-
-function benchResultsHtml(hostId, b) {
-  const rows = b.results;
-  const tabs = RES_TABS.map(t =>
-    `<button class="rtab r-${t.key}${t.key === benchMeasure ? " on" : ""}" ` +
-    `onclick="setBenchMeasure('${t.key}')">${t.label}</button>`).join("");
-  const head = benchMeasure === "s"
-    // The summary is the "did this configuration hold" view: the headline span's p50 and p99,
-    // then the three things that say whether the number can be trusted at all.
-    ? ["Experiment", "n", "Critical p50", "Critical p99", "AI p50", "Prep p50", "Photon→Mem p50",
-       "Dropped", "Over budget", "When"]
-    : ["Experiment", "n", "min", "p50", "p90", "p99", "max", "std", "When"];
-  const body = rows.map(r => {
-    const flags =
-      (r.aborted ? `<span class="rflag bad" title="${esc(r.aborted)}">ABORTED</span>` : "") +
-      (r.short && !r.aborted ? `<span class="rflag" title="The capture stopped before reaching ` +
-        `its sample target — usually the pipeline dropping frames because it is over budget.">` +
-        `SHORT</span>` : "") +
-      (r.clocks && r.clocks.locked === false
-        ? `<span class="rflag" title="GPU clocks were NOT locked for this run, so it is not ` +
-          `comparable with a locked one — the governor was free to move underneath it.">` +
-          `UNLOCKED</span>` : "");
-    const label = `<td class="lbl" title="${esc(JSON.stringify(r.config))}">` +
-      `${esc(r.label)}${r.repeats > 1 ? ` <span class="qmeta">#${r.repeat}</span>` : ""}${flags}</td>`;
-    const num = v => v === null || v === undefined
-      ? `<td class="na">–</td>` : `<td>${v}</td>`;
-    if (benchMeasure === "s") {
-      const g = k => (r.spans && r.spans[k]) || {};
-      return `<tr>${label}${num(g("compute").n)}${num(g("compute").p50)}${num(g("compute").p99)}` +
-        `${num(g("ai").p50)}${num(g("prep").p50)}${num(g("transport").p50)}` +
-        `${num(r.gaps)}${num(r.deadline_miss_pct === null ? null : r.deadline_miss_pct + "%")}` +
-        `<td class="na">${esc(r.at || "")}</td></tr>`;
-    }
-    const field = RES_TABS.find(t => t.key === benchMeasure).field;
-    const s = (r.spans && r.spans[field]) || {};
-    if (!s.n) {
-      return `<tr>${label}<td class="na" colspan="8">not measured on this run — ` +
-        `${field === "transport"
-          ? "photon→memory needs the sensor bridge's own timestamp; the webcam path has none"
-          : field === "ai" ? "the AI workload was off" : "no samples"}</td></tr>`;
-    }
-    return `<tr>${label}${num(s.n)}${num(s.min)}${num(s.p50)}${num(s.p90)}${num(s.p99)}` +
-      `${num(s.max)}${num(s.std)}<td class="na">${esc(r.at || "")}</td></tr>`;
-  }).join("");
-  return `<div class="rtabs">${tabs}` +
-    `<span style="flex:1"></span>` +
-    `<a class="rtab" href="/benchmark/export?fmt=csv&host_id=${hostId}" download>Export CSV</a>` +
-    `<a class="rtab" href="/benchmark/export?fmt=json&host_id=${hostId}" download>Export JSON</a>` +
-    `<button class="rtab" onclick="if(confirm('Delete all benchmark results for this machine?'))` +
-    `benchPost(${hostId},{action:'clear_results'})">Clear</button></div>` +
-    `<div class="rwrap"><table class="res"><thead><tr>` +
-    head.map(x => `<th>${x}</th>`).join("") + `</tr></thead><tbody>${body}</tbody></table></div>` +
-    `<div class="qempty">All values in milliseconds. "Dropped" counts frames the pipeline never ` +
-    `delivered during the capture window; "Over budget" is the share of frames whose whole ` +
-    `host-side path (arrival → result ready) exceeded the ${(rows[0] || {}).budget_ms ?? 16.67} ms ` +
-    `frame period. Hover an experiment for its full configuration.</div>`;
 }
 
 function esc(s) {

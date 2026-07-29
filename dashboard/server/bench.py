@@ -245,21 +245,30 @@ class Bench:
 
     # -- driver --------------------------------------------------------------------------------
 
-    def start(self, host_id):
+    def start(self, host_ids):
+        """Run the queues of `host_ids`, in the order given, as ONE run.
+
+        One run rather than one per host, even when several machines are selected. They do not
+        contend for anything physical, so parallel would be faster -- but a measurement you are not
+        watching is a measurement nobody trusts, and two progress bars advancing at once is how a
+        failed launch on machine B goes unnoticed while you read machine A. Sequential also keeps
+        the operator's own laptop out of the picture: one ssh tail under load at a time.
+        """
         with self._lock:
             if self.run and self.run.get("active"):
                 return False, "a benchmark is already running"
             points = []
-            for exp in self.queue.get(host_id, []):
-                for r in range(exp["repeats"]):
-                    points.append((exp, r + 1))
+            for host_id in host_ids:
+                for exp in self.queue.get(host_id, []):
+                    for r in range(exp["repeats"]):
+                        points.append((host_id, exp, r + 1))
             if not points:
                 return False, "no experiments registered"
-            self.run = {"active": True, "host_id": host_id, "total": len(points), "index": 0,
+            self.run = {"active": True, "host_id": points[0][0], "total": len(points), "index": 0,
                         "point": None, "repeat": 0, "phase": "starting", "captured": 0,
                         "target": 0, "started_at": time.time(), "message": "", "batch": []}
         self._stop.clear()
-        threading.Thread(target=self._drive, args=(host_id, points), daemon=True).start()
+        threading.Thread(target=self._drive, args=(points,), daemon=True).start()
         return True, ""
 
     def stop(self):
@@ -273,40 +282,48 @@ class Bench:
             if self.run:
                 self.run.update(kw)
 
-    def _drive(self, host_id, points):
+    def _drive(self, points):
         try:
-            self._drive_inner(host_id, points)
+            self._drive_inner(points)
         except Exception as exc:  # a crashed driver must not look like a finished one
             import traceback
             traceback.print_exc()
             self._set(active=False, phase="failed", message=f"driver error: {exc}")
         finally:
-            self._captures.pop(host_id, None)
+            for host_id in {p[0] for p in points}:
+                self._captures.pop(host_id, None)
             with self._lock:
                 if self.run:
                     self.run["active"] = False
                 self._save()
 
-    def _drive_inner(self, host_id, points):
-        # Every measured point is a WARM restart, including the first. A cold start does an FPGA
-        # reset and PTP re-convergence on the sensor-bridge hosts; a warm one does not. Mixing the
-        # two inside a matrix would make point 1 incomparable to the rest for no benefit, so if
-        # the app is not already up we bring it up once, throw that run away, and measure only
-        # warm restarts from then on.
-        if not self._running(host_id):
-            self._set(phase="priming", message="cold start (discarded) so every point is warm")
-            self._launch(host_id, "start", points[0][0]["config"])
-            if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
-                self._set(active=False, phase="failed",
-                          message="the app never came up for the priming start")
-                return
-
-        for i, (exp, repeat) in enumerate(points):
+    def _drive_inner(self, points):
+        primed = set()
+        for i, (host_id, exp, repeat) in enumerate(points):
             if self._stop.is_set():
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
-            self._set(index=i, point=exp["label"], repeat=repeat, phase="launching",
-                      captured=0, target=exp["samples"], message="")
+            self._set(host_id=host_id, index=i, point=exp["label"], repeat=repeat,
+                      phase="launching", captured=0, target=exp["samples"], message="")
+
+            # Every measured point is a WARM restart, including the first. A cold start does an
+            # FPGA reset and PTP re-convergence on the sensor-bridge hosts; a warm one does not.
+            # Mixing the two inside a matrix would make point 1 incomparable to the rest for no
+            # benefit, so the first time we touch a machine we bring it up once, throw that run
+            # away, and measure only warm restarts from then on. Once per HOST, not once per run:
+            # a queue spanning three machines needs three primings, and using the first machine's
+            # would leave the other two with a cold row at the top of their block.
+            if host_id not in primed:
+                primed.add(host_id)
+                if not self._running(host_id):
+                    self._set(phase="priming",
+                              message="cold start (discarded) so every point is warm")
+                    self._launch(host_id, "start", exp["config"])
+                    if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
+                        self._set(active=False, phase="failed",
+                                  message="the app never came up for the priming start")
+                        return
+                    self._set(phase="launching", message="")
             prev_run = (self._host_state(host_id) or {}).get("run_id")
             self._launch(host_id, "restart", exp["config"])
             if not self._wait_live(host_id, prev_run, LAUNCH_TIMEOUT_WARM):

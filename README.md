@@ -204,9 +204,11 @@ measurements — nothing to tick off.
 ### 4. Measure
 
 Everything from here is the UI. **Hosts** is one tab per device — status, device family,
-controls, flow diagram, the four charts. **Experiments** holds the benchmark queue and results
-for every device at once; a flashing dot on that button means something is registered and not
-running, i.e. you queued it and never pressed Run. See `determinism-lab-benchmark`.
+controls, flow diagram, the four charts, and **Register Experiment** underneath them.
+**Experiments** is one table for the whole lab: a row per registered point, a column per span, and
+a **Start Experiment** button that runs every device's queue. A flashing dot on that button means
+something is registered and not running, i.e. you queued it and never pressed Start. See
+`determinism-lab-benchmark`.
 
 When something misbehaves at any point above, go to `determinism-lab-troubleshoot` — it maps
 symptoms to causes and is deliberately not part of this sequence.
@@ -237,10 +239,12 @@ The live charts answer *"what is this machine doing right now"*. The **Benchmark
 the other question: *"what does this configuration measure, reproducibly, so it can go in a table
 next to another one"*.
 
-Register the configuration staged in the controls, change one thing, register again — the queue
-becomes your matrix — then run it. Each point is launched, given a settle window, and sampled to a
-fixed target. Results carry their full config, source, GPU and **the clock-lock state at the time
-they were taken**, and export to CSV or JSON.
+Register the configuration staged in a device's controls, change one thing, register again — the
+queue becomes your matrix. The two halves live on different pages on purpose: you register on the
+**Hosts** page, under the controls you just set, and run on the **Experiments** page, which holds
+one table for every device so the comparison you queued is the comparison you read. Each point is
+launched, given a settle window, and sampled to a fixed target. Results carry their full config,
+source, GPU and **the clock-lock state at the time they were taken**, and export to CSV or JSON.
 
 Defaults, with the reasoning that produced them (`dashboard/server/bench.py`):
 

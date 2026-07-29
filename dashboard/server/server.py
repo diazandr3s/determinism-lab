@@ -210,6 +210,18 @@ class Handler(BaseHTTPRequestHandler):
     def _benchmark(self, host_id, body):
         """Registry + driver control. One endpoint, an `action` field, same shape as /control."""
         action = body.get("action", "")
+        # Whole-lab actions come first, because they are not addressed to a host. The Experiments
+        # page drives every device at once, so it has no host_id to send -- rejecting these on the
+        # host check below would 400 the only button on that page.
+        if action == "run_all":
+            ok, err = BENCH.start(sorted(HOSTS))
+            return self._json({"ok": ok, "error": err}, 200 if ok else 409)
+        if action == "stop":
+            BENCH.stop()
+            return self._json({"ok": True})
+        if action == "clear_results_all":
+            BENCH.clear_results()
+            return self._json({"ok": True})
         if host_id not in HOSTS:
             return self._json({"ok": False, "error": "unknown host"}, 400)
         if action == "register":
@@ -229,11 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             BENCH.clear_results(host_id)
             return self._json({"ok": True})
         if action == "run":
-            ok, err = BENCH.start(host_id)
+            ok, err = BENCH.start([host_id])
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
-        if action == "stop":
-            BENCH.stop()
-            return self._json({"ok": True})
         return self._json({"ok": False, "error": "unknown action"}, 400)
 
     def do_GET(self):

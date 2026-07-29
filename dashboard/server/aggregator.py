@@ -34,25 +34,18 @@ WINDOW = 2000
 CHART = 600
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
-# host_id -> (ssh alias, remote results dir)
-HOSTS = {
-    1: ("t7000", "~/determinism-lab/results"),
-    2: ("mini", "~/determinism-lab/results"),
-    3: ("spark", "~/determinism-lab/results"),
-}
-
-# Per-host front-end for run_app.sh. The Spark has no HSB; it runs the USB webcam
-# via Holoscan's V4L2 op (same critical-path measurement). Others default to roce.
-HOST_SOURCE = {3: "v4l2"}
-
-# Per-host TensorRT engine. Engines are GPU-ARCHITECTURE specific, so there is no shared default
-# that works: the T7000's is built for the RTX PRO 6000 (sm_120) and the Mini's for the Thor iGPU
-# (sm_110). Pointing the Mini at the T7000's engine is what made it refuse to start with the AI
-# workload at all. The Spark is left to run_app.sh's v4l2 default (a fixed-shape DAv2 ViT-S).
+# Every per-host fact now lives in ONE place. See platform_profile.py for what belongs there and
+# what deliberately does not (anything the machine can report about itself).
 #
-# Measured on the Thor iGPU with this DA3-BASE engine: 294=32% of the 16.7 ms frame budget,
-# 504=64%, 714=116%, 1008=268%, 1400=637% -- roughly 3x the dGPU's numbers, so 714 (the default
-# elsewhere) is already OVER budget here. That is a legitimate demo state, not a fault.
+# This file used to carry seven host-keyed dicts and index.html carried three more -- ten tables,
+# in two languages, describing the same machines. Two of them had to agree ACROSS that boundary
+# and nothing checked it, which is how the Mini ended up missing from the green-context table and
+# K3 became a silent no-op on that host.
+from platform_profile import PROFILES, greenctx_split
+
+# Derived, not duplicated: keeps the (alias, results dir) call sites reading as they did.
+HOSTS = {hid: (p.alias, p.results_dir) for hid, p in PROFILES.items()}
+
 # Per-host TensorRT engines, keyed by MODEL. Engines are GPU-ARCHITECTURE specific, so there is
 # no shared default that works -- pointing a host at another machine's engine makes the AI
 # workload refuse to start. Every host carries the same two models so the antagonist can be
@@ -71,51 +64,9 @@ HOST_SOURCE = {3: "v4l2"}
 AI_MODELS = ["DA3-SMALL", "DA3-BASE"]
 DEFAULT_AI_MODEL = "DA3-BASE"
 
-HOST_ENGINE = {
-    1: {"DA3-SMALL": "/work/models/da3_DA3-SMALL_dgpu.engine",
-        "DA3-BASE":  "/work/models/da3_DA3-BASE_dgpu.engine"},
-    2: {"DA3-SMALL": "/work/models/da3_DA3-SMALL_igpu.engine",
-        "DA3-BASE":  "/work/models/da3_DA3-BASE_igpu.engine"},
-    3: {"DA3-SMALL": "/work/models/da3_DA3-SMALL_gb10.engine",
-        "DA3-BASE":  "/work/models/da3_DA3-BASE_gb10.engine"},
-}
-
-# Per-host HSB facts. Discovered the hard way: with the wrong expander configuration the link
-# comes up, PTP converges, the receiver starts and then no frames arrive, silently.
-HSB = {
-    1: {"ip": "192.168.0.3", "expander": 1},   # T7000, RoCE receiver
-    2: {"ip": "192.168.0.2", "expander": 0},   # Mini, LinuxReceiverOp (no RDMA NIC)
-}
-
-# Per-host green-context (K3) SM split (critical, load). Defaults in the app target the T7000
-# dGPU (188 SMs -> [16,168]). The Spark's GB10 has 48 SMs and realizes 16-SM groups, so it needs
-# [16,32] (composable from 3x16); [8,40] is NOT realizable on GB10's grouping.
-# (critical, load) SM split per host; the pair must sum to the device's real SM count, since the
-# UI slider derives "Rest" from that total. T7000 dGPU = 188, Spark GB10 = 48.
-#
-# The Mini was MISSING from this table, and the consequence was silent: with no CRITICAL_SMS in
-# the environment the app fell back to its compiled default of [16, 172], which does not fit a
-# 20-SM Thor iGPU, so it logged "requested SM split exceeds device SM count; skipping green
-# context" and ran on. K3 looked enabled in the UI and did nothing at all. A knob that degrades
-# quietly is worse than one that is greyed out.
-GREENCTX_SMS = {1: (16, 172), 2: (4, 16), 3: (16, 32)}
-
-# Measured floor for the critical partition with the N-BODY kernel, per host, in SMs. Applied when
-# a caller asks for K3 without naming a split -- the dashboard always names one, so this is the
-# default an API caller or a script gets.
-#
-# env/nbody_knee_sweep.md (T7000 dGPU, 188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
-# nothing measurable above it, while 16 costs 2x even at 16k bodies and ~6x from 64k up, and drops
-# the workload the pipeline can carry from ~128k bodies to ~64k. ROI is flat across the whole SM
-# range, so it keeps 16 -- genuinely free, and it leaves the most for the antagonist.
-#
-# Not extrapolated to hosts without their own measurement: "47 of 188" generalises either as an
-# absolute count or as a quarter of the device, and on the Spark's 48-SM GB10 those disagree by 3x.
-NBODY_CRITICAL_SMS = {1: 47}
-
-# nvidia-smi index of the GPU the app actually runs on. NOTE this is NOT the CUDA ordinal:
-# on the T7000, CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
-NVSMI_INDEX = {1: 1, 2: 0, 3: 0}
+# Engine paths, HSB cabling, green-context geometry, the measured N-body SM floor and the
+# nvidia-smi index all moved to platform_profile.py, where each machine is described once. The
+# reasoning that used to live in these comments moved with them.
 
 _lock = threading.Lock()
 # Every `ssh ... tail -f` we spawn, so they can be reaped on exit. Without this, killing the
@@ -458,7 +409,7 @@ def run_poller(host_id, alias, rdir, switch):
         if newest and newest != cur:
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
-        g, gpu = host_probe(alias, NVSMI_INDEX.get(host_id, 0))
+        g, gpu = host_probe(alias, PROFILES[host_id].nvsmi_index)
         with _lock:
             state[host_id]["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items()
@@ -734,7 +685,7 @@ def snapshot():
             # yet, so the row stays stable across offline/live instead of flickering.
             run_source = metrics_wire.SOURCE_NAMES.get(cfg.get("source"))
             if run_source is None:
-                run_source = "usb" if HOST_SOURCE.get(host_id) == "v4l2" else "roce"
+                run_source = "usb" if PROFILES[host_id].source == "v4l2" else "roce"
             transport_available = run_source != "usb"
 
             out["hosts"][host_id] = {
@@ -750,6 +701,12 @@ def snapshot():
                 # so the UI never has to keep its own copy of the model set in step with ours.
                 "ai_model": st["ai_model"] or DEFAULT_AI_MODEL,
                 "ai_models": AI_MODELS,
+                # The machine's own description: device family, front-end, green-context geometry
+                # and the measured N-body SM floor. Sent for the same reason ai_models is -- so
+                # the browser never keeps a second copy of a fact that lives here. index.html used
+                # to carry three per-host tables of its own, one of which had to stay in step with
+                # the server's across a language boundary, with nothing checking that it did.
+                "profile": PROFILES[host_id].ui_dict() if host_id in PROFILES else None,
                 # Whether the two-process build EXISTS here, probed from the host rather than
                 # assumed. None while unprobed, so the UI can fall back instead of greying out a
                 # capability the machine may well have.
@@ -1006,10 +963,10 @@ def launch(host_id, action, body):
     # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
     # server when their CUDA context is created -- the daemon must be up before the app starts.
     mps = "1" if body.get("mps") else ""
-    hsb = HSB.get(host_id, {})
+    profile = PROFILES.get(host_id)
     hsb_env = ""
-    if hsb:
-        hsb_env = f" HOLOLINK_IP={hsb['ip']} EXPANDER={hsb['expander']}"
+    if profile and profile.hsb_ip is not None:
+        hsb_env = f" HOLOLINK_IP={profile.hsb_ip} EXPANDER={profile.expander}"
     # Model choice, coerced to a known value so nothing from the client reaches the ssh
     # command line. Falls back to the default rather than erroring: an unknown model should
     # start something sensible, not refuse to run.
@@ -1017,21 +974,22 @@ def launch(host_id, action, body):
     if ai_model not in AI_MODELS:
         ai_model = DEFAULT_AI_MODEL
     engine_env = ""
-    engines = HOST_ENGINE.get(host_id)
+    engines = profile.engines if profile else {}
     if engines:
         engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
-    env = (f"SOURCE={HOST_SOURCE.get(host_id, 'roce')} HOST_ID={host_id} GPU={gpu} "
+    source = profile.source if profile else "roce"
+    env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
     # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
     # per-host default. Clamped server-side too -- an unrealizable split does not fail
     # politely, it dies at graph activation.
-    if host_id in GREENCTX_SMS:
-        crit_sms, load_sms = GREENCTX_SMS[host_id]
+    split = greenctx_split(host_id)
+    if split:
+        crit_sms, load_sms = split
         total = crit_sms + load_sms
-        if kernel == "nbody":
-            crit_sms = NBODY_CRITICAL_SMS.get(host_id, crit_sms)
-            load_sms = total - crit_sms
+        if kernel == "nbody" and profile.nbody_critical_sms:
+            crit_sms, load_sms = greenctx_split(host_id, profile.nbody_critical_sms)
         try:
             req = int(body.get("critical_sms") or 0)
         except (TypeError, ValueError):

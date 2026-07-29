@@ -442,19 +442,15 @@ const MEASURED_GPU_INDEX = {1: 1, 2: 0, 3: 0};
 // that is not predictable from outside — observed flags:1 on Thor and flags:0 on GB10 for
 // otherwise similar requests — and a split the driver calls realizable can still die at graph
 // activation. scripts/probe_greenctx.py reports the driver's view; the grid below is what ran.
-const GREENCTX_GEOM = {
-  1: {total: 188, step: 4,  min: 4},    // T7000 dGPU, RTX PRO 6000. 16/47/94/141 all validated in use
-  2: {total: 20,  step: 2,  min: 2},    // Thor iGPU. All nine even splits 2..18 launched and ran at 60 fps
-  // GB10's realizable set is NOT a uniform grid: 4, 12, 16, 24 work but 8 FAILS
-  // ("available groups: 4 ... num_requested_partitions: 2"), because the derived min_sm_count of 8
-  // needs six groups and the driver offers four. `step` cannot express that, so this stays at the
-  // coarse value whose points are all known good rather than offering 8 and crashing.
-  3: {total: 48,  step: 16, min: 16},   // DGX Spark GB10
-};
-// Where the slider starts when the kernel has no measured floor of its own. Must agree with the
-// aggregator's GREENCTX_SMS — they are two copies of one fact, and the pair is a drift risk worth
-// collapsing once the server publishes geometry to the UI.
-const GREENCTX_DEFAULT = {1: 16, 2: 4, 3: 16};
+// Green-context geometry, the measured N-body floor and the device family now arrive FROM THE
+// SERVER, in each host's payload under `profile` (see dashboard/server/platform_profile.py).
+//
+// They used to be three const tables right here, and the one below this comment carried its own
+// warning: "Must agree with the aggregator's GREENCTX_SMS — they are two copies of one fact, and
+// the pair is a drift risk worth collapsing once the server publishes geometry to the UI." That
+// is what happened. Adding a machine is now one entry on the server and nothing at all here.
+function profileOf(hostId) { return (last[hostId] && last[hostId].profile) || null; }
+function geomOf(hostId) { const p = profileOf(hostId); return (p && p.greenctx) || null; }
 // The four measurement spans, in pipeline order for the tab strip. `key` matches the DOM ids
 // created by mkRow and the stats_/chart_ field suffixes from the aggregator.
 // `key` is the DOM/tab id; `field` is the aggregator's stats_/chart_ suffix. These differ, and
@@ -1309,9 +1305,9 @@ function refresh(hostId) {
           "ROI Mean does not care at all: flat at ~0.5 ms across the whole SM range."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
         // The SM slider only appears when the knob is on, mirroring the N-Body bodies dial.
-        (d.greenctx && cap.greenctx && GREENCTX_GEOM[hostId]
+        (d.greenctx && cap.greenctx && geomOf(hostId)
           ? (() => {
-              const geom = GREENCTX_GEOM[hostId];
+              const geom = geomOf(hostId);
               const cur = clampSms(hostId, d.critical_sms);
               return `<span class="slider tip" data-tip="` +
                 `How many SMs the CRITICAL branch gets; the AI branch gets the rest.&#10;` +
@@ -1319,7 +1315,8 @@ function refresh(hostId) {
                 `realize on this GPU — an unrealizable split does not fail politely, it dies at ` +
                 `graph activation.&#10;` +
                 `The slider starts at the measured default for the selected kernel — 16 for ROI, ` +
-                `which is flat across 16→141, and ${NBODY_CRITICAL_SMS[hostId] ? "~47" : "16"} ` +
+                `which is flat across 16→141, and ` +
+                `${(profileOf(hostId) || {}).nbody_critical_sms || geom.default_critical} ` +
                 `for N-Body. Move it and it stays where you put it, including across a kernel ` +
                 `change.&#10;` +
                 `Below its floor N-Body does not fall off a cliff, it hits a CEILING: the cost is ` +
@@ -1790,28 +1787,15 @@ function setAiModel(hostId, value) {
   refresh(hostId);
 }
 
-// Measured floor for the critical partition, per host, for the N-Body kernel.
-//
-// From env/nbody_knee_sweep.md (T7000 dGPU, 188 SMs, 2000 samples/point): N-Body needs ~47 SMs and
-// gets nothing measurable from more — 47 matches unpartitioned across the whole 16k–192k range,
-// while 16 costs 2x even at 16k and ~6x from 64k up, and drops the workload the pipeline can carry
-// from ~128k bodies to ~64k. So 16 was the wrong default for this kernel, everywhere, not just at
-// the one body count where the cliff was first noticed.
-//
-// Deliberately NOT extrapolated to the other GPUs. "47 of 188" could generalise as an absolute SM
-// count or as roughly a quarter of the device, and on the Spark's 48-SM GB10 those give 47
-// (unrealizable) and 16 (what it already uses) — a 3x disagreement with nothing to break the tie.
-// Hosts with no measurement keep 16 until they have one. A guess wearing a measured value's
-// clothes is worse than an unchanged default, because nobody re-checks it.
-const NBODY_CRITICAL_SMS = {1: 47};   // host_id -> measured floor, in SMs
-
 // Where the slider starts for a given kernel. ROI Mean is flat across the whole SM range (0.45–0.52
-// ms from 16 to 141 SMs), so 16 is genuinely free there and leaves the most for the antagonist,
-// which is what the demo is about.
+// ms from 16 to 141 SMs), so the host's default is genuinely free there and leaves the most for the
+// antagonist, which is what the demo is about. N-Body has a measured floor instead — see
+// env/nbody_knee_sweep.md, and platform_profile.py for which hosts have one.
 function defaultSms(hostId, kernel) {
-  const base = GREENCTX_DEFAULT[hostId] ?? 16;
-  const want = kernel === "nbody" ? (NBODY_CRITICAL_SMS[hostId] ?? base) : base;
-  const geom = GREENCTX_GEOM[hostId];
+  const prof = profileOf(hostId);
+  const geom = geomOf(hostId);
+  const base = (geom && geom.default_critical) ?? 16;
+  const want = kernel === "nbody" ? ((prof && prof.nbody_critical_sms) ?? base) : base;
   if (!geom) return want;
   // Snapped onto the host's realizable grid, so e.g. the measured 47 lands on 48 on the dGPU's
   // 4-SM grid. Rounding UP past the floor is the safe direction; an unrealizable split does not
@@ -1820,7 +1804,7 @@ function defaultSms(hostId, kernel) {
 }
 
 function clampSms(hostId, v) {
-  const geom = GREENCTX_GEOM[hostId];
+  const geom = geomOf(hostId);
   if (!geom) return v;
   let n = Number.isFinite(+v) ? +v : geom.step * Math.max(1, Math.round(16 / geom.step));
   n = Math.round(n / geom.step) * geom.step;
@@ -1828,7 +1812,7 @@ function clampSms(hostId, v) {
 }
 
 function setSms(hostId, value, live) {
-  const geom = GREENCTX_GEOM[hostId];
+  const geom = geomOf(hostId);
   const n = clampSms(hostId, value);
   // Once the slider has been moved by hand, the kernel-dependent default stops applying: the
   // point of a sweep is to sit on a value the default disagrees with, and having it snap back

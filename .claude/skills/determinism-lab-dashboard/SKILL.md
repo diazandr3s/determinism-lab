@@ -32,26 +32,39 @@ strays after repeated restarts.
 
 ## Add a machine
 
-Several small tables in `aggregator.py`, each recording one fact. Fill in the ones that apply:
+**One entry in `dashboard/server/platform_profile.py`.** That is the whole edit — the browser is
+*told* the machine's geometry, so `index.html` carries no per-host table at all.
 
-| Table | Holds | Needed when |
+| Field | Holds | Needed when |
 |---|---|---|
-| `HOSTS` | ssh alias + remote results dir | always |
-| `HOST_SOURCE` | front-end, if not the sensor bridge | webcam hosts |
-| `HOST_ENGINE` | **architecture-specific** engine paths, keyed by model | any host running the AI workload |
-| `HSB` | bridge IP + expander configuration | sensor-bridge hosts |
-| `GREENCTX_SMS` | (critical, load) SM split | hosts where K3 is used |
-| `NVSMI_INDEX` | nvidia-smi index of the measured GPU | multi-GPU hosts |
+| `alias` | ssh alias (the IP belongs in `~/.ssh/config`, not here) | always |
+| `device_family` | e.g. `IGX Thor T7000` — shown in the UI | always |
+| `source` | front-end, if not the sensor bridge | webcam hosts |
+| `engines` | **architecture-specific** engine paths, keyed by model | any host running the AI workload |
+| `hsb_ip` / `expander` | bridge IP + expander configuration | sensor-bridge hosts |
+| `greenctx` | realizable SM geometry: total / step / min / default | hosts where K3 is used |
+| `nbody_critical_sms` | **measured** SM floor for N-Body | only where it has been swept |
+| `nvsmi_index` | nvidia-smi index of the measured GPU | multi-GPU hosts |
 
-Two of these bite if you get them wrong:
+This used to be seven tables here plus three more in `index.html` — ten, in two languages, for
+one machine. Two of them had to agree across that boundary and nothing checked it, which is
+exactly how the Mini went missing from the green-context table and **K3 became a silent no-op on
+that host**: the app fell back to a compiled default that did not fit a 20-SM iGPU, logged
+`skipping green context`, and carried on with the knob showing as enabled.
 
-- **`HOST_ENGINE`** — engines are architecture-specific. Pointing a host at another machine's
+Three of these bite if you get them wrong:
+
+- **`nbody_critical_sms` is measured, not derived.** Do not extrapolate it to a new host. "47 of
+  188" generalises either as an absolute count or as a quarter of the device, and on a 48-SM GB10
+  those disagree by 3x. Leave it `None` until that host has its own sweep; a guess wearing a
+  measured value's clothes is worse than an unchanged default, because nobody re-checks it.
+- **`engines`** — engines are architecture-specific. Pointing a host at another machine's
   engine makes the AI workload refuse to start. There is no sensible shared default. It is a map
   per host, keyed by model (`DA3-SMALL`, `DA3-BASE`), because the UI lets you switch antagonist
   model at runtime — every host should carry both so the comparison stays like for like. The AI
   Workload control is a single dropdown whose first entry is `OFF`, so "no antagonist" and
   "which antagonist" are one choice rather than two.
-- **`HSB` expander configuration** — the value differs per camera. With the wrong one everything
+- **`expander`** — the value differs per camera. With the wrong one everything
   looks healthy (link up, PTP converged, receiver started) and then **no frames arrive, silently**.
   If a bridge host produces nothing and logs nothing, check this first.
 

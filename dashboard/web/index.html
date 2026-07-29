@@ -87,6 +87,22 @@
   .expblock { margin: 16px 18px; border: 1px solid var(--edge); border-radius: 10px;
               background: var(--panel); padding: 4px 14px 14px; }
   .expblock h3 { margin: 12px 0 2px; font-size: 14px; }
+  /* Home */
+  .homecard { margin: 16px 18px; border: 1px solid var(--edge); border-radius: 10px;
+              background: var(--panel); padding: 16px 18px; max-width: 860px; }
+  .homecard h3 { margin: 0 0 8px; font-size: 15px; }
+  .homecard p { margin: 6px 0; line-height: 1.55; }
+  .homecount { font-size: 15px; margin-bottom: 10px; }
+  .homecount b { font-size: 22px; }
+  .homelist { border-collapse: collapse; width: 100%; }
+  .homelist td { padding: 5px 12px 5px 0; border-top: 1px solid var(--edge); font-size: 13px; }
+  .okpill { color: #3fb950; font-size: 12px; font-weight: 600; }
+  .warnpill { color: #e0a33e; font-size: 12px; font-weight: 600; }
+  /* A prompt meant to be copied into an agent, so it reads as input rather than as output. */
+  .prompt { background: #12171e; border: 1px solid var(--edge); border-radius: 7px;
+            padding: 10px 12px; font-size: 12.5px; white-space: pre-wrap; color: var(--text);
+            margin: 8px 0; }
+  .homehint { opacity: .82; }
   .danger { color: #f2707a; border-color: #4a2226 !important; }
   #probe-result { margin: 6px 0; white-space: pre-wrap; }
   /* Device family, left of Status. Deliberately understated: it is context for reading
@@ -413,14 +429,22 @@
        splitting them is not decoration, it is what stops the measurement you came to look at
        being three scrolls below a form you are not using right now. -->
   <nav id="pages">
-    <button class="pagebtn active" data-page="hosts">Hosts</button>
+    <button class="pagebtn active" data-page="home">Home</button>
+    <button class="pagebtn" data-page="hosts">Hosts</button>
     <button class="pagebtn" data-page="experiments">Experiments<span class="pending" id="pending-dot" hidden></span></button>
   </nav>
   <span class="buildstamp" title="UI build loaded in THIS browser. If it does not change after a reload, you are running a cached page — hard-reload (Cmd-Shift-R).">ui __BUILD_STAMP__</span>
   <button id="settings-btn" class="pagebtn" title="Onboard a machine, rename one, or remove one.">⚙ Settings</button>
 </header>
 
-<section class="page" id="page-hosts">
+<!-- Home. What someone sees the first time they open this having just cloned the repo, when
+     there is nothing to chart and every other page would be blank. It answers the only two
+     questions they have: what is here, and what do I do next. -->
+<section class="page" id="page-home">
+  <div id="home-body"></div>
+</section>
+
+<section class="page" id="page-hosts" hidden>
   <div id="tabs"></div>
   <div id="panes"></div>
   <div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock scale (fixed across tabs, for comparison)</label></div>
@@ -499,7 +523,7 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest("#pages .pagebtn");
   if (b) showPage(b.dataset.page);
 });
-window.addEventListener("hashchange", () => showPage(location.hash.slice(1) || "hosts"));
+window.addEventListener("hashchange", () => showPage(location.hash.slice(1) || "home"));
 
 // ---------------------------------------------------------------------------------------------
 // Settings drawer: rename a machine, change what kind we think it is, remove it, or add one.
@@ -1042,7 +1066,81 @@ function updatePendingDot(hosts) {
   if (dot && dot.hidden === pending) dot.hidden = !pending;
 }
 
+// The Home page. Deliberately the landing page, because the first time anyone opens this there
+// is nothing to chart — and a blank Hosts page with no tabs answers none of the questions a new
+// user actually has, which are "is anything registered?" and "what do I do next?".
+//
+// It states the count first because that is the single fact that decides everything else: zero
+// means go to Settings, some-but-unprovisioned means go and run the agents, all-ready means go
+// and measure.
+function renderHome(hosts) {
+  const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
+  const profs = ids.map(id => (hosts[id].profile) || {});
+  const ready = profs.filter(p => p.setup_complete !== false).length;
+  const pending = profs.length - ready;
+  const el = document.getElementById("home-body");
+
+  const key = `${ids.join(",")}|${ready}|${pending}|${profs.map(p => p.name).join(",")}`;
+  if (el.dataset.key === key) return;   // static content; repaint only when the lab changes
+  el.dataset.key = key;
+
+  const list = ids.length
+    ? `<table class="homelist"><tbody>` + ids.map((id, i) => {
+        const p = profs[i];
+        const set = p.setup_complete !== false;
+        return `<tr><td><b>${hostName(id)}</b></td>` +
+          `<td class="qmeta">${p.device_family || "—"}</td>` +
+          `<td class="qmeta">${p.address || p.alias || ""}</td>` +
+          `<td>${set ? `<span class="okpill">ready</span>`
+                     : `<span class="warnpill">needs setup</span>`}</td></tr>`;
+      }).join("") + `</tbody></table>`
+    : "";
+
+  // What to do next depends only on the counts, so there is exactly one instruction on screen
+  // rather than a menu of everything the lab can do.
+  let next;
+  if (!ids.length) {
+    next = `<h3>No devices registered yet</h3>
+      <p>Add the machine you want to measure: <b>⚙ Settings</b> (top right) →
+         <b>Add New Host Device</b>. You will need its IP address, and passwordless SSH to it
+         from this laptop.</p>
+      <p class="qmeta">Pick its device family if you know it, or choose <b>Other</b> and the
+         dashboard will ask the machine what it is.</p>`;
+  } else if (pending) {
+    next = `<h3>${pending} device${pending > 1 ? "s" : ""} registered but not set up</h3>
+      <p>Nothing has been built on ${pending > 1 ? "them" : "it"} yet. Bringing a device up is a
+         dozen steps, so hand it to an agent:</p>
+      <pre class="prompt">Onboard the device at &lt;ip&gt;: check what it can do, build its
+image, build the apps and engines, then run the smoke test.</pre>
+      <p class="qmeta">Its page here fills in on its own once it produces its first
+         measurements — nothing to tick off.</p>`;
+  } else {
+    next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>
+      <p>Go to <b>Hosts</b> to configure a run and press Start, or <b>Experiments</b> to queue
+         A/B comparisons and let the driver work through them.</p>`;
+  }
+
+  el.innerHTML =
+    `<div class="homecard">
+       <div class="homecount"><b>${ids.length}</b> device${ids.length === 1 ? "" : "s"} registered
+         ${ids.length ? `<span class="qmeta">· ${ready} ready · ${pending} needs setup</span>` : ""}
+       </div>
+       ${list}
+     </div>
+     <div class="homecard">${next}</div>
+     <div class="homecard homehint">
+       <h3>What this measures</h3>
+       <p>Four spans on one frame's journey — <b>photon→memory</b>, <b>frame preparation</b>,
+          <b>critical compute</b> and the <b>AI workload</b> — while a heavy model contends for
+          the same GPU. The determinism knobs (K1–K3) are there to be toggled one at a time so
+          you can watch which layer of jitter each one removes.</p>
+       <p class="qmeta">Run this dashboard on a laptop, never on the machine being measured: an
+          editor, a compile or a browser on the measured host lands in the measurement.</p>
+     </div>`;
+}
+
 function render(msg) {
+  renderHome(msg.hosts);
   updatePendingDot(msg.hosts);
   for (const [hid, h] of Object.entries(msg.hosts)) {
     const hostId = +hid;
@@ -2309,7 +2407,7 @@ function connect() {
 }
 // Restore the page from the URL before the first payload lands, so a reload does not flash Hosts
 // on its way to wherever you actually were.
-showPage(location.hash.slice(1) || "hosts");
+showPage(location.hash.slice(1) || "home");
 connect();
 </script>
 </body>

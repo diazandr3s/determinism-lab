@@ -23,40 +23,31 @@
 #include <thread>
 #include <utility>
 
-// HSB/RoCE front-end (T7000/Mini). Absent on the DGX Spark build (HAVE_HOLOLINK off).
+// HSB/IMX274 BRING-UP only (T7000/Mini) -- enumeration, the PTP registers and the sensor itself.
+// Absent on the DGX Spark build (HAVE_HOLOLINK off). The receiver and CSI-converter headers that
+// used to be here went with the ingest chain into src/capture; this file no longer names a single
+// hololink OPERATOR, which is the clearest sign the front-end really did move out.
 #ifdef HAVE_HOLOLINK
 #include <hololink/common/cuda_helper.hpp>
 #include <hololink/core/data_channel.hpp>
 #include <hololink/core/enumerator.hpp>
 #include <hololink/core/hololink.hpp>
 #include <hololink/core/logging.hpp>
-#include <hololink/operators/csi_to_bayer/csi_to_bayer.hpp>
-#include <hololink/operators/image_processor/image_processor.hpp>
-#include <hololink/operators/linux_receiver/linux_receiver_op.hpp>
-#ifdef HAVE_ROCE
-#include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
-#endif
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
 #endif
 
 #include <holoscan/holoscan.hpp>
-// Holoscan-only ops used by BOTH front-ends (the Depth Anything load branch and viz
-// run on every platform, HSB or USB), so these are never gated on hololink.
+// Holoscan ops used by the load branch and the viewers, which run on every platform.
+#include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
 #include <holoscan/operators/format_converter/format_converter.hpp>
 #include <holoscan/operators/holoviz/holoviz.hpp>
 #include <holoscan/operators/inference/inference.hpp>
-#include <holoscan/operators/v4l2_video_capture/v4l2_video_capture.hpp>
-#ifdef HAVE_HOLOLINK
-#include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
-#endif
 
 #include "knobs/knobs.hpp"
 
 #include "common/metrics_wire.hpp"
 #include "common/platform_probe.hpp"
-#include "operators/arrival_stamp/arrival_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
-#include "operators/gpu_load/null_sink.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
@@ -123,251 +114,29 @@ std::shared_ptr<holoscan::Operator> make_critical_op(
         holoscan::Arg("roi_width", 128), holoscan::Arg("roi_height", 128), stream_args);
 }
 
-// USB/V4L2 baseline (DGX Spark, or any host via --source v4l2). Reuses the exact
-// measurement tail of the HSB critical path:
-//   V4L2VideoCaptureOp -> ArrivalStampOp (t1) -> FormatConverterOp (RGBA8888 tensor)
-//     -> RoiReduceOp (128^2 mean) -> InstrumentationOp (t2).
-// No hololink dependency, so it builds on the Spark's Holoscan-only image.
-class UsbBaselineApp : public holoscan::Application {
-public:
-    UsbBaselineApp(std::string video_device, int32_t width, int32_t height,
-        std::string pixel_format, float frame_rate, int64_t frame_limit, bool enable_load,
-        const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
-        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload)
-        : video_device_(std::move(video_device))
-        , width_(width)
-        , height_(height)
-        , pixel_format_(std::move(pixel_format))
-        , frame_rate_(frame_rate)
-        , frame_limit_(frame_limit)
-        , enable_load_(enable_load)
-        , engine_path_(engine_path)
-        , metrics_(metrics)
-        , show_camera_(show_camera)
-        , show_depth_(show_depth)
-        , knobs_(knobs)
-        , workload_(workload)
-    {
-    }
-    UsbBaselineApp() = delete;
-
-    void compose() override
-    {
-        using namespace holoscan;
-
-        std::shared_ptr<Condition> condition;
-        if (frame_limit_) {
-            condition = make_condition<CountCondition>("count", frame_limit_);
-        } else {
-            condition = make_condition<BooleanCondition>("ok", true);
-        }
-
-        // K3 green context (null when off/unsupported -> empty ArgLists -> default streams).
-        auto gc = determinism_lab::make_green_context_pools(*this, knobs_);
-        ArgList crit_stream, load_stream;
-        if (gc.active) {
-            crit_stream.add(Arg("cuda_stream_pool", gc.critical));
-            load_stream.add(Arg("cuda_stream_pool", gc.load));
-        } else {
-            // Without K3 the operators fall back to GXF's INTERNAL default stream pool, whose
-            // max_size is 5. Frame preparation added three more stream-using operators to the
-            // critical branch and blew straight through it:
-            //   [error] CudaStreamPool reached capacity(5), could not allocate more streams
-            // which does not abort -- it just fails the allocation every frame and produces
-            // enormous spikes (122 ms observed). Give both branches an explicit, generously
-            // sized pool so the knob-off path is not quietly worse than the knob-on one.
-            crit_stream.add(Arg("cuda_stream_pool",
-                make_resource<CudaStreamPool>("sp_critical_default", 0, 0, 0, 1, 24)));
-            load_stream.add(Arg("cuda_stream_pool",
-                make_resource<CudaStreamPool>("sp_load_default", 0, 0, 0, 1, 24)));
-        }
-
-        // V4L2 capture converts to RGBA8888 by default (pass_through off). width/height/
-        // frame_rate=0 means "device default"; pixel_format is a fourcc string (e.g. YUYV).
-        auto source = make_operator<ops::V4L2VideoCaptureOp>("v4l2", condition,
-            Arg("device", video_device_), Arg("width", static_cast<uint32_t>(width_)),
-            Arg("height", static_cast<uint32_t>(height_)), Arg("frame_rate", frame_rate_),
-            Arg("pixel_format", pixel_format_),
-            Arg("allocator", make_resource<UnboundedAllocator>("v4l2_pool")));
-
-        auto stamp = make_operator<determinism_lab::ArrivalStampOp>("arrival_stamp");
-
-        // Critical branch: RGBA8888 passthrough into a named tensor so RoiReduceOp gets a
-        // TensorMap, then the same ROI-mean -> Benchmark tail as the HSB path.
-        auto format_converter = make_operator<ops::FormatConverterOp>("v4l2_fc",
-            Arg("in_dtype", std::string("rgba8888")), Arg("out_dtype", std::string("rgba8888")),
-            Arg("out_tensor_name", std::string("frame")),
-            Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_pool")), crit_stream);
-
-        // Selectable critical kernel (off / ROI mean / N-body).
-        auto critical_op = make_critical_op(*this, workload_, crit_stream);
-
-        // Frame-preparation boundary (tf). This path had NO prep stamp, so on the webcam hosts
-        // the Frame Preparation chart was permanently empty while the other rows filled -- and
-        // "critical compute" silently included the RGBA conversion, exactly the conflation the
-        // separate span exists to remove. The HSB path has stamped tf since the four-measurement
-        // work; this one was simply never updated to match.
-        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
-
-        // AI-branch latency channel (ai_ns). Also absent here, which is the other half of the
-        // same omission: with --load the antagonist ran and loaded the GPU, but nothing measured
-        // it, so the AI Workload chart stayed empty on this front-end too.
-        auto ai_channel = make_resource<determinism_lab::AiLatencyChannel>("ai_channel");
-
-        const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
-        auto instrumentation = make_operator<determinism_lab::InstrumentationOp>(
-            "instrumentation", Arg("record_capacity", record_capacity),
-            Arg("print_every", int64_t { 30 }), Arg("metrics_file", metrics_.metrics_file),
-            Arg("result_sync", metrics_.result_sync), Arg("ai_channel", ai_channel));
-
-        add_flow(source, stamp, { { "signal", "input" } });
-        add_flow(stamp, format_converter, { { "output", "source_video" } });
-        add_flow(format_converter, prep_stamp, { { "tensor", "input" } });
-        if (critical_op) {
-            add_flow(prep_stamp, critical_op, { { "output", "input" } });
-            add_flow(critical_op, instrumentation, { { "output", "input" } });
-        } else {
-            // "off": measure the bare pipeline with no critical compute at all.
-            add_flow(prep_stamp, instrumentation, { { "output", "input" } });
-        }
-
-        std::vector<std::shared_ptr<Operator>> critical_ops {
-            source, stamp, format_converter, prep_stamp, instrumentation,
-        };
-        if (critical_op) {
-            critical_ops.push_back(critical_op);
-        }
-        std::vector<std::shared_ptr<Operator>> load_ops;
-
-        // Optional camera-view Holoviz: a second consumer of the RGBA frame off the arrival
-        // stamp. Metadata OFF (like the HSB viz) so it never races the critical metadata.
-        if (show_camera_) {
-            auto holoviz_camera = make_operator<ops::HolovizOp>("holoviz_camera",
-                Arg("headless", false), Arg("framebuffer_srgb", true),
-                Arg("window_title", std::string("Determinism Lab -- Camera")));
-            holoviz_camera->enable_metadata(false);
-            add_flow(stamp, holoviz_camera, { { "output", "receivers" } });
-        }
-
-        // The load branch is scoped so the critical-branch thread pinning (K1/K2) below runs
-        // whether or not the antagonist is enabled.
-        if (enable_load_) {
-        // GPU-load branch (Depth Anything ViT-S) -- the antagonist that saturates the GPU
-        // against the critical path. Present on ALL platforms so the contention story is the
-        // same everywhere. The V4L2 frame is already RGBA8888, so unlike the Bayer/HSB path we
-        // need only a single FormatConverter to reach the engine input (RGB 518x518 float32).
-        auto fc_load = make_operator<ops::FormatConverterOp>("v4l2_fc_load",
-            Arg("in_dtype", std::string("rgba8888")),
-            Arg("out_tensor_name", std::string("preprocessed")),
-            Arg("out_dtype", std::string("float32")), Arg("resize_width", workload_.ai_input_size),
-            Arg("resize_height", workload_.ai_input_size), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
-            Arg("out_channel_order", std::vector<int> { 0, 1, 2 }),
-            Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_load_pool")), load_stream);
-
-        ops::InferenceOp::DataMap model_path_map;
-        model_path_map.insert("depth", engine_path_);
-        ops::InferenceOp::DataVecMap pre_processor_map;
-        pre_processor_map.insert("depth", { "preprocessed" });
-        ops::InferenceOp::DataVecMap inference_map;
-        inference_map.insert("depth", { "inference_output" });
-        auto da_inference = make_operator<ops::InferenceOp>("da_inference",
-            Arg("backend", std::string("trt")), Arg("model_path_map", model_path_map),
-            Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
-            Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
-            Arg("enable_fp16", true),
-            // The DA3 engine has dynamic height/width. Without this holoinfer treats the binding
-            // as fixed-rank and rejects Holoscan's rank-3 HWC tensor with "Input tensor
-            // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
-            // static DA2 engines worked and the dynamic DA3 one did not.
-            Arg("dynamic_input_dims", workload_.dynamic_input_dims),
-            // CUDA Graphs (on by default) are incompatible with this dynamic-shape path: TRT
-            // reports "CUDA Graphs enabled but allocated blocking CUDA stream; falling back to
-            // internally-created non-blocking stream", then enqueueV3 dies inside the capture
-            // with cudaErrorStreamCaptureInvalidated. Graph capture buys little here anyway --
-            // this is one big ViT enqueue per frame, not a long tail of small launches.
-            Arg("enable_cuda_graphs", false),
-            Arg("allocator", make_resource<UnboundedAllocator>("v4l2_inference_pool")),
-            load_stream);
-        load_ops = { fc_load, da_inference };
-
-        // Metadata OFF on the whole load/viz branch (discard-output antagonist): a second
-        // metadata-consuming fan-out off the stamp would race MetadataDictionary::update on
-        // the multithreaded scheduler (see the HSB load-branch note).
-        for (auto& op : { std::static_pointer_cast<holoscan::Operator>(fc_load),
-                 std::static_pointer_cast<holoscan::Operator>(da_inference) }) {
-            op->enable_metadata(false);
-        }
-
-        // AiStampOp opens the AI span at the same place the HSB path does: where the frame enters
-        // the branch, BEFORE any preprocessing, so ai_ns is the branch end to end rather than
-        // just the inference call.
-        auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
-            "ai_stamp", Arg("channel", ai_channel));
-        ai_stamp->enable_metadata(false);
-        add_flow(stamp, ai_stamp, { { "output", "input" } });
-        add_flow(ai_stamp, fc_load, { { "output", "source_video" } });
-        add_flow(fc_load, da_inference, { { "tensor", "receivers" } });
-
-        // Unconditional, for the same reason as the HSB path: gated on !show_depth_ it vanished
-        // from the graph whenever the depth viewer was on, taking the AI measurement with it.
-        auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
-            "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
-        ai_bench->enable_metadata(false);
-        add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
-
-        if (show_depth_) {
-            auto depth_colorize = make_operator<determinism_lab::DepthColorizeOp>("depth_colorize");
-            auto holoviz_depth = make_operator<ops::HolovizOp>("holoviz_depth",
-                Arg("headless", false), Arg("framebuffer_srgb", true),
-                Arg("window_title", std::string("Determinism Lab -- Depth")));
-            for (auto& op : { std::static_pointer_cast<holoscan::Operator>(depth_colorize),
-                     std::static_pointer_cast<holoscan::Operator>(holoviz_depth) }) {
-                op->enable_metadata(false);
-            }
-            add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
-            add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
-        }
-        }  // end if (enable_load_)
-
-        // K1/K2: pin the two branches onto their own worker threads/cores. On the Spark (non-RT
-        // DGX-OS kernel) K1 auto-degrades to default-priority pinning (have_rt_kernel=false).
-        determinism_lab::apply_thread_pinning(*this, knobs_, critical_ops, load_ops);
-    }
-
-private:
-    const std::string video_device_;
-    const int32_t width_;
-    const int32_t height_;
-    const std::string pixel_format_;
-    const float frame_rate_;
-    const int64_t frame_limit_;
-    const bool enable_load_ = false;
-    const std::string engine_path_;
-    const MetricsConfig metrics_;
-    const bool show_camera_ = false;
-    const bool show_depth_ = false;
-    const determinism_lab::KnobConfig knobs_;
-    const WorkloadConfig workload_;
-};
-
-#ifdef HAVE_HOLOLINK
+/*
+ * THE application. One class, every front-end.
+ *
+ * There used to be two: this one and UsbBaselineApp, ~220 lines that rebuilt the same graph for
+ * the webcam. They were not two designs, they were one design copied -- and the copy is where the
+ * defects lived, because a fix applied to one was not applied to the other. The webcam path spent
+ * months with no PrepStampOp and no AiLatencyChannel purely because those were added HERE, so on
+ * the Spark the Frame Preparation and AI Workload charts were blank while every other host filled
+ * them in.
+ *
+ * The fork existed for exactly one reason: this class dereferenced `camera_` for frame geometry
+ * and the sensor mode, and a webcam host has no camera object. With ingest behind CaptureSource
+ * and geometry asked OF the source, that reason is gone -- so the two branches that genuinely
+ * differ (whether a demosaic is needed, and how many format conversions reach the engine input)
+ * are now two `if`s inside one graph, next to each other where the difference is legible.
+ */
 class CriticalUnderLoadApp : public holoscan::Application {
 public:
-    explicit CriticalUnderLoadApp(CUcontext cuda_context, int cuda_device_ordinal,
-        hololink::DataChannel& hololink_channel, const std::string& ibv_name, uint32_t ibv_port,
-        std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera,
-        hololink::sensors::imx274_mode::Mode camera_mode, int64_t frame_limit, bool enable_load,
+    explicit CriticalUnderLoadApp(const determinism_lab::CaptureConfig& capture,
+        int64_t frame_limit, bool enable_load,
         const std::string& engine_path, const MetricsConfig& metrics, bool show_camera,
-        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload,
-        const std::string& transport)
-        : cuda_context_(cuda_context)
-        , transport_(transport)
-        , cuda_device_ordinal_(cuda_device_ordinal)
-        , hololink_channel_(hololink_channel)
-        , ibv_name_(ibv_name)
-        , ibv_port_(ibv_port)
-        , camera_(camera)
-        , camera_mode_(camera_mode)
+        bool show_depth, const determinism_lab::KnobConfig& knobs, const WorkloadConfig& workload)
+        : capture_cfg_(capture)
         , frame_limit_(frame_limit)
         , enable_load_(enable_load)
         , engine_path_(engine_path)
@@ -390,7 +159,6 @@ public:
         } else {
             condition = make_condition<BooleanCondition>("ok", true);
         }
-        camera_->set_mode(camera_mode_);
 
         // K3: green-context SM partitions. Pools are null when K3 is off/unsupported, in which
         // case these ArgLists stay empty and every operator keeps its default stream. When
@@ -435,17 +203,14 @@ public:
         // the binary, so the Spark could not select RoCE when its ConnectX is finally cabled
         // without someone rebuilding. `transport` is a runtime string now; "auto" picks the
         // fastest ingest the machine can actually do right now.
-        determinism_lab::CaptureConfig cap_cfg;
+        // WHAT to capture from came in through the constructor -- device handles, the transport
+        // string, the camera and channel pointers on hosts that have them. Only the three things
+        // that depend on the graph being built right now are filled in here. That split is what
+        // lets main() decide "sensor bridge or webcam" without this class knowing which it got.
+        determinism_lab::CaptureConfig cap_cfg = capture_cfg_;
         cap_cfg.stream = crit_stream;
         cap_cfg.condition = condition;
         cap_cfg.pool_blocks = kPoolBlocks;
-        cap_cfg.transport = transport_;
-        cap_cfg.cuda_context = cuda_context_;
-        cap_cfg.cuda_device_ordinal = cuda_device_ordinal_;
-        cap_cfg.channel = &hololink_channel_;
-        cap_cfg.camera = camera_.get();
-        cap_cfg.ibv_name = ibv_name_;
-        cap_cfg.ibv_port = ibv_port_;
         auto capture = determinism_lab::make_capture_source(cap_cfg);
         const auto capture_graph = capture->compose(*this);
         // The sidecar's `source` was already settled in main() by asking this same factory the
@@ -533,81 +298,136 @@ public:
         }
         std::vector<std::shared_ptr<Operator>> load_ops;
 
-        const int bayer_format_viz = prep_bayer_format;
+        /*
+         * The ONE thing the extra consumers have to know about the front-end.
+         *
+         * Whether a demosaic is needed is a property of the SOURCE, not of the host: the sensor
+         * bridge tees corrected Bayer, so each consumer demosaics for itself; the webcam tees
+         * RGBA, and running BayerDemosaicOp over that would interpret colour planes as a CFA and
+         * produce confident garbage. bayer_format() < 0 is the source stating a fact only it
+         * knows, rather than handing over a plausible phase for frames that have none.
+         *
+         * This flag, and the two `if`s it drives, are the entire remaining difference between the
+         * front-ends inside this application -- and it is deliberately expressed as data about
+         * the frames rather than as a host or transport name, so a new source gets the right
+         * behaviour by describing itself honestly instead of by being added to a list here.
+         */
+        const bool frames_are_bayer = prep_bayer_format >= 0;
+        const std::string& tee_port = capture_graph.tee_port;
+        // Which tensor to pull out of the message at the tee. Every consumer below has to say
+        // this explicitly: the two front-ends genuinely differ, and the operators' default of ""
+        // silently matches only one of them.
+        const std::string tee_tensor = capture->tee_tensor_name();
 
-        // Optional camera-view Holoviz (--show-camera): a second consumer of the CORRECTED
-        // Bayer frame. It used to run its own ImageProcessorOp, which -- since that operator
-        // works in place on a shared buffer -- meant enabling the camera view silently corrupted
-        // the critical path's pixels. It now demosaics the shared correction and presents it.
-        // Purpose is unchanged: put GPU rendering load next to the critical path so we can
-        // measure whether rendering perturbs it. Metadata is OFF on every op here so this
-        // fan-out never races the critical branch's metadata merge.
+        // Optional camera-view Holoviz (--show-camera): a second consumer of the frame at the tee.
+        // It used to run its own ImageProcessorOp, which -- since that operator works in place on
+        // a shared buffer -- meant enabling the camera view silently corrupted the critical path's
+        // pixels. It now consumes the shared correction read-only. Purpose is unchanged: put GPU
+        // rendering load next to the critical path so we can measure whether rendering perturbs
+        // it. Metadata is OFF on every op here so this fan-out never races the critical branch's
+        // metadata merge.
         if (show_camera_) {
-            const uint32_t rgba_components_per_pixel = 4;
-            auto demosaic_camera_pool = make_resource<BlockMemoryPool>("demosaic_pool_camera",
-                1, // device memory
-                static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
-                    * frame_h,
-                kPoolBlocks);
-            auto demosaic_camera = make_operator<ops::BayerDemosaicOp>("demosaic_camera",
-                Arg("pool", demosaic_camera_pool), Arg("generate_alpha", true),
-                Arg("alpha_value", 65535), Arg("bayer_grid_pos", int(bayer_format_viz)),
-                Arg("interpolation_mode", 0));
-
             auto holoviz_camera = make_operator<ops::HolovizOp>("holoviz_camera",
                 Arg("headless", false), Arg("framebuffer_srgb", true),
                 Arg("window_title", std::string("Determinism Lab -- Camera")));
+            holoviz_camera->enable_metadata(false);
 
-            for (auto& op : {
-                     std::static_pointer_cast<holoscan::Operator>(demosaic_camera),
-                     std::static_pointer_cast<holoscan::Operator>(holoviz_camera),
-                 }) {
-                op->enable_metadata(false);
+            if (frames_are_bayer) {
+                const uint32_t rgba_components_per_pixel = 4;
+                auto demosaic_camera_pool = make_resource<BlockMemoryPool>("demosaic_pool_camera",
+                    1, // device memory
+                    static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
+                        * frame_h,
+                    kPoolBlocks);
+                auto demosaic_camera = make_operator<ops::BayerDemosaicOp>("demosaic_camera",
+                    Arg("pool", demosaic_camera_pool), Arg("in_tensor_name", tee_tensor),
+                    Arg("generate_alpha", true), Arg("alpha_value", 65535),
+                    Arg("bayer_grid_pos", int(prep_bayer_format)), Arg("interpolation_mode", 0));
+                demosaic_camera->enable_metadata(false);
+
+                add_flow(image_processor, demosaic_camera, { { tee_port, "receiver" } });
+                add_flow(demosaic_camera, holoviz_camera, { { "transmitter", "receivers" } });
+            } else {
+                // Already RGBA: straight to the display, which is also what the webcam path did
+                // before it was folded in here.
+                add_flow(image_processor, holoviz_camera, { { tee_port, "receivers" } });
             }
-
-            add_flow(image_processor, demosaic_camera, { { "output", "receiver" } });
-            add_flow(demosaic_camera, holoviz_camera, { { "transmitter", "receivers" } });
         }
 
         // The load branch is scoped so the critical-branch thread pinning (K1/K2) below runs
         // whether or not the antagonist is enabled.
         if (enable_load_) {
-        // GPU-load branch (Depth Anything): fan out the CORRECTED Bayer frame, run the heavy
+        // GPU-load branch (Depth Anything): fan out the frame at the tee, run the heavy
         // transformer to create GPU contention, discard the result. Exists only to pressure the
-        // shared GPU against the critical branch. It, too, used to apply its own in-place
+        // shared GPU against the critical branch. It used to apply its own in-place
         // ImageProcessorOp to the shared buffer -- so merely enabling the antagonist changed the
-        // pixels the critical path measured. It now demosaics the shared correction.
-        const int bayer_format = prep_bayer_format;
-        const uint32_t rgba_components_per_pixel = 4;
-        auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool_load",
-            1, // device memory
-            static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
-                * frame_h,
-            kPoolBlocks);
-        auto demosaic_load = make_operator<ops::BayerDemosaicOp>("demosaic_load",
-            Arg("pool", demosaic_pool), Arg("generate_alpha", true), Arg("alpha_value", 65535),
-            Arg("bayer_grid_pos", int(bayer_format)), Arg("interpolation_mode", 0), load_stream);
-
-        // Preprocess to the engine input (RGB 518x518 float32 [0,1], matching the holohub
-        // depth_anything_v2 app; NO ImageNet mean/std). FormatConverter only reaches float32
-        // from 8-bit RGBA, so from the demosaic's RGBA-16 we chain: RGBA16 -> RGB888 (+resize)
-        // -> RGBA8888 -> float32. Extra GPU work here is harmless (even helpful) for an
-        // antagonist branch whose output is discarded; the critical branch is what we measure.
-        // Resize is only supported on 8-bit data, so it happens in the final rgba8888->float32
-        // stage (as in holohub), not on the 16-bit input.
-        auto fc1 = make_operator<ops::FormatConverterOp>("fc1_load",
-            Arg("in_dtype", std::string("rgba16161616")), Arg("out_dtype", std::string("rgb888")),
-            Arg("pool", make_resource<UnboundedAllocator>("fc1_pool_load")), load_stream);
-        auto fc2 = make_operator<ops::FormatConverterOp>("fc2_load",
-            Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
-            Arg("pool", make_resource<UnboundedAllocator>("fc2_pool_load")), load_stream);
+        // pixels the critical path measured. It now consumes the shared correction read-only.
+        //
+        // Preprocess to the engine input (RGB NxN float32 in [0,1], matching the holohub
+        // depth_anything_v2 app; NO ImageNet mean/std). HOW MANY STAGES that takes depends on
+        // what the tee hands over, and this is the second and last place the front-end shows
+        // through. Extra GPU work is harmless -- even helpful -- for an antagonist whose output
+        // is discarded; the critical branch is what we measure.
+        //
+        // Final stage, shared by both front-ends: reaches float32 and names the tensor the engine
+        // binds to. Resize only works on 8-bit data, so it happens here (as in holohub) rather
+        // than on 16-bit input.
+        //
+        // Its input tensor name depends on whether it is the ENTRY of the chain or the tail of
+        // one: entering from the tee it must ask for the tee's tensor, but behind fc2_load it
+        // reads that operator's unnamed output.
         auto format_converter_load = make_operator<ops::FormatConverterOp>("fc3_load",
             Arg("in_dtype", std::string("rgba8888")),
+            Arg("in_tensor_name", frames_are_bayer ? std::string("") : tee_tensor),
             Arg("out_tensor_name", std::string("preprocessed")),
             Arg("out_dtype", std::string("float32")), Arg("resize_width", workload_.ai_input_size),
             Arg("resize_height", workload_.ai_input_size), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
             Arg("out_channel_order", std::vector<int>{ 0, 1, 2 }),
             Arg("pool", make_resource<UnboundedAllocator>("fc3_pool_load")), load_stream);
+
+        // The whole preprocessing chain, and where the frame enters it. Collected rather than
+        // named inline because K1/K2 pin these and the metadata-off loop below walks them: both
+        // used a hand-written list, which is exactly the sort of thing that goes stale when a
+        // stage is added on one front-end and not the other.
+        std::vector<std::shared_ptr<Operator>> preprocess;
+        std::shared_ptr<Operator> preprocess_entry;
+        std::string preprocess_entry_port;
+
+        if (frames_are_bayer) {
+            // Corrected Bayer: demosaic, then walk RGBA16 -> RGB888 -> RGBA8888, because
+            // FormatConverter can only reach float32 from 8-bit RGBA.
+            const uint32_t rgba_components_per_pixel = 4;
+            auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool_load",
+                1, // device memory
+                static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
+                    * frame_h,
+                kPoolBlocks);
+            auto demosaic_load = make_operator<ops::BayerDemosaicOp>("demosaic_load",
+                Arg("pool", demosaic_pool), Arg("in_tensor_name", tee_tensor),
+                Arg("generate_alpha", true), Arg("alpha_value", 65535),
+                Arg("bayer_grid_pos", int(prep_bayer_format)), Arg("interpolation_mode", 0),
+                load_stream);
+            auto fc1 = make_operator<ops::FormatConverterOp>("fc1_load",
+                Arg("in_dtype", std::string("rgba16161616")),
+                Arg("out_dtype", std::string("rgb888")),
+                Arg("pool", make_resource<UnboundedAllocator>("fc1_pool_load")), load_stream);
+            auto fc2 = make_operator<ops::FormatConverterOp>("fc2_load",
+                Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
+                Arg("pool", make_resource<UnboundedAllocator>("fc2_pool_load")), load_stream);
+
+            add_flow(demosaic_load, fc1, { { "transmitter", "source_video" } });
+            add_flow(fc1, fc2, { { "tensor", "source_video" } });
+            add_flow(fc2, format_converter_load, { { "tensor", "source_video" } });
+
+            preprocess = { demosaic_load, fc1, fc2, format_converter_load };
+            preprocess_entry = demosaic_load;
+            preprocess_entry_port = "receiver";
+        } else {
+            // Already RGBA8888: the shared final stage is the entire chain.
+            preprocess = { format_converter_load };
+            preprocess_entry = format_converter_load;
+            preprocess_entry_port = "source_video";
+        }
 
         // Depth Anything TensorRT engine. model "depth" -> preprocessed input tensor;
         // output named "inference_output" (engine bindings INPUT__0 / output_old handled
@@ -638,33 +458,26 @@ public:
             load_stream);
 
         // Load-branch operators (K1/K2 pin these to a separate worker/core so the antagonist
-        // never shares the critical branch's thread).
-        load_ops = { demosaic_load, fc1, fc2, format_converter_load,
-            da_inference };
+        // never shares the critical branch's thread). Whatever the chain turned out to be, plus
+        // the engine.
+        load_ops = preprocess;
+        load_ops.push_back(std::static_pointer_cast<Operator>(da_inference));
 
         // The load branch is a discard-output antagonist that needs no frame metadata.
         // With app metadata enabled + fan-out + the multithreaded scheduler, having a
-        // SECOND branch merge csi_to_bayer's metadata concurrently races in
+        // SECOND branch merge the ingest chain's metadata concurrently races in
         // MetadataDictionary::update and intermittently segfaults. Disabling metadata on
         // the load-branch ops removes that second consumer while the critical branch keeps
         // metadata (needed for PTP timestamps after the HSB FPGA reflash).
-        for (auto& op : {
-                 std::static_pointer_cast<holoscan::Operator>(demosaic_load),
-                 std::static_pointer_cast<holoscan::Operator>(fc1),
-                 std::static_pointer_cast<holoscan::Operator>(fc2),
-                 std::static_pointer_cast<holoscan::Operator>(format_converter_load),
-                 std::static_pointer_cast<holoscan::Operator>(da_inference) }) {
+        for (auto& op : load_ops) {
             op->enable_metadata(false);
         }
 
         auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
             "ai_stamp", Arg("channel", ai_channel));
         ai_stamp->enable_metadata(false);
-        add_flow(image_processor, ai_stamp, { { "output", "input" } });
-        add_flow(ai_stamp, demosaic_load, { { "output", "receiver" } });
-        add_flow(demosaic_load, fc1, { { "transmitter", "source_video" } });
-        add_flow(fc1, fc2, { { "tensor", "source_video" } });
-        add_flow(fc2, format_converter_load, { { "tensor", "source_video" } });
+        add_flow(image_processor, ai_stamp, { { tee_port, "input" } });
+        add_flow(ai_stamp, preprocess_entry, { { "output", preprocess_entry_port } });
         add_flow(format_converter_load, da_inference, { { "tensor", "receivers" } });
 
         // AiBenchmarkOp consumes the inference output, syncs the stream and publishes the AI
@@ -705,14 +518,11 @@ public:
     }
 
 private:
-    const CUcontext cuda_context_;
-    const std::string transport_;   // "auto" | roce | sockets | coe | v4l2 -- resolved at runtime
-    const int cuda_device_ordinal_;
-    hololink::DataChannel& hololink_channel_;
-    const std::string ibv_name_;
-    const uint32_t ibv_port_;
-    std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera_;
-    hololink::sensors::imx274_mode::Mode camera_mode_;
+    // Everything ingest-specific, in ONE member instead of the eight that used to be here --
+    // seven of which (CUcontext, device ordinal, DataChannel&, ibv name/port, camera, camera mode)
+    // were hololink types, which is what forced this whole class inside `#ifdef HAVE_HOLOLINK`
+    // and therefore out of reach of the webcam host that had to reimplement it.
+    const determinism_lab::CaptureConfig capture_cfg_;
     const int64_t frame_limit_;
     const bool enable_load_ = false;
     const std::string engine_path_;
@@ -723,6 +533,11 @@ private:
     const WorkloadConfig workload_;
 };
 
+// The sensor-bridge bring-up helpers below still need hololink -- they talk to FPGA registers and
+// to the IMX274 directly, which is not something a webcam host can or should compile. The
+// APPLICATION no longer sits inside this guard, though, which is the point: what needs hololink
+// is now the bring-up, not the graph.
+#ifdef HAVE_HOLOLINK
 // ptp_synchronize() only waits for FPGA_PTP_SYNC_STAT (sync messages seen);
 // after hololink->reset() the FPGA PTP servo still needs tens of seconds to
 // pull its clock onto the master. Poll the offset-from-master register until
@@ -1293,60 +1108,92 @@ int main(int argc, char** argv)
     try {
         holoscan::set_log_level(log_level);
 
-        // V4L2/USB baseline: no HSB, no PTP, no CUDA driver context needed (the
-        // Holoscan ops use the CUDA runtime). Same measurement tail as the HSB path.
-        if (source == "v4l2") {
+        // Everything the capture layer needs, settled ONCE. The sensor-bridge fields stay null on
+        // a webcam host -- HsbSource is simply never constructed there -- which is what lets a
+        // single application class serve both front-ends. The two used to diverge here, into two
+        // app classes with two graphs that then drifted apart.
+        determinism_lab::CaptureConfig capture_cfg;
+        capture_cfg.transport = transport;
+        capture_cfg.video_device = video_device;
+        capture_cfg.video_width = video_width;
+        capture_cfg.video_height = video_height;
+        capture_cfg.video_fps = static_cast<float>(video_fps);
+        capture_cfg.video_format = video_format;
+        capture_cfg.ibv_name = ibv_name;
+        capture_cfg.ibv_port = ibv_port;
+        capture_cfg.camera_mode = camera_mode_index;
+
+        // Does this run need the sensor bridge brought up? Asked once, here. The webcam path needs
+        // no CUDA DRIVER context (the Holoscan ops use the runtime API), no PTP and no FPGA -- and
+        // that difference is about BRING-UP, not about the measurement graph, which is why it now
+        // lives in main() instead of in a second application.
+        const bool needs_bridge = (transport != "v4l2");
+        if (!needs_bridge) {
             std::cout << "critical_under_load: source=v4l2 device=" << video_device << " "
                       << video_width << "x" << video_height << " " << video_format << " @"
                       << video_fps << "fps frame-limit=" << frame_limit << std::endl;
-            auto application = holoscan::make_application<UsbBaselineApp>(video_device,
-                video_width, video_height, video_format, static_cast<float>(video_fps),
-                frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs, workload);
-            // t1/t2 flow to InstrumentationOp through the app metadata dictionary.
-            application->enable_metadata(true);
-            determinism_lab::configure_scheduler(*application, scheduler_mode, scheduler_workers);
-            // K1 (must precede run()). No-op unless k1 on; RT auto-degrades on the non-RT Spark.
-            determinism_lab::apply_dispatcher_env(knobs);
-            determinism_lab::apply_pm_qos(knobs);
-            std::cout << "Calling run" << std::endl;
-            application->run();
-            return EXIT_SUCCESS;
         }
 
-#ifdef HAVE_HOLOLINK
-        std::cout << "critical_under_load: hololink=" << hololink_ip << " ibv=" << ibv_name
-                  << " expander-configuration=" << expander_configuration
-                  << " camera-mode=" << camera_mode_index << " frame-limit=" << frame_limit
-                  << " pattern=" << (pattern_set ? std::to_string(pattern) : std::string("off"))
-                  << std::endl;
+#ifndef HAVE_HOLOLINK
+        if (needs_bridge) {
+            std::cerr << "This build has no hololink support (built with HAVE_HOLOLINK=OFF); "
+                         "use --source v4l2."
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+#else
+        // Declared out here so they outlive the application, which holds raw pointers to them
+        // through CaptureConfig. Empty on the webcam path.
+        std::unique_ptr<hololink::Metadata> channel_metadata;
+        std::unique_ptr<hololink::DataChannel> hololink_channel;
+        std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera;
+        std::shared_ptr<hololink::Hololink> hololink;
+        auto ptp_stop = std::make_shared<std::atomic<bool>>(false);
+        CUdevice cu_device {};
 
-        // Get a handle to the GPU (CUDA_VISIBLE_DEVICES selects the dGPU).
-        CudaCheck(cuInit(0));
-        int cu_device_ordinal = 0;
-        CUdevice cu_device;
-        CudaCheck(cuDeviceGet(&cu_device, cu_device_ordinal));
-        CUcontext cu_context;
-        CudaCheck(cuDevicePrimaryCtxRetain(&cu_context, cu_device));
+        if (needs_bridge) {
+            std::cout << "critical_under_load: hololink=" << hololink_ip << " ibv=" << ibv_name
+                      << " expander-configuration=" << expander_configuration
+                      << " camera-mode=" << camera_mode_index << " frame-limit=" << frame_limit
+                      << " pattern=" << (pattern_set ? std::to_string(pattern) : std::string("off"))
+                      << std::endl;
 
-        // Data source and camera.
-        hololink::Metadata channel_metadata = hololink::Enumerator::find_channel(hololink_ip);
-        hololink::DataChannel hololink_channel(channel_metadata);
-        auto camera = std::make_shared<hololink::sensors::NativeImx274Sensor>(
-            hololink_channel, expander_configuration);
+            // Get a handle to the GPU (CUDA_VISIBLE_DEVICES selects the dGPU).
+            CudaCheck(cuInit(0));
+            const int cu_device_ordinal = 0;
+            CudaCheck(cuDeviceGet(&cu_device, cu_device_ordinal));
+            CUcontext cu_context;
+            CudaCheck(cuDevicePrimaryCtxRetain(&cu_context, cu_device));
 
-        auto application = holoscan::make_application<CriticalUnderLoadApp>(cu_context,
-            cu_device_ordinal, hololink_channel, ibv_name, ibv_port, camera, camera_mode,
+            // Data source and camera.
+            channel_metadata = std::make_unique<hololink::Metadata>(
+                hololink::Enumerator::find_channel(hololink_ip));
+            hololink_channel = std::make_unique<hololink::DataChannel>(*channel_metadata);
+            camera = std::make_shared<hololink::sensors::NativeImx274Sensor>(
+                *hololink_channel, expander_configuration);
+
+            capture_cfg.cuda_context = cu_context;
+            capture_cfg.cuda_device_ordinal = cu_device_ordinal;
+            capture_cfg.channel = hololink_channel.get();
+            capture_cfg.camera = camera.get();
+        }
+#endif // HAVE_HOLOLINK
+
+        auto application = holoscan::make_application<CriticalUnderLoadApp>(capture_cfg,
             frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs,
-            workload, transport);
+            workload);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
         determinism_lab::configure_scheduler(*application, scheduler_mode, scheduler_workers);
-        // K1 (must precede run(), which activates the graph + reads the dispatcher env).
+        // K1 (must precede run(), which activates the graph + reads the dispatcher env). No-op
+        // unless k1 is on; RT auto-degrades on a non-RT kernel such as the Spark's.
         determinism_lab::apply_dispatcher_env(knobs);
         determinism_lab::apply_pm_qos(knobs);
 
+#ifdef HAVE_HOLOLINK
+        if (needs_bridge) {
         // Camera setup sequence, mirroring examples/imx274_player.cpp.
-        std::shared_ptr<hololink::Hololink> hololink = hololink_channel.hololink();
+        hololink = hololink_channel->hololink();
         hololink->start();
         if (!skip_reset) {
             hololink->reset();
@@ -1409,7 +1256,6 @@ int main(int argc, char** argv)
         // Started AFTER PTP settles (or after a warm restart declines to wait), so the first
         // sample is the state the run actually begins in -- which is itself the interesting
         // number on a warm restart, where nothing re-checked the clock at all.
-        auto ptp_stop = std::make_shared<std::atomic<bool>>(false);
         if (ptp_monitor) {
             const std::string ptp_csv
                 = metrics.metrics_dir + "/ptp_host" + std::to_string(metrics.host_id) + ".csv";
@@ -1424,18 +1270,18 @@ int main(int argc, char** argv)
                       << std::endl;
             start_latency_probe(camera, probe_csv, ptp_stop);
         }
+        }  // end if (needs_bridge)
+#endif // HAVE_HOLOLINK
 
         std::cout << "Calling run" << std::endl;
         application->run();
-        ptp_stop->store(true, std::memory_order_relaxed);
-        hololink->stop();
 
-        CudaCheck(cuDevicePrimaryCtxRelease(cu_device));
-#else
-        std::cerr << "This build has no hololink support (built with HAVE_HOLOLINK=OFF); "
-                     "use --source v4l2."
-                  << std::endl;
-        return EXIT_FAILURE;
+#ifdef HAVE_HOLOLINK
+        if (needs_bridge) {
+            ptp_stop->store(true, std::memory_order_relaxed);
+            hololink->stop();
+            CudaCheck(cuDevicePrimaryCtxRelease(cu_device));
+        }
 #endif // HAVE_HOLOLINK
     } catch (std::exception& e) {
         std::cout << e.what() << std::endl;

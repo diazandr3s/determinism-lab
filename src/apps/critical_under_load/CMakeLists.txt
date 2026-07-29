@@ -11,6 +11,12 @@ target_link_libraries(critical_under_load
     holoscan::ops::v4l2
     holoscan::ops::inference
     holoscan::ops::holoviz
+    # Bayer demosaic is a CORE Holoscan op with no hololink dependency. It was linked only under
+    # HAVE_HOLOLINK because only the sensor-bridge path used it -- and once the app stopped having
+    # a separate webcam class, the one graph names BayerDemosaicOp in a branch that a webcam host
+    # compiles but never takes, so a HAVE_HOLOLINK=OFF build failed to LINK. Availability is a
+    # build question and selection is a runtime one; this is the same conflation HAVE_ROCE made.
+    holoscan::ops::bayer_demosaic
     capture
     roi_reduce
     nbody
@@ -35,7 +41,6 @@ if(HAVE_HOLOLINK)
       hololink::operators::image_processor
       hololink::operators::linux_receiver_op
       hololink::sensors::native_imx274_camera_sensor
-      holoscan::ops::bayer_demosaic
   )
   # RDMA receive, where the hardware has it. WITHOUT this block the app silently falls back to
   # LinuxReceiverOp on a host that has a ConnectX -- sockets cannot sustain 4K@60, so the receiver

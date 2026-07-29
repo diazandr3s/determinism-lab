@@ -82,4 +82,8 @@ int V4l2Source::frame_height() const { return cfg_.video_height; }
 // offering a number a demosaic would happily and wrongly use.
 int V4l2Source::bayer_format() const { return -1; }
 
+// "frame", because the critical kernels here need a named tensor to get a TensorMap at all (see
+// the FormatConverterOp above). Consumers must ask rather than assume the default "".
+std::string V4l2Source::tee_tensor_name() const { return "frame"; }
+
 } // namespace determinism_lab

@@ -129,6 +129,12 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
         throw std::runtime_error("HsbSource needs a camera and a hololink channel");
     }
 
+    // Apply the sensor mode FIRST: it fixes get_width()/get_height()/csi_length(), which the
+    // pool sizing and the CSI converter below all depend on, and which the app asks us for after
+    // this returns. This used to be the application's first statement in compose() -- fine while
+    // there was a camera in reach, and the reason a webcam host needed a whole second app class.
+    camera->set_mode(static_cast<hololink::sensors::imx274_mode::Mode>(cfg_.camera_mode));
+
     // ---- stage 1: reach raw Bayer -------------------------------------------------------
     std::shared_ptr<Operator> bayer;
     // Collected as they are built, so the app can pin the whole ingest chain with the rest of the
@@ -286,5 +292,8 @@ int HsbSource::bayer_format() const
 {
     return cfg_.camera ? static_cast<int>(cfg_.camera->get_bayer_format()) : -1;
 }
+
+// Empty: nothing along this chain names its output tensor, so consumers get the default "".
+std::string HsbSource::tee_tensor_name() const { return ""; }
 
 } // namespace determinism_lab

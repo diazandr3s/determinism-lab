@@ -147,17 +147,67 @@ off the isolated cores. Zero dependencies beyond the Python standard library.
 
 ## Quick start
 
-```bash
-# 1. Dashboard (on your laptop; SSH alias + key auth per device already configured)
-cd dashboard/server && python3 server.py
-#    then open http://localhost:8000
-#    Which machines it watches comes from env/registry.json, seeded on first run.
-#    Add one from the UI: Settings -> Add New Host Device (IP, name, device family).
-#    A newly added device shows "New host device. Please set up using agents." until it
-#    has been brought up and produces its first measurements.
+The order matters, because each step is what makes the next one possible. The dashboard comes
+first: it holds the device registry, so until it is running there is nowhere to put a machine.
 
-# 2. Everything else is driven from the UI: pick a configuration, press Start.
+### 1. Run the dashboard (on your laptop)
+
+```bash
+cd determinism-lab/dashboard/server
+python3 server.py                 # then open http://localhost:8000
 ```
+
+**Requirements: Python 3.9+ and nothing else.** No pip install, no virtualenv, no node — the
+server is standard library only and the UI is one self-contained HTML file. That is deliberate:
+a demo you cannot start because a dependency moved is not a demo.
+
+What it needs from you is **SSH that works without a password** to each device you plan to add:
+
+```bash
+ssh-copy-id <user>@<device-ip>     # once per device
+ssh <user>@<device-ip> hostname    # must print the hostname with no prompt
+```
+
+An alias in `~/.ssh/config` is optional but nicer — the UI accepts either an IP or an alias, and
+resolves the alias to its real address for display.
+
+On first run it writes `env/registry.json` (gitignored — it holds addresses) with whatever hosts
+it already knows about. That file, not a command-line flag, is what decides which machines the
+dashboard watches.
+
+### 2. Add your device — Settings → Add New Host Device
+
+IP, a name, and a device family. Pick the family if you know it; pick **Other** and the dashboard
+asks the machine what it is over SSH.
+
+The device now has a tab, but its pane says **"New host device. Please set up using agents."**
+Nothing has been built on it yet, so there is nothing to drive.
+
+### 3. Bring the device up — with agents
+
+This is the long part, and it is what the skills in [`.claude/skills/`](../.claude/skills/) are
+for. In order:
+
+| | Skill | What it does |
+|---|---|---|
+| 3a | `determinism-lab-onboard` | Reach it, discover what the platform can do, build the **container image** with the right capabilities |
+| 3b | `determinism-lab-setup` | Sync the source, configure cmake, build the **apps**; verify what got linked |
+| 3c | `determinism-lab-build-engines` | Build the TensorRT engines **for that GPU architecture** |
+| 3d | `determinism-lab-smoke-test` | Prove every combination on that machine produces the measurements it should |
+
+3a and 3b are both "make this machine work" and the split is worth knowing: the **image** is
+per-machine and built once; the **apps** are rebuilt whenever the source changes.
+
+The pane stops saying "please set up" on its own, the moment the device produces its first
+measurements — nothing to tick off.
+
+### 4. Measure
+
+Everything from here is the UI: pick a configuration on the **Hosts** page and press Start, or
+queue A/B comparisons on the **Experiments** page (`determinism-lab-benchmark`).
+
+When something misbehaves at any point above, go to `determinism-lab-troubleshoot` — it maps
+symptoms to causes and is deliberately not part of this sequence.
 
 To drive a device directly instead:
 

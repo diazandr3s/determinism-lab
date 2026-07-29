@@ -43,8 +43,22 @@ PATTERN="${PATTERN:-off}"
 # converges, the receiver starts, and then ZERO frames arrive with no error at all.
 HOLOLINK_IP="${HOLOLINK_IP:-192.168.0.3}"
 EXPANDER="${EXPANDER:-1}"
-# Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline).
+# Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline);
+# "sim" = synthetic frames, for a machine with neither attached.
 SOURCE="${SOURCE:-roce}"
+# Synthetic front-end dials. Two axes, because they are the two things that decide what ingest
+# costs: how much data, and what carries it.
+#   SIM_TRANSPORT  memory (floor) | pcie (H2D staging) | udp | tcp (kernel network stack)
+#   SIM_BYTES      payload size; overrides SIM_HEIGHT when set, so you can dial "8 MB" without
+#                  working out that 8 MB of RGBA at 1920 wide is 1092 rows
+# 1920x1080 RGBA @60 is ~8.3 MB/frame, close to the HSB's 4K 16-bit Bayer (16.6 MB) in order of
+# magnitude, so the default is a plausible stand-in rather than a toy.
+SIM_TRANSPORT="${SIM_TRANSPORT:-memory}"
+SIM_WIDTH="${SIM_WIDTH:-1920}"
+SIM_HEIGHT="${SIM_HEIGHT:-1080}"
+SIM_BYTES="${SIM_BYTES:-}"
+SIM_FPS="${SIM_FPS:-60}"
+SIM_PORT="${SIM_PORT:-55200}"
 VIDEO_DEVICE="${VIDEO_DEVICE:-/dev/video0}"
 # 1080p@30 needs MJPG (uncompressed YUYV caps ~5fps at 1080p over USB). The Holoscan
 # V4L2 op decodes MJPG->RGBA internally. Closest the C615 gets to the HSB 4K@60 path.
@@ -118,8 +132,19 @@ case "$ACTION" in
     # When either Holoviz viz flag is passed (--show-camera / --show-depth), the container
     # must present Vulkan on the host's X server, so add the X11 display mounts/env and let
     # the container's root user connect. Otherwise run headless as before.
-    # Per-source app flags: HSB uses the IMX274 test-pattern flag; V4L2 uses the webcam knobs.
-    if [ "$SOURCE" = "v4l2" ]; then
+    # Per-source app flags: HSB uses the IMX274 test-pattern flag; V4L2 uses the webcam knobs;
+    # sim uses neither and takes its own two dials.
+    if [ "$SOURCE" = "sim" ]; then
+      # No --pattern, no --hololink, no --video-*: there is no sensor, no bridge and no camera.
+      # An engine is still worth passing -- the AI antagonist is what the machine is being measured
+      # UNDER, and it has nothing to do with where the frames came from.
+      APP_FLAGS=(--source sim --sim-transport "$SIM_TRANSPORT" --sim-width "$SIM_WIDTH" \
+                 --sim-height "$SIM_HEIGHT" --sim-fps "$SIM_FPS" --sim-port "$SIM_PORT" \
+                 --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}")
+      # Only when set: it OVERRIDES --sim-height, so passing it unconditionally would make the
+      # height flag above a lie for anyone reading the command line in the logs.
+      [ -n "$SIM_BYTES" ] && APP_FLAGS+=(--sim-bytes "$SIM_BYTES")
+    elif [ "$SOURCE" = "v4l2" ]; then
       # Depth Anything engine is GPU-arch-specific; this host needs its own, not the T7000 dGPU
       # default baked into the app. DA3 now, same model family as every other platform -- the
       # benchmark is only meaningful if all three machines run the SAME network. This host used
@@ -357,6 +382,13 @@ case "$ACTION" in
       CONSUMER_SRC=()
       if [ "$SOURCE" = "v4l2" ]; then
         CONSUMER_SRC=(--source v4l2 --video-width "$VIDEO_WIDTH" --video-height "$VIDEO_HEIGHT")
+      elif [ "$SOURCE" = "sim" ]; then
+        # Geometry only. The consumers never generate a frame, so the transport and the frame rate
+        # are none of their business -- but the SIZE is, because it is what sizes their UCXX
+        # receive buffer, and a buffer smaller than the payload fails every receive with
+        # "Message truncated".
+        CONSUMER_SRC=(--source sim --sim-width "$SIM_WIDTH" --sim-height "$SIM_HEIGHT")
+        [ -n "$SIM_BYTES" ] && CONSUMER_SRC+=(--sim-bytes "$SIM_BYTES")
       fi
 
       if [ -n "${WANT_LOAD:-}" ]; then

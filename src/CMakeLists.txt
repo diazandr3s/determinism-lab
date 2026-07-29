@@ -78,6 +78,10 @@ add_subdirectory(operators/ai_benchmark)
 # Holoscan-only and used by the load/viz branches on every platform (HSB and USB).
 add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
+# The synthetic front-end's frame generator. Holoscan + CUDA only, on purpose: it is the ingest
+# path for a machine that has no sensor bridge, no camera and no RDMA stack, so it must not be
+# able to acquire a dependency that would make it unavailable on exactly those machines.
+add_subdirectory(operators/synthetic_capture)
 # Ingest paths behind the CaptureSource interface (see src/capture/capture_source.hpp).
 add_subdirectory(capture)
 # The GPU antagonist behind one interface (see src/workload/gpu_workload.hpp). Holoscan-only, so

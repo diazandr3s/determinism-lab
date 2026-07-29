@@ -17,7 +17,7 @@ numbers look worse.
 
 | Span | What it is | Who owns it |
 |---|---|---|
-| **Photon → memory** (`t0→t1`) | Sensor readout + transport to host memory | The sensor bridge. Largely outside our control |
+| **Photon → memory** (`t0→t1`) | Sensor readout + transport to host memory | The sensor bridge. Largely outside our control — *except on the synthetic front-end, where it is the dial* |
 | **Frame preparation** (`t1→tf`) | CSI unpack, optical-black correction, demosaic | Ingestion. Every camera app pays it |
 | **Critical compute** (`tf→t2`) | The application kernel | **The headline.** This is what must hold its deadline |
 | **AI workload** (`ai_ns`) | The antagonist, end to end | Soft real-time by design; may miss its deadline |
@@ -69,6 +69,23 @@ domain.
 - AI input resolution — the antagonist's intensity dial
 - viewers on/off — camera and depth Holoviz windows, real GPU rendering load
 - topology: single-process vs distributed (UCXX, separate processes and containers)
+
+**Ingest — but only on the synthetic front-end**
+
+On a machine using `--source sim` the frames are manufactured, so ingest itself becomes a dial:
+
+- **payload size** — `SIM_BYTES` (or width × height). What it costs to move N bytes into GPU memory
+- **transport** — `SIM_TRANSPORT`: `memory` (fill straight into device memory: the floor) →
+  `pcie` (pinned host → H2D) → `udp` → `tcp` (loopback, so the kernel network stack is in the span)
+
+This is the only axis that moves **photon→memory** by design, and it is the only path where that
+span is trustworthy in absolute terms: every stamp comes from one clock, so there is no drift
+term in it (see below for why that matters everywhere else).
+
+Two rules when you use it. The four `SIM_TRANSPORT` values on ONE machine are directly comparable
+— same generator, same graph, same downstream spine. A sim number and a sensor-bridge number are
+**not**: there is no lens, no exposure and no readout on the sim path, so quoting it as sensor
+latency is wrong even though the chart is labelled the same way.
 
 **Determinism knobs**
 

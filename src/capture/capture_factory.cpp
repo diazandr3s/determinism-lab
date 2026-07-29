@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "capture/synthetic_source.hpp"
 #include "capture/v4l2_source.hpp"
 #ifdef HAVE_HOLOLINK
 #include "capture/hsb_source.hpp"
@@ -27,7 +28,10 @@ namespace determinism_lab {
 
 std::string available_transports()
 {
-    std::string s = "v4l2";
+    // "sim" first because it is the only one that is ALWAYS available -- it needs no sensor
+    // bridge, no camera, no RDMA stack and no cable. On a machine where nothing else works, this
+    // list should lead with the thing that does.
+    std::string s = "sim, v4l2";
 #ifdef HAVE_HOLOLINK
     s += ", sockets";
 #ifdef HAVE_ROCE
@@ -43,6 +47,15 @@ std::string available_transports()
 std::unique_ptr<CaptureSource> make_capture_source(const CaptureConfig& cfg)
 {
     const std::string& want = cfg.transport;
+
+    // Checked before the #ifdef, and never selected by "auto". Both deliberate: the synthetic
+    // source compiles everywhere, so it must not sit inside a build guard; and it must never be
+    // chosen for you, because a machine that quietly measured manufactured frames instead of its
+    // sensor would produce numbers that look entirely real. Asking for it is the only way to get
+    // it.
+    if (want == "sim") {
+        return std::make_unique<SyntheticSource>(cfg);
+    }
 
     if (want == "v4l2") {
         return std::make_unique<V4l2Source>(cfg);

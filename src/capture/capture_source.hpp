@@ -97,8 +97,25 @@ struct CaptureConfig {
 
     // Which ingest to use. "auto" resolves at runtime against what the machine actually has;
     // the explicit values force a path for bring-up and A/B comparison.
-    //   auto | roce | sockets | coe | v4l2
+    //   auto | roce | sockets | coe | v4l2 | sim
     std::string transport = "auto";
+
+    // Synthetic front-end, for a machine with no sensor bridge and no camera. Two dials, because
+    // those are the two things that decide what ingest costs: how much data, and what carries it.
+    //
+    //   sim_transport   memory | pcie | udp | tcp -- see operators/synthetic_capture
+    //   sim_bytes       payload size; when > 0 it WINS over sim_height, which is then derived
+    //   sim_fps         the frame clock; a source with no natural cadence would free-run and
+    //                   measure the scheduler instead of the pipeline
+    //
+    // Nothing here is read unless transport == "sim", so a host that has real hardware carries
+    // five unused fields and no behaviour.
+    std::string sim_transport = "memory";
+    int sim_width = 1920;
+    int sim_height = 1080;
+    int64_t sim_bytes = 0;
+    double sim_fps = 60.0;
+    int sim_port = 55200;
 
     // HSB / IMX274 front-ends.
     CUcontext cuda_context = nullptr;

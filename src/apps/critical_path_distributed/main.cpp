@@ -104,6 +104,10 @@
 #include <holoscan/operators/inference/inference.hpp>
 
 #include "capture/capture_source.hpp"
+// For resolve_sim_geometry(): the consumer roles have no source object to ask, so they resolve the
+// synthetic geometry with the same function the producer does rather than a second copy of the
+// rule. Two copies is how the UCXX receive buffer was sized for 4K Bayer on a webcam host.
+#include "capture/synthetic_source.hpp"
 #include "workload/gpu_workload.hpp"
 
 #include "operators/ucxx_send_receive/receiver_op/ucxx_receiver_op.hpp"
@@ -130,12 +134,22 @@ struct Config {
     // Front-end. "roce" = HSB/IMX274 (T7000, Mini). "v4l2" = USB webcam (DGX Spark), which has
     // no HSB, no PTP and no Bayer stage -- so it has no photon->memory measurement either, and
     // its frame preparation is a format conversion rather than a demosaic.
+    // "sim" = synthetic frames, for a machine with neither a bridge nor a camera.
     std::string source = "roce";
     std::string video_device = "/dev/video0";
     int32_t video_width = 1920;
     int32_t video_height = 1080;
     std::string video_format = "MJPG";
     float video_fps = 30.0F;
+    // Synthetic front-end (--source sim). Carried here for the same reason video_* is: the
+    // CONSUMER roles are separate processes with no source object to ask, and they need the
+    // payload size to size their UCXX receive buffer.
+    std::string sim_transport = "memory";
+    int32_t sim_width = 1920;
+    int32_t sim_height = 1080;
+    int64_t sim_bytes = 0;
+    double sim_fps = 60.0;
+    int32_t sim_port = 55200;
     std::string hololink_ip = "192.168.0.3";
     bool skip_reset = false;
     std::string ibv_name = "roceP4p3s0f1";
@@ -187,8 +201,29 @@ struct Config {
     int frame_bytes = 3840 * 2160 * 2;
     // Payload actually sent for this front-end. HSB sends packed 4K 16-bit Bayer; the webcam
     // path sends RGBA8888 at the capture resolution.
+    /*
+     * Does this front-end put RGBA on the wire, rather than raw Bayer?
+     *
+     * A PREDICATE, not a list of front-end names repeated at each site. There were two such sites
+     * -- the AI role's CFA phase and the camera viewer's demosaic branch -- each spelled
+     * `source == "v4l2"`, and both were silently wrong the moment a second RGBA front-end existed:
+     * the viewer would have tried to demosaic already-demosaiced pixels, and on a host with no
+     * hololink that branch does not even compile. Consumers should ask what the frames ARE, not
+     * which device produced them.
+     */
+    bool sends_rgba() const { return source == "v4l2" || source == "sim"; }
+
     int wire_bytes() const
     {
+        if (source == "sim") {
+            // The SAME geometry resolution the source itself does, so the receive buffer matches
+            // what actually arrives. Getting this wrong is not subtle -- UcxxReceiverOp fails
+            // every receive with "Message truncated" -- but it is silent until the first frame,
+            // which is why the rule lives in one function that both sides call.
+            int w = sim_width, h = sim_height;
+            determinism_lab::resolve_sim_geometry(sim_bytes, w, h);
+            return w * h * 4; // RGBA8888
+        }
         return source == "v4l2" ? video_width * video_height * 4 : frame_bytes;
     }
 
@@ -414,7 +449,7 @@ public:
         wl_cfg.pool_blocks = 8;
         wl_cfg.frame_width = 3840;
         wl_cfg.frame_height = 2160;
-        wl_cfg.bayer_format = (cfg_.source == "v4l2") ? -1 : cfg_.bayer_format;
+        wl_cfg.bayer_format = cfg_.sends_rgba() ? -1 : cfg_.bayer_format;
         // ALWAYS empty here, on BOTH front-ends, and this is the one place the distributed
         // topology genuinely differs from the single-process one.
         //
@@ -523,7 +558,7 @@ public:
         // operators exist. They do not exist everywhere: ImageProcessorOp comes from hololink,
         // which is not built on a host with no sensor bridge, so the unguarded version also broke
         // the Spark build outright.
-        if (cfg_.source == "v4l2") {
+        if (cfg_.sends_rgba()) {
             receiver->enable_metadata(false);
             holoviz->enable_metadata(false);
             add_flow(receiver, holoviz, { { "out", "receivers" } });
@@ -633,6 +668,17 @@ int main(int argc, char** argv)
         { "video-height", required_argument, nullptr, 0 },
         { "video-format", required_argument, nullptr, 0 },
         { "video-fps", required_argument, nullptr, 0 },
+        // The synthetic front-end's dials. ALL SIX must be here even though only the critical role
+        // acts on them: run_app.sh hands the same argument list to every role, and an undeclared
+        // long option is not merely ignored -- see the --load note below for what glibc's prefix
+        // resolution does with one. "sim-bytes" and "sim-port" in particular would otherwise be
+        // hunting for a prefix match among these.
+        { "sim-transport", required_argument, nullptr, 0 },
+        { "sim-width", required_argument, nullptr, 0 },
+        { "sim-height", required_argument, nullptr, 0 },
+        { "sim-bytes", required_argument, nullptr, 0 },
+        { "sim-fps", required_argument, nullptr, 0 },
+        { "sim-port", required_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "critical-core", required_argument, nullptr, 0 },
         { "load-core", required_argument, nullptr, 0 },
@@ -726,6 +772,18 @@ int main(int argc, char** argv)
             cfg.video_format = arg;
         } else if (name == "video-fps") {
             cfg.video_fps = std::stof(arg);
+        } else if (name == "sim-transport") {
+            cfg.sim_transport = arg;
+        } else if (name == "sim-width") {
+            cfg.sim_width = std::stoi(arg);
+        } else if (name == "sim-height") {
+            cfg.sim_height = std::stoi(arg);
+        } else if (name == "sim-bytes") {
+            cfg.sim_bytes = std::stoll(arg);
+        } else if (name == "sim-fps") {
+            cfg.sim_fps = std::stod(arg);
+        } else if (name == "sim-port") {
+            cfg.sim_port = std::stoi(arg);
         } else if (name == "knobs") {
             cfg.knobs = arg;
         } else if (name == "critical-core") {
@@ -760,6 +818,7 @@ int main(int argc, char** argv)
         // LinuxReceiverOp, no discrete GPU) and the Spark (--source v4l2 -> USB webcam, GB10
         // iGPU), and the dashboard drew the wrong front-end box and row titles for both.
         run.source = (cfg.source == "v4l2") ? determinism_lab::kSourceUsb
+            : (cfg.source == "sim")         ? determinism_lab::kSourceSim
                                             : determinism_lab::hsb_source_code();
         run.gpu_target = determinism_lab::gpu_target_code();
         // These four are reported exactly as they were before this shared the writer with
@@ -857,11 +916,19 @@ int main(int argc, char** argv)
         capture_cfg.ibv_name = cfg.ibv_name;
         capture_cfg.ibv_port = cfg.ibv_port;
         capture_cfg.camera_mode = cfg.camera_mode_index;
+        capture_cfg.sim_transport = cfg.sim_transport;
+        capture_cfg.sim_width = cfg.sim_width;
+        capture_cfg.sim_height = cfg.sim_height;
+        capture_cfg.sim_bytes = cfg.sim_bytes;
+        capture_cfg.sim_fps = cfg.sim_fps;
+        capture_cfg.sim_port = cfg.sim_port;
 
-        const bool needs_bridge = (capture_cfg.transport != "v4l2");
+        const bool needs_bridge
+            = (capture_cfg.transport != "v4l2") && (capture_cfg.transport != "sim");
 #ifndef HAVE_HOLOLINK
         if (needs_bridge) {
-            std::cerr << "critical_path_distributed was built without the HSB front-end; use --source v4l2"
+            std::cerr << "critical_path_distributed was built without the HSB front-end; use "
+                         "--source v4l2, or --source sim if nothing is attached"
                       << std::endl;
             return EXIT_FAILURE;
         }

@@ -110,6 +110,13 @@ strays after repeated restarts.
 device family — or **Other**, which asks the machine what it is. It is written to
 `env/registry.json`, which is gitignored because it holds addresses.
 
+Each device's card also carries **Input** — what is cabled to it: a sensor bridge, a USB camera,
+or **Simulated frames** for a machine with nothing attached. That last one is not a placeholder:
+the app manufactures frames at a size and over a transport you pick (`memory` / `pcie` / `udp` /
+`tcp`), and every other measurement works unchanged, so a bare devkit produces a full set of
+numbers. It is never selected automatically — a host that quietly measured manufactured frames
+instead of its sensor would produce numbers that look entirely real.
+
 A newly added device gets a tab, but its pane shows **"New host device. Please set up using
 agents."** instead of controls. That is deliberate: nothing has been built on it, so every button
 would fail. Bringing a device up is a dozen steps across `determinism-lab-setup`,

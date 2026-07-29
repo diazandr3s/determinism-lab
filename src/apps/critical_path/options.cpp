@@ -21,10 +21,19 @@ namespace {
             << "Usage: " << program << " [options]" << std::endl
             << "Options:" << std::endl
             << "  -h, --help                  display this information" << std::endl
-            << "  --source=roce|v4l2          front-end: HSB/IMX274 (default) or USB webcam"
-            << std::endl
-            << "  --transport=auto|roce|sockets|coe|v4l2   ingest to use (default auto)"
-            << std::endl
+            << "  --source=roce|v4l2|sim      front-end: HSB/IMX274 (default), USB webcam, or"
+            << " synthetic frames" << std::endl
+            << "  --transport=auto|roce|sockets|coe|v4l2|sim   ingest to use (default auto; sim"
+            << " is never chosen by auto)" << std::endl
+            << "  --sim-transport=T           memory|pcie|udp|tcp for --source sim (default"
+            << " memory)" << std::endl
+            << "  --sim-width=N               synthetic frame width (default 1920)" << std::endl
+            << "  --sim-height=N              synthetic frame height (default 1080)" << std::endl
+            << "  --sim-bytes=N               synthetic payload size in bytes; overrides"
+            << " --sim-height" << std::endl
+            << "  --sim-fps=F                 synthetic frame rate (default 60)" << std::endl
+            << "  --sim-port=N                loopback port for --sim-transport udp|tcp"
+            << " (default 55200)" << std::endl
             << "  --video-device=PATH         V4L2 device for --source v4l2 (default /dev/video0)"
             << std::endl
             << "  --video-width=N             V4L2 width (default 640; 0 = device default)"
@@ -120,8 +129,19 @@ namespace {
         }
         // One front-end, named two ways. Forcing it here means the app never has to reconcile a
         // --source and a --transport that disagree.
-        if (o.source == "v4l2") {
-            o.transport = "v4l2";
+        if (o.source == "v4l2" || o.source == "sim") {
+            o.transport = o.source;
+        }
+        // Reject a bad synthetic transport HERE, where the message can name the flag the operator
+        // typed. Left to the factory it would surface identically but from inside a source
+        // constructor, and left to the operator it would surface thirty seconds later at graph
+        // activation -- the same lateness that made a missing CoE `timeout` look like a bridge
+        // fault. Cheap to check, and this is the only place that knows a human wrote it.
+        if (o.transport == "sim" && o.sim_transport != "memory" && o.sim_transport != "pcie"
+            && o.sim_transport != "udp" && o.sim_transport != "tcp") {
+            std::cerr << "Invalid --sim-transport " << o.sim_transport
+                      << " (expected memory|pcie|udp|tcp)" << std::endl;
+            return ParseOutcome::Failure;
         }
         return ParseOutcome::Run;
     }
@@ -150,6 +170,12 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
         { "dispatcher-core", required_argument, nullptr, 0 },
         { "critical-sms", required_argument, nullptr, 0 },
         { "load-sms", required_argument, nullptr, 0 },
+        { "sim-transport", required_argument, nullptr, 0 },
+        { "sim-width", required_argument, nullptr, 0 },
+        { "sim-height", required_argument, nullptr, 0 },
+        { "sim-bytes", required_argument, nullptr, 0 },
+        { "sim-fps", required_argument, nullptr, 0 },
+        { "sim-port", required_argument, nullptr, 0 },
         { "video-device", required_argument, nullptr, 0 },
         { "video-width", required_argument, nullptr, 0 },
         { "video-height", required_argument, nullptr, 0 },
@@ -194,6 +220,18 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
                 o.source = argument;
             } else if (name == "transport") {
                 o.transport = argument;
+            } else if (name == "sim-transport") {
+                o.sim_transport = argument;
+            } else if (name == "sim-width") {
+                o.sim_width = std::stoi(argument);
+            } else if (name == "sim-height") {
+                o.sim_height = std::stoi(argument);
+            } else if (name == "sim-bytes") {
+                o.sim_bytes = std::stoll(argument);
+            } else if (name == "sim-fps") {
+                o.sim_fps = std::stod(argument);
+            } else if (name == "sim-port") {
+                o.sim_port = std::stoi(argument);
             } else if (name == "ptp-monitor") {
                 o.ptp_monitor = true;
             } else if (name == "latency-probe") {

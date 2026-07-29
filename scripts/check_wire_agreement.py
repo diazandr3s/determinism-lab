@@ -116,6 +116,29 @@ def main() -> int:
         bad |= fail(f"record layout: C++ is '{cpp_codes}' "
                     f"({', '.join(n for _, n in fields)}), Python is '{py_codes}'")
 
+    # --- the Source enum ------------------------------------------------------------------------
+    # A NAME, not a layout: `source` is one byte either way, so a mismatch here does not walk off
+    # alignment -- it mislabels. That is quieter and arguably worse. A run recorded by a front-end
+    # the mirror has never heard of shows up as "?" in the dashboard and as an unlabelled row in
+    # every exported table, and nothing anywhere says why.
+    #
+    # Checked by VALUE, not by name, because the two spellings differ on purpose (kRoce / "roce").
+    # Values must also be APPEND-ONLY: inserting one in the middle renumbers every front-end after
+    # it, which turns every run file already on disk into a lie about which sensor produced it.
+    m = re.search(r"enum class Source\s*:\s*\w+\s*\{(.*?)\}", src, re.S)
+    if not m:
+        bad |= fail("enum class Source not found in metrics_wire.hpp")
+    else:
+        cpp_sources = {int(v): n for n, v in re.findall(r"k(\w+)\s*=\s*(\d+)", m.group(1))}
+        missing = sorted(set(cpp_sources) - set(py.SOURCE_NAMES))
+        extra = sorted(set(py.SOURCE_NAMES) - set(cpp_sources))
+        if missing:
+            bad |= fail("SOURCE_NAMES is missing " + ", ".join(
+                f"{v} (C++ k{cpp_sources[v]})" for v in missing))
+        if extra:
+            bad |= fail("SOURCE_NAMES has values the C++ enum does not define: "
+                        + ", ".join(f"{v} ('{py.SOURCE_NAMES[v]}')" for v in extra))
+
     # --- stale bytecode -------------------------------------------------------------------------
     # The source is authoritative above; this asks whether an ordinary `import` -- what the
     # dashboard and every script actually do -- would see something DIFFERENT. It can, because the

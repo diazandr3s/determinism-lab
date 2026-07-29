@@ -1,0 +1,107 @@
+#include "capture/synthetic_source.hpp"
+
+#include <stdexcept>
+
+#include <holoscan/operators/format_converter/format_converter.hpp>
+
+#include "common/metrics_wire.hpp"
+#include "operators/synthetic_capture/synthetic_capture.hpp"
+
+namespace determinism_lab {
+
+void resolve_sim_geometry(int64_t sim_bytes, int& width, int& height)
+{
+    if (sim_bytes <= 0) {
+        return; // width/height as given
+    }
+    if (width <= 0) {
+        width = 1920;
+    }
+    const int64_t row_bytes = static_cast<int64_t>(width) * 4; // RGBA8888
+    const int64_t rows = (sim_bytes + row_bytes - 1) / row_bytes;
+    height = static_cast<int>(rows > 0 ? rows : 1);
+}
+
+SyntheticSource::SyntheticSource(const CaptureConfig& cfg)
+    : cfg_(cfg)
+    , width_(cfg.sim_width)
+    , height_(cfg.sim_height)
+{
+    SimTransport unused {};
+    if (!parse_sim_transport(cfg_.sim_transport, unused)) {
+        // Fail HERE rather than at graph activation. The factory constructs a source purely to ask
+        // it what it is (main.cpp does exactly that before writing the run sidecar), so a bad
+        // transport name should be rejected at the first opportunity, naming what was expected --
+        // not thirty seconds later from inside an operator's start().
+        throw std::runtime_error("sim transport '" + cfg_.sim_transport
+            + "' is not one of: memory, pcie, udp, tcp");
+    }
+    resolve_sim_geometry(cfg_.sim_bytes, width_, height_);
+    if (width_ <= 0 || height_ <= 0) {
+        throw std::runtime_error("sim geometry must be positive (got "
+            + std::to_string(width_) + "x" + std::to_string(height_) + ")");
+    }
+}
+
+CaptureGraph SyntheticSource::compose(holoscan::Application& app)
+{
+    using namespace holoscan;
+
+    auto generator = app.make_operator<SyntheticCaptureOp>("synthetic", cfg_.condition,
+        Arg("transport", cfg_.sim_transport), Arg("width", static_cast<int32_t>(width_)),
+        Arg("height", static_cast<int32_t>(height_)),
+        Arg("fps", static_cast<float>(cfg_.sim_fps)),
+        Arg("tensor_name", std::string("frame")),
+        Arg("port", static_cast<int32_t>(cfg_.sim_port)), cfg_.stream);
+
+    // The same RGBA8888 passthrough the webcam path uses, for the same two reasons: the critical
+    // kernels need a NAMED tensor to get a TensorMap at all, and frame preparation has to be a
+    // real stage rather than a structurally-empty chart. Keeping it identical to V4l2Source is
+    // deliberate -- it is what makes "sim vs webcam" a comparison of transports rather than of
+    // two differently-shaped graphs.
+    auto format_converter = app.make_operator<ops::FormatConverterOp>("sim_fc",
+        Arg("in_dtype", std::string("rgba8888")), Arg("out_dtype", std::string("rgba8888")),
+        Arg("out_tensor_name", std::string("frame")),
+        Arg("pool", app.make_resource<UnboundedAllocator>("sim_fc_pool")), cfg_.stream);
+
+    app.add_flow(generator, format_converter, { { "output", "source_video" } });
+
+    HOLOSCAN_LOG_INFO("capture: {}", description());
+
+    // Both attachment points coincide, as on the webcam path: there is one representation of the
+    // frame here, so consumers share exactly what the critical path measures.
+    return CaptureGraph { format_converter, "tensor", format_converter, "tensor",
+        { generator, format_converter } };
+}
+
+int64_t SyntheticSource::wire_bytes() const
+{
+    return static_cast<int64_t>(width_) * height_ * 4; // RGBA8888
+}
+
+int64_t SyntheticSource::source_code() const
+{
+    return static_cast<int64_t>(Source::kSim);
+}
+
+std::string SyntheticSource::description() const
+{
+    // Names the achieved geometry, not the requested one. When --sim-bytes rounds up to a whole
+    // row the two differ, and the number that ends up on the wire is the one worth printing.
+    return "synthetic frames over " + cfg_.sim_transport + " (" + std::to_string(width_) + "x"
+        + std::to_string(height_) + " RGBA, " + std::to_string(wire_bytes()) + " B @"
+        + std::to_string(static_cast<int>(cfg_.sim_fps)) + " fps)";
+}
+
+int SyntheticSource::frame_width() const { return width_; }
+
+int SyntheticSource::frame_height() const { return height_; }
+
+// Not Bayer: the generator produces RGBA directly, exactly as the V4L2 op does. -1 says "no CFA
+// phase exists here" rather than offering a number a demosaic would happily and wrongly use.
+int SyntheticSource::bayer_format() const { return -1; }
+
+// "frame": the critical kernels need a named tensor to get a TensorMap (see the converter above).
+std::string SyntheticSource::tee_tensor_name() const { return "frame"; }
+
+} // namespace determinism_lab

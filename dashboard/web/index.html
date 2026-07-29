@@ -728,11 +728,9 @@ function renderSettings() {
     const ip = p.address || p.alias || "—";
     // One card per device rather than a flat row. Four devices of run-on text is unreadable, and
     // the card is also what makes "which Remove button did I just press" unambiguous.
-    return `<div class="hostcard" data-host="${hid}">` +
-      `<div class="hf"><i>Type</i><span>${p.device_family || "—"}</span></div>` +
-      `<div class="hf"><i>IP</i><span>${ip}</span></div>` +
-      `<div class="hf"><i>Name</i><input class="hname" value="${esc(p.name)}" ` +
-        `data-orig="${esc(p.name)}"></div>` +
+    // NOTE: what is cabled to a device is NOT edited here. It lives on the Hosts page, in the
+    // Source row, beside the detection that answers most of it for you -- two editors for one
+    // value drift apart, and the one next to the evidence is the one to keep.
       // Buttons on their own line, so a mis-click cannot land on Remove while reaching for a
       // text field. Rename starts disabled and turns green once the name actually differs.
       `<div class="hostbtns">` +
@@ -752,6 +750,33 @@ document.addEventListener("input", (e) => {
   const btn = row && row.querySelector(".hsave");
   if (btn) btn.disabled = (e.target.value.trim() === e.target.dataset.orig.trim())
                           || !e.target.value.trim();
+});
+
+// The front-end and the synthetic dials save on change -- no button. They are choices from fixed
+// lists (or a clamped number), so there is no half-typed state a stream tick could wipe, and the
+// dials have to appear the instant the front-end becomes "sim".
+//
+// A repaint is REQUIRED after saving, not merely nice: the achieved geometry is computed on the
+// server (one rule, not two), so the "1920×1093" beside the byte count is only correct once the
+// registry has come back round through the profile.
+document.addEventListener("change", async (e) => {
+  const row = e.target.closest(".hostcard");
+  if (!row) return;
+  const hid = +row.dataset.host;
+  let payload = null;
+  if (e.target.classList.contains("hsrc")) payload = {source: e.target.value};
+  if (!payload) return;
+  const res = await hostsApi(Object.assign({op: "update", host_id: hid}, payload));
+  // The server hands back the RESOLVED profile. Applying it locally rather than waiting for the
+  // next stream tick means the panel never shows the old geometry for a beat, which would read as
+  // the edit not having taken.
+  if (res.ok && res.profile && last[hid]) {
+    last[hid].profile = res.profile;
+    // The flow diagram is keyed on the config, not the profile, so nudge it: the front-end
+    // decides which three nodes the diagram draws.
+    if (panes[hid]) panes[hid].lastFlowKey = null;
+  }
+  renderSettings();
 });
 
 async function hostsApi(payload) {
@@ -1774,7 +1799,15 @@ function drawFlow(hostId, h, u) {
   // The three leading nodes differ by source: HSB (IMX274->receiver->CSI/Bayer) vs USB webcam
   // (C615->V4L2 capture->FormatConverter). The critical + AI tail is identical either way.
   const isUsb = (h.source || "").toLowerCase() === "usb";
-  const camLabel = isUsb ? ["USB Webcam", "C615 · 1080p@30"] : ["HSB Camera", cam];
+  const isSim = (h.source || "").toLowerCase() === "sim";
+  // The synthetic front-end has no camera node to draw, so the first box names what it IS: a
+  // generator, with the payload it produces. Drawing a camera there would be the one label on this
+  // page that is not true of the machine in front of you.
+  const simCfg = (h.profile && h.profile.sim) || {};
+  const simMb = simCfg.bytes ? (simCfg.bytes / (1024 * 1024)).toFixed(1) + " MB" : "";
+  const camLabel = isSim ? ["Frame Generator", `${simCfg.width || "?"}×${simCfg.height || "?"} · ${simMb}`]
+                 : isUsb ? ["USB Webcam", "C615 · 1080p@30"]
+                 :         ["HSB Camera", cam];
   // Name the front-end the app REPORTS, not an assumed one. This was a two-way usb/HSB split that
   // labelled every HSB host "ROCE receiver", which is false on the Mini: it has no RDMA NIC and
   // takes the same HSB stream through LinuxReceiverOp over UDP sockets.
@@ -1785,11 +1818,17 @@ function drawFlow(hostId, h, u) {
     coe:   {rx: "CoE receiver",   how: "CoE"},
     roce:  {rx: "RoCE receiver",  how: "RoCE"},
   };
-  const sl = SRC_LABEL[srcKey] || {rx: src + " receiver", how: src};
+  // The synthetic path's receiver box names the TRANSPORT under test, because that is the whole
+  // reason the source exists as more than a stand-in -- "memory" and "udp" are different
+  // measurements on the same machine and the graph has to say which one you are looking at.
+  const sl = isSim
+    ? {rx: "Sim receiver", how: SIM_HOW[simCfg.transport] || simCfg.transport || "memory"}
+    : (SRC_LABEL[srcKey] || {rx: src + " receiver", how: src});
   const rxLabel = [sl.rx, sl.how + " → " + gpu];
   // This node is the whole frame-preparation stage, i.e. everything between the arrival stamp
   // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.
-  const prepLabel = isUsb ? ["Frame Prep", "→ RGBA"] : ["Frame Prep", "unpack + demosaic"];
+  const prepLabel = (isUsb || isSim) ? ["Frame Prep", "→ RGBA"]
+                                     : ["Frame Prep", "unpack + demosaic"];
   const aiSize = u.ai_size || 714;
   // Name the model actually selected. This said "V3 BASE" unconditionally, which was wrong the
   // moment the antagonist became switchable -- and the graph is the thing people screenshot.
@@ -1923,6 +1962,17 @@ function drawFlow(hostId, h, u) {
         `The webcam provides no hardware timestamp, so there is no sensor-side reference clock ` +
         `to measure against.\n` +
         `USB webcam → V4L2 capture.`
+      : isSim
+      ? `What's measured: from the SCHEDULED frame instant to the frame resident in GPU memory, ` +
+        `over ${sl.how}.\n` +
+        `Uniquely on this path, every stamp comes from ONE clock — so this number is a real ` +
+        `elapsed time, with no drift term in it. On the sensor-bridge path t0 is the FPGA's and ` +
+        `t1 is the host's, and the gap between two free-running crystals rides along inside the ` +
+        `span (0.36–2.6 ppm here = 30–220 ms per DAY).\n` +
+        `t0 is the instant the frame was DUE, not the moment the generator woke up, so scheduling ` +
+        `delay lands in this span rather than disappearing into it.\n` +
+        `This is not sensor latency. There is no lens, no exposure and no readout — it is what ` +
+        `this machine costs to move ${simMb || "a frame"} into GPU memory over ${sl.how}.`
       : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
         `(frame-readout start) to the frame RESIDENT IN MEMORY on this machine.\n` +
         `HSB camera → ${sl.rx}: sensor readout (~1 frame) + transport/buffering.\n` +
@@ -1940,6 +1990,7 @@ function drawFlow(hostId, h, u) {
   const subT = document.getElementById(`rowsub-t-${hostId}`);
   if (subT) {
     subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
+                     : isSim ? `generated → ${sl.how} (single clock, no drift term)`
                              : `sensor readout + HSB→${sl.how} transport`;
   }
 }
@@ -1962,12 +2013,13 @@ function updateDrift(hostId, h) {
   const note = document.getElementById(`driftnote-${hostId}`);
   if (!pill || !note) return;
   const c = h.clock || {};
-  const key = `${h.transport_available}|${c.ready}|${c.ppm}|${c.span_s}|${c.ms_per_day}` +
-              `|${c.drift_this_run_ms}`;
+  const key = `${h.source}|${h.transport_available}|${c.ready}|${c.ppm}|${c.span_s}` +
+              `|${c.ms_per_day}|${c.drift_this_run_ms}`;
   if (pill.dataset.k === key) return;
   pill.dataset.k = key;
   pill.innerHTML = bridgeChip(h);
-  const bad = h.transport_available && c.ready && Math.abs(c.ppm) >= 0.05;
+  const bad = h.transport_available && (h.source || "").toLowerCase() !== "sim"
+              && c.ready && Math.abs(c.ppm) >= 0.05;
   const ramp = bad ? Math.abs(c.ppm) * 33 / 1000 : 0;    // ms across the ~33 s live window
   note.innerHTML = bad
     ? `<span class="driftbad">  ·  p50 and std are NOT usable here ` +
@@ -2015,6 +2067,11 @@ function displayStatus(hostId, h) {
  * are written the moment they change; the EFFECT still lands on the next start, like everything
  * else here.
  */
+// How each synthetic transport is described, in one place: the Source row shows it, the flow
+// diagram labels its receiver box with it, and the config panel offers it.
+const SIM_HOW = {memory: "device memory", pcie: "pinned host → H2D",
+                 udp: "UDP loopback", tcp: "TCP loopback"};
+
 function sourceRow(hostId) {
   const p = profileOf(hostId) || {};
   const h = last[hostId] || {};
@@ -2022,7 +2079,7 @@ function sourceRow(hostId) {
   // Every host's CURRENT value must be representable, even where the tail is not built yet --
   // otherwise a webcam host's row would read "HSB" and mislabel the machine, which is the exact
   // class of bug the per-run source reporting was introduced to kill.
-  const SOURCES = [["roce", "HSB"], ["v4l2", "USB camera"]];
+  const SOURCES = [["roce", "HSB"], ["v4l2", "USB camera"], ["sim", "Simulated"]];
   const sel = `<select class="sel tip" onchange="setSource(${hostId}, this.value)" data-tip="` +
     `What is physically cabled to this machine. Saved immediately -- it is cabling, not a staged ` +
     `setting -- and applied on the next start.&#10;` +
@@ -2044,6 +2101,25 @@ function sourceRow(hostId) {
         `Manual override: capture device and mode.&#10;` +
         `Detected automatically — change these only when detection cannot see the camera, or ` +
         `when you want a mode it did not choose.">⚙</button></div>`;
+  }
+  // Synthetic frames: nothing is plugged in, so there is nothing to detect -- the machine cannot
+  // tell you what it is generating. What it gets instead is a readout of what it WILL generate,
+  // and a gear for the two dials that decide it: how much data, and what carries it.
+  if (src === "sim") {
+    const sim = p.sim || {};
+    const mb = sim.bytes ? (sim.bytes / (1024 * 1024)).toFixed(1) : "?";
+    return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
+      `<span class="srcstate ok tip" data-tip="` +
+        `Frames are manufactured on this machine -- no sensor, no camera, no cable.&#10;` +
+        `${sim.width}×${sim.height} RGBA (${mb} MB) at ${sim.fps} fps over ${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}.&#10;` +
+        `Every timestamp comes from ONE clock here, so photon→memory is a real elapsed time with ` +
+        `no drift term -- true of no other front-end.&#10;` +
+        `NOT sensor latency: there is no lens, no exposure and no readout.">◆</span>` +
+      `<span class="qmeta">${sim.width}×${sim.height} · ${mb} MB · ${sim.fps} fps · ` +
+        `${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}</span>` +
+      `<button class="gearbtn tip" onclick="openSimCfg(${hostId})" data-tip="` +
+        `Payload size and transport — the two dials that decide what ingest costs here.">⚙` +
+      `</button></div>`;
   }
   if (src !== "roce") {
     return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}</div>`;
@@ -2271,6 +2347,63 @@ async function camDetect(hostId) {
   // filled the form and wrote nothing; Save is what commits.
   if (res && res.camera && res.camera.device) srcDirty();
   refresh(hostId);
+}
+
+/*
+ * Synthetic front-end config. Two dials, because they are the two things that decide what ingest
+ * costs: how much data, and what carries it. Nothing here is detected -- there is no hardware to
+ * ask -- so unlike the other two panels these are the source of truth, not an override.
+ */
+function openSimCfg(hostId) {
+  const p = profileOf(hostId) || {};
+  const sim = p.sim || {};
+  const el = document.getElementById("srccfg");
+  el.innerHTML =
+    `<div class="srcpanel">` +
+      `<h4>Simulated Source Config</h4>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `What carries the manufactured frame into GPU memory.&#10;` +
+        `memory — filled straight into device memory: the floor, no copy and no syscall&#10;` +
+        `pcie — pinned host memory then H2D: the staging copy every non-RDMA front-end pays&#10;` +
+        `udp / tcp — loopback, so the kernel network stack is inside the measured span&#10;` +
+        `These four are directly comparable with each other on one machine. They are NOT ` +
+        `comparable with a sensor bridge: there is no lens, exposure or readout here.">Transport` +
+      `</i><select class="sel" id="cfg-simtr">` +
+        ["memory", "pcie", "udp", "tcp"].map(v =>
+          `<option value="${v}"${v === sim.transport ? " selected" : ""}>${v} — ` +
+          `${esc(SIM_HOW[v])}</option>`).join("") +
+      `</select></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Payload per frame. 0 uses the stored width and height.&#10;` +
+        `Rounded UP to a whole row, so the achieved size can exceed this by up to one row — the ` +
+        `frame stays a real image, which is what keeps every downstream operator working. The ` +
+        `achieved figure is what is shown beside it.">Frame size</i>` +
+        `<input class="txt num" id="cfg-simb" type="number" min="0" step="1048576" ` +
+          `value="${sim.bytes || 0}" oninput="srcDirty()">` +
+        `<span class="qmeta">B → ${sim.width}×${sim.height} · ` +
+          `${((sim.bytes || sim.width * sim.height * 4) / 1048576).toFixed(1)} MB</span></div>` +
+      `<div class="srcbtns">` +
+        `<span class="spacer"></span>` +
+        `<button class="pagebtn go" onclick="simSave(${hostId})" id="cfg-save" disabled>Save` +
+        `</button>` +
+        `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
+    `</div>`;
+  el.hidden = false;
+  const tr = document.getElementById("cfg-simtr");
+  if (tr) tr.onchange = srcDirty;
+}
+
+async function simSave(hostId) {
+  const res = await hostsApi({op: "update", host_id: hostId,
+                              sim_transport: document.getElementById("cfg-simtr").value,
+                              sim_bytes: +document.getElementById("cfg-simb").value || 0});
+  const btn = document.getElementById("cfg-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+  openSimCfg(hostId);   // redraw: the achieved geometry is recomputed server-side
 }
 
 function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }
@@ -2900,6 +3033,20 @@ function gpuLoadHtml(h) {
 // people hunting queues that do not exist. See env/clock_drift_not_bridge_backlog.md.
 function bridgeChip(h) {
   if (!h.transport_available) return "";          // webcam path has no bridge timestamp
+  // The synthetic path stamps t0 and t1 from the SAME clock, so there is no rate difference to
+  // report -- the estimator would spend ten minutes converging on +0.000 ppm and then display a
+  // pill about a sensor bridge that is not attached. Say the useful thing instead.
+  if ((h.source || "").toLowerCase() === "sim") {
+    return `<span class="gpuload tip" data-tip="` +
+      `Synthetic frames: t0 and t1 are taken from the SAME clock, so photon→memory here is a ` +
+      `real elapsed time with no drift term in it.&#10;` +
+      `That is not true of any other front-end. The sensor bridge stamps t0 on the FPGA and the ` +
+      `host stamps t1, and two free-running crystals differ by parts per million — 1 ppm being ` +
+      `86 ms PER DAY of latency that is not there.&#10;` +
+      `So this path is also the control case for that argument: whatever photon→memory reads ` +
+      `here, none of it is clock error.` +
+      `"><span class="lbl">CLOCK</span> single domain</span>`;
+  }
   const c = h.clock || {};
   if (!c.span_s) return "";
   if (!c.ready) {

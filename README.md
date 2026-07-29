@@ -94,14 +94,38 @@ a sensor bridge. That is what makes the K1 column mean something.
 "Built" = the receiver is linked into the binary, verified with `nm -C` rather than inferred from
 cmake's intent. "Runs" = frames measured end to end.
 
-| Platform | RoCE | UDP sockets | CoE (P1772B) | V4L2 webcam |
-|---|---|---|---|---|
-| T7000 | **runs (default)** | built | not in image | built |
-| Mini | no hardware | **runs (default)** | built — *bridge sends nothing* | built |
-| Spark | built, **not yet cabled** | built | not in image | **runs (default)** |
+| Platform | RoCE | UDP sockets | CoE (P1772B) | V4L2 webcam | Simulated |
+|---|---|---|---|---|---|
+| T7000 | **runs (default)** | built | not in image | built | built |
+| Mini | no hardware | **runs (default)** | built — *bridge sends nothing* | built | built |
+| Spark | built, **not yet cabled** | built | not in image | **runs (default)** | built |
 
 Full detail and the open questions for the sensor-bridge team:
 [`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md).
+
+### Simulated frames, for a machine with nothing attached
+
+`--source sim` manufactures the frames, so a bare devkit can run the whole lab — which is the
+state most machines are in when someone is evaluating one. Two dials, because they are the two
+things that decide what ingest costs:
+
+- **size** — `--sim-width/--sim-height`, or `--sim-bytes` to dial the payload directly
+- **transport** — `memory` (fill straight into device memory: the floor), `pcie` (pinned host →
+  H2D: the staging copy every non-RDMA front-end pays), `udp` and `tcp` (loopback, so the kernel
+  network stack is in the span)
+
+It earns its place beyond "no hardware here". **Every stamp comes from one clock**, so on this
+path photon→memory is a real elapsed time with no drift term — which is true of no other
+front-end, and makes it the control case for the clock-drift argument that explains why that span
+reads 330 ms on the sensor bridge with the bridge behaving perfectly.
+
+It is **never selected automatically**. A machine that quietly measured manufactured frames
+instead of its sensor would produce numbers that look entirely real.
+
+It is **not a sensor model**: no lens, no exposure, no rolling shutter, and "readout" is how long
+a fill kernel takes, not 15.8 ms of IMX274 scan. It answers *"what does this machine's compute path
+do when frames of size X arrive over transport Y"*, and must not be quoted as sensor latency.
+Design and reasoning: [`env/synthetic_source_design.md`](env/synthetic_source_design.md).
 
 ---
 
@@ -183,6 +207,11 @@ asks the machine what it is over SSH.
 The device now has a tab, but its pane says **"New host device. Please set up using agents."**
 Nothing has been built on it yet, so there is nothing to drive.
 
+**Nothing attached to it?** Set **Input** on that device's card to *Simulated frames*. The lab then
+manufactures the frames at a size and over a transport you choose, and every other measurement —
+the four spans, the kernels, the knobs, the benchmark driver — works unchanged. See
+[Simulated frames](#simulated-frames-for-a-machine-with-nothing-attached).
+
 ### 3. Bring the device up — with agents
 
 This is the long part, and it is what the skills in [`.claude/skills/`](../.claude/skills/) are
@@ -218,7 +247,7 @@ symptoms to causes and is deliberately not part of this sequence.
 To drive a device directly instead:
 
 ```bash
-ssh <host> 'SOURCE=<roce|v4l2> HOST_ID=<n> KERNEL=nbody BODIES=65536 AI_SIZE=714 \
+ssh <host> 'SOURCE=<roce|v4l2|sim> HOST_ID=<n> KERNEL=nbody BODIES=65536 AI_SIZE=714 \
    KNOBS=k1,k2 ENGINE=<path> bash ~/determinism-lab/scripts/run_app.sh start --load'
 ssh <host> 'bash ~/determinism-lab/scripts/run_app.sh stop'
 ```

@@ -62,6 +62,9 @@
 #include "operators/nbody/nbody.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
 #include "capture/capture_source.hpp"
+// Only for resolve_sim_geometry(), so the startup line can print the geometry that --sim-bytes
+// actually produced rather than the one that was asked for.
+#include "capture/synthetic_source.hpp"
 #include "workload/gpu_workload.hpp"
 #include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
@@ -602,6 +605,10 @@ int main(int argc, char** argv)
     try {
         determinism_lab::CaptureConfig probe;
         probe.transport = o.transport;
+        // The synthetic source VALIDATES its transport name in its constructor, so the probe has
+        // to carry it: otherwise a typo in --sim-transport would pass here against the default and
+        // then fail at graph activation, after the sidecar had already claimed the run was fine.
+        probe.sim_transport = o.sim_transport;
         o.metrics.source = determinism_lab::make_capture_source(probe)->source_code();
     } catch (const std::exception& e) {
         std::cerr << "capture: " << e.what() << std::endl;
@@ -680,13 +687,29 @@ int main(int argc, char** argv)
         capture_cfg.ibv_name = o.ibv_name;
         capture_cfg.ibv_port = o.ibv_port;
         capture_cfg.camera_mode = o.camera_mode_index;
+        capture_cfg.sim_transport = o.sim_transport;
+        capture_cfg.sim_width = o.sim_width;
+        capture_cfg.sim_height = o.sim_height;
+        capture_cfg.sim_bytes = o.sim_bytes;
+        capture_cfg.sim_fps = o.sim_fps;
+        capture_cfg.sim_port = o.sim_port;
 
         // Does this run need the sensor bridge brought up? Asked once, here. The webcam path needs
         // no CUDA DRIVER context (the Holoscan ops use the runtime API), no PTP and no FPGA -- and
         // that difference is about BRING-UP, not about the measurement graph, which is why it now
         // lives in main() instead of in a second application.
-        const bool needs_bridge = (o.transport != "v4l2");
-        if (!needs_bridge) {
+        const bool needs_bridge = (o.transport != "v4l2") && (o.transport != "sim");
+        if (o.transport == "sim") {
+            // Print the ACHIEVED geometry, not the requested one: --sim-bytes rounds up to a whole
+            // row, so the two differ, and the number that reaches the wire is the one that belongs
+            // in the log next to the numbers it produced.
+            int sw = o.sim_width, sh = o.sim_height;
+            determinism_lab::resolve_sim_geometry(o.sim_bytes, sw, sh);
+            std::cout << "critical_path: source=sim transport=" << o.sim_transport << " " << sw
+                      << "x" << sh << " RGBA (" << (static_cast<int64_t>(sw) * sh * 4)
+                      << " B/frame) @" << o.sim_fps << "fps frame-limit=" << o.frame_limit
+                      << std::endl;
+        } else if (!needs_bridge) {
             std::cout << "critical_path: source=v4l2 device=" << o.video_device << " "
                       << o.video_width << "x" << o.video_height << " " << o.video_format << " @"
                       << o.video_fps << "fps frame-limit=" << o.frame_limit << std::endl;
@@ -695,7 +718,7 @@ int main(int argc, char** argv)
 #ifndef HAVE_HOLOLINK
         if (needs_bridge) {
             std::cerr << "This build has no hololink support (built with HAVE_HOLOLINK=OFF); "
-                         "use --source v4l2."
+                         "use --source v4l2, or --source sim if nothing is attached."
                       << std::endl;
             return EXIT_FAILURE;
         }

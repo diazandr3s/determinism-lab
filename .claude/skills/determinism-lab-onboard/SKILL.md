@@ -119,9 +119,25 @@ prerequisite:
   `determinism-lab-troubleshoot` if capture times out.
 - **V4L2 (USB webcam)** — needs nothing but a webcam. Use it to get a machine measuring on day
   one, before any sensor bridge is wired.
+- **Simulated (`sim`)** — needs *nothing at all*. The app manufactures the frames, at a size and
+  over a transport you choose (`memory`, `pcie`, `udp`, `tcp`). Set it in **Settings → the
+  device's card → Input**, or `SOURCE=sim` on the command line.
 
-A machine with no sensor bridge yet is still perfectly useful: onboard it on V4L2 and switch
-later. The measurement spine is identical.
+**A machine with nothing plugged into it is still worth onboarding.** That is the normal state of
+a devkit on a desk, and `sim` is the answer: the measurement spine, the kernels, the knobs and the
+benchmark driver are all identical, so everything except the sensor itself is genuinely under test.
+Switch to a real front-end later by changing one field.
+
+Two things to say out loud when you use it, because both are easy to forget once numbers appear:
+
+- It is **not sensor latency**. There is no lens, no exposure and no readout; photon→memory on this
+  path is what it costs *this machine* to move N bytes into GPU memory over the chosen transport.
+- It is **never selected for you**. A host that quietly measured manufactured frames instead of its
+  camera would produce numbers that look entirely real, so `auto` will not pick it.
+
+One thing in its favour that the real front-ends cannot offer: every stamp comes from a single
+clock, so photon→memory carries no drift term. On the sensor bridge that span mixes the FPGA's
+clock with the host's, which is why it can read 330 ms with the bridge behaving perfectly.
 
 ## 4. Build the container image — and know the trap
 
@@ -211,7 +227,14 @@ deliberately outside this sequence — it is what you reach for when the sequenc
 
 If this is a platform nobody has onboarded before (say x86), expect the capture path to be the
 only thing that needs thought. A machine with a USB webcam reuses the V4L2 path unchanged; a
-machine with an RDMA NIC and a sensor bridge reuses RoCE. Write down what you discovered and
-move on — the measurement, the kernels, the knobs and the dashboard are platform-independent by
-construction, and if you find yourself wanting to special-case them, that is a signal something
-belongs in the capture layer instead.
+machine with an RDMA NIC and a sensor bridge reuses RoCE; **a machine with neither reuses `sim`,
+which needs no hardware at all** and gets you a full set of measurements the same afternoon. Write
+down what you discovered and move on — the measurement, the kernels, the knobs and the dashboard
+are platform-independent by construction, and if you find yourself wanting to special-case them,
+that is a signal something belongs in the capture layer instead.
+
+That claim has been tested rather than asserted: adding the synthetic front-end touched one new
+source pair, one line in the factory, one enum value and the launcher — and **neither
+application's `compose()` changed**. If a new ingest ever needs you to edit an app's graph, the
+capture layer is missing something. See `determinism-lab/env/synthetic_source_design.md` for the
+file-by-file cost.

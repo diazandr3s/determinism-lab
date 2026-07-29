@@ -30,7 +30,9 @@ RECORD_SIZE = _RECORD.size  # 64 in v3 (was 56 in v2, before tm was added)
 # should be exactly one place that spells it.
 RECORD = _RECORD
 
-SOURCE_NAMES = {0: "usb", 1: "linux", 2: "coe", 3: "roce"}
+# Mirrors `enum class Source` in src/common/metrics_wire.hpp, and scripts/check_wire_agreement.py
+# asserts that it still does. "sim" is the synthetic front-end -- no sensor at all.
+SOURCE_NAMES = {0: "usb", 1: "linux", 2: "coe", 3: "roce", 4: "sim"}
 GPU_NAMES = {0: "-", 1: "igpu", 2: "dgpu"}
 KNOB_BITS = {"load": 1 << 0, "k1": 1 << 1, "k2": 1 << 2, "k3": 1 << 3, "k4": 1 << 4}
 

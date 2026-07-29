@@ -6,12 +6,14 @@
 # configure error.
 add_library(capture STATIC
     capture_factory.cpp
+    synthetic_source.cpp
     v4l2_source.cpp
 )
 target_include_directories(capture PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(capture
     PUBLIC holoscan::core
-    PRIVATE holoscan::ops::v4l2 holoscan::ops::format_converter arrival_stamp CUDA::cuda_driver
+    PRIVATE holoscan::ops::v4l2 holoscan::ops::format_converter arrival_stamp synthetic_capture
+            CUDA::cuda_driver
 )
 
 if(HAVE_HOLOLINK)

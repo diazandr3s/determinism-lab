@@ -29,6 +29,7 @@ enum : int64_t {
     kSourceLinux = 1,
     kSourceCoe = 2,
     kSourceRoce = 3,
+    kSourceSim = 4,
 };
 enum : int64_t {
     kGpuUnknown = 0,

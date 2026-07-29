@@ -208,7 +208,12 @@ class HostEntry:
     name: str                        # what the operator calls it; shown on the tab, editable
     alias: str                       # ssh alias or host; how the aggregator reaches it
     family: str                      # key into FAMILIES
-    source: str = "roce"             # what is CABLED: roce (sensor bridge) | v4l2 (USB webcam)
+    # What is CABLED: roce (sensor bridge) | v4l2 (USB webcam) | sim (nothing -- synthetic frames).
+    #
+    # "sim" is the answer for a machine with no sensor at all, which is most machines someone is
+    # evaluating. It is never inferred: a host that quietly measured manufactured frames instead of
+    # its camera would produce numbers that look entirely real, so this has to be set deliberately.
+    source: str = "roce"
     hsb_ip: Optional[str] = None     # sensor-bridge address, where one is attached
     expander: Optional[int] = None   # I2C expander configuration; WRONG VALUE = silent no frames
     has_display: bool = True         # fallback only; probed at run time
@@ -224,6 +229,16 @@ class HostEntry:
     video_height: int = 1080
     video_format: str = "MJPG"
     video_fps: int = 30
+    # Synthetic front-end dials, used only when source == "sim". Two axes: how much data, and what
+    # carries it. Stored per host rather than per run because they describe how this machine is
+    # being STOOD IN FOR -- the same role hsb_ip/expander play for a machine with a real bridge.
+    #   sim_transport  memory | pcie | udp | tcp
+    #   sim_bytes      payload size; overrides sim_height when non-zero
+    sim_transport: str = "memory"
+    sim_width: int = 1920
+    sim_height: int = 1080
+    sim_bytes: int = 0
+    sim_fps: int = 60
 
     # What the board called ITSELF when it was probed (DMI product_name, or the device-tree
     # model). Recorded because it is the best display name we have for a platform we do NOT
@@ -299,6 +314,28 @@ class PlatformProfile:
     video_height: int
     video_format: str
     video_fps: int
+    # Synthetic front-end dials; meaningful only when source == "sim".
+    sim_transport: str
+    sim_width: int
+    sim_height: int
+    sim_bytes: int
+    sim_fps: int
+
+    def sim_geometry(self) -> tuple:
+        """(width, height, bytes) the synthetic source will ACTUALLY produce.
+
+        The same rule src/capture/synthetic_source.cpp resolve_sim_geometry() applies: sim_bytes
+        wins and the height is derived, rounded up to a whole row so the frame stays a real image.
+        Mirrored here rather than left to the device because the UI has to label a chart before any
+        run exists, and a label that disagrees with the payload is how a transport study gets a
+        wrong x-axis. dashboard/tests/test_sim_geometry.py pins both against one table.
+        """
+        w = self.sim_width or 1920
+        h = self.sim_height or 1080
+        if self.sim_bytes > 0:
+            row = w * 4
+            h = max(1, -(-self.sim_bytes // row))   # ceil-divide
+        return w, h, w * h * 4
 
     def ui_dict(self) -> dict:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
@@ -326,6 +363,13 @@ class PlatformProfile:
             "video": {"device": self.video_device, "width": self.video_width,
                       "height": self.video_height, "format": self.video_format,
                       "fps": self.video_fps},
+            # Sent for every host, read only where source == "sim". The browser needs the ACHIEVED
+            # geometry to label the flow diagram and the transport row, and computing it here keeps
+            # the rule in one place instead of a second copy in JavaScript -- the split that made
+            # K3 a silent no-op on the Mini.
+            "sim": {"transport": self.sim_transport, "fps": self.sim_fps,
+                    "width": self.sim_geometry()[0], "height": self.sim_geometry()[1],
+                    "bytes": self.sim_geometry()[2]},
             "nbody_critical_sms": self.nbody_critical_sms,
             "models": sorted(self.engines.keys()),
             "greenctx": asdict(self.greenctx) if self.greenctx else None,
@@ -361,6 +405,8 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         video_device=entry.video_device, video_width=entry.video_width,
         video_height=entry.video_height, video_format=entry.video_format,
         video_fps=entry.video_fps,
+        sim_transport=entry.sim_transport, sim_width=entry.sim_width,
+        sim_height=entry.sim_height, sim_bytes=entry.sim_bytes, sim_fps=entry.sim_fps,
     )
 
 

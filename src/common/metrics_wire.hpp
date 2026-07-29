@@ -21,7 +21,12 @@ constexpr uint32_t kMetricsMagic = 0x31424C44; // 'DLB1' little-endian
 constexpr uint8_t kMetricsVersion = 3;
 
 // source field
-enum class Source : uint8_t { kUsb = 0, kLinux = 1, kCoe = 2, kRoce = 3 };
+//
+// kSim is the synthetic front-end (no sensor at all). Appending a value does NOT change the record
+// layout, so it needs no version bump -- an older aggregator reading a newer run shows "?" for the
+// source rather than misreading a byte. Adding one in the MIDDLE would be a layout change in
+// everything but name; append only.
+enum class Source : uint8_t { kUsb = 0, kLinux = 1, kCoe = 2, kRoce = 3, kSim = 4 };
 // gpu_target field
 enum class GpuTarget : uint8_t { kNa = 0, kIgpu = 1, kDgpu = 2 };
 // knobs bitmask

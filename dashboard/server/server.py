@@ -212,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
             #
             # What DOES re-arm it is the host going away and coming back, which is when a cable is
             # actually likely to have moved -- see collector.maybe_detect_bridge.
-            if "source" in body and str(body["source"]) in ("roce", "v4l2"):
+            if "source" in body and str(body["source"]) in ("roce", "v4l2", "sim"):
                 e.source = str(body["source"])
             if "hsb_ip" in body:
                 ip = str(body["hsb_ip"]).strip()[:45]
@@ -227,6 +227,21 @@ class Handler(BaseHTTPRequestHandler):
                     setattr(e, k, str(body[k]))
             for k, lo, hi in (("video_width", 32, 7680), ("video_height", 32, 4320),
                               ("video_fps", 1, 480)):
+                if k in body:
+                    try:
+                        setattr(e, k, max(lo, min(hi, int(body[k]))))
+                    except (TypeError, ValueError):
+                        pass
+            if "sim_transport" in body and str(body["sim_transport"]) in (
+                    "memory", "pcie", "udp", "tcp"):
+                e.sim_transport = str(body["sim_transport"])
+            for k, lo, hi in (("sim_width", 64, 16384), ("sim_height", 64, 16384),
+                              ("sim_bytes", 0, 268435456), ("sim_fps", 1, 1000)):
+                if k in body:
+                    try:
+                        setattr(e, k, max(lo, min(hi, int(body[k]))))
+                    except (TypeError, ValueError):
+                        pass
                 if k in body:
                     try:
                         setattr(e, k, max(lo, min(hi, int(body[k]))))

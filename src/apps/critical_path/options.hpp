@@ -81,17 +81,29 @@ struct Options {
     int camera_mode_index = 0;
 
     // ---- front-end ---------------------------------------------------------------------------
-    // "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK); "v4l2" = USB webcam.
+    // "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK); "v4l2" = USB webcam;
+    // "sim" = synthetic frames, for a machine with neither.
     std::string source = "roce";
     // Which ingest to use, resolved at RUNTIME rather than baked in by an #ifdef. "auto" picks
     // the fastest the machine can actually do now, so cabling an RDMA NIC changes a config value
-    // instead of requiring a rebuild.
+    // instead of requiring a rebuild. "sim" is never picked by auto -- see capture_factory.cpp.
     std::string transport = "auto";
     std::string video_device = "/dev/video0";
     int32_t video_width = 640;
     int32_t video_height = 480;
     std::string video_format = "YUYV"; // fourcc; e.g. YUYV (uncompressed) or MJPG
     double video_fps = 30.0;
+
+    // ---- synthetic front-end (--source sim) ----------------------------------------------------
+    // Two dials, because they are the two things that decide what ingest costs: how much data, and
+    // what carries it. sim_bytes wins over sim_height when set -- dialling payload size should not
+    // require knowing that 8 MB of RGBA at 1920 wide is 1092 rows.
+    std::string sim_transport = "memory"; // memory | pcie | udp | tcp
+    int32_t sim_width = 1920;
+    int32_t sim_height = 1080;
+    int64_t sim_bytes = 0; // > 0 overrides sim_height
+    double sim_fps = 60.0;
+    int32_t sim_port = 55200; // loopback port for the udp/tcp transports
 
     // ---- what to run -------------------------------------------------------------------------
     int64_t frame_limit = 600;

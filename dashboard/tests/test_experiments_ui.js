@@ -320,6 +320,21 @@ assert(!/HSB/.test(rowHtml.split("</select>")[1] || ""),
        "and nothing about a bridge after the dropdown");
 console.log("ok  a webcam host gets a camera glyph, not a bridge one");
 
+// The synthetic front-end: nothing is plugged in, so there is nothing to DETECT -- it gets a
+// readout of what it will generate, and a gear for the two dials that decide it.
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"sim", ` +
+  `sim:{transport:"udp", width:1920, height:1093, bytes:8394240, fps:60}}; ` +
+  `last[1].bridge = null; last[1].camera = null`, ctx);
+rowHtml = SR(1);
+assert(/>Simulated</.test(rowHtml), "the dropdown must offer the synthetic front-end");
+assert(/1920×1093/.test(rowHtml) && /8\.0 MB/.test(rowHtml),
+       "the row states what it will generate: " + rowHtml);
+assert(/UDP loopback/.test(rowHtml), "...and over which transport");
+assert(/openSimCfg/.test(rowHtml), "with its own config panel, not the bridge's");
+assert(!/Detect/.test(rowHtml), "nothing to detect: there is no hardware to ask");
+assert(/no drift term/.test(rowHtml), "say the one thing this path has that no other does");
+console.log("ok  the synthetic front-end shows what it generates, with no detection");
+
 // The mode check is the one that hides a 6x frame-rate cliff, so it must be a WARNING, not a tick.
 let ci = CI(1, {status: "ok", device: "/dev/video0", card: "HD Webcam C615",
                 nodes: [{device: "/dev/video0", name: "HD Webcam C615"}],

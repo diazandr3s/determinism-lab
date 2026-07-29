@@ -63,6 +63,9 @@ ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
 | AI chart empty **only when the depth viewer is on** | The operator that closes the AI span was created in the `else` of "is the viewer on", so enabling the viewer removed the measurement from the graph | Create it unconditionally; let the viewer be an *additional* consumer |
 | A span missing on one capture path only | The stamp exists in one compose path and not the other | Stamps belong in shared code, not per-path |
 | `transport` missing on a sensor-bridge host | No hardware timestamp arriving — a capture or PTP problem, not a dashboard one | Check the receiver started and PTP converged |
+| **`--source sim`**: photon→memory sits at almost exactly one frame period and will not move | The generator cannot keep up. It stamps t0 at the SCHEDULED instant, so falling behind shows as growing latency rather than as a lower frame rate — which is the honest signal, and looks like a plateau | Lower `SIM_FPS` or `SIM_BYTES`. `stop` logs the dropped-frame count |
+| **`--source sim`** with `udp`: frames arrive but the count is short | Datagrams dropped in the kernel. A frame is many datagrams and the receiver is not always in `recv()` | Expected under load at large payloads — it is the transport being measured. Compare against `tcp` before blaming the app |
+| **`--source sim`**: `bind(UDP port …): Address already in use` at start | A previous run's socket, or two sim hosts sharing a port | The port is per host — change `SIM_PORT`, or wait for the old socket to clear |
 | Chart advances in 1 Hz bursts while others are smooth | A `tail` fell back to polling because the file did not exist when it started, and stays polling | Bound the poll interval (`-s`), or start the tail after the file exists |
 | Charts show a stale run | Stale binary, or an old file being replayed | Rebuild on the device; confirm the newest run file is growing |
 

@@ -419,10 +419,31 @@ def launch(host_id, action, body, hosts, state, lock):
         video_env = (f" VIDEO_DEVICE={dev} VIDEO_WIDTH={int(profile.video_width)}"
                      f" VIDEO_HEIGHT={int(profile.video_height)} VIDEO_FORMAT={fmt}"
                      f" VIDEO_FPS={int(profile.video_fps)}")
+    # Synthetic front-end: the UI may override the transport and the payload size per run, because
+    # those are the two things anyone using this source actually wants to sweep. Everything else
+    # comes from the registry. Both are coerced to literals -- this string is interpolated into an
+    # ssh command line, so nothing from the client reaches it raw.
+    sim_env = ""
+    if source == "sim":
+        sim_transport = str(body.get("sim_transport", "") or profile.sim_transport)
+        if sim_transport not in ("memory", "pcie", "udp", "tcp"):
+            sim_transport = "memory"
+        try:
+            sim_bytes = int(body.get("sim_bytes") or profile.sim_bytes)
+        except (TypeError, ValueError):
+            sim_bytes = 0
+        # Floor at one 64x64 frame, ceiling at 256 MB. The ceiling is not arbitrary politeness:
+        # the generator pins a host buffer of this size, and an unbounded value from a browser
+        # would be an out-of-memory kill on the device rather than a rejected request.
+        sim_bytes = max(0, min(268435456, sim_bytes))
+        sim_env = (f" SIM_TRANSPORT={sim_transport} SIM_WIDTH={int(profile.sim_width)}"
+                   f" SIM_HEIGHT={int(profile.sim_height)} SIM_FPS={int(profile.sim_fps)}")
+        if sim_bytes:
+            sim_env += f" SIM_BYTES={sim_bytes}"
     env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env \
-        + video_env
+        + video_env + sim_env
     # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
     # per-host default. Clamped server-side too -- an unrealizable split does not fail
     # politely, it dies at graph activation.

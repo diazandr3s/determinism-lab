@@ -876,7 +876,14 @@ def snapshot():
             # yet, so the row stays stable across offline/live instead of flickering.
             run_source = metrics_wire.SOURCE_NAMES.get(cfg.get("source"))
             if run_source is None:
-                run_source = "usb" if PROFILES[host_id].source == "v4l2" else "roce"
+                # No run seen yet: fall back to what the host is CONFIGURED for, so the row stays
+                # stable across offline/live instead of flickering. The registry's `source` is the
+                # cabling ("v4l2"/"sim"/"roce"); the wire's is the receiver that ran.
+                configured = PROFILES[host_id].source
+                run_source = {"v4l2": "usb", "sim": "sim"}.get(configured, "roce")
+            # Photon->memory needs a stamp taken BEFORE the frame reached this host. The webcam has
+            # none. The synthetic source does -- and uniquely, it takes that stamp from the SAME
+            # clock as t1, so on that path the span is not merely available but drift-free.
             transport_available = run_source != "usb"
 
             out["hosts"][host_id] = {

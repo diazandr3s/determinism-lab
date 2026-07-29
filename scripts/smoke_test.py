@@ -74,7 +74,8 @@ class Host:
     """
     alias: str                 # ssh alias
     host_id: int
-    frontend: str              # "hsb" (IMX274 over RoCE/sockets/CoE) | "v4l2" (USB webcam)
+    # "hsb" (IMX274 over RoCE/sockets/CoE) | "v4l2" (USB webcam) | "sim" (synthetic frames)
+    frontend: str
     has_display: bool          # FALLBACK only -- display presence is probed at run time, because
     #                            it is not a fixed property of the machine: the lab itself has a
     #                            control that stops the desktop to free the measurement GPU. A
@@ -90,8 +91,11 @@ class Host:
 
     @property
     def has_transport(self) -> bool:
-        # photon->memory needs the FPGA's PTP stamp; the webcam path has no hardware clock.
-        return self.frontend == "hsb"
+        # photon->memory needs a stamp taken BEFORE the frame reached this host. The webcam has
+        # none. The sensor bridge has the FPGA's PTP stamp, and the synthetic source stamps its
+        # own scheduled frame instant -- so a sim run that produces no transport span is a
+        # failure, exactly as an HSB run would be.
+        return self.frontend != "v4l2"
 
 
 # DERIVED from the one description per machine, not restated.
@@ -114,9 +118,9 @@ def _host_from_profile(host_id, p) -> Host:
         env["HOLOLINK_IP"] = p.hsb_ip
         env["EXPANDER"] = str(p.expander)
     return Host(alias=p.alias, host_id=host_id,
-                # The dashboard says "roce"/"v4l2" (which ingest); the test asks a coarser
-                # question -- is there a sensor bridge at all, i.e. should there be a t0.
-                frontend="v4l2" if p.source == "v4l2" else "hsb",
+                # The dashboard says "roce"/"v4l2"/"sim" (which ingest); the test asks a coarser
+                # question -- what KIND of front-end is this, i.e. should there be a t0.
+                frontend={"v4l2": "v4l2", "sim": "sim"}.get(p.source, "hsb"),
                 has_display=p.has_display, env=env, bodies=p.bodies, ai_size=p.ai_size)
 
 
@@ -201,7 +205,7 @@ def viewers_possible(host: Host, case: Case) -> bool:
 
 def launch(host: Host, case: Case) -> str:
     env = {
-        "SOURCE": "v4l2" if host.frontend == "v4l2" else "roce",
+        "SOURCE": host.frontend if host.frontend in ("v4l2", "sim") else "roce",
         "HOST_ID": str(host.host_id),
         "GPU": "0",
         "SKIP_RESET": "" if case.cold else "1",

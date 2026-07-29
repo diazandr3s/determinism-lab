@@ -188,6 +188,19 @@ UNKNOWN_FAMILY = PlatformFamily(label="Unknown platform", engine_arch="unknown",
 AI_MODELS = ("DA3-SMALL", "DA3-BASE")
 
 
+def _resolve_address(alias):
+    """Late import so this module stays importable without control (and its ssh dependency).
+
+    platform_profile is the one thing scripts/smoke_test.py imports; it must not drag in the
+    device-control layer just to read a host list.
+    """
+    try:
+        import control
+        return control.resolve_address(alias)
+    except Exception:      # noqa: BLE001 - a display nicety must never break a profile lookup
+        return alias
+
+
 @dataclass
 class HostEntry:
     """IDENTITY AND CABLING. Lives in registry.json; the UI may write this."""
@@ -276,6 +289,9 @@ class PlatformProfile:
         return {
             "name": self.name,
             "alias": self.alias,
+            # The resolved address, so Settings can show an IP rather than "IP: mini". Derived at
+            # serve time from ssh config, never written back -- see control.resolve_address.
+            "address": _resolve_address(self.alias),
             "device_family": self.device_family,
             "family_slug": self.family_slug,
             "known_family": self.known_family,

@@ -46,10 +46,21 @@ import sys
 import time
 from dataclasses import dataclass, field
 
-# 56-byte MetricsRecord, mirrored from src/common/metrics_wire.hpp:
-#   frame_idx u64 | t0 i64 | t1 i64 | tf i64 | t2 i64 | ai_ns i64 | aux u64
-RECORD = struct.Struct("<Qqqqqq Q".replace(" ", ""))
-RECORD_SIZE = 56
+# MetricsRecord, mirrored from src/common/metrics_wire.hpp. MUST track it.
+#   v3: frame_idx u64 | t0 i64 | t1 i64 | tf i64 | t2 i64 | ai_ns i64 | aux u64 | tm i64
+#
+# This silently read GARBAGE when the wire went v2 (56 B) -> v3 (64 B): a 56-byte stride over
+# 64-byte records lands mid-field, and the misread ai_ns showed up as a phantom "ai" span on runs
+# with the antagonist switched OFF. It looked exactly like an app regression -- two smoke cases
+# went from pass to fail -- and it was this constant. Third tool bitten by the same bump, after
+# clock_ratio.py and the record-size arithmetic in two skills.
+#
+# Hence WIRE_VERSION below and the check in read_records(): the aggregator refuses a run whose
+# version it does not speak, and standalone scripts must do the same rather than quietly
+# reinterpreting the bytes.
+WIRE_VERSION = 3
+RECORD = struct.Struct("<Qqqqqq Qq".replace(" ", ""))
+RECORD_SIZE = 64
 assert RECORD.size == RECORD_SIZE, RECORD.size
 
 
@@ -205,6 +216,16 @@ def read_spans(alias, path, n_records=200):
     tests the device-side stack on its own, so a smoke failure is never ambiguous between
     "the app is broken" and "the aggregator is broken".
     """
+    # Refuse a run this script cannot parse, instead of reinterpreting its bytes. The
+    # sidecar records the version the APP wrote; a mismatch means one of the two is stale.
+    sc = path[:-4] + ".json"
+    ver = sh(alias, f"python3 -c \"import json;print(json.load(open('{sc}'))['wire_version'])\" "
+                    f"2>/dev/null || true")
+    ver = (ver or "").strip()
+    if ver.isdigit() and int(ver) != WIRE_VERSION:
+        raise RuntimeError(
+            f"run is wire v{ver}, this script speaks v{WIRE_VERSION} -- rebuild the app on "
+            f"the device, or update RECORD in smoke_test.py. Refusing to misread it.")
     nbytes = n_records * RECORD_SIZE
     p = subprocess.run(["ssh", "-o", "BatchMode=yes", alias,
                         f"tail -c {nbytes} {path} | base64"],
@@ -218,7 +239,7 @@ def read_spans(alias, path, n_records=200):
     count = len(blob) // RECORD_SIZE
     spans = set()
     for i in range(count):
-        _, t0, t1, tf, t2, ai, _ = RECORD.unpack_from(blob, i * RECORD_SIZE)
+        _, t0, t1, tf, t2, ai, _, _tm = RECORD.unpack_from(blob, i * RECORD_SIZE)
         if t0 > 0 and t1 > t0:
             spans.add("transport")
         if tf > 0 and t1 > 0 and tf > t1:

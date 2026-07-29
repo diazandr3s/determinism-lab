@@ -151,6 +151,10 @@ off the isolated cores. Zero dependencies beyond the Python standard library.
 # 1. Dashboard (on your laptop; SSH alias + key auth per device already configured)
 cd dashboard/server && python3 server.py
 #    then open http://localhost:8000
+#    Which machines it watches comes from env/registry.json, seeded on first run.
+#    Add one from the UI: Settings -> Add New Host Device (IP, name, device family).
+#    A newly added device shows "New host device. Please set up using agents." until it
+#    has been brought up and produces its first measurements.
 
 # 2. Everything else is driven from the UI: pick a configuration, press Start.
 ```

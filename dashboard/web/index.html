@@ -59,8 +59,19 @@
              border: 1px solid var(--edge); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
   #settings input { min-width: 0; }
   .hostrow, .addrow { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
-  .hostrow input.hname { flex: 1 1 120px; }
-  .hostrow .addr { color: var(--muted); font-size: 12px; flex: 1 1 100px; }
+  .hostrow input.hname { width: 150px; }
+  .hostrow .hf { font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+  .hostrow .hf i { color: var(--muted); font-style: normal; }
+  .addgrid { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center;
+             margin-top: 8px; }
+  .addgrid label { font-size: 12px; color: var(--muted); }
+  .pagebtn[disabled] { opacity: .4; cursor: default; }
+  .pagebtn[disabled]:hover { background: transparent; color: var(--muted); }
+  /* A device that is registered but not yet brought up. Its pane carries this instead of a full
+     set of controls that would every one of them fail. */
+  .notsetup { margin: 40px 18px; padding: 26px; border: 1px dashed var(--edge); border-radius: 10px;
+              text-align: center; color: var(--muted); }
+  .notsetup b { display: block; color: var(--text); font-size: 15px; margin-bottom: 8px; }
   .danger { color: #f2707a; border-color: #4a2226 !important; }
   #probe-result { margin: 6px 0; white-space: pre-wrap; }
   /* Device family, left of Status. Deliberately understated: it is context for reading
@@ -414,30 +425,17 @@
     <button id="settings-close" class="pagebtn">✕</button>
   </div>
 
-  <h4>Machines</h4>
-  <p class="hint">Rename freely — the name is yours and only labels the tab. The <b>family</b>
-     decides SM geometry, workload sizing and which engine architecture is used, so changing it
-     changes how the machine is driven.</p>
+  <h4>Host Devices</h4>
   <div id="host-rows"></div>
 
-  <h4>Add a machine</h4>
-  <p class="hint">Give an address and probe it. The machine reports what it is — that is more
-     reliable than picking from a list, where a T5000 and a T7000 are one careless click apart
-     and the mistake is silent.</p>
-  <div class="addrow">
-    <input id="add-alias" placeholder="IP or ssh alias, e.g. 10.0.0.7 or user@host">
-    <button id="add-probe" class="pagebtn">Probe</button>
+  <h4>Add New Host Device</h4>
+  <div class="addgrid">
+    <label>IP</label><input id="add-alias" placeholder="10.0.0.7  or  user@host">
+    <label>Name</label><input id="add-name" placeholder="what the tab will say">
+    <label>Device Family</label><select id="add-family"></select>
+    <span></span><button id="add-go" class="pagebtn">Add</button>
   </div>
   <div id="probe-result" class="hint"></div>
-  <div class="addrow" id="add-confirm" hidden>
-    <input id="add-name" placeholder="name for the tab">
-    <select id="add-family"></select>
-    <select id="add-source">
-      <option value="roce">sensor bridge</option>
-      <option value="v4l2">USB webcam</option>
-    </select>
-    <button id="add-go" class="pagebtn">Add</button>
-  </div>
 </aside>
 
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
@@ -498,38 +496,62 @@ window.addEventListener("hashchange", () => showPage(location.hash.slice(1) || "
 // ---------------------------------------------------------------------------------------------
 let FAMILY_OPTIONS = [];   // [{slug, label}], filled by the first probe or the first drawer open
 
-function settingsOpen(on) {
+async function settingsOpen(on) {
   document.getElementById("settings").hidden = !on;
   document.getElementById("settings-scrim").hidden = !on;
-  if (on) renderSettings();
+  if (!on) return;
+  renderSettings();               // paint immediately from what we already have
+  await ensureFamilies();         // then fill the dropdown, which needs the server
+  renderSettings();
 }
 
 function familySelect(id, selected) {
-  const opts = [`<option value="auto"${selected ? "" : " selected"}>Unknown — detect automatically</option>`]
-    .concat(FAMILY_OPTIONS.map(f =>
-      `<option value="${f.slug}"${f.slug === selected ? " selected" : ""}>${f.label}</option>`));
+  // "Other" last, and it means "go and ask the machine". Choosing a family explicitly is trusted
+  // and needs no probe -- a box that is powered off can still be registered as what you know it
+  // to be. Anything the probe cannot place is registered as unrecognised, which is a legitimate
+  // state (K3 off, conservative sizing), not a failure.
+  const opts = FAMILY_OPTIONS.map(f =>
+      `<option value="${f.slug}"${f.slug === selected ? " selected" : ""}>${f.label}</option>`)
+    .concat([`<option value="auto"${selected ? "" : " selected"}>Other — detect from the device</option>`]);
   return `<select id="${id}">${opts.join("")}</select>`;
+}
+
+// The family list comes from the server. Fetched once when the drawer first opens, so the
+// dropdown is populated before anyone touches it rather than after a probe.
+async function ensureFamilies() {
+  if (FAMILY_OPTIONS.length) return;
+  const res = await hostsApi({ op: "probe", alias: "" });   // no address: just asks for the list
+  if (res.families) FAMILY_OPTIONS = res.families;
 }
 
 function renderSettings() {
   const rows = Object.keys(last).map(Number).sort((a, b) => a - b).map(hid => {
     const p = profileOf(hid) || {};
-    // An unrecognised platform is shown as such rather than hidden: it is a legitimate state
-    // (K3 off, conservative sizing) and the operator should be able to see it and correct it.
-    const warn = p.known_family === false
-      ? ` <span class="hint" title="No measured geometry for this platform, so K3 is off and sizing is conservative. Pick a family if you know it.">· unrecognised</span>` : "";
+    const esc = s => String(s || "").replace(/"/g, "&quot;");
     return `<div class="hostrow" data-host="${hid}">` +
-      `<input class="hname" value="${(p.name || "").replace(/"/g, "&quot;")}">` +
-      `<span class="addr">${p.alias || ""}${warn}</span>` +
-      familySelect(`fam-${hid}`, p.known_family ? p.family_slug : "") +
-      `<button class="pagebtn hsave">Save</button>` +
+      `<span class="hf"><i>Type:</i> ${p.device_family || "—"}</span>` +
+      `<span class="hf"><i>IP:</i> ${p.alias || "—"}</span>` +
+      `<span class="hf"><i>Name:</i> <input class="hname" value="${esc(p.name)}" ` +
+        `data-orig="${esc(p.name)}"></span>` +
+      // Rename starts disabled and enables on edit: a button that does nothing when pressed is
+      // worse than one that is visibly not offering anything.
+      `<button class="pagebtn hsave" disabled>Rename</button>` +
       `<button class="pagebtn danger hdel">Remove</button>` +
       `</div>`;
   });
   document.getElementById("host-rows").innerHTML = rows.join("") ||
-    `<p class="hint">No machines yet.</p>`;
+    `<p class="hint">No devices yet.</p>`;
   document.getElementById("add-family").outerHTML = familySelect("add-family", "");
 }
+
+// Enable Rename only once the name actually differs from what is stored.
+document.addEventListener("input", (e) => {
+  if (!e.target.classList.contains("hname")) return;
+  const row = e.target.closest(".hostrow");
+  const btn = row && row.querySelector(".hsave");
+  if (btn) btn.disabled = (e.target.value.trim() === e.target.dataset.orig.trim())
+                          || !e.target.value.trim();
+});
 
 async function hostsApi(payload) {
   const r = await fetch("/hosts", { method: "POST", body: JSON.stringify(payload) });
@@ -543,12 +565,11 @@ document.addEventListener("click", async (e) => {
   const row = e.target.closest(".hostrow");
   if (row && e.target.classList.contains("hsave")) {
     const hid = +row.dataset.host;
-    const fam = document.getElementById(`fam-${hid}`).value;
-    const res = await hostsApi({ op: "update", host_id: hid,
-                                 name: row.querySelector(".hname").value,
-                                 family: fam === "auto" ? "" : fam });
-    e.target.textContent = res.ok ? "Saved" : "Failed";
-    setTimeout(() => { e.target.textContent = "Save"; }, 1400);
+    const input = row.querySelector(".hname");
+    const res = await hostsApi({ op: "update", host_id: hid, name: input.value.trim() });
+    e.target.textContent = res.ok ? "Renamed" : "Failed";
+    if (res.ok) { input.dataset.orig = input.value.trim(); e.target.disabled = true; }
+    setTimeout(() => { e.target.textContent = "Rename"; }, 1400);
     return;
   }
   if (row && e.target.classList.contains("hdel")) {
@@ -564,47 +585,23 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
-  if (e.target.id === "add-probe") {
-    const alias = document.getElementById("add-alias").value.trim();
-    const out = document.getElementById("probe-result");
-    if (!alias) { out.textContent = "Give an address first."; return; }
-    out.textContent = "Probing…";
-    const res = await hostsApi({ op: "probe", alias });
-    if (res.families) FAMILY_OPTIONS = res.families;
-    const p = res.probe || {};
-    // Show what the machine SAID, not just the verdict. "unrecognised" and "answered but has no
-    // GPU" are different problems and the operator can only tell them apart from the raw fields.
-    out.textContent = res.reachable
-      ? `reachable\n  board    ${p.compatible || "(no device tree)"}\n` +
-        `  product  ${p.product || "-"}\n  gpu      ${(p.gpus || "-").replace(/\|/g, ", ")}\n` +
-        `  → ${res.family ? "recognised as " + res.family : "not a platform we have numbers for — will be onboarded as unknown"}`
-      : `not reachable over ssh. Check the address, and that key-based login works: ssh ${alias}`;
-    const conf = document.getElementById("add-confirm");
-    conf.hidden = false;
-    document.getElementById("add-family").outerHTML = familySelect("add-family", res.family || "");
-    if (!document.getElementById("add-name").value) {
-      document.getElementById("add-name").value = alias.replace(/^.*@/, "");
-    }
-    return;
-  }
-
   if (e.target.id === "add-go") {
     const alias = document.getElementById("add-alias").value.trim();
-    if (!alias) return;
-    const res = await hostsApi({
-      op: "add", alias,
-      name: document.getElementById("add-name").value.trim(),
-      family: document.getElementById("add-family").value,
-      source: document.getElementById("add-source").value,
-    });
     const out = document.getElementById("probe-result");
+    if (!alias) { out.textContent = "Enter an IP or ssh alias."; return; }
+    const family = document.getElementById("add-family").value;
+    // "Other" means the server probes; that takes an ssh round trip, so say something first.
+    out.textContent = family === "auto" ? "Asking the device what it is…" : "Adding…";
+    const res = await hostsApi({
+      op: "add", alias, family,
+      name: document.getElementById("add-name").value.trim(),
+    });
     out.textContent = res.ok
       ? `Added as host ${res.host_id}` +
-        (res.family ? ` (${res.family}).` : ` — platform not recognised, onboarded as unknown.`) +
-        `\n${res.note || ""}`
+        (res.family ? ` — ${res.family}.` : ` — device not recognised, registered as unknown.`) +
+        `\nSet it up with agents, then restart the dashboard to start streaming its metrics.`
       : `Failed: ${res.error || "unknown error"}`;
     if (res.ok) {
-      document.getElementById("add-confirm").hidden = true;
       document.getElementById("add-alias").value = "";
       document.getElementById("add-name").value = "";
     }
@@ -785,15 +782,26 @@ function mkPane(hostId) {
       <span class="gpus" id="gpuload-${hostId}"></span>
       <span class="actions" id="actions-${hostId}"></span>
     </div>
-    <div class="tags" id="tags-${hostId}"></div>
-    <div class="controls" id="controls-${hostId}"></div>
-    <div id="bench-${hostId}"></div>
-    <div class="flow" id="flow-${hostId}"></div>
-    <div class="mtabs" id="mtabs-${hostId}"></div>
-    ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
-    ${mkRow(hostId, "p", "p", "Frame Preparation", "CSI unpack + demosaic")}
-    ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}
-    ${mkRow(hostId, "a", "a", "AI Workload", "Depth Anything, end to end")}`;
+    <!-- A device that is registered but not yet brought up. Every control below would fail on it
+         -- there is no build to start and no engine to load -- so it gets this instead. -->
+    <div class="notsetup" id="notsetup-${hostId}" hidden>
+      <b>New host device. Please set up using agents.</b>
+      Registered, but nothing has been built or run on it yet.<br>
+      This pane fills in on its own once the device produces its first measurements.
+    </div>
+    <!-- Wrapped, not omitted: the ids below are written to from a dozen places, and a pane
+         missing them would turn "not set up yet" into a page full of null dereferences. -->
+    <div id="panebody-${hostId}">
+      <div class="tags" id="tags-${hostId}"></div>
+      <div class="controls" id="controls-${hostId}"></div>
+      <div id="bench-${hostId}"></div>
+      <div class="flow" id="flow-${hostId}"></div>
+      <div class="mtabs" id="mtabs-${hostId}"></div>
+      ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
+      ${mkRow(hostId, "p", "p", "Frame Preparation", "CSI unpack + demosaic")}
+      ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}
+      ${mkRow(hostId, "a", "a", "AI Workload", "Depth Anything, end to end")}
+    </div>`;
   document.getElementById("panes").appendChild(el);
 
   const plotT = mkPlot(`chart-t-${hostId}`, "photon→memory (ms)", "#d29922");
@@ -1619,6 +1627,15 @@ function refresh(hostId) {
   // while this changes only when someone re-families the machine in Settings. Sharing a key
   // would repaint it constantly; giving it none would never repaint it at all.
   const prof = profileOf(hostId) || {};
+
+  // Not brought up yet: show the message, hide everything that would act on a device with no
+  // build on it. setup_complete flips by itself the moment real records arrive, so this pane
+  // fills in without anyone coming back to Settings to say "done".
+  const ready = prof.setup_complete !== false;
+  const body = document.getElementById(`panebody-${hostId}`);
+  const notice = document.getElementById(`notsetup-${hostId}`);
+  if (body && body.hidden === ready) { body.hidden = !ready; notice.hidden = ready; }
+
   const famKey = `${prof.device_family}|${prof.known_family}`;
   if (p.lastFamKey !== famKey) {
     p.lastFamKey = famKey;

@@ -644,7 +644,7 @@ int main(int argc, char** argv)
             && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
     }
     // Each run gets its own timestamped file (+ JSON sidecar with the config) so runs never mix;
-    // the Mac dashboard tails the newest. See dashboard/server/aggregator.py.
+    // the Mac dashboard tails the newest. See dashboard/server/collector.py.
     {
         determinism_lab::RunDescription run;
         run.host_id = o.metrics.host_id;

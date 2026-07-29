@@ -19,7 +19,7 @@ workstation: aggregator --ssh--> tail -f  →  in-memory windows  →  SSE  → 
 
 ```bash
 cd determinism-lab/dashboard/server
-python3 aggregator.py --hosts 1,2,3
+python3 server.py            # every host in the registry; --hosts 1,2 to watch a subset
 # then open http://localhost:8000
 ```
 

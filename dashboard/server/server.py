@@ -8,7 +8,7 @@ When a newer run appears (a new app launch) it switches and clears the live wind
 so runs never mix. All aggregation + rendering happen here on the Mac; the devkit
 only appends to a file from a thread already off the isolated cores.
 
-Run on the Mac:  python3 aggregator.py    then open http://localhost:8000
+Run on the Mac:  python3 server.py        then open http://localhost:8000
 Zero dependencies (stdlib only).
 """
 
@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import bench
+import control
 import metrics_wire
 
 WINDOW = 2000
@@ -74,40 +75,6 @@ class _HostAddrs(dict):
 
 HOSTS = _HostAddrs()
 
-
-def _ssh_probe(alias):
-    """Ask a machine what GPU and board it is. Read-only, short timeout, never raises.
-
-    Used by onboarding so an operator supplies an address and nothing else. A box that is off,
-    unreachable or has no nvidia-smi returns a non-zero rc and an empty answer, which the caller
-    reports as "unrecognised" rather than treating as an error -- an unknown platform is still a
-    usable one, just with K3 off.
-    """
-    # Four facts, each on its own labelled line so a missing one is distinguishable from an empty
-    # one. Order matches recognise()'s tiers: board SKU, product name, model, GPUs.
-    #
-    # /proc/device-tree/* is NUL-separated and NUL-terminated, hence the tr. It does not exist at
-    # all on an ACPI-booted machine -- the DGX Spark has no device tree, which is exactly why DMI
-    # is collected too rather than relying on the Tegra path alone.
-    cmd = (
-        "echo \"compatible=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\\000' ',')\"; "
-        "echo \"product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)\"; "
-        "echo \"model=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\\000')\"; "
-        "echo \"gpus=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null "
-        "| paste -sd'|' -)\""
-    )
-    try:
-        p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
-            capture_output=True, text=True, timeout=20)
-    except (subprocess.SubprocessError, OSError) as e:
-        return 1, {"error": f"{type(e).__name__}: {e}"}
-    fields = {}
-    for line in p.stdout.splitlines():
-        k, _, v = line.partition("=")
-        if k:
-            fields[k.strip()] = v.strip()
-    return p.returncode, fields
 
 # Per-host TensorRT engines, keyed by MODEL. Engines are GPU-ARCHITECTURE specific, so there is
 # no shared default that works -- pointing a host at another machine's engine makes the AI
@@ -909,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
             alias = str(body.get("alias", ""))[:120]
             if not alias:
                 return self._json({"ok": False, "error": "no address given"})
-            rc, fields = _ssh_probe(alias)
+            rc, fields = control.ssh_probe(alias)
             fam = platform_profile.recognise(fields) if rc == 0 else None
             return self._json({
                 "ok": rc == 0, "reachable": rc == 0,
@@ -938,7 +905,7 @@ class Handler(BaseHTTPRequestHandler):
             # inheriting another platform's SM geometry on the strength of a shared word.
             probe = {}
             if family in ("", "auto", "unknown"):
-                rc, probe = _ssh_probe(alias)
+                rc, probe = control.ssh_probe(alias)
                 family = (platform_profile.recognise(probe) or "") if rc == 0 else ""
             # Lowest free id. Host ids are small integers because they go into the wire record's
             # host_id byte and into run filenames; reusing a freed one is fine and keeps them
@@ -1091,100 +1058,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def launch(host_id, action, body):
-    """Start / restart / stop the measurement app on a host with a given configuration.
+    """Thin wrapper: bind this process's HOSTS/state/lock to control.launch.
 
-    Shared by the /control endpoint and the benchmark driver, deliberately: a benchmark point has
-    to be launched by EXACTLY the same path a hand-driven run uses, or the table would be
-    describing a configuration the dashboard cannot reproduce. `body` is the same dict the UI
-    posts, which is also what a registered experiment stores -- so replaying an experiment is
-    replaying a request.
+    The body of this moved to control.py -- acting on a device is a different job from serving a
+    page, and it is the one where a fault leaves a camera held open rather than a chart blank.
+    The wrapper stays because bench.py and /control both call `launch(host_id, action, body)`
+    and neither should have to know about the singletons.
     """
-    alias, rdir = HOSTS[host_id]
-    load = bool(body.get("load", False))
-    show_camera = bool(body.get("show_camera", False))
-    show_depth = bool(body.get("show_depth", False))
-    if show_depth:
-        load = True  # depth map comes from the Depth Anything branch
-    script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
-    gpu = 1 if body.get("gpu") == "igpu" else 0
-    # so skip the ~30-40s FPGA reset + PTP re-convergence. A cold "start" does the full reset.
-    skip_reset = "1" if action == "restart" else ""
-    # Determinism knobs -> run_app KNOBS -> --knobs. Sanitize to the known knob tokens (this
-    # string is interpolated into the ssh command, so never forward raw client input).
-    knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
-                     if k in ("k1", "k2", "k3", "k4"))
-    # Critical kernel selection + its tuning dial.
-    kernel = str(body.get("kernel", "roi"))
-    if kernel not in ("off", "roi", "nbody"):
-        kernel = "roi"
-    try:
-        bodies = max(4096, min(524288, int(body.get("bodies", 65536))))
-    except (TypeError, ValueError):
-        bodies = 65536
-    # AI input resolution: the antagonist's intensity dial (multiple of 14, one dynamic
-    # DA3 engine covers the range).
-    try:
-        ai_size = int(body.get("ai_size", 714))
-    except (TypeError, ValueError):
-        ai_size = 714
-    if ai_size % 14 or not (98 <= ai_size <= 1400):
-        ai_size = 714
-    # Topology: 1 = the critical_path_distributed two-process build (critical + ai joined by UCXX),
-    # empty = the single-process critical_path build. Coerced to a literal so nothing
-    # from the client reaches the ssh command line.
-    distributed = "1" if body.get("distributed") else ""
-    # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
-    # server when their CUDA context is created -- the daemon must be up before the app starts.
-    mps = "1" if body.get("mps") else ""
-    profile = PROFILES.get(host_id)
-    hsb_env = ""
-    if profile and profile.hsb_ip is not None:
-        hsb_env = f" HOLOLINK_IP={profile.hsb_ip} EXPANDER={profile.expander}"
-    # Model choice, coerced to a known value so nothing from the client reaches the ssh
-    # command line. Falls back to the default rather than erroring: an unknown model should
-    # start something sensible, not refuse to run.
-    ai_model = str(body.get("ai_model", "") or DEFAULT_AI_MODEL)
-    if ai_model not in AI_MODELS:
-        ai_model = DEFAULT_AI_MODEL
-    engine_env = ""
-    engines = profile.engines if profile else {}
-    if engines:
-        engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
-    source = profile.source if profile else "roce"
-    env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "
-           f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-           f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
-    # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
-    # per-host default. Clamped server-side too -- an unrealizable split does not fail
-    # politely, it dies at graph activation.
-    split = greenctx_split(host_id)
-    if split:
-        crit_sms, load_sms = split
-        total = crit_sms + load_sms
-        if kernel == "nbody" and profile.nbody_critical_sms:
-            crit_sms, load_sms = greenctx_split(host_id, profile.nbody_critical_sms)
-        try:
-            req = int(body.get("critical_sms") or 0)
-        except (TypeError, ValueError):
-            req = 0
-        if 0 < req < total:
-            crit_sms, load_sms = req, total - req
-        env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
-    with _lock:
-        state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
-        if action != "stop":
-            state[host_id]["distributed"] = bool(distributed)
-            state[host_id]["mps"] = bool(mps)
-            state[host_id]["ai_model"] = ai_model
-    if action == "stop":
-        cmd = f"{env} bash {script} stop"
-    else:
-        flags = " ".join(f for f, on in [("--load", load), ("--show-camera", show_camera),
-                                         ("--show-depth", show_depth)] if on)
-        cmd = f"{env} bash {script} start {flags}"
-    # fire-and-forget; the dashboard will pick up the new run file automatically
-    subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return control.launch(host_id, action, body, HOSTS, state, _lock)
 
 
 def main():
@@ -1207,21 +1088,21 @@ def main():
         wanted = [int(x) for x in args.hosts.split(",") if x.strip()]
         unknown = [h for h in wanted if h not in registry_ids]
         if unknown:
-            print(f"[aggregator] --hosts names {unknown}, which are not in the registry "
+            print(f"[dashboard] --hosts names {unknown}, which are not in the registry "
                   f"({platform_profile.REGISTRY_PATH}). Known: {registry_ids}")
             return
     else:
         wanted = registry_ids
     if not wanted:
-        print(f"[aggregator] no hosts in {platform_profile.REGISTRY_PATH}. "
+        print(f"[dashboard] no hosts in {platform_profile.REGISTRY_PATH}. "
               f"Start it anyway and add one from Settings, or delete that file to re-seed.")
     for hid in wanted:
         alias, rdir = HOSTS[hid]
         threading.Thread(target=host_worker, args=(hid, alias, rdir), daemon=True).start()
     named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
-    print(f"[aggregator] pulling {named or '(none)'} via ssh tail"
+    print(f"[dashboard] pulling {named or '(none)'} via ssh tail"
           f"{'' if args.hosts.strip() else ' (all hosts in the registry)'}")
-    print(f"[aggregator] open http://localhost:{args.http_port}")
+    print(f"[dashboard] open http://localhost:{args.http_port}")
     ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler).serve_forever()
 
 

@@ -15,7 +15,7 @@ std::string write_run_sidecar(const std::string& metrics_dir, const RunDescripti
     }
 
     // Each run gets its own timestamped pair so runs never mix; the dashboard tails the newest.
-    // See dashboard/server/aggregator.py.
+    // See dashboard/server/collector.py.
     const std::time_t now_t = std::time(nullptr);
     std::tm tm_buf {};
     localtime_r(&now_t, &tm_buf);

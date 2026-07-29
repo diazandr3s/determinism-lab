@@ -126,6 +126,35 @@ a slave. It does not — that is the normal startup path for a lone master, whic
 clock and promotes itself. The bridge does **not** relay PTP between its ports, so the two hosts
 are in separate domains and July's per-channel conclusion was right about that much.
 
+## Why the T7000 curve flipped sign and steepened (2026-07-29)
+
+Caused by me, and worth recording so it is not re-diagnosed as a new fault. Restarting the Mini's
+`hsb-phc2sys`:
+
+- **stepped** the Mini's PHC back by ~845 ms, so `t1 − t0` on the T7000 went from +685 ms to
+  negative; and
+- changed the rate from **+36.6 ppm to −236.7 ppm** — 6.5x steeper, opposite sign.
+
+The bridge follows the Mini's clock, so the T7000 inherited both instantly. Before: a slow rise.
+After: a fast fall. Restarting a dead clock daemon was right in principle and made this host's
+readings worse, because the Mini's PHC needs a −236.7 ppm correction and the T7000 is downstream
+of it.
+
+**The real source issue:** the bridge's clock (driven by the Mini) and the T7000's clock disagree
+by ~236 ppm in *rate*. Both hosts run `systemd-timesyncd`, which does almost no frequency
+discipline. Two candidates, not yet separated:
+
+1. the two hosts' system clocks genuinely differ by that much (timesyncd steps rather than steers);
+2. the Mini's NIC PHC needs a 236 ppm correction that is not reflected in the timestamps `ptp4l`
+   puts on the wire (a Tegra MGBE driver question).
+
+Against (2): the **Mini itself** measures only +0.655 ppm against the same bridge clock, so the
+bridge tracks the Mini's system clock well. That points at (1) — the two hosts' system clocks.
+
+**Fix at source, no cables needed:** proper frequency discipline on both hosts (chrony, peered or
+against a common server) instead of `systemd-timesyncd`. That takes host-to-host rate agreement
+from ~236 ppm to well under 0.1 ppm. **Do not detrend the statistics to hide it.**
+
 ## What this corrects
 
 `ptp/FINDINGS.md` (July) concluded **per-channel clock domains** from an experiment on the

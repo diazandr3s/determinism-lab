@@ -235,6 +235,10 @@
   .rflag { font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 999px;
            border: 1px solid var(--tran); color: var(--tran); margin-left: 6px; }
   .rflag.bad { border-color: #f85149; color: #f85149; }
+  /* Clock drift, shown beside the Photon->Memory row title. Amber when drift makes p50/std
+     unusable on that row -- it is the only span that subtracts across two clocks. */
+  .driftbad { color: var(--tran); font-weight: 700; }
+  .driftok  { color: var(--muted); }
   /* Live GPU duty-cycle readout. Deliberately NOT red: this is information, not an error.
      Neutral at rest, amber once the GPU is genuinely busy (notable, still not a fault). */
   .gpuload { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
@@ -1010,8 +1014,28 @@ function drawFlow(hostId, h, u) {
   // hosts do not all use RoCE -- the Mini carries the same stream over UDP sockets).
   const subT = document.getElementById(`rowsub-t-${hostId}`);
   if (subT) {
-    subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
-                             : `sensor readout + HSB→${sl.how} transport`;
+    // The clock-drift readout belongs HERE, beside this row's title, not only in the header.
+    // This is the one span that subtracts an FPGA stamp from a host stamp, so it is the only one
+    // drift can corrupt -- and when it does, it corrupts the STANDARD DEVIATION too: a linear ramp
+    // of amplitude A across the window contributes ~A/sqrt(12) to the std, which at 236 ppm over a
+    // 33 s window is ~2 ms of pure artefact sitting on top of ~0.1 ms of real jitter. Someone
+    // reading determinism off this row needs to see that in the same glance, not two panels away.
+    const base = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
+                       : `sensor readout + HSB→${sl.how} transport`;
+    const c = h.clock || {};
+    let note = "";
+    if (!isUsb && c.ready && Math.abs(c.ppm) >= 0.05) {
+      const ramp = Math.abs(c.ppm) * 33 / 1000;          // ms across the ~33 s live window
+      note = `  ·  CLOCK DRIFT ${c.ppm > 0 ? "+" : ""}${c.ppm} ppm — ` +
+             `p50 and std are NOT usable here (≈${ramp.toFixed(1)} ms of ramp in this window)`;
+    } else if (!isUsb && c.ready) {
+      note = `  ·  clock ${c.ppm > 0 ? "+" : ""}${c.ppm} ppm — this span is trustworthy`;
+    } else if (!isUsb && c.span_s) {
+      note = `  ·  clock: measuring… ${Math.round(c.span_s)}/${c.needs_s || 600} s`;
+    }
+    subT.innerHTML = esc(base)
+      + (note ? `<span class="${c.ready && Math.abs(c.ppm) >= 0.05 ? "driftbad" : "driftok"}">`
+                + esc(note) + `</span>` : "");
   }
 }
 

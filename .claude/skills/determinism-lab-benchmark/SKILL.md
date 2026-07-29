@@ -48,6 +48,15 @@ clocks: `--latency-probe` plus `scripts/probe_latency.py` steps the sensor gain 
 frame the change lands in (~30 ms, 1.8 frames, on a healthy rig).
 See `env/ptp_two_hosts_one_bridge.md`.
 
+**Drift corrupts the STANDARD DEVIATION, not just the median** — which matters more, because std
+is the determinism metric. A linear ramp of amplitude A across the sample window contributes
+roughly `A/sqrt(12)` to the std. At 236 ppm over a 33 s window that is ~2 ms of pure artefact
+sitting on top of ~0.1 ms of real jitter. So a drifting clock does not merely shift photon→memory,
+it makes its jitter unreadable. The dashboard now says so beside that row's title.
+
+Do **not** detrend it to make the number look better: removing the ramp hides a real fault in the
+rig. Fix the clock.
+
 The other three spans are immune: all are differences between two host stamps in a single clock
 domain.
 

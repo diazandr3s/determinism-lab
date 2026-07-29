@@ -104,6 +104,7 @@
 #include <holoscan/operators/inference/inference.hpp>
 
 #include "capture/capture_source.hpp"
+#include "workload/gpu_workload.hpp"
 
 #include "operators/ucxx_send_receive/receiver_op/ucxx_receiver_op.hpp"
 #include "operators/ucxx_send_receive/sender_op/ucxx_sender_op.hpp"
@@ -393,57 +394,47 @@ public:
             Arg("buffer_size", cfg_.wire_bytes()), Arg("receive_on_device", true),
             Arg("allocator", make_resource<UnboundedAllocator>("ucxx_pool")));
 
-        // The webcam already delivers RGBA8888, so the Bayer stages do not exist on that path
-        // and one FormatConverter reaches the engine input. Branching here rather than in a
-        // second app means both front-ends share the UCXX/inference/benchmark tail exactly,
-        // which is what makes their numbers comparable.
-        const bool usb = (cfg_.source == "v4l2");
-
-        // No ImageProcessorOp here: the critical role now corrects ONCE and sends the corrected
+        // THE ANTAGONIST, from the same factory the single-process build uses.
+        //
+        // This was ~50 lines duplicating critical_path's load branch: the same demosaic, the same
+        // three FormatConverter stages, the same InferenceOp with the same dynamic-shape and
+        // CUDA-Graphs settings. Two copies of one chain, and changing the model meant editing
+        // both -- which is the exact arrangement that let the webcam path go months without a
+        // prep stamp and let the UCXX sender's tensor_name be right in one place and wrong in the
+        // other.
+        //
+        // No ImageProcessorOp here: the critical role corrects ONCE and sends the corrected
         // frame, so repeating it would apply optical-black subtraction and white balance twice.
-        std::shared_ptr<Operator> demosaic, fc1, fc2;
-
-        if (!usb) {
-            // 8 blocks for the same reason as the critical path's pool: a slow consumer makes
-            // frames pile up, and an exhausted BlockMemoryPool fails every frame without aborting.
-            auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool", 1,
-                3840UL * 4 * sizeof(uint16_t) * 2160UL, 8);
-            demosaic = make_operator<ops::BayerDemosaicOp>("demosaic", Arg("pool", demosaic_pool),
-                Arg("generate_alpha", true), Arg("alpha_value", 65535),
-                Arg("bayer_grid_pos", cfg_.bayer_format),
-                Arg("interpolation_mode", 0), ai_stream);
-            fc1 = make_operator<ops::FormatConverterOp>("fc1",
-                Arg("in_dtype", std::string("rgba16161616")),
-                Arg("out_dtype", std::string("rgb888")),
-                Arg("pool", make_resource<UnboundedAllocator>("fc1_pool")));
-            fc2 = make_operator<ops::FormatConverterOp>("fc2",
-                Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
-                Arg("pool", make_resource<UnboundedAllocator>("fc2_pool")));
-        }
-        auto fc3 = make_operator<ops::FormatConverterOp>("fc3",
-            Arg("in_dtype", std::string("rgba8888")),
-            Arg("out_tensor_name", std::string("preprocessed")),
-            Arg("out_dtype", std::string("float32")), Arg("resize_width", cfg_.ai_input_size),
-            Arg("resize_height", cfg_.ai_input_size), Arg("scale_min", 0.0F),
-            Arg("scale_max", 1.0F), Arg("out_channel_order", std::vector<int> { 0, 1, 2 }),
-            Arg("pool", make_resource<UnboundedAllocator>("fc3_pool")));
-
-        ops::InferenceOp::DataMap model_path_map;
-        model_path_map.insert("depth", cfg_.engine_path);
-        ops::InferenceOp::DataVecMap pre_processor_map;
-        pre_processor_map.insert("depth", { "preprocessed" });
-        ops::InferenceOp::DataVecMap inference_map;
-        inference_map.insert("depth", { "inference_output" });
-        auto inference = make_operator<ops::InferenceOp>("da_inference",
-            Arg("backend", std::string("trt")), Arg("model_path_map", model_path_map),
-            Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
-            Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
-            Arg("enable_fp16", true),
-            // DA3 is a dynamic-shape engine: holoinfer must be told so, and CUDA Graphs must be
-            // OFF because capture does not survive the dynamic-shape setup (enqueueV3 dies with
-            // cudaErrorStreamCaptureInvalidated).
-            Arg("dynamic_input_dims", true), Arg("enable_cuda_graphs", false),
-            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool")), ai_stream);
+        //
+        // The frame shape comes from what the CRITICAL role sends, which this process cannot ask
+        // a CaptureSource about -- it is a different process with no camera. cfg_ carries the
+        // description across instead, which is what --bayer-format and --source are for.
+        determinism_lab::GpuWorkloadConfig wl_cfg;
+        wl_cfg.stream = ai_stream;
+        wl_cfg.pool_blocks = 8;
+        wl_cfg.frame_width = 3840;
+        wl_cfg.frame_height = 2160;
+        wl_cfg.bayer_format = (cfg_.source == "v4l2") ? -1 : cfg_.bayer_format;
+        // ALWAYS empty here, on BOTH front-ends, and this is the one place the distributed
+        // topology genuinely differs from the single-process one.
+        //
+        // UcxxSenderOp's `tensor_name` selects WHICH buffer to pick out of the outgoing message;
+        // it does not travel with it. UcxxReceiverOp emits what it received as an UNNAMED tensor,
+        // so by the time frames reach this process the webcam's "frame" name is gone. Setting it
+        // to "frame" here -- the value that is correct on the producing side -- killed the AI role
+        // on the Spark with `Tensor 'frame' not found in message.` every run.
+        //
+        // Worth stating rather than leaving as an empty string with no comment: the name is
+        // right on one side of a network hop and wrong on the other, which is not something a
+        // reader should have to rediscover.
+        wl_cfg.tee_tensor = "";
+        wl_cfg.engine_path = cfg_.engine_path;
+        wl_cfg.input_size = cfg_.ai_input_size;
+        wl_cfg.dynamic_input_dims = true;
+        auto gpu_workload = determinism_lab::make_gpu_workload(wl_cfg);
+        const auto wl = gpu_workload->compose(*this);
+        std::cout << "workload: " << gpu_workload->description() << std::endl;
+        auto inference = wl.result;
 
         // The AI branch measures itself. In this topology it is its own process, so there is no
         // InstrumentationOp to publish through -- it writes its own metrics stream instead, and
@@ -470,33 +461,28 @@ public:
                 Arg("max_in_flight", uint64_t { 1 }));
         }
 
-        for (auto& op : { std::static_pointer_cast<Operator>(ai_stamp),
-                 std::static_pointer_cast<Operator>(ai_bench),
-                 std::static_pointer_cast<Operator>(ucxx_receiver),
-                 demosaic, fc1, fc2,
-                 std::static_pointer_cast<Operator>(fc3),
-                 std::static_pointer_cast<Operator>(inference) }) {
+        // Metadata OFF on everything in this process. It is a pure antagonist plus its own
+        // measurement; nothing here consumes frame metadata, and a second consumer racing
+        // MetadataDictionary::update under the multithreaded scheduler segfaults intermittently.
+        // The workload's own operators come from the graph rather than a hand-written list.
+        std::vector<std::shared_ptr<Operator>> all_ops = wl.operators;
+        all_ops.push_back(std::static_pointer_cast<Operator>(ai_stamp));
+        all_ops.push_back(std::static_pointer_cast<Operator>(ai_bench));
+        all_ops.push_back(std::static_pointer_cast<Operator>(ucxx_receiver));
+        if (depth_sender) {
+            all_ops.push_back(depth_sender);
+        }
+        for (auto& op : all_ops) {
             if (op) {
                 op->enable_metadata(false);
             }
         }
-        if (depth_sender) {
-            depth_sender->enable_metadata(false);
-        }
 
         add_flow(ucxx_receiver, ai_stamp, { { "out", "input" } });
-        if (usb) {
-            add_flow(ai_stamp, fc3, { { "output", "source_video" } });
-        } else {
-            add_flow(ai_stamp, demosaic, { { "output", "receiver" } });
-            add_flow(demosaic, fc1, { { "transmitter", "source_video" } });
-            add_flow(fc1, fc2, { { "tensor", "source_video" } });
-            add_flow(fc2, fc3, { { "tensor", "source_video" } });
-        }
-        add_flow(fc3, inference, { { "tensor", "receivers" } });
-        add_flow(inference, ai_bench, { { "transmitter", "input" } });
+        add_flow(ai_stamp, wl.entry, { { "output", wl.entry_port } });
+        add_flow(inference, ai_bench, { { wl.result_port, "input" } });
         if (depth_sender) {
-            add_flow(inference, depth_sender, { { "transmitter", "in" } });
+            add_flow(inference, depth_sender, { { wl.result_port, "in" } });
         }
     }
 

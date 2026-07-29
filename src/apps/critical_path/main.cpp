@@ -62,6 +62,7 @@
 #include "operators/nbody/nbody.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
 #include "capture/capture_source.hpp"
+#include "workload/gpu_workload.hpp"
 #include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/roi_reduce/roi_reduce.hpp"
 
@@ -333,111 +334,35 @@ public:
         // The load branch is scoped so the critical-branch thread pinning (K1/K2) below runs
         // whether or not the antagonist is enabled.
         if (enable_load_) {
-        // GPU-load branch (Depth Anything): fan out the frame at the tee, run the heavy
-        // transformer to create GPU contention, discard the result. Exists only to pressure the
-        // shared GPU against the critical branch. It used to apply its own in-place
-        // ImageProcessorOp to the shared buffer -- so merely enabling the antagonist changed the
-        // pixels the critical path measured. It now consumes the shared correction read-only.
+        // THE ANTAGONIST: fan out the frame at the tee, burn GPU, discard the result. It exists
+        // only to pressure the shared GPU against the critical branch.
         //
-        // Preprocess to the engine input (RGB NxN float32 in [0,1], matching the holohub
-        // depth_anything_v2 app; NO ImageNet mean/std). HOW MANY STAGES that takes depends on
-        // what the tee hands over, and this is the second and last place the front-end shows
-        // through. Extra GPU work is harmless -- even helpful -- for an antagonist whose output
-        // is discarded; the critical branch is what we measure.
+        // Which model, and the whole preprocessing chain it needs, now live behind GpuWorkload
+        // (src/workload/gpu_workload.hpp). They used to be ~90 lines here and another copy in
+        // critical_path_distributed's AiApp -- two graphs to edit to change one antagonist, which
+        // is the shape that has produced this project's worst defects.
         //
-        // Final stage, shared by both front-ends: reaches float32 and names the tensor the engine
-        // binds to. Resize only works on 8-bit data, so it happens here (as in holohub) rather
-        // than on 16-bit input.
-        //
-        // Its input tensor name depends on whether it is the ENTRY of the chain or the tail of
-        // one: entering from the tee it must ask for the tee's tensor, but behind fc2_load it
-        // reads that operator's unnamed output.
-        auto format_converter_load = make_operator<ops::FormatConverterOp>("fc3_load",
-            Arg("in_dtype", std::string("rgba8888")),
-            Arg("in_tensor_name", frames_are_bayer ? std::string("") : tee_tensor),
-            Arg("out_tensor_name", std::string("preprocessed")),
-            Arg("out_dtype", std::string("float32")), Arg("resize_width", workload_.ai_input_size),
-            Arg("resize_height", workload_.ai_input_size), Arg("scale_min", 0.0F), Arg("scale_max", 1.0F),
-            Arg("out_channel_order", std::vector<int>{ 0, 1, 2 }),
-            Arg("pool", make_resource<UnboundedAllocator>("fc3_pool_load")), load_stream);
+        // Note it consumes the tee read-only. It used to apply its own in-place ImageProcessorOp
+        // to the shared buffer, so merely enabling the antagonist changed the pixels the critical
+        // path measured.
+        determinism_lab::GpuWorkloadConfig wl_cfg;
+        wl_cfg.stream = load_stream;
+        wl_cfg.pool_blocks = kPoolBlocks;
+        wl_cfg.frame_width = frame_w;
+        wl_cfg.frame_height = frame_h;
+        wl_cfg.bayer_format = prep_bayer_format;
+        wl_cfg.tee_tensor = tee_tensor;
+        wl_cfg.engine_path = engine_path_;
+        wl_cfg.input_size = workload_.ai_input_size;
+        wl_cfg.dynamic_input_dims = workload_.dynamic_input_dims;
+        auto gpu_workload = determinism_lab::make_gpu_workload(wl_cfg);
+        const auto wl = gpu_workload->compose(*this);
+        std::cout << "workload: " << gpu_workload->description() << std::endl;
 
-        // The whole preprocessing chain, and where the frame enters it. Collected rather than
-        // named inline because K1/K2 pin these and the metadata-off loop below walks them: both
-        // used a hand-written list, which is exactly the sort of thing that goes stale when a
-        // stage is added on one front-end and not the other.
-        std::vector<std::shared_ptr<Operator>> preprocess;
-        std::shared_ptr<Operator> preprocess_entry;
-        std::string preprocess_entry_port;
-
-        if (frames_are_bayer) {
-            // Corrected Bayer: demosaic, then walk RGBA16 -> RGB888 -> RGBA8888, because
-            // FormatConverter can only reach float32 from 8-bit RGBA.
-            const uint32_t rgba_components_per_pixel = 4;
-            auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool_load",
-                1, // device memory
-                static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
-                    * frame_h,
-                kPoolBlocks);
-            auto demosaic_load = make_operator<ops::BayerDemosaicOp>("demosaic_load",
-                Arg("pool", demosaic_pool), Arg("in_tensor_name", tee_tensor),
-                Arg("generate_alpha", true), Arg("alpha_value", 65535),
-                Arg("bayer_grid_pos", int(prep_bayer_format)), Arg("interpolation_mode", 0),
-                load_stream);
-            auto fc1 = make_operator<ops::FormatConverterOp>("fc1_load",
-                Arg("in_dtype", std::string("rgba16161616")),
-                Arg("out_dtype", std::string("rgb888")),
-                Arg("pool", make_resource<UnboundedAllocator>("fc1_pool_load")), load_stream);
-            auto fc2 = make_operator<ops::FormatConverterOp>("fc2_load",
-                Arg("in_dtype", std::string("rgb888")), Arg("out_dtype", std::string("rgba8888")),
-                Arg("pool", make_resource<UnboundedAllocator>("fc2_pool_load")), load_stream);
-
-            add_flow(demosaic_load, fc1, { { "transmitter", "source_video" } });
-            add_flow(fc1, fc2, { { "tensor", "source_video" } });
-            add_flow(fc2, format_converter_load, { { "tensor", "source_video" } });
-
-            preprocess = { demosaic_load, fc1, fc2, format_converter_load };
-            preprocess_entry = demosaic_load;
-            preprocess_entry_port = "receiver";
-        } else {
-            // Already RGBA8888: the shared final stage is the entire chain.
-            preprocess = { format_converter_load };
-            preprocess_entry = format_converter_load;
-            preprocess_entry_port = "source_video";
-        }
-
-        // Depth Anything TensorRT engine. model "depth" -> preprocessed input tensor;
-        // output named "inference_output" (engine bindings INPUT__0 / output_old handled
-        // internally by InferenceOp).
-        ops::InferenceOp::DataMap model_path_map;
-        model_path_map.insert("depth", engine_path_);
-        ops::InferenceOp::DataVecMap pre_processor_map;
-        pre_processor_map.insert("depth", { "preprocessed" });
-        ops::InferenceOp::DataVecMap inference_map;
-        inference_map.insert("depth", { "inference_output" });
-        auto da_inference = make_operator<ops::InferenceOp>("da_inference",
-            Arg("backend", std::string("trt")), Arg("model_path_map", model_path_map),
-            Arg("pre_processor_map", pre_processor_map), Arg("inference_map", inference_map),
-            Arg("is_engine_path", true), Arg("input_on_cuda", true), Arg("output_on_cuda", true),
-            Arg("enable_fp16", true),
-            // The DA3 engine has dynamic height/width. Without this holoinfer treats the binding
-            // as fixed-rank and rejects Holoscan's rank-3 HWC tensor with "Input tensor
-            // preprocessed has rank: 3, Model expects the rank to be 4" -- which is why the
-            // static DA2 engines worked and the dynamic DA3 one did not.
-            Arg("dynamic_input_dims", workload_.dynamic_input_dims),
-            // CUDA Graphs (on by default) are incompatible with this dynamic-shape path: TRT
-            // reports "CUDA Graphs enabled but allocated blocking CUDA stream; falling back to
-            // internally-created non-blocking stream", then enqueueV3 dies inside the capture
-            // with cudaErrorStreamCaptureInvalidated. Graph capture buys little here anyway --
-            // this is one big ViT enqueue per frame, not a long tail of small launches.
-            Arg("enable_cuda_graphs", false),
-            Arg("allocator", make_resource<UnboundedAllocator>("inference_pool_load")),
-            load_stream);
-
-        // Load-branch operators (K1/K2 pin these to a separate worker/core so the antagonist
-        // never shares the critical branch's thread). Whatever the chain turned out to be, plus
-        // the engine.
-        load_ops = preprocess;
-        load_ops.push_back(std::static_pointer_cast<Operator>(da_inference));
+        // K1/K2 pin these to a separate worker/core so the antagonist never shares the critical
+        // branch's thread. The list comes from the workload rather than being written out here:
+        // which stages exist depends on the front-end, so a hand-maintained list goes stale.
+        load_ops = wl.operators;
 
         // The load branch is a discard-output antagonist that needs no frame metadata.
         // With app metadata enabled + fan-out + the multithreaded scheduler, having a
@@ -453,8 +378,7 @@ public:
             "ai_stamp", Arg("channel", ai_channel));
         ai_stamp->enable_metadata(false);
         add_flow(image_processor, ai_stamp, { { tee_port, "input" } });
-        add_flow(ai_stamp, preprocess_entry, { { "output", preprocess_entry_port } });
-        add_flow(format_converter_load, da_inference, { { "tensor", "receivers" } });
+        add_flow(ai_stamp, wl.entry, { { "output", wl.entry_port } });
 
         // AiBenchmarkOp consumes the inference output, syncs the stream and publishes the AI
         // branch's end-to-end latency (the fourth measurement) before dropping it. It is created
@@ -467,14 +391,14 @@ public:
         auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
             "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
         ai_bench->enable_metadata(false);
-        add_flow(da_inference, ai_bench, { { "transmitter", "input" } });
+        add_flow(wl.result, ai_bench, { { wl.result_port, "input" } });
 
         if (show_depth_) {
             // Optional depth-map Holoviz (--show-depth, requires --load): route the Depth
             // Anything output to a colorize op that min-max normalizes the 1x518x518 float32
             // depth to an RGBA8888 grayscale image, then present it. This adds a SECOND
             // Holoviz (GPU graphics load) alongside the camera view. Metadata OFF on all ops
-            // (they sit on the metadata-off load branch downstream of da_inference).
+            // (they sit on the metadata-off load branch downstream of the workload).
             auto depth_colorize = make_operator<determinism_lab::DepthColorizeOp>("depth_colorize");
             auto holoviz_depth = make_operator<ops::HolovizOp>("holoviz_depth",
                 Arg("headless", false), Arg("framebuffer_srgb", true),
@@ -483,7 +407,7 @@ public:
                      std::static_pointer_cast<holoscan::Operator>(holoviz_depth) }) {
                 op->enable_metadata(false);
             }
-            add_flow(da_inference, depth_colorize, { { "transmitter", "input" } });
+            add_flow(wl.result, depth_colorize, { { wl.result_port, "input" } });
             add_flow(depth_colorize, holoviz_depth, { { "output", "receivers" } });
         }
         }  // end if (enable_load_)

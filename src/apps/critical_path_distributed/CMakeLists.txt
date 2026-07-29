@@ -16,6 +16,7 @@ target_link_libraries(critical_path_distributed
     holoscan::ops::holoviz
     holoscan::ops::v4l2
     capture
+    workload
     common
     depth_colorize
     determinism_lab::ucxx_send_receive

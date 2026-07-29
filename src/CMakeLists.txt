@@ -80,6 +80,9 @@ add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
 # Ingest paths behind the CaptureSource interface (see src/capture/capture_source.hpp).
 add_subdirectory(capture)
+# The GPU antagonist behind one interface (see src/workload/gpu_workload.hpp). Holoscan-only, so
+# it builds everywhere -- a workload contends for the GPU and knows nothing about sensors.
+add_subdirectory(workload)
 # THE app: the measured pipeline in one process.
 add_subdirectory(apps/critical_path)
 

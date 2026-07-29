@@ -1,4 +1,4 @@
-# critical_under_load (Stage B: critical branch only)
+# critical_path (Stage B: critical branch only)
 
 C++ Holoscan application for the Determinism Lab Act 1 demo. This stage builds
 only the critical branch:
@@ -48,7 +48,7 @@ ssh t7000 'docker run --rm -v ~/determinism-lab:/work hololink-demo:2.7.0 \
   bash -c "cmake -S /work/src -B /work/build && cmake --build /work/build -j$(nproc)"'
 ```
 
-Binary: `~/determinism-lab/build/apps/critical_under_load/critical_under_load`
+Binary: `~/determinism-lab/build/apps/critical_path/critical_path`
 (build artifacts stay on t7000).
 
 ## Run (on t7000)
@@ -62,7 +62,7 @@ ssh t7000 'timeout 300 docker run --rm --net host --gpus all --runtime=nvidia \
   -v ~/determinism-lab:/work \
   -e NVIDIA_VISIBLE_DEVICES=all -e CUDA_VISIBLE_DEVICES=0 \
   hololink-demo:2.7.0 \
-  /work/build/apps/critical_under_load/critical_under_load \
+  /work/build/apps/critical_path/critical_path \
   --frame-limit 600 --pattern 11'
 ```
 

@@ -1,9 +1,15 @@
 /*
- * critical_under_load: Determinism Lab Act 1 -- critical branch only.
+ * critical_path: the Determinism Lab's measured pipeline, in one process.
  *
- * Pipeline: RoceReceiverOp -> CsiToBayerOp -> RoiReduceOp -> InstrumentationOp
+ *     capture (CaptureSource) -> PrepStampOp (tf) -> critical kernel -> InstrumentationOp (t2)
  *
- * Headless by nature. Camera setup mirrors hololink examples/imx274_player.cpp.
+ * with an optional Depth Anything branch contending for the same GPU and optional Holoviz
+ * viewers adding graphics load. critical_path_distributed runs the SAME pipeline split across
+ * processes; both report the same four spans, which is what makes the two topologies comparable.
+ *
+ * The name is the thing being measured: a latency-critical sensor-to-compute path. It was
+ * `critical_under_load` until 2026-07-29, which described only the optional --load mode and so
+ * was inaccurate for every run that did not enable it.
  */
 
 #include <getopt.h>
@@ -33,7 +39,7 @@
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
 
 // Bring-up (CUDA context, enumeration, FPGA reset, PTP convergence, sensor configuration) is
-// shared with critical_ucxx. Only the two optional instrument threads below still touch hololink
+// shared with critical_path_distributed. Only the two optional instrument threads below still touch hololink
 // directly, and both do so through handles the session hands out.
 #include "capture/bridge_bringup.hpp"
 #endif
@@ -47,7 +53,7 @@
 
 #include "knobs/knobs.hpp"
 
-#include "apps/critical_under_load/options.hpp"
+#include "apps/critical_path/options.hpp"
 #include "common/metrics_wire.hpp"
 #include "common/platform_probe.hpp"
 #include "common/run_sidecar.hpp"
@@ -166,7 +172,7 @@ public:
         // prepared frame" now lives in CaptureSource, which is the only part of this application
         // that genuinely differs between machines. What used to be here -- a pool, a CSI
         // converter, an `#ifdef HAVE_ROCE` picking the receiver at COMPILE time, an image
-        // processor and a demosaic -- was duplicated in critical_ucxx and partly again in
+        // processor and a demosaic -- was duplicated in critical_path_distributed and partly again in
         // run_app.sh, and nearly every platform defect on this bench lived in one of those seams.
         //
         // The `#ifdef` is the part worth being glad to see go: it baked the transport choice into
@@ -456,7 +462,7 @@ public:
         // removed it from the graph entirely and nothing closed the ai_ns span -- the AI Workload
         // chart went blank on every machine the moment the depth viewer was turned on.
         // With the viewer on it simply becomes a second consumer of the same output, which is
-        // what critical_ucxx's ai role already does, and which keeps the measurement point
+        // what critical_path_distributed's ai role already does, and which keeps the measurement point
         // identical either way (terminal consumer, same stream sync, both cases).
         auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
             "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
@@ -757,7 +763,7 @@ int main(int argc, char** argv)
         // lives in main() instead of in a second application.
         const bool needs_bridge = (o.transport != "v4l2");
         if (!needs_bridge) {
-            std::cout << "critical_under_load: source=v4l2 device=" << o.video_device << " "
+            std::cout << "critical_path: source=v4l2 device=" << o.video_device << " "
                       << o.video_width << "x" << o.video_height << " " << o.video_format << " @"
                       << o.video_fps << "fps frame-limit=" << o.frame_limit << std::endl;
         }
@@ -776,7 +782,7 @@ int main(int argc, char** argv)
         auto ptp_stop = std::make_shared<std::atomic<bool>>(false);
 
         if (needs_bridge) {
-            std::cout << "critical_under_load: hololink=" << o.hololink_ip << " ibv=" << o.ibv_name
+            std::cout << "critical_path: hololink=" << o.hololink_ip << " ibv=" << o.ibv_name
                       << " expander-configuration=" << o.expander_configuration
                       << " camera-mode=" << o.camera_mode_index
                       << " frame-limit=" << o.frame_limit << " pattern="
@@ -785,7 +791,7 @@ int main(int argc, char** argv)
 
             // ---- 3. DEVICE BRING-UP --------------------------------------------------------
             // CUDA context, enumeration, FPGA reset, PTP convergence, sensor configuration.
-            // Shared with critical_ucxx, which used to carry its own copy -- and whose copy never
+            // Shared with critical_path_distributed, which used to carry its own copy -- and whose copy never
             // received the "OFM == 0 means no PTP at all" fix, so the distributed topology would
             // start against a free-running bridge. See capture/bridge_bringup.hpp.
             determinism_lab::BridgeOptions bridge_opts;

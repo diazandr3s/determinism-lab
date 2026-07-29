@@ -1,15 +1,15 @@
 ---
 name: determinism-lab-setup
-description: Install and build the Determinism Lab measurement apps on a device - sync the source, configure cmake with the capabilities that machine actually has, build critical_under_load and critical_ucxx, and verify the right capture receivers got linked in. Use this after onboarding a machine, when someone says the app "won't build" or "won't start" on a device, when a source change needs deploying to devkits, when a rebuild is needed after a container image change, or when a host is running a stale binary (charts empty, wire-version rejected, a fix that "didn't take"). Also use when asked how the apps are deployed or why one host behaves differently from another.
+description: Install and build the Determinism Lab measurement apps on a device - sync the source, configure cmake with the capabilities that machine actually has, build critical_path and critical_path_distributed, and verify the right capture receivers got linked in. Use this after onboarding a machine, when someone says the app "won't build" or "won't start" on a device, when a source change needs deploying to devkits, when a rebuild is needed after a container image change, or when a host is running a stale binary (charts empty, wire-version rejected, a fix that "didn't take"). Also use when asked how the apps are deployed or why one host behaves differently from another.
 ---
 
 # Building the Determinism Lab apps on a device
 
 Two applications, built from one source tree:
 
-- **`critical_under_load`** — the single-process build. Capture → prepare → critical kernel →
+- **`critical_path`** — the single-process build. Capture → prepare → critical kernel →
   instrumentation, with the AI antagonist and viewers as branches of the same graph.
-- **`critical_ucxx`** — the distributed build. The same pipeline split across processes joined
+- **`critical_path_distributed`** — the distributed build. The same pipeline split across processes joined
   by UCXX (roles: `critical`, `ai`, `camviz`, `depthviz`), so the antagonist contends from
   another process and container.
 
@@ -126,7 +126,7 @@ line changed but the compile definition did not, which is silent and produces a 
 with the wrong front-end.
 
 ```bash
-ssh <host> 'B=~/determinism-lab/build/apps/critical_under_load/critical_under_load
+ssh <host> 'B=~/determinism-lab/build/apps/critical_path/critical_path
   printf "roce=%s coe=%s sockets=%s v4l2=%s\n" \
     "$(nm -C $B | grep -c RoceReceiverOp)" \
     "$(nm -C $B | grep -c FusaCoeCapture)" \
@@ -215,7 +215,7 @@ Start the bare critical path, no AI, no viewers — the smallest thing that prov
 ssh <host> 'SOURCE=v4l2 HOST_ID=<n> KERNEL=roi \
   bash ~/determinism-lab/scripts/run_app.sh start'
 sleep 30
-ssh <host> 'systemctl is-active cul-app'
+ssh <host> 'systemctl is-active critical-path'
 ```
 
 Use `SOURCE=v4l2` for a webcam host, or `SOURCE=roce` plus the bridge IP and expander setting
@@ -253,8 +253,8 @@ the other way. Then run the smoke test across all of them.
 ~/determinism-lab/
 ├── src/                     source tree (rsync target)
 ├── build/                   cmake build directory
-│   ├── apps/critical_under_load/critical_under_load
-│   └── apps/critical_ucxx/critical_ucxx
+│   ├── apps/critical_path/critical_path
+│   └── apps/critical_path_distributed/critical_path_distributed
 ├── models/                  TensorRT engines (see determinism-lab-build-engines)
 ├── results/                 run_<ts>_host<N>.bin + .json, ai_host<N>.bin
 └── scripts/run_app.sh       launcher (start | stop), driven by the dashboard

@@ -182,7 +182,7 @@ state = defaultdict(
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
         "ai_inline": False,    # does the critical stream carry ai_ns itself (single-process)?
         "mps": False,          # was the last launch under CUDA MPS?
-        "distributed": False,  # was the last launch the critical_ucxx two-process build? The
+        "distributed": False,  # was the last launch the critical_path_distributed two-process build? The
         #                        app's sidecar does not carry this, so we remember what WE
         #                        launched. Goes stale if someone starts the app outside the
         #                        dashboard, which is the same caveat as any other launch flag.
@@ -190,7 +190,7 @@ state = defaultdict(
         "gap_count": 0,      # frames the pipeline never delivered = it could not keep up
         "gpu": {},           # {util, power, power_max} of the measurement GPU (AI duty cycle)
         "gpus": [],          # every GPU on the host: [{index, name, util, power, power_max}]
-        "distributed_built": None,  # is critical_ucxx present? None = not probed yet
+        "distributed_built": None,  # is critical_path_distributed present? None = not probed yet
         "clocks": {},        # measurement GPU's clock-lock state; {} = not probed yet
         "ai_model": None,    # which Depth Anything model the last launch used. Like `distributed`
         #                      this is remembered from what WE launched, since the run sidecar
@@ -355,11 +355,11 @@ def host_probe(alias, nvsmi_index):
            "| sed 's/^/clocklock:/') || true; "
            "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off); "
            # Is the two-process build actually present on this machine? The UI used to decide
-           # this from a hardcoded per-host table whose comment said critical_ucxx only exists
+           # this from a hardcoded per-host table whose comment said critical_path_distributed only exists
            # where the HSB stack is. That stopped being true the moment the webcam host built
            # it, and the button stayed greyed out on a machine that runs the topology fine.
            # Ask the host instead -- it costs nothing, this ssh already happens every 5 s.
-           "(test -x ~/determinism-lab/build/apps/critical_ucxx/critical_ucxx "
+           "(test -x ~/determinism-lab/build/apps/critical_path_distributed/critical_path_distributed "
            "&& echo dist:yes || echo dist:no)")
     try:
         out = subprocess.run(
@@ -999,8 +999,8 @@ def launch(host_id, action, body):
         ai_size = 714
     if ai_size % 14 or not (98 <= ai_size <= 1400):
         ai_size = 714
-    # Topology: 1 = the critical_ucxx two-process build (critical + ai joined by UCXX),
-    # empty = the single-process critical_under_load build. Coerced to a literal so nothing
+    # Topology: 1 = the critical_path_distributed two-process build (critical + ai joined by UCXX),
+    # empty = the single-process critical_path build. Coerced to a literal so nothing
     # from the client reaches the ssh command line.
     distributed = "1" if body.get("distributed") else ""
     # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS

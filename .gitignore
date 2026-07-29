@@ -1,3 +1,8 @@
+# macOS Finder metadata. Seven of these were TRACKED, so every `git status` on a Mac showed
+# modified files nobody had touched -- and in a public repo they leak local folder state for no
+# benefit whatever.
+.DS_Store
+
 env/inventory/*.txt
 results/*
 !results/.gitkeep

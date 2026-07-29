@@ -1,7 +1,17 @@
 # It was the Mini's dead phc2sys all along. Zhijin called it.
 
-Measured 2026-07-29 01:20. **This supersedes every previous explanation.** There is very likely no
-sensor-bridge defect here at all.
+> **SUPERSEDED — read [`ptp_two_hosts_one_bridge.md`](ptp_two_hosts_one_bridge.md) instead.**
+>
+> This document used to open with "this supersedes every previous explanation", and then it was
+> itself superseded a little over an hour later. The cause named below is real but is only half
+> the story: it explains why the bridge's clock was wrong on one particular night, not why one
+> bridge cabled to two hosts puts both of them in a single PTP domain in the first place.
+>
+> Kept because the *evidence* is good — the packet capture and the ppm figures are what finally
+> closed the question — and because a chain of five documents that each claimed to be the last
+> word is itself the finding. See `env/README.md` for the reading order.
+
+Measured 2026-07-29 01:20. There is very likely no sensor-bridge defect here at all.
 
 ## Zhijin's question
 

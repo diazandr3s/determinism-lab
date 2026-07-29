@@ -115,10 +115,10 @@ determinism-lab/
 │   ├── capture/         ingest behind one interface — CaptureSource (HSB/RoCE, sockets,
 │   │                    CoE, V4L2) plus BridgeSession, the pre-graph sensor bring-up
 │   └── apps/
-│       ├── critical_under_load/   single-process build — capture → prepare →
-│       │                          kernel → instrumentation, AI + viewers as branches
-│       ├── critical_ucxx/         distributed build — roles: critical | ai |
-│       │                          camviz | depthviz, joined by holohub's UCXX operators
+│       ├── critical_path/        single-process build — capture → prepare →
+│       │                         kernel → instrumentation, AI + viewers as branches
+│       ├── critical_path_distributed/  the SAME pipeline across processes — roles:
+│       │                         critical | ai | camviz | depthviz, joined by UCXX
 │       └── spike_greenctx_pinning/  Python spike used to establish green-context geometry
 ├── dashboard/
 │   ├── server/aggregator.py   runs on your laptop, pulls from every device over SSH

@@ -312,7 +312,7 @@ void InstrumentationOp::print_summary() const
         t2_t1.push_back(r.t2_ns - r.t1_ns);
         t2_t0.push_back(r.t2_ns - r.t0_ns);
     }
-    std::printf("\n==== critical_under_load latency summary ====\n");
+    std::printf("\n==== critical_path latency summary ====\n");
     std::printf("frames processed: %ld, recorded: %zu, valid timestamps: %zu, ring drops: %u\n",
         static_cast<long>(frame_count_), records_.size(), t1_t0.size(),
         drops_.load(std::memory_order_relaxed));

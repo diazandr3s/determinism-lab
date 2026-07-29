@@ -9,13 +9,13 @@
  * themselves -- about eighty lines each of cuInit / find_channel / reset / ptp_synchronize /
  * setup_clock. The copies drifted, exactly as copies do, and the drift was not cosmetic:
  *
- *   critical_under_load learned that FPGA_PTP_OFM == 0 means "no PTP at all" rather than
+ *   critical_path learned that FPGA_PTP_OFM == 0 means "no PTP at all" rather than
  *   "locked to within 0 ns" -- a servo genuinely locked to nanoseconds dithers around zero, it
  *   does not sit on it. Measured 2026-07-29: with the only master stopped, SYNC_STAT read 0x0
  *   and OFM read 0, and t0 came back as 25.8 seconds, a counter running from reset rather than
  *   a wall clock, while the app cheerfully reported the clock was tracking.
  *
- *   critical_ucxx never learned it. Its copy still accepted |offset| < 100 us, which includes
+ *   critical_path_distributed never learned it. Its copy still accepted |offset| < 100 us, which includes
  *   zero, so the distributed topology would happily start against a free-running bridge and
  *   report photon->memory numbers computed from a counter.
  *

@@ -1,6 +1,6 @@
 # Determinism Lab -- C++ apps and operators.
 # Build INSIDE the hololink-demo:2.7.0 container on t7000 (see
-# apps/critical_under_load/README.md for the exact commands).
+# apps/critical_path/README.md for the exact commands).
 
 cmake_minimum_required(VERSION 3.24)
 project(determinism_lab LANGUAGES CXX CUDA)
@@ -80,17 +80,18 @@ add_subdirectory(operators/gpu_load)
 add_subdirectory(operators/depth_colorize)
 # Ingest paths behind the CaptureSource interface (see src/capture/capture_source.hpp).
 add_subdirectory(capture)
-add_subdirectory(apps/critical_under_load)
+# THE app: the measured pipeline in one process.
+add_subdirectory(apps/critical_path)
 
 # apps/critical_distributed is GONE. It was V2's first attempt -- the same pipeline split across
-# Holoscan FRAGMENTS, UCX via AppDriver -- and it measured ~86x worse than the single-app build
-# because AppDriver force-disables CUDA IPC on iGPU platforms. It was kept "for reference" long
-# after critical_ucxx superseded it, which meant a third copy of the ingest chain that every
-# capability change had to keep compiling and that nothing ever ran. The finding it exists to
-# record is written down in env/distributed_ucx_findings.md, where a finding belongs; the code is
-# in git history if anyone needs to see the fragments version again.
+# Holoscan FRAGMENTS, UCX via AppDriver -- and it measured ~86x worse than the single-process
+# build because AppDriver force-disables CUDA IPC on iGPU platforms. It was kept "for reference"
+# long after the UCXX version superseded it, which meant a third copy of the ingest chain that
+# every capability change had to keep compiling and that nothing ever ran. The finding it exists
+# to record is written down in env/distributed_ucx_findings.md, where a finding belongs; the code
+# is in git history if anyone needs to see the fragments version again.
 
-# V2, done properly: two ordinary Holoscan apps joined by the holohub UCXX operators. Vendored
-# under external/operators/ so upstream's own include paths resolve unmodified.
+# The SAME pipeline, split across processes joined by the holohub UCXX operators. Vendored under
+# external/operators/ so upstream's own include paths resolve unmodified.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../external/operators/ucxx_send_receive/determinism_lab.cmake)
-add_subdirectory(apps/critical_ucxx)
+add_subdirectory(apps/critical_path_distributed)

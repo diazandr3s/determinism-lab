@@ -94,7 +94,7 @@ void apply_pm_qos(const KnobConfig& cfg);
 // part of the measurement apparatus: two builds running different schedulers do not produce
 // comparable numbers, however carefully each one is instrumented.
 //
-// This lived only in critical_under_load, so critical_ucxx silently ran Holoscan's default
+// This lived only in critical_path, so critical_path_distributed silently ran Holoscan's default
 // GREEDY scheduler. Besides making the two builds incomparable, greedy stops the graph outright
 // when nothing is ready yet --
 //     "Some entities are waiting for execution, but there are no periodic or async entities

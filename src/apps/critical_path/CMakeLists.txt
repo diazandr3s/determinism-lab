@@ -1,13 +1,13 @@
-add_executable(critical_under_load
+add_executable(critical_path
   main.cpp
   # The command-line surface, split out of main(). See options.hpp for why.
   options.cpp
 )
-target_include_directories(critical_under_load PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+target_include_directories(critical_path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 
 # Always linked: the V4L2/USB critical path AND the Depth Anything load/viz branch,
 # which runs on every platform. This is the full feature set on the DGX Spark.
-target_link_libraries(critical_under_load
+target_link_libraries(critical_path
   PRIVATE
     holoscan::core
     holoscan::ops::format_converter
@@ -36,8 +36,8 @@ target_link_libraries(critical_under_load
 
 # HSB/RoCE front-end (IMX274 capture + Bayer). T7000 / Mini only.
 if(HAVE_HOLOLINK)
-  target_compile_definitions(critical_under_load PRIVATE HAVE_HOLOLINK=1)
-  target_link_libraries(critical_under_load
+  target_compile_definitions(critical_path PRIVATE HAVE_HOLOLINK=1)
+  target_link_libraries(critical_path
     PRIVATE
       hololink::common                             # libhololink.a (Enumerator, DataChannel, Hololink)
       hololink::core
@@ -50,7 +50,7 @@ if(HAVE_HOLOLINK)
   # LinuxReceiverOp on a host that has a ConnectX -- sockets cannot sustain 4K@60, so the receiver
   # drops packets and the app dies, which from the dashboard looks like an endless "restarting".
   if(HAVE_ROCE)
-    target_link_libraries(critical_under_load PRIVATE hololink::operators::roce_receiver)
-    target_compile_definitions(critical_under_load PRIVATE HAVE_ROCE=1)
+    target_link_libraries(critical_path PRIVATE hololink::operators::roce_receiver)
+    target_compile_definitions(critical_path PRIVATE HAVE_ROCE=1)
   endif()
 endif()

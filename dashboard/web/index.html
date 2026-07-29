@@ -44,6 +44,25 @@
              background: var(--warn, #e0a33e); animation: pendpulse 1.4s ease-in-out infinite; }
   @keyframes pendpulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
   .page[hidden] { display: none; }
+  /* Settings drawer */
+  #settings-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 40; }
+  #settings-scrim[hidden], #settings[hidden] { display: none; }
+  #settings { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 92vw); z-index: 41;
+              background: var(--panel); border-left: 1px solid var(--edge); overflow-y: auto;
+              padding: 0 18px 24px; }
+  #settings h4 { margin: 22px 0 6px; font-size: 13px; letter-spacing: .04em; text-transform: uppercase;
+                 color: var(--muted); }
+  .sethead { display: flex; align-items: center; justify-content: space-between;
+             position: sticky; top: 0; background: var(--panel); padding: 14px 0 10px;
+             border-bottom: 1px solid var(--edge); }
+  #settings input, #settings select { background: #12171e; color: var(--text);
+             border: 1px solid var(--edge); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  #settings input { min-width: 0; }
+  .hostrow, .addrow { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  .hostrow input.hname { flex: 1 1 120px; }
+  .hostrow .addr { color: var(--muted); font-size: 12px; flex: 1 1 100px; }
+  .danger { color: #f2707a; border-color: #4a2226 !important; }
+  #probe-result { margin: 6px 0; white-space: pre-wrap; }
   #tabs { display: flex; gap: 4px; padding: 8px 18px 0; margin: 0; flex-wrap: wrap; }
   .tab { display: flex; align-items: center; gap: 8px; padding: 9px 16px 10px; cursor: pointer;
          font-size: 13px; font-weight: 600; color: var(--muted); position: relative;
@@ -377,6 +396,42 @@
   <div id="experiments-body"></div>
 </section>
 
+<!-- Settings drawer. Not a page: it is a thing you do TO the lab, briefly, and then dismiss --
+     making it a page would imply you might sit on it, and it would need a place in the nav that
+     competes with the two things you actually watch. -->
+<div id="settings-scrim" hidden></div>
+<aside id="settings" hidden>
+  <div class="sethead">
+    <b>Settings</b>
+    <button id="settings-close" class="pagebtn">✕</button>
+  </div>
+
+  <h4>Machines</h4>
+  <p class="hint">Rename freely — the name is yours and only labels the tab. The <b>family</b>
+     decides SM geometry, workload sizing and which engine architecture is used, so changing it
+     changes how the machine is driven.</p>
+  <div id="host-rows"></div>
+
+  <h4>Add a machine</h4>
+  <p class="hint">Give an address and probe it. The machine reports what it is — that is more
+     reliable than picking from a list, where a T5000 and a T7000 are one careless click apart
+     and the mistake is silent.</p>
+  <div class="addrow">
+    <input id="add-alias" placeholder="IP or ssh alias, e.g. 10.0.0.7 or user@host">
+    <button id="add-probe" class="pagebtn">Probe</button>
+  </div>
+  <div id="probe-result" class="hint"></div>
+  <div class="addrow" id="add-confirm" hidden>
+    <input id="add-name" placeholder="name for the tab">
+    <select id="add-family"></select>
+    <select id="add-source">
+      <option value="roce">sensor bridge</option>
+      <option value="v4l2">USB webcam</option>
+    </select>
+    <button id="add-go" class="pagebtn">Add</button>
+  </div>
+</aside>
+
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
 <script>
 // Surface JS errors on the page. Without this, a handler that throws looks exactly like a button
@@ -424,6 +479,130 @@ document.addEventListener("click", (e) => {
   if (b) showPage(b.dataset.page);
 });
 window.addEventListener("hashchange", () => showPage(location.hash.slice(1) || "hosts"));
+
+// ---------------------------------------------------------------------------------------------
+// Settings drawer: rename a machine, change what kind we think it is, remove it, or add one.
+//
+// FAMILY IS THE OPERATOR'S CHOICE and "detect automatically" is one of the options, not a
+// mandatory first step. Someone who knows the box is a T5000 should not be blocked because it is
+// powered off or its ssh key is not set up yet; someone who does not know should not have to
+// guess, because a T5000 and a T7000 are one careless click apart and the mistake is silent.
+// ---------------------------------------------------------------------------------------------
+let FAMILY_OPTIONS = [];   // [{slug, label}], filled by the first probe or the first drawer open
+
+function settingsOpen(on) {
+  document.getElementById("settings").hidden = !on;
+  document.getElementById("settings-scrim").hidden = !on;
+  if (on) renderSettings();
+}
+
+function familySelect(id, selected) {
+  const opts = [`<option value="auto"${selected ? "" : " selected"}>Unknown — detect automatically</option>`]
+    .concat(FAMILY_OPTIONS.map(f =>
+      `<option value="${f.slug}"${f.slug === selected ? " selected" : ""}>${f.label}</option>`));
+  return `<select id="${id}">${opts.join("")}</select>`;
+}
+
+function renderSettings() {
+  const rows = Object.keys(last).map(Number).sort((a, b) => a - b).map(hid => {
+    const p = profileOf(hid) || {};
+    // An unrecognised platform is shown as such rather than hidden: it is a legitimate state
+    // (K3 off, conservative sizing) and the operator should be able to see it and correct it.
+    const warn = p.known_family === false
+      ? ` <span class="hint" title="No measured geometry for this platform, so K3 is off and sizing is conservative. Pick a family if you know it.">· unrecognised</span>` : "";
+    return `<div class="hostrow" data-host="${hid}">` +
+      `<input class="hname" value="${(p.name || "").replace(/"/g, "&quot;")}">` +
+      `<span class="addr">${p.alias || ""}${warn}</span>` +
+      familySelect(`fam-${hid}`, p.known_family ? p.family_slug : "") +
+      `<button class="pagebtn hsave">Save</button>` +
+      `<button class="pagebtn danger hdel">Remove</button>` +
+      `</div>`;
+  });
+  document.getElementById("host-rows").innerHTML = rows.join("") ||
+    `<p class="hint">No machines yet.</p>`;
+  document.getElementById("add-family").outerHTML = familySelect("add-family", "");
+}
+
+async function hostsApi(payload) {
+  const r = await fetch("/hosts", { method: "POST", body: JSON.stringify(payload) });
+  return r.json();
+}
+
+document.addEventListener("click", async (e) => {
+  if (e.target.id === "settings-btn") return settingsOpen(true);
+  if (e.target.id === "settings-close" || e.target.id === "settings-scrim") return settingsOpen(false);
+
+  const row = e.target.closest(".hostrow");
+  if (row && e.target.classList.contains("hsave")) {
+    const hid = +row.dataset.host;
+    const fam = document.getElementById(`fam-${hid}`).value;
+    const res = await hostsApi({ op: "update", host_id: hid,
+                                 name: row.querySelector(".hname").value,
+                                 family: fam === "auto" ? "" : fam });
+    e.target.textContent = res.ok ? "Saved" : "Failed";
+    setTimeout(() => { e.target.textContent = "Save"; }, 1400);
+    return;
+  }
+  if (row && e.target.classList.contains("hdel")) {
+    const hid = +row.dataset.host;
+    if (!confirm(`Remove "${(profileOf(hid) || {}).name || hid}" from the lab?\n\n` +
+                 `Its recorded runs are untouched; it just stops being shown and controlled.`)) return;
+    if ((await hostsApi({ op: "remove", host_id: hid })).ok) {
+      delete last[hid];
+      if (tabs[hid]) { tabs[hid].remove(); delete tabs[hid]; }
+      if (panes[hid]) { panes[hid].el && panes[hid].el.remove(); delete panes[hid]; }
+      renderSettings();
+    }
+    return;
+  }
+
+  if (e.target.id === "add-probe") {
+    const alias = document.getElementById("add-alias").value.trim();
+    const out = document.getElementById("probe-result");
+    if (!alias) { out.textContent = "Give an address first."; return; }
+    out.textContent = "Probing…";
+    const res = await hostsApi({ op: "probe", alias });
+    if (res.families) FAMILY_OPTIONS = res.families;
+    const p = res.probe || {};
+    // Show what the machine SAID, not just the verdict. "unrecognised" and "answered but has no
+    // GPU" are different problems and the operator can only tell them apart from the raw fields.
+    out.textContent = res.reachable
+      ? `reachable\n  board    ${p.compatible || "(no device tree)"}\n` +
+        `  product  ${p.product || "-"}\n  gpu      ${(p.gpus || "-").replace(/\|/g, ", ")}\n` +
+        `  → ${res.family ? "recognised as " + res.family : "not a platform we have numbers for — will be onboarded as unknown"}`
+      : `not reachable over ssh. Check the address, and that key-based login works: ssh ${alias}`;
+    const conf = document.getElementById("add-confirm");
+    conf.hidden = false;
+    document.getElementById("add-family").outerHTML = familySelect("add-family", res.family || "");
+    if (!document.getElementById("add-name").value) {
+      document.getElementById("add-name").value = alias.replace(/^.*@/, "");
+    }
+    return;
+  }
+
+  if (e.target.id === "add-go") {
+    const alias = document.getElementById("add-alias").value.trim();
+    if (!alias) return;
+    const res = await hostsApi({
+      op: "add", alias,
+      name: document.getElementById("add-name").value.trim(),
+      family: document.getElementById("add-family").value,
+      source: document.getElementById("add-source").value,
+    });
+    const out = document.getElementById("probe-result");
+    out.textContent = res.ok
+      ? `Added as host ${res.host_id}` +
+        (res.family ? ` (${res.family}).` : ` — platform not recognised, onboarded as unknown.`) +
+        `\n${res.note || ""}`
+      : `Failed: ${res.error || "unknown error"}`;
+    if (res.ok) {
+      document.getElementById("add-confirm").hidden = true;
+      document.getElementById("add-alias").value = "";
+      document.getElementById("add-name").value = "";
+    }
+    return;
+  }
+});
 // Per-host determinism-knob capability. rt: PREEMPT_RT kernel (K1 real-time priority). greenctx:
 // CUDA green-context SM partitioning (K3) — a DISCRETE-GPU feature, so only the T7000's RTX PRO
 // 6000 dGPU; the Mini/Spark integrated GPUs can't. Unknown hosts default to full capability.

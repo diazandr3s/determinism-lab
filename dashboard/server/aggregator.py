@@ -83,15 +83,31 @@ def _ssh_probe(alias):
     reports as "unrecognised" rather than treating as an error -- an unknown platform is still a
     usable one, just with K3 off.
     """
-    cmd = ("nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -2; "
-           "cat /proc/device-tree/model 2>/dev/null | tr -d '\\000'")
+    # Four facts, each on its own labelled line so a missing one is distinguishable from an empty
+    # one. Order matches recognise()'s tiers: board SKU, product name, model, GPUs.
+    #
+    # /proc/device-tree/* is NUL-separated and NUL-terminated, hence the tr. It does not exist at
+    # all on an ACPI-booted machine -- the DGX Spark has no device tree, which is exactly why DMI
+    # is collected too rather than relying on the Tegra path alone.
+    cmd = (
+        "echo \"compatible=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\\000' ',')\"; "
+        "echo \"product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)\"; "
+        "echo \"model=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\\000')\"; "
+        "echo \"gpus=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null "
+        "| paste -sd'|' -)\""
+    )
     try:
         p = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
             capture_output=True, text=True, timeout=20)
-        return p.returncode, p.stdout
     except (subprocess.SubprocessError, OSError) as e:
-        return 1, f"{type(e).__name__}: {e}"
+        return 1, {"error": f"{type(e).__name__}: {e}"}
+    fields = {}
+    for line in p.stdout.splitlines():
+        k, _, v = line.partition("=")
+        if k:
+            fields[k.strip()] = v.strip()
+    return p.returncode, fields
 
 # Per-host TensorRT engines, keyed by MODEL. Engines are GPU-ARCHITECTURE specific, so there is
 # no shared default that works -- pointing a host at another machine's engine makes the AI
@@ -893,10 +909,18 @@ class Handler(BaseHTTPRequestHandler):
             alias = str(body.get("alias", ""))[:120]
             if not alias:
                 return self._json({"ok": False, "error": "no address given"})
-            rc, out = _ssh_probe(alias)
-            fam = platform_profile.recognise(out) if rc == 0 else None
-            return self._json({"ok": rc == 0, "reachable": rc == 0, "detected": out.strip()[:200],
-                               "family": fam, "families": sorted(platform_profile.FAMILIES)})
+            rc, fields = _ssh_probe(alias)
+            fam = platform_profile.recognise(fields) if rc == 0 else None
+            return self._json({
+                "ok": rc == 0, "reachable": rc == 0,
+                # Everything the probe saw, so an operator can tell "unrecognised platform" from
+                # "the box answered but has no GPU" without reading the server's log.
+                "probe": fields,
+                "family": fam,
+                "families": [{"slug": s, "label": f.label}
+                             for s, f in sorted(platform_profile.FAMILIES.items(),
+                                                key=lambda kv: kv[1].label)],
+            })
 
         if op == "add":
             alias = str(body.get("alias", ""))[:120]
@@ -904,6 +928,18 @@ class Handler(BaseHTTPRequestHandler):
             family = str(body.get("family", ""))[:60]
             if not alias:
                 return self._json({"ok": False, "error": "no address given"})
+
+            # FAMILY IS THE OPERATOR'S CALL, and "auto" is a legitimate one meaning "you work it
+            # out". Naming a family explicitly is trusted -- someone who knows the box is a T5000
+            # should not be blocked because it is powered off or its ssh key is not set up yet.
+            #
+            # An unrecognised platform is a normal outcome, not an error. It is onboarded as
+            # unknown, which is honest: K3 off, conservative sizing, no engines. Better than
+            # inheriting another platform's SM geometry on the strength of a shared word.
+            probe = {}
+            if family in ("", "auto", "unknown"):
+                rc, probe = _ssh_probe(alias)
+                family = (platform_profile.recognise(probe) or "") if rc == 0 else ""
             # Lowest free id. Host ids are small integers because they go into the wire record's
             # host_id byte and into run filenames; reusing a freed one is fine and keeps them
             # dense rather than climbing forever.
@@ -922,6 +958,7 @@ class Handler(BaseHTTPRequestHandler):
             # startup from --hosts. Say so rather than letting the operator wonder why a machine
             # they just added shows no data.
             return self._json({"ok": True, "host_id": host_id,
+                               "family": family or None, "probe": probe,
                                "restart_required": True,
                                "note": "Added. Restart the aggregator with this host in --hosts "
                                        "to start streaming its metrics."})

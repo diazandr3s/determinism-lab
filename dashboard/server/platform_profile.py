@@ -71,8 +71,14 @@ class GreenContext:
 
 @dataclass
 class PlatformFamily:
-    """What a KIND of machine is. Reviewed, in git, one entry per platform."""
+    """What a KIND of machine is. Reviewed, in git, one entry per platform.
 
+    Keyed by SLUG (`igx-thor-t5000`), not by display name. A slug is stable when marketing
+    changes its mind, safe in a filename or a URL, and unambiguous in a way "Mini" is not -- the
+    Mini is an IGX Thor T5000, and "Mini" says nothing about which silicon that is.
+    """
+
+    label: str                                  # shown in the UI, e.g. "IGX Thor T5000 (Mini)"
     engine_arch: str                            # engine filename suffix: dgpu | igpu | gb10
     greenctx: Optional[GreenContext] = None     # None = K3 unavailable/unknown on this platform
     nbody_critical_sms: Optional[int] = None    # MEASURED floor; None = never swept here
@@ -87,17 +93,42 @@ class PlatformFamily:
     # CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
     nvsmi_index: int = 0
 
-    # Strings `nvidia-smi --query-gpu=name` / /proc/device-tree/model may contain, lowercased.
-    # Used to RECOGNISE a machine during onboarding so an operator does not have to know which
-    # family to pick. Recognition only -- never used to invent a family we have no numbers for.
-    detect: tuple = ()
+    # ---- how to RECOGNISE this platform, strongest signal first ------------------------------
+    #
+    # A bare "thor" is never acceptable as a token. It appears in IGX Thor T7000, IGX Thor T5000,
+    # and every Jetson AGX Thor (T5000/T4000/T3000/T2000) -- four platforms with wildly different
+    # SM counts, so it would silently size a workload for the wrong one.
+    #
+    # Measured on this bench (see recognise() for how they are used):
+    #
+    #   host   dt/compatible board SKU   DMI product_name                      GPU
+    #   T7000  p3740-0002                NVIDIA IGX Thor Developer Kit         RTX PRO 6000 + Thor
+    #   T5000  p4071-0008                NVIDIA IGX Thor Developer Kit Mini    Thor
+    #   Spark  (no device tree)          NVIDIA_DGX_Spark                      GB10
+
+    # BOARD SKU from /proc/device-tree/compatible. The strongest signal by a distance: it is the
+    # carrier board's part number, so it cannot collide, cannot be a prefix of another platform's,
+    # and does not move when marketing renames the product. Present on any device-tree-booted
+    # machine, which is every Tegra part.
+    detect_sku: tuple = ()
+
+    # DMI product_name (falling back to the device-tree model). Present EVERYWHERE, including
+    # ACPI-booted machines like the Spark that have no device tree at all -- which is the reason
+    # this tier exists. Matched as a lowercased substring, longest wins, because the T5000's
+    # string CONTAINS the T7000's as a prefix.
+    detect_product: tuple = ()
+
+    # GPU name. Last resort: it identifies silicon, not a board, and several boards ship the same
+    # part. Useful for the Spark, whose GB10 is distinctive.
+    detect_gpu: tuple = ()
 
 
 # ---------------------------------------------------------------------------------------------
 # PLATFORM CHARACTER. In git. Every number here has a reason, and several took hours to get.
 # ---------------------------------------------------------------------------------------------
 FAMILIES = {
-    "IGX Thor T7000": PlatformFamily(
+    "igx-thor-t7000": PlatformFamily(
+        label="IGX Thor T7000",
         engine_arch="dgpu",
         greenctx=GreenContext(
             total=188, step=4, min=4, default_critical=16,
@@ -110,9 +141,15 @@ FAMILIES = {
         nbody_critical_sms=47,
         bodies=32768, ai_size=714,
         nvsmi_index=1,
-        detect=("rtx pro 6000",),
+        # The dGPU is the discriminator: it is the one thing a T5000 does not have. The model
+        # string is here too, for a machine whose dGPU is absent or not yet visible.
+        detect_sku=("p3740-0002",),
+        detect_product=("nvidia igx thor developer kit",),
+        # The dGPU is the one thing a T5000 does not have, so it corroborates the board SKU.
+        detect_gpu=("rtx pro 6000",),
     ),
-    "IGX Thor Mini": PlatformFamily(
+    "igx-thor-t5000": PlatformFamily(
+        label="IGX Thor T5000 (Mini)",
         engine_arch="igpu",
         greenctx=GreenContext(
             total=20, step=2, min=2, default_critical=4,
@@ -121,9 +158,11 @@ FAMILIES = {
         # An eighth of the T7000's body count and well under half its AI resolution: the Thor iGPU
         # is a fundamentally smaller device, and the dGPU numbers do not stress it, they queue it.
         bodies=8192, ai_size=294,
-        detect=("thor",),
+        detect_sku=("p4071-0008",),
+        detect_product=("nvidia igx thor developer kit mini",),
     ),
-    "DGX Spark": PlatformFamily(
+    "dgx-spark": PlatformFamily(
+        label="DGX Spark",
         engine_arch="gb10",
         greenctx=GreenContext(
             total=48, step=16, min=16, default_critical=16,
@@ -133,14 +172,17 @@ FAMILIES = {
                   "all known good rather than offering 8 and crashing."),
         ),
         bodies=16384, ai_size=294,
-        detect=("gb10",),
+        # No device tree on this one, so DMI is what identifies it. P4242 is its board.
+        detect_product=("nvidia_dgx_spark", "dgx spark", "p4242"),
+        detect_gpu=("gb10",),
     ),
 }
 
 # What a machine we do not recognise gets. K3 OFF (we have no realizable geometry, and guessing
 # one produces a split that dies at graph activation) and the smallest sizing we use anywhere, so
 # a new box under-loads rather than reporting inflated spans that look like a defect.
-UNKNOWN_FAMILY = PlatformFamily(engine_arch="unknown", greenctx=None, nbody_critical_sms=None,
+UNKNOWN_FAMILY = PlatformFamily(label="Unknown platform", engine_arch="unknown",
+                                greenctx=None, nbody_critical_sms=None,
                                 bodies=8192, ai_size=294)
 
 AI_MODELS = ("DA3-SMALL", "DA3-BASE")
@@ -163,10 +205,19 @@ class HostEntry:
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
 # file exists it wins, because an operator may have renamed or re-cabled something.
 DEFAULT_HOSTS = [
-    HostEntry(1, "T7000", "t7000", "IGX Thor T7000", "roce", "192.168.0.3", 1),
-    HostEntry(2, "Mini", "mini", "IGX Thor Mini", "roce", "192.168.0.2", 0),
-    HostEntry(3, "Spark", "spark", "DGX Spark", "v4l2", has_display=False),
+    HostEntry(1, "T7000", "t7000", "igx-thor-t7000", "roce", "192.168.0.3", 1),
+    HostEntry(2, "Mini", "mini", "igx-thor-t5000", "roce", "192.168.0.2", 0),
+    HostEntry(3, "Spark", "spark", "dgx-spark", "v4l2", has_display=False),
 ]
+
+# Display names that used to be the family key, before slugs. A registry written by an older
+# build stores these; map them forward rather than silently demoting those hosts to "unknown"
+# and losing their green-context geometry.
+_LEGACY_FAMILY_KEYS = {
+    "IGX Thor T7000": "igx-thor-t7000",
+    "IGX Thor Mini": "igx-thor-t5000",
+    "DGX Spark": "dgx-spark",
+}
 
 
 @dataclass
@@ -179,7 +230,8 @@ class PlatformProfile:
     host_id: int
     name: str
     alias: str
-    device_family: str
+    device_family: str          # LABEL, for display
+    family_slug: str            # stable key into FAMILIES, for the Settings dropdown
     results_dir: str
     source: str
     greenctx: Optional[GreenContext]
@@ -197,7 +249,9 @@ class PlatformProfile:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
         return {
             "name": self.name,
+            "alias": self.alias,
             "device_family": self.device_family,
+            "family_slug": self.family_slug,
             "known_family": self.known_family,
             "source": self.source,
             "nbody_critical_sms": self.nbody_critical_sms,
@@ -207,8 +261,9 @@ class PlatformProfile:
 
 
 def _resolve(entry: HostEntry) -> PlatformProfile:
-    known = entry.family in FAMILIES
-    fam = FAMILIES.get(entry.family, UNKNOWN_FAMILY)
+    slug = _LEGACY_FAMILY_KEYS.get(entry.family, entry.family)
+    known = slug in FAMILIES
+    fam = FAMILIES.get(slug, UNKNOWN_FAMILY)
     # Engine paths are DERIVED from the family's architecture rather than typed per host. Typing
     # them per host is how a machine ends up pointed at another architecture's engine, which does
     # not degrade -- InferenceOp fails parameter validation and takes the process down.
@@ -216,7 +271,11 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
                if known else {})
     return PlatformProfile(
         host_id=entry.host_id, name=entry.name, alias=entry.alias,
-        device_family=entry.family, results_dir=entry.results_dir, source=entry.source,
+        # The LABEL is what the UI shows; the slug is what the registry stores. An unrecognised
+        # family shows whatever the registry holds, so the operator can see what they typed.
+        device_family=(fam.label if known else (entry.family or "Unknown")),
+        family_slug=slug,
+        results_dir=entry.results_dir, source=entry.source,
         greenctx=fam.greenctx, nbody_critical_sms=fam.nbody_critical_sms, engines=engines,
         hsb_ip=entry.hsb_ip, expander=entry.expander, nvsmi_index=fam.nvsmi_index,
         bodies=fam.bodies, ai_size=fam.ai_size, has_display=entry.has_display,
@@ -263,28 +322,46 @@ def profiles() -> dict:
     return {e.host_id: _resolve(e) for e in load_registry()}
 
 
-def recognise(gpu_name: str = "", device_model: str = "") -> Optional[str]:
-    """Best-guess family from what a machine says about itself, or None.
+def recognise(probe: dict) -> Optional[str]:
+    """Best-guess family slug from what a machine says about itself, or None.
 
-    Onboarding uses this so an operator does not have to know our vocabulary. Returning None is a
-    perfectly good answer -- it means "we have no measured numbers for this platform", and the
-    host is still usable with K3 off.
+    `probe` is what _ssh_probe collects: {"compatible", "product", "model", "gpus"}.
+
+    STRONGEST SIGNAL FIRST, and each tier is only consulted if the one above found nothing:
+
+      1. BOARD SKU from /proc/device-tree/compatible ("p4071-0008"). A part number: it cannot
+         collide with another platform's, cannot be a prefix of one, and does not move when the
+         product is renamed. This is what distinguishes a T7000 from a T5000, and what would
+         distinguish Jetson AGX Thor T5000/T4000/T3000/T2000 from each other.
+      2. PRODUCT NAME from DMI, or the device-tree model. Present even on ACPI-booted machines
+         with no device tree at all -- the Spark has none, so this is the tier that identifies it.
+      3. GPU NAME. Identifies silicon rather than a board, and several boards ship the same part,
+         so it is a last resort.
+
+    Tiers 2 and 3 take the LONGEST match rather than the first, and that is load-bearing: the
+    T5000's product string ("NVIDIA IGX Thor Developer Kit Mini") CONTAINS the T7000's as a
+    prefix, so a first-match scan would return whichever happened to be declared earlier.
+
+    Returning None is a perfectly good answer. It means "we have no measured numbers for this
+    platform" -- the host is still usable, with K3 off and conservative sizing.
     """
-    hay = f"{gpu_name} {device_model}".lower()
-    # MOST SPECIFIC MATCH WINS, by token length -- not first match, and never dict order.
-    #
-    # A T7000 reports BOTH devices: "RTX PRO 6000" and "NVIDIA Thor". A Mini reports only Thor. So
-    # "thor" matches a T7000 too, and a first-match scan gets the right answer purely because
-    # T7000 happens to be declared before Mini in this file. Alphabetising FAMILIES would then
-    # turn every T7000 into a Mini -- silently, with an 8192 body count and a 20-SM green context
-    # on a 188-SM device. Scoring by specificity removes the dependency on how the dict is
-    # ordered, which is not something a reader would think to preserve.
-    best, best_len = None, 0
-    for name, fam in FAMILIES.items():
-        for token in fam.detect:
-            if token in hay and len(token) > best_len:
-                best, best_len = name, len(token)
-    return best
+    compatible = (probe.get("compatible") or "").lower()
+    product = f"{probe.get('product') or ''} {probe.get('model') or ''}".lower()
+    gpus = (probe.get("gpus") or "").lower()
+
+    for slug, fam in FAMILIES.items():
+        if any(sku in compatible for sku in fam.detect_sku):
+            return slug
+
+    def longest(hay, attr):
+        best, best_len = None, 0
+        for slug, fam in FAMILIES.items():
+            for token in getattr(fam, attr):
+                if token in hay and len(token) > best_len:
+                    best, best_len = slug, len(token)
+        return best
+
+    return longest(product, "detect_product") or longest(gpus, "detect_gpu")
 
 
 def greenctx_split(host_id: int, critical: Optional[int] = None):

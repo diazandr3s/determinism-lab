@@ -475,8 +475,12 @@ public:
         // Cost: the headline t1->t2 number gets split, and the prep half is not small. That is
         // the honest trade: a representative pipeline with a visible ingestion cost, rather than
         // a flattering number that quietly excluded work every real system does.
-        // Kept for the viewer and AI branches below, which build their own demosaic off the tee.
-        const auto prep_bayer_format = camera_->get_bayer_format();
+        // Frame geometry comes from the SOURCE, not the camera. The camera pointer only exists on
+        // the sensor-bridge path, and depending on it here is what forced a second application
+        // class for the webcam. Asking the source keeps these branches front-end agnostic.
+        const int prep_bayer_format = capture->bayer_format();
+        const int frame_w = capture->frame_width();
+        const int frame_h = capture->frame_height();
         // ONE ImageProcessorOp for the whole application, shared by every branch.
         //
         // This operator works IN PLACE -- optical_black_correction and white_balance_gains both
@@ -529,7 +533,7 @@ public:
         }
         std::vector<std::shared_ptr<Operator>> load_ops;
 
-        const auto bayer_format_viz = camera_->get_bayer_format();
+        const int bayer_format_viz = prep_bayer_format;
 
         // Optional camera-view Holoviz (--show-camera): a second consumer of the CORRECTED
         // Bayer frame. It used to run its own ImageProcessorOp, which -- since that operator
@@ -542,8 +546,8 @@ public:
             const uint32_t rgba_components_per_pixel = 4;
             auto demosaic_camera_pool = make_resource<BlockMemoryPool>("demosaic_pool_camera",
                 1, // device memory
-                camera_->get_width() * rgba_components_per_pixel * sizeof(uint16_t)
-                    * camera_->get_height(),
+                static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
+                    * frame_h,
                 kPoolBlocks);
             auto demosaic_camera = make_operator<ops::BayerDemosaicOp>("demosaic_camera",
                 Arg("pool", demosaic_camera_pool), Arg("generate_alpha", true),
@@ -573,12 +577,12 @@ public:
         // shared GPU against the critical branch. It, too, used to apply its own in-place
         // ImageProcessorOp to the shared buffer -- so merely enabling the antagonist changed the
         // pixels the critical path measured. It now demosaics the shared correction.
-        const auto bayer_format = camera_->get_bayer_format();
+        const int bayer_format = prep_bayer_format;
         const uint32_t rgba_components_per_pixel = 4;
         auto demosaic_pool = make_resource<BlockMemoryPool>("demosaic_pool_load",
             1, // device memory
-            camera_->get_width() * rgba_components_per_pixel * sizeof(uint16_t)
-                * camera_->get_height(),
+            static_cast<uint64_t>(frame_w) * rgba_components_per_pixel * sizeof(uint16_t)
+                * frame_h,
             kPoolBlocks);
         auto demosaic_load = make_operator<ops::BayerDemosaicOp>("demosaic_load",
             Arg("pool", demosaic_pool), Arg("generate_alpha", true), Arg("alpha_value", 65535),

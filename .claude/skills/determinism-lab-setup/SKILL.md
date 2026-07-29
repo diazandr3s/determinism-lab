@@ -155,6 +155,30 @@ ssh <host> 'systemctl is-enabled determinism-clocks.service
 rather than near it, are what tell you the lock took. A service that is `enabled` proves only that
 it will run at boot.
 
+## 5b. Install PTP as a real service — on sensor-bridge hosts
+
+The bridge stamps every frame from a clock a host supplies over PTP. If nothing disciplines that
+clock, `photon→memory` becomes a slowly-growing fiction while every other number looks perfect.
+
+```bash
+ssh <host> 'bash ~/determinism-lab/scripts/install_ptp_service.sh'
+```
+
+This installs `hsb-ptp4l` and `hsb-phc2sys` as **real** systemd units with `Restart=always` and
+boot persistence. They were previously started with `systemd-run --collect`, which creates
+transient units with no restart policy — pulling the HSB cable re-created the PTP device, `phc2sys`
+died on a stale handle, never returned, and cost a full day of wrong measurements.
+
+Verify the servo is actually locked, not merely running:
+
+```bash
+ssh <host> 'sudo journalctl -u hsb-phc2sys -n 3 --no-pager -o cat'   # want "s2" and a small offset
+```
+
+**With two bridge hosts, run only one at a time.** They end up in one PTP domain and BMCA elects a
+single grandmaster for both, so the other host silently measures against a clock it does not
+control. See `env/ptp_two_hosts_one_bridge.md`.
+
 ## 6. Confirm it runs
 
 Start the bare critical path, no AI, no viewers — the smallest thing that proves capture works:

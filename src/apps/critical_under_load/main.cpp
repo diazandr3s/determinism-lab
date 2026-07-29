@@ -1341,8 +1341,21 @@ int main(int argc, char** argv)
                 // So fall back to the measurement that actually matters: the offset from master.
                 const auto offset_ns
                     = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-                if (std::abs(offset_ns) < 100000) { // 100 us: far looser than the 10 us we
-                                                    // converge to, but decisively "not garbage"
+                // EXACTLY ZERO IS NOT "PERFECTLY LOCKED", IT IS "NO PTP AT ALL".
+                //
+                // This fallback used to accept |offset| < 100 us, which includes 0 -- and 0 is
+                // what the register reads when the FPGA has no master and is not disciplining
+                // anything. So the app read "no PTP whatsoever" as "locked to within 0 ns" and
+                // started anyway, with a free-running bridge counter. Measured 2026-07-29: with
+                // the only master stopped, SYNC_STAT=0x0 and OFM=0, and t0 came back as 25.8
+                // seconds -- a counter running from reset, not a wall clock -- while this message
+                // cheerfully reported the clock was tracking.
+                //
+                // A servo genuinely locked to nanoseconds dithers around zero; it does not sit
+                // on it. Requiring a NON-ZERO offset costs nothing real and closes the hole.
+                if (offset_ns != 0 && std::abs(offset_ns) < 100000) { // 100 us: far looser than
+                                                    // the 10 us we converge to, but decisively
+                                                    // "not garbage"
                     std::cout << "PTP_SYNC_STAT is clear, but offset-from-master is " << offset_ns
                               << " ns -- the clock is tracking; continuing." << std::endl;
                 } else {

@@ -37,11 +37,16 @@ and this bench measures 0.36–2.6 ppm — enough to have produced a convincing 
 backlog" that was nothing but drift. It goes both ways: a negative drift can push the span *below*
 the sensor readout time, which is impossible and is the clearest tell.
 
-So before quoting it: check the **CLOCK DRIFT** pill on the dashboard, and prefer the **readout**
-component (`tm − t0`), which is stamped entirely by the FPGA and cannot drift — ~15.85 ms with
-std 0.00 on the IMX274 at 4K60. Quote photon→memory only from a freshly synced run.
-`scripts/clock_ratio.py` measures the drift from any run file.
-See `env/clock_drift_not_bridge_backlog.md`.
+On a two-host bench the usual cause is the OTHER host: both end up in one PTP domain, BMCA elects
+one grandmaster, and if that host's clock is undisciplined this host inherits the error. **Run one
+bridge host at a time.**
+
+So before quoting it: check the **CLOCK DRIFT** pill, and prefer the **readout** component
+(`tm − t0`), stamped entirely by the bridge and unable to drift — 15.85 ms with std 0.00 on the
+IMX274 at 4K60. If you need true end-to-end latency, measure it from the pixels rather than the
+clocks: `--latency-probe` plus `scripts/probe_latency.py` steps the sensor gain and reports which
+frame the change lands in (~30 ms, 1.8 frames, on a healthy rig).
+See `env/ptp_two_hosts_one_bridge.md`.
 
 The other three spans are immune: all are differences between two host stamps in a single clock
 domain.

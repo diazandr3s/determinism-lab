@@ -1190,12 +1190,37 @@ def launch(host_id, action, body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--http-port", type=int, default=8000)
-    ap.add_argument("--hosts", default="1,2,3", help="comma host_ids to pull")
+    # WHICH MACHINES: the registry, unless you say otherwise.
+    #
+    # This used to default to "1,2,3" -- three ids hardcoded on a command line, which meant the
+    # lab's membership lived in whatever someone last typed. Now env/registry.json is the
+    # persistent answer to "what is in this lab", so it is also the answer here. Onboarding a
+    # machine from Settings and restarting is enough; nobody has to remember to widen a flag.
+    #
+    # --hosts survives as a FILTER, for watching a subset without removing the rest -- useful when
+    # one box is being rebuilt, or when you deliberately want one bridge host at a time.
+    ap.add_argument("--hosts", default="",
+                    help="comma host_ids to pull (default: every host in the registry)")
     args = ap.parse_args()
-    for hid in [int(x) for x in args.hosts.split(",") if x.strip()]:
+    registry_ids = sorted(platform_profile.profiles())
+    if args.hosts.strip():
+        wanted = [int(x) for x in args.hosts.split(",") if x.strip()]
+        unknown = [h for h in wanted if h not in registry_ids]
+        if unknown:
+            print(f"[aggregator] --hosts names {unknown}, which are not in the registry "
+                  f"({platform_profile.REGISTRY_PATH}). Known: {registry_ids}")
+            return
+    else:
+        wanted = registry_ids
+    if not wanted:
+        print(f"[aggregator] no hosts in {platform_profile.REGISTRY_PATH}. "
+              f"Start it anyway and add one from Settings, or delete that file to re-seed.")
+    for hid in wanted:
         alias, rdir = HOSTS[hid]
         threading.Thread(target=host_worker, args=(hid, alias, rdir), daemon=True).start()
-    print(f"[aggregator] pulling hosts {args.hosts} via ssh tail")
+    named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
+    print(f"[aggregator] pulling {named or '(none)'} via ssh tail"
+          f"{'' if args.hosts.strip() else ' (all hosts in the registry)'}")
     print(f"[aggregator] open http://localhost:{args.http_port}")
     ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler).serve_forever()
 

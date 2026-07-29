@@ -28,6 +28,22 @@
            grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
   /* Browser-style tabs: every device always visible as a clickable tab (with a live
      status dot); clicking one swaps the viewport to that device's diagram + measurements. */
+  /* Page nav, beside the title. Deliberately quieter than the device tabs below it: these
+     switch WHAT YOU ARE DOING, the tabs switch WHICH MACHINE, and making them look alike would
+     invite reading them as one row of six things. */
+  #pages { display: flex; gap: 6px; margin-left: 18px; }
+  .pagebtn { padding: 6px 14px; cursor: pointer; font-size: 13px; font-weight: 600;
+             color: var(--muted); background: transparent; border: 1px solid transparent;
+             border-radius: 7px; position: relative; }
+  .pagebtn:hover { color: var(--text); background: #12171e; }
+  .pagebtn.active { color: var(--text); background: var(--panel); border-color: var(--edge); }
+  #settings-btn { margin-left: auto; margin-right: 18px; }
+  /* Pending-experiment indicator: registered but not yet run. Flashes because the whole point is
+     that it is easy to queue an experiment on one page and forget it while reading another. */
+  .pending { position: absolute; top: 3px; right: 4px; width: 7px; height: 7px; border-radius: 50%;
+             background: var(--warn, #e0a33e); animation: pendpulse 1.4s ease-in-out infinite; }
+  @keyframes pendpulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+  .page[hidden] { display: none; }
   #tabs { display: flex; gap: 4px; padding: 8px 18px 0; margin: 0; flex-wrap: wrap; }
   .tab { display: flex; align-items: center; gap: 8px; padding: 9px 16px 10px; cursor: pointer;
          font-size: 13px; font-weight: 600; color: var(--muted); position: relative;
@@ -339,11 +355,27 @@
 <body>
 <div id="jserr"></div>
 <header>
-  <h1>Determinism Lab</h1><span class="buildstamp" title="UI build loaded in THIS browser. If it does not change after a reload, you are running a cached page — hard-reload (Cmd-Shift-R).">ui __BUILD_STAMP__</span>
+  <h1>Determinism Lab</h1>
+  <!-- Page nav. The single page had grown to hold every device AND the whole benchmark section;
+       splitting them is not decoration, it is what stops the measurement you came to look at
+       being three scrolls below a form you are not using right now. -->
+  <nav id="pages">
+    <button class="pagebtn active" data-page="hosts">Hosts</button>
+    <button class="pagebtn" data-page="experiments">Experiments<span class="pending" id="pending-dot" hidden></span></button>
+  </nav>
+  <span class="buildstamp" title="UI build loaded in THIS browser. If it does not change after a reload, you are running a cached page — hard-reload (Cmd-Shift-R).">ui __BUILD_STAMP__</span>
+  <button id="settings-btn" class="pagebtn" title="Onboard a machine, rename one, or remove one.">⚙ Settings</button>
 </header>
-<div id="tabs"></div>
-<div id="panes"></div>
-<div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock scale (fixed across tabs, for comparison)</label></div>
+
+<section class="page" id="page-hosts">
+  <div id="tabs"></div>
+  <div id="panes"></div>
+  <div class="hint" style="padding:0 18px 18px">Y-axis: <label><input type="checkbox" id="lockY"> lock scale (fixed across tabs, for comparison)</label></div>
+</section>
+
+<section class="page" id="page-experiments" hidden>
+  <div id="experiments-body"></div>
+</section>
 
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
 <script>
@@ -363,7 +395,35 @@
     show("unhandled promise rejection: " + (e.reason && e.reason.message || e.reason));
   });
 })();
-const HOST_NAMES = {1: "IGX Thor T7000", 2: "IGX Thor Mini", 3: "DGX Spark"};
+// Host names come from the REGISTRY now (editable, per deployment), not from a table here. This
+// was `{1: "IGX Thor T7000", ...}` -- device families masquerading as names, which is why the tab
+// and the new Device Family chip would have said the same thing twice. The tab says what YOU call
+// the machine; the chip says what KIND it is.
+function hostName(hostId) {
+  const p = profileOf(hostId);
+  return (p && p.name) || ("host " + hostId);
+}
+
+// Which page is showing. Kept in the URL hash so a reload, or a link pasted to someone else,
+// lands where you were rather than always on Hosts.
+function showPage(name) {
+  document.querySelectorAll(".page").forEach(el => {
+    el.hidden = (el.id !== "page-" + name);
+  });
+  document.querySelectorAll("#pages .pagebtn").forEach(b => {
+    b.classList.toggle("active", b.dataset.page === name);
+  });
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
+  // uPlot needs an explicit pixel width and cannot follow a container, so a plot laid out while
+  // its page was hidden has zero width. Re-fit on the way back in.
+  if (name === "hosts" && activeHost !== null) requestAnimationFrame(() => fitPane(activeHost));
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("#pages .pagebtn");
+  if (b) showPage(b.dataset.page);
+});
+window.addEventListener("hashchange", () => showPage(location.hash.slice(1) || "hosts"));
 // Per-host determinism-knob capability. rt: PREEMPT_RT kernel (K1 real-time priority). greenctx:
 // CUDA green-context SM partitioning (K3) — a DISCRETE-GPU feature, so only the T7000's RTX PRO
 // 6000 dGPU; the Mini/Spark integrated GPUs can't. Unknown hosts default to full capability.
@@ -562,8 +622,11 @@ function mkPane(hostId) {
 function mkTab(hostId) {
   const t = document.createElement("button");
   t.className = "tab";
+  // The name lives in its own span so it can be REPLACED without touching the status dot. It has
+  // to be replaceable: the tab is built on first sight of a host, before its profile has arrived,
+  // and the name is editable afterwards. A label written once would read "host 3" forever.
   t.innerHTML = `<span class="tdot offline" id="tab-dot-${hostId}"></span>` +
-    (HOST_NAMES[hostId] || ("host " + hostId));
+    `<span class="tname" id="tab-name-${hostId}">${hostName(hostId)}</span>`;
   t.onclick = () => setActive(hostId);
   document.getElementById("tabs").appendChild(t);
   tabs[hostId] = t;
@@ -740,6 +803,10 @@ function render(msg) {
       else h.graphics_enabled = gp.want;
     }
     last[hostId] = h;
+    // Refresh the tab label now that the profile is in hand. Cheap, and it is also how a rename
+    // from Settings shows up -- the next payload carries the new name and the tab follows.
+    const tn = document.getElementById(`tab-name-${hostId}`);
+    if (tn && tn.textContent !== hostName(hostId)) tn.textContent = hostName(hostId);
     if (!ui[hostId]) {
       // first sight: seed the desired config from whatever's actually running. `desired` is what
       // the buttons show (sticky); `applied` is what the running pipeline was last (re)started
@@ -1953,6 +2020,9 @@ function connect() {
   es.onmessage = e => render(JSON.parse(e.data));
   es.onerror = () => { es.close(); setTimeout(connect, 1000); };
 }
+// Restore the page from the URL before the first payload lands, so a reload does not flash Hosts
+// on its way to wherever you actually were.
+showPage(location.hash.slice(1) || "hosts");
 connect();
 </script>
 </body>

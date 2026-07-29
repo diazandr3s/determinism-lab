@@ -16,6 +16,9 @@ public:
 
     CaptureGraph compose(holoscan::Application& app) override;
     int64_t wire_bytes() const override;
+    int frame_width() const override;
+    int frame_height() const override;
+    int bayer_format() const override;
     int64_t source_code() const override;
     std::string description() const override;
 

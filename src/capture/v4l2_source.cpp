@@ -74,4 +74,12 @@ std::string V4l2Source::description() const
         + std::to_string(cfg_.video_height) + " " + cfg_.video_format + ")";
 }
 
+int V4l2Source::frame_width() const { return cfg_.video_width; }
+
+int V4l2Source::frame_height() const { return cfg_.video_height; }
+
+// Not Bayer at all -- the V4L2 op hands over RGBA. -1 says "no CFA phase exists here" rather than
+// offering a number a demosaic would happily and wrongly use.
+int V4l2Source::bayer_format() const { return -1; }
+
 } // namespace determinism_lab

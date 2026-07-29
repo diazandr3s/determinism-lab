@@ -276,4 +276,15 @@ std::string HsbSource::description() const
     return "Linux receiver (UDP sockets)";
 }
 
+int HsbSource::frame_width() const { return cfg_.camera ? cfg_.camera->get_width() : 0; }
+
+int HsbSource::frame_height() const { return cfg_.camera ? cfg_.camera->get_height() : 0; }
+
+// The sensor owns its CFA phase. Hardcoding it here is what once reconstructed colour from the
+// wrong neighbours (literal 3 = GRBG where the IMX274 is RGGB = 1).
+int HsbSource::bayer_format() const
+{
+    return cfg_.camera ? static_cast<int>(cfg_.camera->get_bayer_format()) : -1;
+}
+
 } // namespace determinism_lab

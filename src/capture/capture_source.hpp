@@ -142,6 +142,22 @@ public:
 
     // For logs and the sidecar; e.g. "RoCE receiver", "Linux receiver (UDP sockets)".
     virtual std::string description() const = 0;
+
+    /*
+     * Frame geometry, so downstream branches stop asking the CAMERA for it.
+     *
+     * The viewer and AI branches size their own demosaic pools and need the CFA phase. They got
+     * both from `camera_`, which only exists on the sensor-bridge path -- and that is precisely
+     * why the webcam needed a whole second application class. A source knows the shape of the
+     * frames it produces; asking it directly is what lets one app serve every front-end.
+     *
+     * bayer_format() returns -1 where the frames are not Bayer at all (the webcam delivers RGBA),
+     * which is a fact about the source rather than a missing value, so consumers can branch on it
+     * instead of being handed a plausible wrong phase.
+     */
+    virtual int frame_width() const = 0;
+    virtual int frame_height() const = 0;
+    virtual int bayer_format() const = 0;
 };
 
 /*

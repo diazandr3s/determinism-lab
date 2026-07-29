@@ -20,13 +20,20 @@ Leave it running. Ctrl-C is safe; the CSV is flushed every sample.
 
 import argparse
 import csv
+import pathlib
 import statistics
-import struct
 import subprocess
 import sys
 import time
 
-REC = struct.Struct("<Qqqqqq Q")   # frame, t0, t1, tf, t2, ai, aux  -- mirrors metrics_wire.hpp
+# Import the ONE definition of the record layout rather than restating it.
+#
+# This line used to read struct.Struct("<Qqqqqq Q") -- the v2 layout, 56 bytes, still here long
+# after the wire went to v3 and 64. A stale stride does not fail, it silently walks off alignment
+# and returns numbers that look plausible, which is how this same mistake produced a convincing
+# fictional "plateau" in an earlier soak run.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
+from metrics_wire import RECORD as REC  # noqa: E402
 
 
 LOCAL = False

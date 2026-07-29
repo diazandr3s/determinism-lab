@@ -22,15 +22,19 @@ loaded one and would give you a reassuring but useless answer.
 
 import argparse
 import base64
-import struct
+import pathlib
 import subprocess
 import sys
 from statistics import median
 
-# 56-byte MetricsRecord, mirrored from src/common/metrics_wire.hpp:
-#   frame_idx u64 | t0 i64 | t1 i64 | tf i64 | t2 i64 | ai_ns i64 | aux u64
-RECORD = struct.Struct("<Qqqqqqq".replace("q", "q"))
-RECORD_SIZE = 56
+# Import the ONE definition of the record layout rather than mirroring it.
+#
+# This block used to declare a 56-byte v2 record -- and RECORD_SIZE = 56 as a literal, so even
+# the length could not track the struct. (The `.replace("q", "q")` it carried was a no-op, which
+# is its own small warning about how much attention this line was getting.) The wire has been v3
+# and 64 bytes for some time; a stale stride returns plausible nonsense rather than an error.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
+from metrics_wire import RECORD, RECORD_SIZE  # noqa: E402
 
 SPANS = ("transport", "prep", "compute", "ai")
 
@@ -52,7 +56,7 @@ def parse(blob):
     out = []
     t0_ref = None
     for i in range(len(blob) // RECORD_SIZE):
-        _, t0, t1, tf, t2, ai, _ = struct.unpack_from("<Qqqqqqq", blob, i * RECORD_SIZE)
+        _, t0, t1, tf, t2, ai, _aux, _tm = RECORD.unpack_from(blob, i * RECORD_SIZE)
         if t1 <= 0:
             continue
         if t0_ref is None:

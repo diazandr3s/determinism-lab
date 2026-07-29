@@ -1,0 +1,46 @@
+# Bench inventory — SHAPE ONLY. The real one lives outside this repository.
+#
+# WHY: this repository is public, and the real inventory carries management IPs, sensor-bridge MAC
+# addresses and a devkit serial number. None of it is exploitable on its own (the addresses are
+# RFC1918 and unreachable from outside), but a public repo is the wrong place for it and there is
+# no reason to publish it to describe how the lab is arranged. Keep your copy as
+# `env/hosts.yaml` -- it is gitignored -- or anywhere outside the tree.
+#
+# Nothing reads this file. It is a human reference: the launcher takes its per-host values from
+# environment variables, the capture layer takes the bridge's MAC from enumeration metadata rather
+# than from configuration, and ssh aliases come from ~/.ssh/config. Filling it in accurately is
+# still worth doing, because "which port is this cabled to" is the question that costs the most
+# time when it is unrecorded.
+
+hsb:
+  model: <sensor bridge model>
+  cameras:
+    - { index: 0, ip: 192.168.0.2, wired_to: <host>, mac: '<bridge MAC>', camera_model: IMX274, expander_configuration: 0 }
+    - { index: 1, ip: 192.168.0.3, wired_to: <host>, mac: '<bridge MAC>', camera_model: IMX274, expander_configuration: 1 }
+  fpga_ip_version: '<0x....>'   # must be compatible with the hololink host software version
+  serial_number: <serial>
+
+  # WORTH RECORDING, and the reason a stereo bridge is not two independent bridges:
+  # a Holoscan Sensor Bridge has ONE PTP client, on one port. Cable it to two hosts and both end
+  # up in a single PTP domain with one elected grandmaster, so a bad clock on either host corrupts
+  # photon->memory on BOTH. See env/ptp_two_hosts_one_bridge.md.
+
+hosts:
+  <name>:
+    ssh: <alias>                    # define the alias in ~/.ssh/config; do not record the IP here
+    host_id: 1                      # 1..N, matches --host-id and the dashboard
+    device: <device family>         # e.g. IGX Thor T7000 / IGX Thor Mini / DGX Spark
+    os: <os and version>
+    rt_kernel: true                 # is the RUNNING kernel PREEMPT_RT? K1 degrades to plain
+                                    # pinning where it is not
+    hsb_link:
+      physical_port: <where the cable goes>
+      iface: <netdev>
+      ibv_device: <rdma device, or omit>
+      driver: <mlx5_core | mgbe | ...>
+      host_ip: 192.168.0.101/24
+      camera_ip: 192.168.0.3
+    transports: [roce, linux_sock]  # what this machine can actually do; `auto` picks among them
+    gpus: [<igpu>, <dgpu>]          # pin BOTH branches to ONE of these; sharing is the point
+    knobs: [k1, k2, k3, k4]
+    isolated_cores: <list>          # kernel cmdline isolcpus, for K1/K2

@@ -53,5 +53,10 @@ quantity instead of the instrument (`--latency-probe` steps the sensor gain; the
 
 ## Machine-readable
 
-`hosts.yaml` (inventory), `check_versions.sh`, `inventory.sh`, `nic_setup.sh`, `ptp/` (grandmaster
-config + bring-up), and the CSVs backing the sweeps above.
+`check_versions.sh`, `inventory.sh`, `nic_setup.sh`, `ptp/` (grandmaster config + bring-up), and
+the CSVs backing the sweeps above.
+
+`hosts.example.yaml` documents the inventory's shape. The real `hosts.yaml` is gitignored and
+lives outside this repository: it carries management IPs, sensor-bridge MAC addresses and a devkit
+serial, and this repo is public. Nothing reads either file — the launcher takes per-host values
+from the environment and the capture layer reads the bridge's MAC from enumeration metadata.

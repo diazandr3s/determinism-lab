@@ -4,6 +4,9 @@
 .DS_Store
 
 env/inventory/*.txt
+# The real bench inventory: management IPs, sensor-bridge MACs, a devkit serial. Not secret, but
+# a public repository is the wrong place for it. env/hosts.example.yaml documents the shape.
+env/hosts.yaml
 results/*
 !results/.gitkeep
 __pycache__/

@@ -21,7 +21,14 @@ _HEADER = struct.Struct("<IBBBBIHBB")
 # (photon->memory) is not. See env/clock_drift_not_bridge_backlog.md.
 _RECORD = struct.Struct("<Qqqqqq Qq")
 HEADER_SIZE = _HEADER.size  # 16
-RECORD_SIZE = _RECORD.size  # 56
+RECORD_SIZE = _RECORD.size  # 64 in v3 (was 56 in v2, before tm was added)
+
+# Re-exported so the scripts in scripts/ can read run files without each declaring its own
+# struct.Struct. Every time one of them did, it eventually went stale: the v2 -> v3 bump broke
+# smoke_test.py, clock_ratio.py and transport_soak.py, each silently, each producing confident
+# wrong numbers from a 56-byte stride over 64-byte records. There is exactly one layout; there
+# should be exactly one place that spells it.
+RECORD = _RECORD
 
 SOURCE_NAMES = {0: "usb", 1: "linux", 2: "coe", 3: "roce"}
 GPU_NAMES = {0: "-", 1: "igpu", 2: "dgpu"}

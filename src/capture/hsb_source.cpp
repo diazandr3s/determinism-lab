@@ -157,6 +157,16 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
 
         auto coe = app.make_operator<hololink::operators::FusaCoeCaptureOp>("receiver",
             cfg_.condition, Arg("interface", interface), Arg("mac_addr", mac),
+            // REQUIRED, and it has no default: leaving it unset fails at graph activation with
+            // "MetaParameter: value for 'timeout' is not set", which looks like a CoE/bridge
+            // problem and is not. This is why CoE had never actually been given a fair test here
+            // -- the graph died before the bridge was ever asked for a frame.
+            //
+            // Milliseconds to block waiting for a buffer. 1000 is ~60 frame periods: long enough
+            // that a healthy stream never trips it, short enough that a dead one reports rather
+            // than hanging. The core returns false on timeout -- "not an error, the caller may
+            // simply retry" -- so this bounds the stall, it does not decide success.
+            Arg("timeout", uint32_t { 1000 }),
             Arg("out_tensor_name", std::string("")),
             Arg("hololink_channel", cfg_.channel),
             Arg("device_start", std::function<void()>([camera] { camera->start(); })),

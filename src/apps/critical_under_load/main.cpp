@@ -28,12 +28,14 @@
 // used to be here went with the ingest chain into src/capture; this file no longer names a single
 // hololink OPERATOR, which is the clearest sign the front-end really did move out.
 #ifdef HAVE_HOLOLINK
-#include <hololink/common/cuda_helper.hpp>
-#include <hololink/core/data_channel.hpp>
-#include <hololink/core/enumerator.hpp>
 #include <hololink/core/hololink.hpp>
 #include <hololink/core/logging.hpp>
 #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+
+// Bring-up (CUDA context, enumeration, FPGA reset, PTP convergence, sensor configuration) is
+// shared with critical_ucxx. Only the two optional instrument threads below still touch hololink
+// directly, and both do so through handles the session hands out.
+#include "capture/bridge_bringup.hpp"
 #endif
 
 #include <holoscan/holoscan.hpp>
@@ -45,8 +47,10 @@
 
 #include "knobs/knobs.hpp"
 
+#include "apps/critical_under_load/options.hpp"
 #include "common/metrics_wire.hpp"
 #include "common/platform_probe.hpp"
+#include "common/run_sidecar.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
@@ -57,45 +61,11 @@
 
 namespace {
 
-// Config for the per-run metrics file (Stage C dashboard pulls it over SSH).
-struct MetricsConfig {
-    std::string metrics_dir; // empty => stream disabled
-    std::string metrics_file; // computed: <dir>/run_<ts>_host<N>.bin
-    int64_t host_id = 1; // 1=t7000 2=mini 3=spark
-    int64_t source = 3; // 0=usb 1=linux 2=coe 3=roce
-    int64_t gpu_target = 2; // 0=n/a 1=igpu 2=dgpu
-    int64_t knobs = 0; // KnobBit bitmask
-    bool result_sync = true; // block on D2H so t2=result-on-host (--no-result-sync to skip)
-};
-
-// Which critical-path kernel runs between receive and measure, plus its tuning dial.
-// The measurement (t1 -> t2) is identical for every option, so they are directly comparable:
-//   off   = no critical compute at all (pure pipeline floor)
-//   roi   = 128^2 ROI mean (trivial; the original lightweight kernel)
-//   nbody = all-pairs N-body step, N^2 work (the tunable heavy kernel)
-struct WorkloadConfig {
-    std::string kernel = "roi"; // off | roi | nbody
-    int32_t bodies = 65536; // nbody only
-    // AI-branch input resolution. The antagonist runs at frame rate, so this is what decides how
-    // much of each 16.7 ms frame period it occupies -- its intensity dial. Depth Anything V3
-    // exports a genuinely dynamic-shape graph, so ONE engine serves every size here.
-    // Measured on the T7000 dGPU with DA3-BASE: 294=15% of the frame budget, 504=21%,
-    // 714=36%, 1008=82%, 1400=209% (deliberately over budget, so the soft-real-time
-    // AI branch misses its deadline while the hard-real-time critical path holds).
-    int32_t ai_input_size = 714; // must be a multiple of 14 (ViT patch size)
-    // Does the engine take a DYNAMIC input shape? This must agree with the engine actually
-    // loaded, and there is no safe universal default -- the two settings fail in opposite ways:
-    //
-    //   dynamic engine + false -> "Input tensor preprocessed has rank: 3, Model expects rank 4"
-    //   static engine  + true  -> setInputShape "engineDims.nbDims == dims.nbDims" check fails
-    //
-    // DA3 exports a dynamic graph (one engine serves every ai_input_size), so true is right for
-    // the T7000/Mini. The Spark still runs a STATIC DAv2 ViT-S engine built at a fixed 518, and
-    // when dynamic_input_dims was introduced for DA3 it silently broke that host's AI branch --
-    // the engine loaded fine and then every inference died. run_app.sh sets this next to the
-    // engine it picks, because the two choices are really one choice.
-    bool dynamic_input_dims = true;
-};
+// MetricsConfig and WorkloadConfig moved to options.hpp: they describe what was ASKED FOR, which
+// is the option layer's subject, and keeping them next to the flags that set them means one place
+// to look when adding a dial.
+using determinism_lab::MetricsConfig;
+using determinism_lab::WorkloadConfig;
 
 // Build the selected critical kernel, or nullptr for "off". Both options take the frame as
 // input and emit a single float, so the downstream instrumentation is identical either way.
@@ -663,65 +633,7 @@ void start_latency_probe(const std::shared_ptr<hololink::sensors::NativeImx274Se
     }).detach();
 }
 
-bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
-    int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
-{
-    const auto deadline
-        = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_s);
-    int consecutive = 0;
-    while (consecutive < required_consecutive) {
-        const auto offset_from_master_ns
-            = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-        if (std::abs(offset_from_master_ns) < threshold_ns) {
-            consecutive++;
-        } else {
-            consecutive = 0;
-        }
-        if (std::chrono::steady_clock::now() > deadline) {
-            std::cerr << "PTP offset-from-master did not converge below " << threshold_ns
-                      << " ns within " << timeout_s << " s (last: " << offset_from_master_ns
-                      << " ns); latency numbers may be offset." << std::endl;
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-    return true;
-}
 #endif // HAVE_HOLOLINK
-
-void usage(const char* program)
-{
-    std::cout
-        << "Usage: " << program << " [options]" << std::endl
-        << "Options:" << std::endl
-        << "  -h, --help                  display this information" << std::endl
-        << "  --source=roce|v4l2          front-end: HSB/IMX274 (default) or USB webcam"
-        << std::endl
-        << "  --video-device=PATH         V4L2 device for --source v4l2 (default /dev/video0)"
-        << std::endl
-        << "  --video-width=N             V4L2 width (default 640; 0 = device default)" << std::endl
-        << "  --video-height=N            V4L2 height (default 480; 0 = device default)"
-        << std::endl
-        << "  --video-format=FOURCC       V4L2 pixel format (default YUYV; e.g. MJPG)" << std::endl
-        << "  --video-fps=F               V4L2 frame rate (default 30; 0 = device default)"
-        << std::endl
-        << "  --hololink=IP               IP address of the HSB (default 192.168.0.3)" << std::endl
-        << "  --ibv-name=NAME             IBV device to use (default roceP4p3s0f1)" << std::endl
-        << "  --ibv-port=N                IBV port (default 1)" << std::endl
-        << "  --expander-configuration=N  I2C expander configuration (default 1)" << std::endl
-        << "  --pattern=N|off             IMX274 test pattern (default 11; 'off' disables)" << std::endl
-        << "  --frame-limit=N             frames to capture, 0 = unlimited (default 600)" << std::endl
-        << "  --skip-reset                don't reset the HSB (fast restart; keeps PTP converged)"
-        << std::endl
-        << "  --camera-mode=N             0=3840x2160@60 RAW10, 1=1920x1080@60 RAW10,"
-        << " 2=3840x2160@60 RAW12 (default 0)" << std::endl
-        << "  --load                      enable the Depth Anything GPU-load branch" << std::endl
-        << "  --show-camera               present a camera-view Holoviz window (needs X11)"
-        << std::endl
-        << "  --show-depth                present a depth-map Holoviz window (needs --load + X11)"
-        << std::endl
-        << "  --log-level=LEVEL           trace|debug|info|warn|error (default info)" << std::endl;
-}
 
 // One EBS configuration used by EVERY source (roce/coe/v4l2) so cross-device latency is a
 // fair comparison, not an artifact of scheduler settings. The periodic dispatcher wake-up
@@ -732,406 +644,122 @@ void usage(const char* program)
 
 int main(int argc, char** argv)
 {
-    std::string hololink_ip = "192.168.0.3";
-    std::string ibv_name = "roceP4p3s0f1";
-    uint32_t ibv_port = 1;
-    int32_t expander_configuration = 1;
-    int32_t pattern = 11;
-    bool pattern_set = true;
-    int64_t frame_limit = 600;
-    bool skip_reset = false;
-    int camera_mode_index = 0;
-    bool enable_load = false;
-    bool show_camera = false;
-    bool show_depth = false;
-    // Depth Anything V3 SMALL: Apache-2.0, and its ONNX export is genuinely dynamic-shape, so a
-    // single engine covers every --ai-input-size. (DA2 needed one static engine per size.)
-    std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
-    MetricsConfig metrics;
-    holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
-
-    // Front-end selection. "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK);
-    // "v4l2" = USB webcam via Holoscan's V4L2 op (the DGX Spark baseline).
-    std::string source = "roce";
-    // Which ingest to use, resolved at RUNTIME rather than baked in by an #ifdef. "auto" picks the
-    // fastest the machine can actually do now, so cabling an RDMA NIC changes a config value
-    // instead of requiring a rebuild.
-    std::string transport = "auto";
-    // Sample the FPGA PTP offset once a second into results/ptp_host<N>.csv, to tell
-    // clock drift from real latency growth from PTP being knocked over. Off by default:
-    // an unrequested device transaction per second is exactly the kind of thing that
-    // quietly widens a tail and gets blamed on something else.
-    bool ptp_monitor = false;
-    // Step the sensor gain periodically and record when, so the frame the change
-    // ARRIVES in gives true end-to-end latency -- independent of every timestamp.
-    bool latency_probe = false;
-    std::string scheduler_mode = "busypoll"; // busypoll (default) | simple  -- for A/B testing
-    int scheduler_workers = 3; // EBS worker_thread_number (--workers); 1 = single-thread chain
-    WorkloadConfig workload; // --critical-kernel / --bodies
-
-    // Determinism knobs (Stage E), each independently toggleable at runtime via --knobs.
-    // k1 = RT priority + CPU core isolation, k2 = scheduler thread pinning,
-    // k3 = CUDA green context (SM partition), k4 = GPU-resident graph (bonus).
-    // Defaults for cores/SMs are the risk-spike-validated values for the T7000 dGPU
-    // (188 SMs; SM partitions must be multiples of 4). run_app.sh can override per host.
-    bool knob_k1 = false, knob_k2 = false, knob_k3 = false, knob_k4 = false;
-    int critical_core = 7, load_core = 9; // isolated cores for the critical vs load workers
-    int dispatcher_core = 5;              // EBS dispatcher core (env-pinned; must not be a worker)
-    int critical_sms = 16, load_sms = 168; // green-context SM split (dGPU: [16,168])
-    std::string video_device = "/dev/video0";
-    int32_t video_width = 640;
-    int32_t video_height = 480;
-    std::string video_format = "YUYV"; // fourcc; e.g. YUYV (uncompressed) or MJPG
-    double video_fps = 30.0;
-
-    const struct option long_options[] = {
-        { "help", no_argument, nullptr, 'h' },
-        { "source", required_argument, nullptr, 0 },
-        { "transport", required_argument, nullptr, 0 },
-        { "ptp-monitor", no_argument, nullptr, 0 },
-        { "latency-probe", no_argument, nullptr, 0 },
-        { "scheduler", required_argument, nullptr, 0 },
-        { "workers", required_argument, nullptr, 0 },
-        { "critical-kernel", required_argument, nullptr, 0 },
-        { "bodies", required_argument, nullptr, 0 },
-        { "ai-input-size", required_argument, nullptr, 0 },
-        // Must match the engine: dynamic-shape (DA3) vs fixed-shape (the Spark's DAv2 ViT-S).
-        { "static-engine", no_argument, nullptr, 0 },
-        { "no-result-sync", no_argument, nullptr, 0 },
-        { "knobs", required_argument, nullptr, 0 },
-        { "critical-core", required_argument, nullptr, 0 },
-        { "load-core", required_argument, nullptr, 0 },
-        { "dispatcher-core", required_argument, nullptr, 0 },
-        { "critical-sms", required_argument, nullptr, 0 },
-        { "load-sms", required_argument, nullptr, 0 },
-        { "video-device", required_argument, nullptr, 0 },
-        { "video-width", required_argument, nullptr, 0 },
-        { "video-height", required_argument, nullptr, 0 },
-        { "video-format", required_argument, nullptr, 0 },
-        { "video-fps", required_argument, nullptr, 0 },
-        { "hololink", required_argument, nullptr, 0 },
-        { "ibv-name", required_argument, nullptr, 0 },
-        { "ibv-port", required_argument, nullptr, 0 },
-        { "expander-configuration", required_argument, nullptr, 0 },
-        { "pattern", required_argument, nullptr, 0 },
-        { "frame-limit", required_argument, nullptr, 0 },
-        { "skip-reset", no_argument, nullptr, 0 },
-        { "camera-mode", required_argument, nullptr, 0 },
-        { "load", no_argument, nullptr, 0 },
-        { "show-camera", no_argument, nullptr, 0 },
-        { "show-depth", no_argument, nullptr, 0 },
-        { "engine", required_argument, nullptr, 0 },
-        { "metrics-dir", required_argument, nullptr, 0 },
-        { "host-id", required_argument, nullptr, 0 },
-        { "gpu-target", required_argument, nullptr, 0 },
-        { "log-level", required_argument, nullptr, 0 },
-        { 0, 0, nullptr, 0 },
-    };
-    while (true) {
-        int option_index = 0;
-        const int c = getopt_long(argc, argv, "h", long_options, &option_index);
-        if (c == -1) {
-            break;
-        }
-        const std::string argument(optarg ? optarg : "");
-        if (c == 'h') {
-            usage(argv[0]);
-            return EXIT_SUCCESS;
-        }
-        if (c != 0) {
-            usage(argv[0]);
-            return EXIT_FAILURE;
-        }
-        const std::string name(long_options[option_index].name);
-        try {
-            if (name == "source") {
-                source = argument;
-            } else if (name == "transport") {
-                transport = argument;
-            } else if (name == "ptp-monitor") {
-                ptp_monitor = true;
-            } else if (name == "latency-probe") {
-                latency_probe = true;
-            } else if (name == "scheduler") {
-                scheduler_mode = argument;
-            } else if (name == "workers") {
-                scheduler_workers = std::stoi(argument);
-            } else if (name == "critical-kernel") {
-                if ((argument != "off") && (argument != "roi") && (argument != "nbody")) {
-                    std::cerr << "Invalid --critical-kernel " << argument
-                              << " (expected off|roi|nbody)" << std::endl;
-                    return EXIT_FAILURE;
-                }
-                workload.kernel = argument;
-            } else if (name == "bodies") {
-                workload.bodies = std::stoi(argument);
-            } else if (name == "static-engine") {
-                workload.dynamic_input_dims = false;
-            } else if (name == "ai-input-size") {
-                workload.ai_input_size = std::stoi(argument);
-                if (workload.ai_input_size % 14 != 0) {
-                    std::cerr << "Invalid --ai-input-size " << workload.ai_input_size
-                              << ": must be a multiple of 14 (ViT patch size)" << std::endl;
-                    return EXIT_FAILURE;
-                }
-            } else if (name == "no-result-sync") {
-                metrics.result_sync = false;
-            } else if (name == "knobs") {
-                // comma-separated knob names (case-sensitive): e.g. --knobs=k1,k3. Selects which
-                // determinism knobs configure_knobs() applies AND reports them in the .json sidecar
-                // so the dashboard lights the K1..K4 tags. Empty/"none" => all knobs off.
-                std::stringstream ss(argument);
-                std::string tok;
-                while (std::getline(ss, tok, ',')) {
-                    if (tok == "k1") {
-                        knob_k1 = true;
-                    } else if (tok == "k2") {
-                        knob_k2 = true;
-                    } else if (tok == "k3") {
-                        knob_k3 = true;
-                    } else if (tok == "k4") {
-                        knob_k4 = true;
-                    } else if (!tok.empty() && (tok != "none")) {
-                        std::cerr << "warning: unknown knob \"" << tok << "\" (expected k1..k4)"
-                                  << std::endl;
-                    }
-                }
-            } else if (name == "critical-core") {
-                critical_core = std::stoi(argument);
-            } else if (name == "load-core") {
-                load_core = std::stoi(argument);
-            } else if (name == "dispatcher-core") {
-                dispatcher_core = std::stoi(argument);
-            } else if (name == "critical-sms") {
-                critical_sms = std::stoi(argument);
-            } else if (name == "load-sms") {
-                load_sms = std::stoi(argument);
-            } else if (name == "video-device") {
-                video_device = argument;
-            } else if (name == "video-width") {
-                video_width = std::stoi(argument);
-            } else if (name == "video-height") {
-                video_height = std::stoi(argument);
-            } else if (name == "video-format") {
-                video_format = argument;
-            } else if (name == "video-fps") {
-                video_fps = std::stod(argument);
-            } else if (name == "hololink") {
-                hololink_ip = argument;
-            } else if (name == "ibv-name") {
-                ibv_name = argument;
-            } else if (name == "ibv-port") {
-                ibv_port = std::stoul(argument);
-            } else if (name == "expander-configuration") {
-                expander_configuration = std::stoi(argument);
-            } else if (name == "pattern") {
-                if ((argument == "off") || (argument == "none")) {
-                    pattern_set = false;
-                } else {
-                    pattern = std::stoi(argument);
-                    pattern_set = true;
-                }
-            } else if (name == "frame-limit") {
-                frame_limit = std::stoll(argument);
-            } else if (name == "skip-reset") {
-                skip_reset = true;
-            } else if (name == "camera-mode") {
-                camera_mode_index = std::stoi(argument);
-            } else if (name == "load") {
-                enable_load = true;
-            } else if (name == "show-camera") {
-                show_camera = true;
-            } else if (name == "show-depth") {
-                show_depth = true;
-            } else if (name == "engine") {
-                engine_path = argument;
-            } else if (name == "metrics-dir") {
-                metrics.metrics_dir = argument;
-            } else if (name == "host-id") {
-                metrics.host_id = std::stoll(argument);
-            } else if (name == "gpu-target") {
-                metrics.gpu_target = (argument == "igpu") ? 1 : 2;
-            } else if (name == "log-level") {
-                if (argument == "trace") {
-                    log_level = holoscan::LogLevel::TRACE;
-                } else if (argument == "debug") {
-                    log_level = holoscan::LogLevel::DEBUG;
-                } else if (argument == "info") {
-                    log_level = holoscan::LogLevel::INFO;
-                } else if (argument == "warn") {
-                    log_level = holoscan::LogLevel::WARN;
-                } else if (argument == "error") {
-                    log_level = holoscan::LogLevel::ERROR;
-                } else {
-                    std::cerr << "Unhandled log level \"" << argument << "\"" << std::endl;
-                    return EXIT_FAILURE;
-                }
-            }
-        } catch (const std::exception& e) {
-            std::cerr << "Invalid value for --" << name << ": " << e.what() << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-#ifdef HAVE_HOLOLINK
-    if ((camera_mode_index < 0)
-        || (camera_mode_index >= hololink::sensors::imx274_mode::IMX274_MODE_COUNT)) {
-        std::cerr << "Invalid --camera-mode " << camera_mode_index << std::endl;
+    // ---- 1. OPTION PARSING -------------------------------------------------------------------
+    // The flag surface, the getopt table and the cross-checks that need the whole picture all
+    // live in options.cpp. It is this app's contract with run_app.sh, the dashboard and
+    // smoke_test.py, and it is worth being readable on its own rather than as 300 lines in the
+    // middle of a function that also retains CUDA contexts.
+    determinism_lab::Options o;
+    switch (determinism_lab::parse_options(argc, argv, o)) {
+    case determinism_lab::ParseOutcome::Exit:
+        return EXIT_SUCCESS;
+    case determinism_lab::ParseOutcome::Failure:
         return EXIT_FAILURE;
+    case determinism_lab::ParseOutcome::Run:
+        break;
     }
-    const auto camera_mode
-        = static_cast<hololink::sensors::imx274_mode::Mode>(camera_mode_index);
-#endif
-    // The AI antagonist needs a TensorRT engine, and engines are GPU-architecture specific -- one
-    // built for the T7000's dGPU is useless on the Thor iGPU or the GB10. When the file is simply
-    // absent, InferenceOp fails parameter validation and takes the WHOLE APPLICATION down:
-    //
-    //   Error in Inference Operator ... Invalid file path: /work/models/da3_DA3-BASE_dgpu.engine
-    //
-    // That is how the Mini behaved -- it has no engine at all, so asking for the AI workload made
-    // the app refuse to start rather than start without it, and the critical path (which needs no
-    // engine and is the actual headline measurement) was lost along with it.
-    //
-    // The antagonist is optional by construction, so treat a missing engine as "cannot run the
-    // antagonist" and carry on measuring, loudly. Silently continuing would be worse: the demo
-    // would look like it was running under load when it was not.
-    if (enable_load) {
-        std::ifstream engine_probe(engine_path, std::ios::binary);
-        if (!engine_probe.good()) {
-            std::cerr << "\n*** AI workload DISABLED: no TensorRT engine at " << engine_path
-                      << "\n*** Engines are GPU-architecture specific and must be built on (or "
-                         "for) this machine."
-                      << "\n*** Continuing with the critical path only -- the AI Workload chart "
-                         "will stay empty.\n"
-                      << std::endl;
-            enable_load = false;
-            show_depth = false;
-        }
-    }
-    // The depth-map viz shows the Depth Anything output, which only exists on the load
-    // branch; without --load there is nothing to display, so ignore --show-depth.
-    if (show_depth && !enable_load) {
-        std::cerr << "--show-depth requires --load (depth comes from the load branch); "
-                     "ignoring --show-depth."
-                  << std::endl;
-        show_depth = false;
-    }
-    // Reflect load state into the knobs bitmask so the dashboard annotates it (b0=load).
+    // ---- 2. WHAT THIS RUN IS -----------------------------------------------------------------
     // Report the front-end and GPU this run ACTUALLY uses. These drive the dashboard's app graph
     // and row titles, and the HSB branch used to be hardcoded to roce/dgpu -- so the Mini, which
     // has neither an RDMA NIC nor a discrete GPU, drew a "ROCE receiver" box and titled its first
-    // chart "sensor readout + HSB->RoCE transport". See src/common/platform_probe.hpp.
-    // Ask the capture layer which ingest it will actually select, and record THAT.
+    // chart "sensor readout + HSB->RoCE transport".
     //
     // It has to be settled here rather than in compose(), because the .json sidecar the dashboard
-    // reads is written before the graph is built. Constructing a source is side-effect-free -- only
-    // compose() touches the camera or the channel -- so this asks the same factory the same
+    // reads is written before the graph is built. Constructing a source is side-effect-free --
+    // only compose() touches the camera or the channel -- so this asks the same factory the same
     // question the app will ask, against the same build on the same machine, and gets the same
-    // answer. Replaces platform_probe's hsb_source_code(), which guessed from what was installed
-    // rather than from what was chosen.
-    if (source == "v4l2") {
-        transport = "v4l2";
-    }
+    // answer.
     try {
         determinism_lab::CaptureConfig probe;
-        probe.transport = transport;
-        metrics.source = determinism_lab::make_capture_source(probe)->source_code();
+        probe.transport = o.transport;
+        o.metrics.source = determinism_lab::make_capture_source(probe)->source_code();
     } catch (const std::exception& e) {
         std::cerr << "capture: " << e.what() << std::endl;
-        return 1;
+        return EXIT_FAILURE;
     }
-    metrics.gpu_target = determinism_lab::gpu_target_code();
-    if (enable_load) {
-        metrics.knobs |= determinism_lab::kKnobLoad;
+    o.metrics.gpu_target = determinism_lab::gpu_target_code();
+    // Reflect load state into the knobs bitmask so the dashboard annotates it (b0=load).
+    if (o.enable_load) {
+        o.metrics.knobs |= determinism_lab::kKnobLoad;
     }
-    if (knob_k1) {
-        metrics.knobs |= determinism_lab::kKnobK1;
+    if (o.knob_k1) {
+        o.metrics.knobs |= determinism_lab::kKnobK1;
     }
-    if (knob_k2) {
-        metrics.knobs |= determinism_lab::kKnobK2;
+    if (o.knob_k2) {
+        o.metrics.knobs |= determinism_lab::kKnobK2;
     }
-    if (knob_k3) {
-        metrics.knobs |= determinism_lab::kKnobK3;
+    if (o.knob_k3) {
+        o.metrics.knobs |= determinism_lab::kKnobK3;
     }
-    if (knob_k4) {
-        metrics.knobs |= determinism_lab::kKnobK4;
+    if (o.knob_k4) {
+        o.metrics.knobs |= determinism_lab::kKnobK4;
     }
 
     // Assemble the runtime knob configuration for Stage E. dev_id 0 because CUDA_VISIBLE_DEVICES
     // already selects the target GPU. have_rt_kernel gates K1 (RT) to a no-op on non-RT hosts.
     determinism_lab::KnobConfig knobs;
-    knobs.k1_rt = knob_k1;
-    knobs.k2_threads = knob_k2;
-    knobs.k3_greenctx = knob_k3;
-    knobs.k4_resident = knob_k4;
-    knobs.critical_core = critical_core;
-    knobs.load_core = load_core;
-    knobs.dispatcher_core = dispatcher_core;
-    knobs.critical_sms = critical_sms;
-    knobs.load_sms = load_sms;
+    knobs.k1_rt = o.knob_k1;
+    knobs.k2_threads = o.knob_k2;
+    knobs.k3_greenctx = o.knob_k3;
+    knobs.k4_resident = o.knob_k4;
+    knobs.critical_core = o.critical_core;
+    knobs.load_core = o.load_core;
+    knobs.dispatcher_core = o.dispatcher_core;
+    knobs.critical_sms = o.critical_sms;
+    knobs.load_sms = o.load_sms;
     knobs.dev_id = 0;
     {
         struct utsname un {};
         knobs.have_rt_kernel = (uname(&un) == 0)
             && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
     }
-    // Each run gets its own timestamped file (+ JSON sidecar with the config) so runs
-    // never mix; the Mac dashboard tails the newest. See dashboard/server/aggregator.py.
-    if (!metrics.metrics_dir.empty()) {
-        std::time_t now_t = std::time(nullptr);
-        std::tm tm_buf {};
-        localtime_r(&now_t, &tm_buf);
-        char stamp[32];
-        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_buf);
-        const std::string run_id = std::string("run_") + stamp + "_host"
-            + std::to_string(metrics.host_id);
-        metrics.metrics_file = metrics.metrics_dir + "/" + run_id + ".bin";
-        const std::string sidecar = metrics.metrics_dir + "/" + run_id + ".json";
-        if (std::FILE* j = std::fopen(sidecar.c_str(), "w")) {
-            std::fprintf(j,
-                "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
-                "\"gpu_target\":%lld,\"knobs\":%lld,\"load\":%s,\"show_camera\":%s,"
-                "\"show_depth\":%s,\"camera_mode\":%d,\"frame_limit\":%lld,"
-                "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d,\"wire_version\":%d}\n",
-                run_id.c_str(), static_cast<long long>(now_t),
-                static_cast<long long>(metrics.host_id), static_cast<long long>(metrics.source),
-                static_cast<long long>(metrics.gpu_target), static_cast<long long>(metrics.knobs),
-                enable_load ? "true" : "false", show_camera ? "true" : "false",
-                show_depth ? "true" : "false", camera_mode_index,
-                static_cast<long long>(frame_limit), workload.kernel.c_str(),
-                static_cast<int>(workload.bodies), static_cast<int>(workload.ai_input_size),
-                static_cast<int>(determinism_lab::kMetricsVersion));
-            std::fclose(j);
-        }
-        std::cout << "metrics run: " << metrics.metrics_file << std::endl;
+    // Each run gets its own timestamped file (+ JSON sidecar with the config) so runs never mix;
+    // the Mac dashboard tails the newest. See dashboard/server/aggregator.py.
+    {
+        determinism_lab::RunDescription run;
+        run.host_id = o.metrics.host_id;
+        run.source = o.metrics.source;
+        run.gpu_target = o.metrics.gpu_target;
+        run.knobs = o.metrics.knobs;
+        run.load = o.enable_load;
+        run.show_camera = o.show_camera;
+        run.show_depth = o.show_depth;
+        run.distributed = false;
+        run.camera_mode = o.camera_mode_index;
+        run.frame_limit = o.frame_limit;
+        run.kernel = o.workload.kernel;
+        run.bodies = o.workload.bodies;
+        run.ai_input_size = o.workload.ai_input_size;
+        o.metrics.metrics_file = determinism_lab::write_run_sidecar(o.metrics.metrics_dir, run);
     }
 
     try {
-        holoscan::set_log_level(log_level);
+        holoscan::set_log_level(o.log_level);
 
         // Everything the capture layer needs, settled ONCE. The sensor-bridge fields stay null on
         // a webcam host -- HsbSource is simply never constructed there -- which is what lets a
         // single application class serve both front-ends. The two used to diverge here, into two
         // app classes with two graphs that then drifted apart.
         determinism_lab::CaptureConfig capture_cfg;
-        capture_cfg.transport = transport;
-        capture_cfg.video_device = video_device;
-        capture_cfg.video_width = video_width;
-        capture_cfg.video_height = video_height;
-        capture_cfg.video_fps = static_cast<float>(video_fps);
-        capture_cfg.video_format = video_format;
-        capture_cfg.ibv_name = ibv_name;
-        capture_cfg.ibv_port = ibv_port;
-        capture_cfg.camera_mode = camera_mode_index;
+        capture_cfg.transport = o.transport;
+        capture_cfg.video_device = o.video_device;
+        capture_cfg.video_width = o.video_width;
+        capture_cfg.video_height = o.video_height;
+        capture_cfg.video_fps = static_cast<float>(o.video_fps);
+        capture_cfg.video_format = o.video_format;
+        capture_cfg.ibv_name = o.ibv_name;
+        capture_cfg.ibv_port = o.ibv_port;
+        capture_cfg.camera_mode = o.camera_mode_index;
 
         // Does this run need the sensor bridge brought up? Asked once, here. The webcam path needs
         // no CUDA DRIVER context (the Holoscan ops use the runtime API), no PTP and no FPGA -- and
         // that difference is about BRING-UP, not about the measurement graph, which is why it now
         // lives in main() instead of in a second application.
-        const bool needs_bridge = (transport != "v4l2");
+        const bool needs_bridge = (o.transport != "v4l2");
         if (!needs_bridge) {
-            std::cout << "critical_under_load: source=v4l2 device=" << video_device << " "
-                      << video_width << "x" << video_height << " " << video_format << " @"
-                      << video_fps << "fps frame-limit=" << frame_limit << std::endl;
+            std::cout << "critical_under_load: source=v4l2 device=" << o.video_device << " "
+                      << o.video_width << "x" << o.video_height << " " << o.video_format << " @"
+                      << o.video_fps << "fps frame-limit=" << o.frame_limit << std::endl;
         }
 
 #ifndef HAVE_HOLOLINK
@@ -1142,145 +770,82 @@ int main(int argc, char** argv)
             return EXIT_FAILURE;
         }
 #else
-        // Declared out here so they outlive the application, which holds raw pointers to them
-        // through CaptureConfig. Empty on the webcam path.
-        std::unique_ptr<hololink::Metadata> channel_metadata;
-        std::unique_ptr<hololink::DataChannel> hololink_channel;
-        std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera;
-        std::shared_ptr<hololink::Hololink> hololink;
+        // Outlives the application, which holds raw pointers into it through CaptureConfig. Null
+        // on the webcam path, where there is no bridge to bring up.
+        std::unique_ptr<determinism_lab::BridgeSession> bridge;
         auto ptp_stop = std::make_shared<std::atomic<bool>>(false);
-        CUdevice cu_device {};
 
         if (needs_bridge) {
-            std::cout << "critical_under_load: hololink=" << hololink_ip << " ibv=" << ibv_name
-                      << " expander-configuration=" << expander_configuration
-                      << " camera-mode=" << camera_mode_index << " frame-limit=" << frame_limit
-                      << " pattern=" << (pattern_set ? std::to_string(pattern) : std::string("off"))
+            std::cout << "critical_under_load: hololink=" << o.hololink_ip << " ibv=" << o.ibv_name
+                      << " expander-configuration=" << o.expander_configuration
+                      << " camera-mode=" << o.camera_mode_index
+                      << " frame-limit=" << o.frame_limit << " pattern="
+                      << (o.pattern_set ? std::to_string(o.pattern) : std::string("off"))
                       << std::endl;
 
-            // Get a handle to the GPU (CUDA_VISIBLE_DEVICES selects the dGPU).
-            CudaCheck(cuInit(0));
-            const int cu_device_ordinal = 0;
-            CudaCheck(cuDeviceGet(&cu_device, cu_device_ordinal));
-            CUcontext cu_context;
-            CudaCheck(cuDevicePrimaryCtxRetain(&cu_context, cu_device));
+            // ---- 3. DEVICE BRING-UP --------------------------------------------------------
+            // CUDA context, enumeration, FPGA reset, PTP convergence, sensor configuration.
+            // Shared with critical_ucxx, which used to carry its own copy -- and whose copy never
+            // received the "OFM == 0 means no PTP at all" fix, so the distributed topology would
+            // start against a free-running bridge. See capture/bridge_bringup.hpp.
+            determinism_lab::BridgeOptions bridge_opts;
+            bridge_opts.hololink_ip = o.hololink_ip;
+            bridge_opts.expander_configuration = o.expander_configuration;
+            bridge_opts.camera_mode = o.camera_mode_index;
+            bridge_opts.skip_reset = o.skip_reset;
+            bridge_opts.pattern = o.pattern_set ? o.pattern : -1;
+            bridge = determinism_lab::bring_up_bridge(bridge_opts);
 
-            // Data source and camera.
-            channel_metadata = std::make_unique<hololink::Metadata>(
-                hololink::Enumerator::find_channel(hololink_ip));
-            hololink_channel = std::make_unique<hololink::DataChannel>(*channel_metadata);
-            camera = std::make_shared<hololink::sensors::NativeImx274Sensor>(
-                *hololink_channel, expander_configuration);
-
-            capture_cfg.cuda_context = cu_context;
-            capture_cfg.cuda_device_ordinal = cu_device_ordinal;
-            capture_cfg.channel = hololink_channel.get();
-            capture_cfg.camera = camera.get();
+            capture_cfg.cuda_context = bridge->cuda_context();
+            capture_cfg.cuda_device_ordinal = bridge->cuda_device_ordinal();
+            capture_cfg.channel = bridge->channel();
+            capture_cfg.camera = bridge->camera();
         }
 #endif // HAVE_HOLOLINK
 
+        // ---- 4. APP CONSTRUCTION -------------------------------------------------------------
         auto application = holoscan::make_application<CriticalUnderLoadApp>(capture_cfg,
-            frame_limit, enable_load, engine_path, metrics, show_camera, show_depth, knobs,
-            workload);
+            o.frame_limit, o.enable_load, o.engine_path, o.metrics, o.show_camera, o.show_depth,
+            knobs, o.workload);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
-        determinism_lab::configure_scheduler(*application, scheduler_mode, scheduler_workers);
+        determinism_lab::configure_scheduler(*application, o.scheduler_mode, o.scheduler_workers);
         // K1 (must precede run(), which activates the graph + reads the dispatcher env). No-op
         // unless k1 is on; RT auto-degrades on a non-RT kernel such as the Spark's.
         determinism_lab::apply_dispatcher_env(knobs);
         determinism_lab::apply_pm_qos(knobs);
 
 #ifdef HAVE_HOLOLINK
-        if (needs_bridge) {
-        // Camera setup sequence, mirroring examples/imx274_player.cpp.
-        hololink = hololink_channel->hololink();
-        hololink->start();
-        if (!skip_reset) {
-            hololink->reset();
-            // t0 comes from the FPGA's PTP clock; wait for it to lock so the
-            // latency numbers are in the same time domain as the host clock
-            // (mirrors examples/imx274_latency.py).
-            std::cout << "Waiting for PTP sync." << std::endl;
-            if (!hololink->ptp_synchronize()) {
-                // PTP_SYNC_STAT reports only that the FPGA has SEEN sync messages recently, and
-                // after a reset it can stay 0 even while the servo is in fact tracking. Observed
-                // on this bench: a cold start failed here with PTP_SYNC_STAT=0x0 while
-                // FPGA_PTP_OFM read -8 ns, i.e. locked to within nanoseconds. Throwing on the
-                // status bit alone therefore refuses to start a perfectly synchronised rig -- and
-                // from the dashboard that is an app which just will not launch.
-                //
-                // So fall back to the measurement that actually matters: the offset from master.
-                const auto offset_ns
-                    = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-                // EXACTLY ZERO IS NOT "PERFECTLY LOCKED", IT IS "NO PTP AT ALL".
-                //
-                // This fallback used to accept |offset| < 100 us, which includes 0 -- and 0 is
-                // what the register reads when the FPGA has no master and is not disciplining
-                // anything. So the app read "no PTP whatsoever" as "locked to within 0 ns" and
-                // started anyway, with a free-running bridge counter. Measured 2026-07-29: with
-                // the only master stopped, SYNC_STAT=0x0 and OFM=0, and t0 came back as 25.8
-                // seconds -- a counter running from reset, not a wall clock -- while this message
-                // cheerfully reported the clock was tracking.
-                //
-                // A servo genuinely locked to nanoseconds dithers around zero; it does not sit
-                // on it. Requiring a NON-ZERO offset costs nothing real and closes the hole.
-                if (offset_ns != 0 && std::abs(offset_ns) < 100000) { // 100 us: far looser than
-                                                    // the 10 us we converge to, but decisively
-                                                    // "not garbage"
-                    std::cout << "PTP_SYNC_STAT is clear, but offset-from-master is " << offset_ns
-                              << " ns -- the clock is tracking; continuing." << std::endl;
-                } else {
-                    throw std::runtime_error(
-                        "Failed to synchronize PTP (offset-from-master "
-                        + std::to_string(offset_ns)
-                        + " ns); is ptp4l running on the host?");
-                }
+        // Optional instruments, started AFTER PTP settles (or after a warm restart declines to
+        // wait), so the first sample is the state the run actually begins in -- which is itself
+        // the interesting number on a warm restart, where nothing re-checked the clock at all.
+        if (bridge) {
+            if (o.ptp_monitor) {
+                const std::string ptp_csv = o.metrics.metrics_dir + "/ptp_host"
+                    + std::to_string(o.metrics.host_id) + ".csv";
+                std::cout << "ptp-monitor: sampling FPGA offset-from-master 1 Hz -> " << ptp_csv
+                          << std::endl;
+                start_ptp_monitor(bridge->hololink(), ptp_csv, ptp_stop);
             }
-            // SYNC_STAT only reports that sync messages are seen; the FPGA servo
-            // keeps converging for tens of seconds. Poll offset-from-master so t0
-            // and the host clock really share a time domain before we measure.
-            std::cout << "PTP sync messages seen; waiting for offset convergence." << std::endl;
-            wait_for_ptp_convergence(hololink);
-            std::cout << "PTP converged." << std::endl;
-        } else {
-            std::cout << "Skipping reset (fast restart); assuming PTP already converged."
-                      << std::endl;
+            if (o.latency_probe) {
+                const std::string probe_csv = o.metrics.metrics_dir + "/probe_host"
+                    + std::to_string(o.metrics.host_id) + ".csv";
+                std::cout << "latency-probe: stepping digital gain every 20 s -> " << probe_csv
+                          << std::endl;
+                start_latency_probe(bridge->camera_shared(), probe_csv, ptp_stop);
+            }
         }
-        camera->setup_clock();
-        camera->configure(camera_mode);
-        camera->set_digital_gain_reg(4);
-        if (pattern_set) {
-            camera->test_pattern(static_cast<uint8_t>(pattern));
-        }
-
-        // Started AFTER PTP settles (or after a warm restart declines to wait), so the first
-        // sample is the state the run actually begins in -- which is itself the interesting
-        // number on a warm restart, where nothing re-checked the clock at all.
-        if (ptp_monitor) {
-            const std::string ptp_csv
-                = metrics.metrics_dir + "/ptp_host" + std::to_string(metrics.host_id) + ".csv";
-            std::cout << "ptp-monitor: sampling FPGA offset-from-master 1 Hz -> " << ptp_csv
-                      << std::endl;
-            start_ptp_monitor(hololink, ptp_csv, ptp_stop);
-        }
-        if (latency_probe) {
-            const std::string probe_csv
-                = metrics.metrics_dir + "/probe_host" + std::to_string(metrics.host_id) + ".csv";
-            std::cout << "latency-probe: stepping digital gain every 20 s -> " << probe_csv
-                      << std::endl;
-            start_latency_probe(camera, probe_csv, ptp_stop);
-        }
-        }  // end if (needs_bridge)
 #endif // HAVE_HOLOLINK
 
         std::cout << "Calling run" << std::endl;
         application->run();
 
 #ifdef HAVE_HOLOLINK
-        if (needs_bridge) {
-            ptp_stop->store(true, std::memory_order_relaxed);
-            hololink->stop();
-            CudaCheck(cuDevicePrimaryCtxRelease(cu_device));
+        // Stop the instrument threads before the session goes away underneath them. The bridge
+        // itself (Hololink session + CUDA primary context) is released by ~BridgeSession.
+        ptp_stop->store(true, std::memory_order_relaxed);
+        if (bridge) {
+            bridge->stop();
         }
 #endif // HAVE_HOLOLINK
     } catch (std::exception& e) {

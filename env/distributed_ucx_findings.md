@@ -1,5 +1,16 @@
 # Distributed (UCX) app — first run, 2026-07-26
 
+> ## THE CODE IS GONE (2026-07-29)
+>
+> `src/apps/critical_distributed` has been deleted. It was kept "for reference" for three days
+> after `critical_ucxx` superseded it, which in practice meant a third copy of the ingest chain
+> that every capability change had to keep compiling and that nothing ever ran — the exact
+> arrangement that lets copies drift out of sync unnoticed.
+>
+> Nothing is lost. The finding is this document, and it is the part worth keeping; the fragments
+> implementation is in git history if anyone wants to see it again. Commands below refer to a
+> binary that no longer builds.
+
 > ## CORRECTION (2026-07-26, after user review)
 >
 > **This document measures the WRONG architecture.** It uses Holoscan's built-in *distributed

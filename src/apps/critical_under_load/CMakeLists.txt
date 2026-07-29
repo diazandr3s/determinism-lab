@@ -1,6 +1,9 @@
 add_executable(critical_under_load
   main.cpp
+  # The command-line surface, split out of main(). See options.hpp for why.
+  options.cpp
 )
+target_include_directories(critical_under_load PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 
 # Always linked: the V4L2/USB critical path AND the Depth Anything load/viz branch,
 # which runs on every platform. This is the full feature set on the DGX Spark.
@@ -18,6 +21,7 @@ target_link_libraries(critical_under_load
     # build question and selection is a runtime one; this is the same conflation HAVE_ROCE made.
     holoscan::ops::bayer_demosaic
     capture
+    common
     roi_reduce
     nbody
     instrumentation

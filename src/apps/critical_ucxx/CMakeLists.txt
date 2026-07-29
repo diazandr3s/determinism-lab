@@ -15,6 +15,8 @@ target_link_libraries(critical_ucxx
     holoscan::ops::bayer_demosaic
     holoscan::ops::holoviz
     holoscan::ops::v4l2
+    capture
+    common
     depth_colorize
     determinism_lab::ucxx_send_receive
     roi_reduce
@@ -28,21 +30,16 @@ target_link_libraries(critical_ucxx
     CUDA::cuda_driver
 )
 
-# The HSB sensor path needs hololink; WHICH receiver it uses depends on the hardware.
+# Only the BRING-UP is conditional now: enumeration, the PTP registers and the IMX274 itself. The
+# receivers and the CSI converter moved into the `capture` library above, which carries its own
+# hololink link lines and its own HAVE_ROCE / HAVE_COE decisions -- so which receiver this binary
+# can use is settled in exactly one place instead of being restated per app.
 if(HAVE_HOLOLINK)
   target_link_libraries(critical_ucxx
     PRIVATE
       hololink::common
       hololink::core
-      hololink::operators::csi_to_bayer
-      hololink::operators::image_processor
       hololink::sensors::native_imx274_camera_sensor
-      hololink::operators::linux_receiver_op
   )
   target_compile_definitions(critical_ucxx PRIVATE HAVE_HOLOLINK=1)
-  if(HAVE_ROCE)
-    # RDMA receive. Absent on the Mini, which falls back to LinuxReceiverOp over sockets.
-    target_link_libraries(critical_ucxx PRIVATE hololink::operators::roce_receiver)
-    target_compile_definitions(critical_ucxx PRIVATE HAVE_ROCE=1)
-  endif()
 endif()

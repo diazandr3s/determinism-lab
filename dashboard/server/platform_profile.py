@@ -1,50 +1,55 @@
-"""One description per machine, in one place.
+"""Who is in the lab, and what kind of machine each one is.
 
-WHY THIS EXISTS
----------------
-Adding a host used to mean editing seven host-keyed dicts in aggregator.py (`HOSTS`,
-`HOST_SOURCE`, `HOST_ENGINE`, `HSB`, `GREENCTX_SMS`, `NBODY_CRITICAL_SMS`, `NVSMI_INDEX`) and
-three more in index.html (`GREENCTX_GEOM`, `GREENCTX_DEFAULT`, `NBODY_CRITICAL_SMS`). Ten places,
-in two languages, describing one machine.
+TWO KINDS OF FACT, DELIBERATELY SEPARATED
+-----------------------------------------
+This module used to be one table keyed by host_id, mixing things that change for completely
+different reasons. Splitting them is what makes onboarding a machine from the UI possible without
+a code change, and what stops a second T7000 duplicating everything we know about T7000s.
 
-That is not merely tedious. Two of those tables had to AGREE across the Python/JavaScript
-boundary, and nothing checked that they did:
+  IDENTITY / CABLING   ->  registry.json, WRITABLE AT RUNTIME, gitignored
+      Which machines exist, what to call them, how to reach them, what is plugged into them.
+      Changes when someone racks a box. Carries no reasoning, so nothing is lost by it living
+      outside review. Holds addresses, which is exactly why it must never be committed.
 
-  * the Mini was missing from `GREENCTX_SMS`, so the app fell back to its compiled default of
-    [16, 172] -- a split that does not fit a 20-SM Thor iGPU. It logged "requested SM split
-    exceeds device SM count; skipping green context" and carried on. K3 showed as enabled in the
-    UI and did nothing whatsoever. A knob that degrades quietly is worse than one greyed out.
+  PLATFORM CHARACTER   ->  FAMILIES below, IN GIT, REVIEWED
+      What an "IGX Thor Mini" is: how its GPU partitions, how big a workload it can carry, which
+      engine architecture it needs. Every value here has a reason attached, several of them
+      measured over hours. Keyed by FAMILY, not by host -- two Sparks are the same platform, and
+      the second one should cost nothing to add.
 
-  * `GREENCTX_DEFAULT` in the browser and `GREENCTX_SMS` here were, in the JavaScript's own words,
-    "two copies of one fact, and the pair is a drift risk worth collapsing once the server
-    publishes geometry to the UI". This module is that collapse.
+WHY THAT LINE AND NOT ANOTHER
+-----------------------------
+The test is "does this value need a WHY?". `greenctx.step` needs three sentences about what the
+driver will actually realize; `nbody_critical_sms` needs a sweep. Those cannot live in a JSON file
+a UI rewrites -- the reasoning would be stripped on the first save, and the next person would
+change 47 to 16 because it looked tidier. An IP address needs no why.
 
-Now: one entry here, and the browser is TOLD. index.html holds no per-host table at all.
+ADDING A MACHINE
+----------------
+  known family     -> a registry entry. The UI can write it; no code change, no review.
+  unknown family   -> a FAMILIES entry, in git, with the geometry MEASURED rather than guessed.
+                      Onboarding still works meanwhile: an unknown family gets K3 disabled and
+                      conservative sizing, which is honest about what we do not know.
 
-WHAT BELONGS HERE, AND WHAT DOES NOT
-------------------------------------
-Only facts that cannot be discovered at runtime, or that were MEASURED and must not be guessed:
-
-  discoverable  -> the machine reports it, nobody types it. Which receivers exist, which GPU is
-                   present, whether the kernel is PREEMPT_RT, which transport `auto` picks. The
-                   app already probes all of these; putting them here would let a stale table
-                   contradict the hardware.
-
-  measured      -> `nbody_critical_sms` is a sweep result (env/nbody_knee_sweep.md), not a
-                   property of the silicon. It has to be written down, and it must NOT be
-                   extrapolated: "47 of 188" generalises either as an absolute count or as a
-                   quarter of the device, and on a 48-SM GB10 those disagree by 3x.
-
-  cabling       -> `hsb_ip` / `expander` describe how the bench is wired. Discovered the hard way:
-                   with the wrong expander configuration the link comes up, PTP converges, the
-                   receiver starts, and then no frames arrive, silently.
-
-ADDING A MACHINE is one entry below, plus one in smoke_test.py's HOSTS (which is deliberately
-separate -- the test matrix should be able to describe a host the dashboard does not carry).
+DO NOT EXTRAPOLATE a family's numbers to a new GPU. "47 of 188 SMs" generalises either as an
+absolute count or as a quarter of the device, and on a 48-SM GB10 those disagree by 3x. A guess
+wearing a measured value's clothes is worse than an absent one, because nobody re-checks it.
 """
 
+import json
+import os
+import pathlib
+import threading
 from dataclasses import dataclass, field, asdict
 from typing import Optional
+
+# Runtime registry. Under env/ so it sits with the other bench description, and GITIGNORED because
+# it holds addresses. Overridable for tests.
+REGISTRY_PATH = pathlib.Path(
+    os.environ.get("DETERMINISM_LAB_REGISTRY")
+    or pathlib.Path(__file__).resolve().parents[2] / "env" / "registry.json")
+
+_registry_lock = threading.Lock()
 
 
 @dataclass
@@ -65,52 +70,35 @@ class GreenContext:
 
 
 @dataclass
-class PlatformProfile:
-    alias: str                       # ssh alias; the IP lives in ~/.ssh/config, not here
-    device_family: str               # e.g. "IGX Thor T7000" -- shown in the UI
-    results_dir: str = "~/determinism-lab/results"
-    source: str = "roce"             # front-end: roce (sensor bridge) | v4l2 (USB webcam)
+class PlatformFamily:
+    """What a KIND of machine is. Reviewed, in git, one entry per platform."""
 
-    greenctx: Optional[GreenContext] = None
-    nbody_critical_sms: Optional[int] = None   # measured floor; None = no measurement for this host
+    engine_arch: str                            # engine filename suffix: dgpu | igpu | gb10
+    greenctx: Optional[GreenContext] = None     # None = K3 unavailable/unknown on this platform
+    nbody_critical_sms: Optional[int] = None    # MEASURED floor; None = never swept here
 
-    engines: dict = field(default_factory=dict)   # model name -> engine path on the device
-    hsb_ip: Optional[str] = None
-    expander: Optional[int] = None
+    # Platform-appropriate workload sizes. NOT cosmetic: the N-body default of 32768 is a dGPU
+    # number, and on a Thor iGPU it blows the frame budget so hard that every span inflates from
+    # queueing (prep 1.1 ms -> 34.6 ms). A test using it would "fail" a healthy machine.
+    bodies: int = 32768
+    ai_size: int = 714
 
     # nvidia-smi index of the GPU the app runs on. NOT the CUDA ordinal: on the T7000
     # CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
     nvsmi_index: int = 0
 
-    # ---- workload sizing, shared with the smoke test ------------------------------------------
-    # NOT cosmetic. The N-body default of 32768 is a dGPU number; on a Thor iGPU it blows the
-    # frame budget so hard that every span inflates from queueing (prep 1.1 ms -> 34.6 ms), and a
-    # test using it would "fail" a perfectly healthy machine.
-    bodies: int = 32768
-    ai_size: int = 714
-
-    # FALLBACK only -- display presence is PROBED at run time, because it is not a fixed property
-    # of the machine: the lab has a control that stops the desktop to free the measurement GPU.
-    # A static flag reports a failure when an operator has deliberately turned graphics off.
-    has_display: bool = True
-
-    def ui_dict(self) -> dict:
-        """The subset the browser needs, so index.html carries no per-host table of its own."""
-        d = {
-            "device_family": self.device_family,
-            "source": self.source,
-            "nbody_critical_sms": self.nbody_critical_sms,
-            "models": sorted(self.engines.keys()),
-        }
-        d["greenctx"] = asdict(self.greenctx) if self.greenctx else None
-        return d
+    # Strings `nvidia-smi --query-gpu=name` / /proc/device-tree/model may contain, lowercased.
+    # Used to RECOGNISE a machine during onboarding so an operator does not have to know which
+    # family to pick. Recognition only -- never used to invent a family we have no numbers for.
+    detect: tuple = ()
 
 
-PROFILES = {
-    1: PlatformProfile(
-        alias="t7000",
-        device_family="IGX Thor T7000",
-        source="roce",
+# ---------------------------------------------------------------------------------------------
+# PLATFORM CHARACTER. In git. Every number here has a reason, and several took hours to get.
+# ---------------------------------------------------------------------------------------------
+FAMILIES = {
+    "IGX Thor T7000": PlatformFamily(
+        engine_arch="dgpu",
         greenctx=GreenContext(
             total=188, step=4, min=4, default_critical=16,
             note="RTX PRO 6000 dGPU. 16/47/94/141 all validated in use.",
@@ -120,41 +108,23 @@ PROFILES = {
         # ROI is flat across the whole range, so it keeps the 16 default -- genuinely free, and it
         # leaves the most for the antagonist.
         nbody_critical_sms=47,
-        engines={
-            "DA3-SMALL": "/work/models/da3_DA3-SMALL_dgpu.engine",
-            "DA3-BASE": "/work/models/da3_DA3-BASE_dgpu.engine",
-        },
-        hsb_ip="192.168.0.3",
-        expander=1,
+        bodies=32768, ai_size=714,
         nvsmi_index=1,
-        bodies=32768,
-        ai_size=714,
+        detect=("rtx pro 6000",),
     ),
-    2: PlatformProfile(
-        alias="mini",
-        device_family="IGX Thor Mini",
-        source="roce",           # no RDMA NIC, so `auto` resolves this to LinuxReceiverOp
+    "IGX Thor Mini": PlatformFamily(
+        engine_arch="igpu",
         greenctx=GreenContext(
             total=20, step=2, min=2, default_critical=4,
             note="Thor iGPU. All nine even splits 2..18 launched and ran at 60 fps.",
         ),
-        engines={
-            "DA3-SMALL": "/work/models/da3_DA3-SMALL_igpu.engine",
-            "DA3-BASE": "/work/models/da3_DA3-BASE_igpu.engine",
-        },
-        hsb_ip="192.168.0.2",
-        expander=0,
-        nvsmi_index=0,
         # An eighth of the T7000's body count and well under half its AI resolution: the Thor iGPU
-        # is a fundamentally smaller device, and using the dGPU numbers here does not stress it,
-        # it queues it.
-        bodies=8192,
-        ai_size=294,
+        # is a fundamentally smaller device, and the dGPU numbers do not stress it, they queue it.
+        bodies=8192, ai_size=294,
+        detect=("thor",),
     ),
-    3: PlatformProfile(
-        alias="spark",
-        device_family="DGX Spark",
-        source="v4l2",           # no sensor bridge cabled yet; USB webcam front-end
+    "DGX Spark": PlatformFamily(
+        engine_arch="gb10",
         greenctx=GreenContext(
             total=48, step=16, min=16, default_critical=16,
             note=("GB10's realizable set is NOT a uniform grid: 4, 12, 16 and 24 work but 8 FAILS "
@@ -162,29 +132,210 @@ PROFILES = {
                   "`step` cannot express that, so it stays at the coarse value whose points are "
                   "all known good rather than offering 8 and crashing."),
         ),
-        engines={
-            "DA3-SMALL": "/work/models/da3_DA3-SMALL_gb10.engine",
-            "DA3-BASE": "/work/models/da3_DA3-BASE_gb10.engine",
-        },
-        nvsmi_index=0,
-        bodies=16384,
-        ai_size=294,
-        has_display=False,   # headless in the rack; probed at run time regardless
+        bodies=16384, ai_size=294,
+        detect=("gb10",),
     ),
 }
+
+# What a machine we do not recognise gets. K3 OFF (we have no realizable geometry, and guessing
+# one produces a split that dies at graph activation) and the smallest sizing we use anywhere, so
+# a new box under-loads rather than reporting inflated spans that look like a defect.
+UNKNOWN_FAMILY = PlatformFamily(engine_arch="unknown", greenctx=None, nbody_critical_sms=None,
+                                bodies=8192, ai_size=294)
+
+AI_MODELS = ("DA3-SMALL", "DA3-BASE")
+
+
+@dataclass
+class HostEntry:
+    """IDENTITY AND CABLING. Lives in registry.json; the UI may write this."""
+    host_id: int
+    name: str                        # what the operator calls it; shown on the tab, editable
+    alias: str                       # ssh alias or host; how the aggregator reaches it
+    family: str                      # key into FAMILIES
+    source: str = "roce"             # what is CABLED: roce (sensor bridge) | v4l2 (USB webcam)
+    hsb_ip: Optional[str] = None     # sensor-bridge address, where one is attached
+    expander: Optional[int] = None   # I2C expander configuration; WRONG VALUE = silent no frames
+    has_display: bool = True         # fallback only; probed at run time
+    results_dir: str = "~/determinism-lab/results"
+
+
+# Seed used the first time the registry file does not exist. Not a source of truth -- once the
+# file exists it wins, because an operator may have renamed or re-cabled something.
+DEFAULT_HOSTS = [
+    HostEntry(1, "T7000", "t7000", "IGX Thor T7000", "roce", "192.168.0.3", 1),
+    HostEntry(2, "Mini", "mini", "IGX Thor Mini", "roce", "192.168.0.2", 0),
+    HostEntry(3, "Spark", "spark", "DGX Spark", "v4l2", has_display=False),
+]
+
+
+@dataclass
+class PlatformProfile:
+    """A host RESOLVED against its family: identity + character, for consumers.
+
+    Everything downstream reads this, so the split above stays an implementation detail of the
+    lab description rather than something the dashboard and the smoke test each have to know.
+    """
+    host_id: int
+    name: str
+    alias: str
+    device_family: str
+    results_dir: str
+    source: str
+    greenctx: Optional[GreenContext]
+    nbody_critical_sms: Optional[int]
+    engines: dict
+    hsb_ip: Optional[str]
+    expander: Optional[int]
+    nvsmi_index: int
+    bodies: int
+    ai_size: int
+    has_display: bool
+    known_family: bool
+
+    def ui_dict(self) -> dict:
+        """The subset the browser needs, so index.html carries no per-host table of its own."""
+        return {
+            "name": self.name,
+            "device_family": self.device_family,
+            "known_family": self.known_family,
+            "source": self.source,
+            "nbody_critical_sms": self.nbody_critical_sms,
+            "models": sorted(self.engines.keys()),
+            "greenctx": asdict(self.greenctx) if self.greenctx else None,
+        }
+
+
+def _resolve(entry: HostEntry) -> PlatformProfile:
+    known = entry.family in FAMILIES
+    fam = FAMILIES.get(entry.family, UNKNOWN_FAMILY)
+    # Engine paths are DERIVED from the family's architecture rather than typed per host. Typing
+    # them per host is how a machine ends up pointed at another architecture's engine, which does
+    # not degrade -- InferenceOp fails parameter validation and takes the process down.
+    engines = ({m: f"/work/models/da3_{m}_{fam.engine_arch}.engine" for m in AI_MODELS}
+               if known else {})
+    return PlatformProfile(
+        host_id=entry.host_id, name=entry.name, alias=entry.alias,
+        device_family=entry.family, results_dir=entry.results_dir, source=entry.source,
+        greenctx=fam.greenctx, nbody_critical_sms=fam.nbody_critical_sms, engines=engines,
+        hsb_ip=entry.hsb_ip, expander=entry.expander, nvsmi_index=fam.nvsmi_index,
+        bodies=fam.bodies, ai_size=fam.ai_size, has_display=entry.has_display,
+        known_family=known,
+    )
+
+
+def load_registry() -> list:
+    """Read registry.json, seeding it from DEFAULT_HOSTS the first time."""
+    with _registry_lock:
+        if not REGISTRY_PATH.exists():
+            _write(DEFAULT_HOSTS)
+            return list(DEFAULT_HOSTS)
+        raw = json.loads(REGISTRY_PATH.read_text() or "[]")
+    out = []
+    for r in raw:
+        # Tolerate a registry written by an older/newer UI: unknown keys are ignored and missing
+        # ones take their defaults, so a partial file degrades instead of crashing the dashboard.
+        fields = {k: r[k] for k in HostEntry.__dataclass_fields__ if k in r}
+        try:
+            out.append(HostEntry(**fields))
+        except TypeError:
+            continue
+    return out
+
+
+def _write(entries) -> None:
+    REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps([asdict(e) for e in entries], indent=2) + "\n"
+    # Write-then-rename: the aggregator reads this on every /control, and a half-written file
+    # would take the dashboard down for every host rather than just the one being edited.
+    tmp = REGISTRY_PATH.with_suffix(".json.tmp")
+    tmp.write_text(payload)
+    tmp.replace(REGISTRY_PATH)
+
+
+def save_registry(entries) -> None:
+    with _registry_lock:
+        _write(entries)
+
+
+def profiles() -> dict:
+    """host_id -> resolved PlatformProfile. Read fresh, so a UI edit lands without a restart."""
+    return {e.host_id: _resolve(e) for e in load_registry()}
+
+
+def recognise(gpu_name: str = "", device_model: str = "") -> Optional[str]:
+    """Best-guess family from what a machine says about itself, or None.
+
+    Onboarding uses this so an operator does not have to know our vocabulary. Returning None is a
+    perfectly good answer -- it means "we have no measured numbers for this platform", and the
+    host is still usable with K3 off.
+    """
+    hay = f"{gpu_name} {device_model}".lower()
+    # MOST SPECIFIC MATCH WINS, by token length -- not first match, and never dict order.
+    #
+    # A T7000 reports BOTH devices: "RTX PRO 6000" and "NVIDIA Thor". A Mini reports only Thor. So
+    # "thor" matches a T7000 too, and a first-match scan gets the right answer purely because
+    # T7000 happens to be declared before Mini in this file. Alphabetising FAMILIES would then
+    # turn every T7000 into a Mini -- silently, with an 8192 body count and a 20-SM green context
+    # on a 188-SM device. Scoring by specificity removes the dependency on how the dict is
+    # ordered, which is not something a reader would think to preserve.
+    best, best_len = None, 0
+    for name, fam in FAMILIES.items():
+        for token in fam.detect:
+            if token in hay and len(token) > best_len:
+                best, best_len = name, len(token)
+    return best
 
 
 def greenctx_split(host_id: int, critical: Optional[int] = None):
     """(critical, load) SM split for this host, or None where K3 is unavailable.
 
     The pair must sum to the device's real SM count: the UI derives "Rest" from the total, and the
-    app rejects a split larger than the device -- which is how the Mini's missing entry turned K3
-    into a silent no-op.
+    app rejects a split larger than the device -- which is how a host missing from the old table
+    turned K3 into a silent no-op.
     """
-    p = PROFILES.get(host_id)
+    p = profiles().get(host_id)
     if not p or not p.greenctx:
         return None
     g = p.greenctx
     crit = critical if critical is not None else g.default_critical
     crit = max(g.min, min(crit, g.total - g.min))
     return (crit, g.total - crit)
+
+
+class _ProfileView(dict):
+    """`PROFILES` kept as a mapping so existing call sites read unchanged, but resolved LIVE.
+
+    The dashboard's whole point is that a host can be added while it is running; a dict captured
+    at import time would need a restart to see one.
+    """
+
+    def _now(self):
+        return profiles()
+
+    def __getitem__(self, k):
+        return self._now()[k]
+
+    def get(self, k, default=None):
+        return self._now().get(k, default)
+
+    def __contains__(self, k):
+        return k in self._now()
+
+    def __iter__(self):
+        return iter(self._now())
+
+    def __len__(self):
+        return len(self._now())
+
+    def items(self):
+        return self._now().items()
+
+    def keys(self):
+        return self._now().keys()
+
+    def values(self):
+        return self._now().values()
+
+
+PROFILES = _ProfileView()

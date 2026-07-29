@@ -109,6 +109,15 @@ struct CaptureConfig {
     uint32_t ibv_port = 1;
     int optical_black = 50;
 
+    // IMX274 sensor mode index (hololink::sensors::imx274_mode::Mode). An int, so this header
+    // stays free of hololink types; HsbSource casts it back.
+    //
+    // The mode decides the frame geometry, so it has to be applied before anything asks the
+    // camera how wide a frame is. The APPLICATION used to do that, at the top of its compose() --
+    // and that single call was the last reason an app needed a camera pointer at all. Selecting
+    // a sensor mode is ingest work; it belongs to the source that owns the sensor.
+    int camera_mode = 0;
+
     // CoE (P1772B Camera-over-Ethernet). FusaCoeCaptureOp binds to a NIC and filters on the
     // sensor bridge's MAC -- but NEITHER is something a human should have to supply. Both come
     // out of the enumeration metadata the app already has from discovering the bridge
@@ -142,6 +151,39 @@ public:
 
     // For logs and the sidecar; e.g. "RoCE receiver", "Linux receiver (UDP sockets)".
     virtual std::string description() const = 0;
+
+    /*
+     * Frame geometry, so downstream branches stop asking the CAMERA for it.
+     *
+     * The viewer and AI branches size their own demosaic pools and need the CFA phase. They got
+     * both from `camera_`, which only exists on the sensor-bridge path -- and that is precisely
+     * why the webcam needed a whole second application class. A source knows the shape of the
+     * frames it produces; asking it directly is what lets one app serve every front-end.
+     *
+     * bayer_format() returns -1 where the frames are not Bayer at all (the webcam delivers RGBA),
+     * which is a fact about the source rather than a missing value, so consumers can branch on it
+     * instead of being handed a plausible wrong phase.
+     */
+    virtual int frame_width() const = 0;
+    virtual int frame_height() const = 0;
+    virtual int bayer_format() const = 0;
+
+    /*
+     * Name of the tensor a consumer will find in the message at `tee`.
+     *
+     * Empty on the sensor-bridge path (nothing along it names its output) and "frame" on the
+     * webcam path, where the critical kernels need a NAMED tensor to get a TensorMap at all.
+     * FormatConverterOp and BayerDemosaicOp default to looking up "", so a consumer written
+     * against one front-end fails on the other with
+     *     Tensor '' not found in message.
+     * and no indication of which operator asked. Measured, not guessed: this is exactly how the
+     * webcam host's AI branch broke the first time it shared the sensor-bridge graph -- the
+     * critical path was fine, because those kernels iterate the map instead of naming a key.
+     *
+     * Like bayer_format(), this is the source stating a fact about its own output rather than
+     * every consumer carrying a table of which front-end names what.
+     */
+    virtual std::string tee_tensor_name() const = 0;
 };
 
 /*

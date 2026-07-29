@@ -112,14 +112,13 @@ determinism-lab/
 │   ├── knobs/           K1/K2/K3 implementation + shared scheduler config
 │   ├── operators/       roi_reduce, nbody, instrumentation, arrival_stamp,
 │   │                    prep_stamp, ai_benchmark, gpu_load, depth_colorize
+│   ├── capture/         ingest behind one interface — CaptureSource (HSB/RoCE, sockets,
+│   │                    CoE, V4L2) plus BridgeSession, the pre-graph sensor bring-up
 │   └── apps/
 │       ├── critical_under_load/   single-process build — capture → prepare →
 │       │                          kernel → instrumentation, AI + viewers as branches
 │       ├── critical_ucxx/         distributed build — roles: critical | ai |
 │       │                          camviz | depthviz, joined by holohub's UCXX operators
-│       ├── critical_distributed/  SUPERSEDED: Holoscan fragments. Kept as the record of
-│       │                          why — cross-fragment flow round-trips each 16.6 MB frame
-│       │                          device→host→device even on one GPU
 │       └── spike_greenctx_pinning/  Python spike used to establish green-context geometry
 ├── dashboard/
 │   ├── server/aggregator.py   runs on your laptop, pulls from every device over SSH

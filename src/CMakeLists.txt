@@ -66,6 +66,7 @@ else()
   set(HAVE_COE OFF)
 endif()
 
+add_subdirectory(common)
 add_subdirectory(knobs)
 add_subdirectory(operators/roi_reduce)
 add_subdirectory(operators/nbody)
@@ -80,10 +81,14 @@ add_subdirectory(operators/depth_colorize)
 # Ingest paths behind the CaptureSource interface (see src/capture/capture_source.hpp).
 add_subdirectory(capture)
 add_subdirectory(apps/critical_under_load)
-# V2, first attempt: the same pipeline split across Holoscan FRAGMENTS (UCX via AppDriver).
-# Measured at ~86x worse than the single-app build because AppDriver force-disables CUDA IPC on
-# iGPU platforms; kept for reference and for the write-up. See env/distributed_ucx_findings.md.
-add_subdirectory(apps/critical_distributed)
+
+# apps/critical_distributed is GONE. It was V2's first attempt -- the same pipeline split across
+# Holoscan FRAGMENTS, UCX via AppDriver -- and it measured ~86x worse than the single-app build
+# because AppDriver force-disables CUDA IPC on iGPU platforms. It was kept "for reference" long
+# after critical_ucxx superseded it, which meant a third copy of the ingest chain that every
+# capability change had to keep compiling and that nothing ever ran. The finding it exists to
+# record is written down in env/distributed_ucx_findings.md, where a finding belongs; the code is
+# in git history if anyone needs to see the fragments version again.
 
 # V2, done properly: two ordinary Holoscan apps joined by the holohub UCXX operators. Vendored
 # under external/operators/ so upstream's own include paths resolve unmodified.

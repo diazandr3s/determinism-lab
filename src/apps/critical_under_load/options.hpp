@@ -1,0 +1,161 @@
+/*
+ * What critical_under_load can be asked to do, and how to read it off a command line.
+ *
+ * WHY THIS IS ITS OWN FILE
+ * ------------------------
+ * main() was ~530 lines doing three unrelated jobs: reading the command line, bringing up a
+ * sensor bridge, and constructing an application. Two of those are gone from it now -- bring-up
+ * lives in capture/bridge_bringup.hpp because BOTH apps need it, and this file holds the third.
+ *
+ * The separation is not only about length. This option surface is the app's CONTRACT with
+ * run_app.sh, the dashboard and smoke_test.py, all three of which build these argument lists.
+ * When it was buried mid-function, "what flags does this accept?" meant scrolling a 300-line
+ * else-if chain inside a function that also retained CUDA contexts. Now it is a struct you can
+ * read in one screen and a table next to it.
+ *
+ * The hazard this arrangement is meant to keep visible: critical_ucxx must ACCEPT every flag
+ * run_app.sh passes, because the launcher hands the same list to both topologies. It does not
+ * have to act on them, but a flag missing from its table is not ignored -- glibc resolves unknown
+ * long options by PREFIX, so `--load` once silently became `--load-core`, ate the next argv token
+ * and died in std::stoi. Adding an option here means checking that table too.
+ */
+#ifndef DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_OPTIONS_HPP
+#define DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_OPTIONS_HPP
+
+#include <cstdint>
+#include <string>
+
+#include <holoscan/holoscan.hpp>
+
+namespace determinism_lab {
+
+// Config for the per-run metrics file (the dashboard pulls it over SSH).
+struct MetricsConfig {
+    std::string metrics_dir;  // empty => stream disabled
+    std::string metrics_file; // computed: <dir>/run_<ts>_host<N>.bin
+    int64_t host_id = 1;      // 1=t7000 2=mini 3=spark
+    int64_t source = 3;       // 0=usb 1=linux 2=coe 3=roce
+    int64_t gpu_target = 2;   // 0=n/a 1=igpu 2=dgpu
+    int64_t knobs = 0;        // KnobBit bitmask
+    bool result_sync = true;  // block on D2H so t2=result-on-host (--no-result-sync to skip)
+};
+
+// Which critical-path kernel runs between receive and measure, plus its tuning dial.
+// The measurement (t1 -> t2) is identical for every option, so they are directly comparable:
+//   off   = no critical compute at all (pure pipeline floor)
+//   roi   = 128^2 ROI mean (trivial; the original lightweight kernel)
+//   nbody = all-pairs N-body step, N^2 work (the tunable heavy kernel)
+struct WorkloadConfig {
+    std::string kernel = "roi"; // off | roi | nbody
+    int32_t bodies = 65536;     // nbody only
+    // AI-branch input resolution. The antagonist runs at frame rate, so this is what decides how
+    // much of each 16.7 ms frame period it occupies -- its intensity dial. Depth Anything V3
+    // exports a genuinely dynamic-shape graph, so ONE engine serves every size here.
+    // Measured on the T7000 dGPU with DA3-BASE: 294=15% of the frame budget, 504=21%,
+    // 714=36%, 1008=82%, 1400=209% (deliberately over budget, so the soft-real-time
+    // AI branch misses its deadline while the hard-real-time critical path holds).
+    int32_t ai_input_size = 714; // must be a multiple of 14 (ViT patch size)
+    // Does the engine take a DYNAMIC input shape? This must agree with the engine actually
+    // loaded, and there is no safe universal default -- the two settings fail in opposite ways:
+    //
+    //   dynamic engine + false -> "Input tensor preprocessed has rank: 3, Model expects rank 4"
+    //   static engine  + true  -> setInputShape "engineDims.nbDims == dims.nbDims" check fails
+    //
+    // DA3 exports a dynamic graph (one engine serves every ai_input_size), so true is right for
+    // the T7000/Mini. The Spark still runs a STATIC DAv2 ViT-S engine built at a fixed 518, and
+    // when dynamic_input_dims was introduced for DA3 it silently broke that host's AI branch --
+    // the engine loaded fine and then every inference died. run_app.sh sets this next to the
+    // engine it picks, because the two choices are really one choice.
+    bool dynamic_input_dims = true;
+};
+
+struct Options {
+    // ---- sensor bridge -----------------------------------------------------------------------
+    std::string hololink_ip = "192.168.0.3";
+    std::string ibv_name = "roceP4p3s0f1";
+    uint32_t ibv_port = 1;
+    int32_t expander_configuration = 1;
+    int32_t pattern = 11;
+    bool pattern_set = true;
+    bool skip_reset = false;
+    int camera_mode_index = 0;
+
+    // ---- front-end ---------------------------------------------------------------------------
+    // "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK); "v4l2" = USB webcam.
+    std::string source = "roce";
+    // Which ingest to use, resolved at RUNTIME rather than baked in by an #ifdef. "auto" picks
+    // the fastest the machine can actually do now, so cabling an RDMA NIC changes a config value
+    // instead of requiring a rebuild.
+    std::string transport = "auto";
+    std::string video_device = "/dev/video0";
+    int32_t video_width = 640;
+    int32_t video_height = 480;
+    std::string video_format = "YUYV"; // fourcc; e.g. YUYV (uncompressed) or MJPG
+    double video_fps = 30.0;
+
+    // ---- what to run -------------------------------------------------------------------------
+    int64_t frame_limit = 600;
+    bool enable_load = false;
+    bool show_camera = false;
+    bool show_depth = false;
+    // Depth Anything V3 SMALL: Apache-2.0, and its ONNX export is genuinely dynamic-shape, so a
+    // single engine covers every --ai-input-size. (DA2 needed one static engine per size.)
+    std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
+    WorkloadConfig workload;
+    MetricsConfig metrics;
+
+    // ---- instruments (opt-in; each one perturbs what it measures) -----------------------------
+    // Sample the FPGA PTP offset once a second into results/ptp_host<N>.csv, to tell clock drift
+    // from real latency growth from PTP being knocked over. Off by default: an unrequested device
+    // transaction per second is exactly the kind of thing that quietly widens a tail and gets
+    // blamed on something else.
+    bool ptp_monitor = false;
+    // Step the sensor gain periodically and record when, so the frame the change ARRIVES in gives
+    // true end-to-end latency -- independent of every timestamp.
+    bool latency_probe = false;
+
+    // ---- scheduler ---------------------------------------------------------------------------
+    std::string scheduler_mode = "busypoll"; // busypoll (default) | simple -- for A/B testing
+    int scheduler_workers = 3; // EBS worker_thread_number; 1 = single-thread chain
+
+    // ---- determinism knobs (Stage E), each independently toggleable at runtime ----------------
+    // k1 = RT priority + CPU core isolation, k2 = scheduler thread pinning,
+    // k3 = CUDA green context (SM partition), k4 = GPU-resident graph (bonus).
+    // Defaults for cores/SMs are the risk-spike-validated values for the T7000 dGPU
+    // (188 SMs; SM partitions must be multiples of 4). run_app.sh overrides per host.
+    bool knob_k1 = false, knob_k2 = false, knob_k3 = false, knob_k4 = false;
+    int critical_core = 7, load_core = 9; // isolated cores for the critical vs load workers
+    int dispatcher_core = 5;              // EBS dispatcher core (must not be a worker)
+    int critical_sms = 16, load_sms = 168; // green-context SM split (dGPU: [16,168])
+
+    holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
+};
+
+/*
+ * What the caller should do next.
+ *
+ * Three outcomes rather than a bool, because "--help was given" and "the arguments were wrong"
+ * both stop the program but must not share an exit status: the dashboard and smoke_test.py read
+ * it, and a --help that exits non-zero looks like a launch failure.
+ */
+enum class ParseOutcome {
+    Run,      // options are valid; proceed
+    Exit,     // nothing to do (e.g. --help); exit successfully
+    Failure,  // bad arguments; exit non-zero
+};
+
+/*
+ * Read argv into `out`, then apply the cross-checks that need the whole picture:
+ *
+ *   - a missing TensorRT engine DISABLES the antagonist rather than killing the app, because the
+ *     critical path is the headline measurement and it needs no engine
+ *   - --show-depth without --load is dropped (depth comes from the load branch)
+ *   - --source v4l2 forces the transport, so the two flags cannot disagree
+ *
+ * Diagnostics go to stderr as they are found; the caller only needs the outcome.
+ */
+ParseOutcome parse_options(int argc, char** argv, Options& out);
+
+} // namespace determinism_lab
+
+#endif // DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_OPTIONS_HPP

@@ -15,7 +15,11 @@ target_link_libraries(capture
 )
 
 if(HAVE_HOLOLINK)
-    target_sources(capture PRIVATE hsb_source.cpp)
+    # bridge_bringup is the pre-graph half of the sensor-bridge path: CUDA context, enumeration,
+    # FPGA reset, PTP convergence, sensor configuration. It lives here rather than in an app
+    # because BOTH apps need it, and when they each kept a copy the copies drifted -- notably over
+    # what FPGA_PTP_OFM == 0 means. See the header.
+    target_sources(capture PRIVATE hsb_source.cpp bridge_bringup.cpp)
     target_compile_definitions(capture PUBLIC HAVE_HOLOLINK=1)
     target_link_libraries(capture
         PRIVATE hololink::common

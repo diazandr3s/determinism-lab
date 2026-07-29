@@ -86,20 +86,11 @@
 #include <string>
 #include <thread>
 
-// HSB/RoCE front-end. Absent where hololink has no RDMA receiver (the Mini) or no hololink at
-// all (the Spark); those hosts build the V4L2 front-end only.
+// Sensor-bridge BRING-UP only. The receiver and CSI-converter headers that used to be here went
+// with the ingest chain into src/capture, so like critical_under_load this file no longer names a
+// single hololink operator.
 #ifdef HAVE_HOLOLINK
-#include <hololink/common/cuda_helper.hpp>
-#include <hololink/core/data_channel.hpp>
-#include <hololink/core/enumerator.hpp>
-#include <hololink/core/hololink.hpp>
-#include <hololink/operators/csi_to_bayer/csi_to_bayer.hpp>
-#include <hololink/operators/image_processor/image_processor.hpp>
-#include <hololink/operators/linux_receiver/linux_receiver_op.hpp>
-#ifdef HAVE_ROCE
-#include <hololink/operators/roce_receiver/roce_receiver_op.hpp>
-#endif
-#include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+#include "capture/bridge_bringup.hpp"
 #endif
 
 #include <holoscan/holoscan.hpp>
@@ -107,7 +98,8 @@
 #include <holoscan/operators/format_converter/format_converter.hpp>
 #include <holoscan/operators/holoviz/holoviz.hpp>
 #include <holoscan/operators/inference/inference.hpp>
-#include <holoscan/operators/v4l2_video_capture/v4l2_video_capture.hpp>
+
+#include "capture/capture_source.hpp"
 
 #include "operators/ucxx_send_receive/receiver_op/ucxx_receiver_op.hpp"
 #include "operators/ucxx_send_receive/sender_op/ucxx_sender_op.hpp"
@@ -115,6 +107,7 @@
 
 #include "common/metrics_wire.hpp"
 #include "common/platform_probe.hpp"
+#include "common/run_sidecar.hpp"
 #include "knobs/knobs.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
 #include "operators/arrival_stamp/arrival_stamp.hpp"
@@ -126,31 +119,6 @@
 #include "operators/roi_reduce/roi_reduce.hpp"
 
 namespace {
-
-// Same PTP convergence poll as the single-app build: FPGA_PTP_SYNC_STAT only reports that sync
-// messages are seen, while the FPGA servo keeps converging for tens of seconds after a reset.
-#ifdef HAVE_HOLOLINK
-bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
-    int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
-{
-    const auto deadline
-        = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_s);
-    int consecutive = 0;
-    while (consecutive < required_consecutive) {
-        const auto offset_ns
-            = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-        consecutive = (std::abs(offset_ns) < threshold_ns) ? consecutive + 1 : 0;
-        if (std::chrono::steady_clock::now() > deadline) {
-            std::cerr << "PTP offset-from-master did not converge below " << threshold_ns
-                      << " ns within " << timeout_s << " s (last: " << offset_ns
-                      << " ns); photon->memory numbers will be offset." << std::endl;
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-    return true;
-}
-#endif // HAVE_HOLOLINK
 
 struct Config {
     std::string role = "critical"; // critical | ai | camviz | depthviz
@@ -241,116 +209,122 @@ struct Config {
 // ---------------------------------------------------------------------------------------------
 class CriticalApp : public holoscan::Application {
 public:
-    explicit CriticalApp(const Config& cfg)
+    CriticalApp(const Config& cfg, const determinism_lab::CaptureConfig& capture)
         : cfg_(cfg)
+        , capture_cfg_(capture)
     {
     }
 
+    /*
+     * ONE graph, both front-ends.
+     *
+     * This class used to hold compose_v4l2() and compose_hsb(), ~300 lines that built the same
+     * shape twice -- ingest, prep stamp, kernel, instrumentation, UCXX tee -- differing only in
+     * how pixels arrived. That is the identical duplication critical_under_load carried until
+     * UsbBaselineApp was deleted, and it had the identical consequence: the webcam path's UCXX
+     * sender needed tensor_name="frame" and nobody noticed for months, because the HSB copy emits
+     * unnamed tensors and worked. Every frame was dropped with "No sendable buffer found in input
+     * message" while the consumer waited forever.
+     *
+     * With ingest behind CaptureSource, the front-end difference is one call: the source reports
+     * what it names its output, and the sender asks.
+     */
     void compose() override
     {
         using namespace holoscan;
-
-        if (cfg_.source == "v4l2") {
-            compose_v4l2();
-            return;
-        }
-#ifdef HAVE_HOLOLINK
-        compose_hsb();
-#else
-        throw std::runtime_error(
-            "critical_ucxx was built without the HSB/RoCE front-end; use --source v4l2");
-#endif
-    }
-
-    // USB webcam front-end (DGX Spark). No HSB, no PTP, no CUDA driver context needed -- the
-    // Holoscan ops use the CUDA runtime. There is no Bayer stage either, so "frame preparation"
-    // here is the format conversion rather than unpack+demosaic; the span still exists and still
-    // separates ingestion from the application kernel, which is what makes the two front-ends
-    // comparable.
-    void compose_v4l2()
-    {
-        using namespace holoscan;
-
-        auto gc = determinism_lab::make_green_context_pools(*this, cfg_.knob_cfg);
-        ArgList crit_stream;
-        crit_stream.add(Arg("cuda_stream_pool",
-            gc.active ? gc.critical
-                      : make_resource<CudaStreamPool>("sp_critical", 0, 0, 0, 1, 24)));
 
         auto condition = cfg_.frame_limit
             ? std::static_pointer_cast<Condition>(
                   make_condition<CountCondition>("count", cfg_.frame_limit))
             : std::static_pointer_cast<Condition>(make_condition<BooleanCondition>("ok", true));
 
-        auto source = make_operator<ops::V4L2VideoCaptureOp>("v4l2", condition,
-            Arg("device", cfg_.video_device),
-            Arg("width", static_cast<uint32_t>(cfg_.video_width)),
-            Arg("height", static_cast<uint32_t>(cfg_.video_height)),
-            Arg("frame_rate", cfg_.video_fps), Arg("pixel_format", cfg_.video_format),
-            Arg("allocator", make_resource<UnboundedAllocator>("v4l2_pool")));
-        auto stamp = make_operator<determinism_lab::ArrivalStampOp>("arrival_stamp");
-        auto format_converter = make_operator<ops::FormatConverterOp>("v4l2_fc",
-            Arg("in_dtype", std::string("rgba8888")), Arg("out_dtype", std::string("rgba8888")),
-            Arg("out_tensor_name", std::string("frame")),
-            Arg("pool", make_resource<UnboundedAllocator>("v4l2_fc_pool")), crit_stream);
+        // K3 (green context) if requested, otherwise an explicit stream pool -- GXF's internal
+        // default caps at 5 streams and the prep chain pushes the critical branch past that, at
+        // which point allocation fails silently every frame.
+        auto gc = determinism_lab::make_green_context_pools(*this, cfg_.knob_cfg);
+        ArgList crit_stream;
+        crit_stream.add(Arg("cuda_stream_pool",
+            gc.active ? gc.critical
+                      : make_resource<CudaStreamPool>("sp_critical", 0, 0, 0, 1, 24)));
+
+        // INGEST. 8 blocks for the same reason as everywhere else: the count has to cover the
+        // pipeline's in-flight depth, which the SLOWEST consumer sets, not the operator owning
+        // the pool.
+        determinism_lab::CaptureConfig cap_cfg = capture_cfg_;
+        cap_cfg.stream = crit_stream;
+        cap_cfg.condition = condition;
+        cap_cfg.pool_blocks = 8;
+        auto capture = determinism_lab::make_capture_source(cap_cfg);
+        const auto graph = capture->compose(*this);
+        std::cout << "capture: " << capture->description() << std::endl;
+
         auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
-
         std::shared_ptr<Operator> critical_op = make_kernel(crit_stream);
-
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
             Arg("record_capacity", int64_t { 4096 }), Arg("print_every", int64_t { 60 }),
             Arg("metrics_file", cfg_.metrics_file));
 
-        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
-            Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
-            Arg("listen", true));
-        // tensor_name MUST match what the upstream operator named its output. UcxxSenderOp
-        // resolves the buffer BY NAME (resolveEntityBuffer) and its default is "", which only
-        // works for an unnamed tensor. The HSB path emits unnamed tensors so it never noticed;
-        // FormatConverterOp here is configured with out_tensor_name="frame" because the
-        // downstream kernels need a named TensorMap, so the sender found nothing and logged
-        //     No sendable buffer found in input message
-        // once per frame while dropping every one. The consumer then sat waiting forever.
-        auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
-            Arg("tag", cfg_.ucxx_tag), Arg("blocking", false),
-            Arg("tensor_name", std::string("frame")),
-            Arg("max_in_flight", uint64_t { 1 }));
-        sender->enable_metadata(false);
-
-        add_flow(source, stamp, { { "signal", "input" } });
-        add_flow(stamp, format_converter, { { "output", "source_video" } });
-        add_flow(format_converter, prep_stamp, { { "tensor", "input" } });
+        add_flow(graph.prepared, prep_stamp, { { graph.prepared_port, "input" } });
         if (critical_op) {
             add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation, { { "output", "input" } });
         } else {
             add_flow(prep_stamp, instrumentation, { { "output", "input" } });
         }
-        add_flow(format_converter, sender, { { "tensor", "in" } });
 
-        // Second tee for the camera viewer, matching the HSB path. Without it --show-camera was
-        // accepted on the webcam front-end but nothing ever listened on base+1, so camviz sat in
-        // its connect retry forever. Same async/non-blocking contract as the AI tee, so a stalled
-        // or absent viewer cannot push back on the critical path.
+        // The UCXX tee. listen=true: this side is the server, so it can be up and measuring
+        // before the AI app exists. blocking=false so a missing or slow AI app causes DROPS
+        // rather than backpressure into the critical path -- the single most important setting
+        // in this file.
+        //
+        // tensor_name MUST match what the upstream operator named its output: UcxxSenderOp
+        // resolves the buffer BY NAME (resolveEntityBuffer) and its default of "" only matches an
+        // unnamed tensor. Asking the source removes the chance of getting it right on one
+        // front-end and silently wrong on the other, which is exactly what happened before.
+        const std::string tee_tensor = capture->tee_tensor_name();
+        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
+            Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
+            Arg("listen", true));
+        auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
+            Arg("tag", cfg_.ucxx_tag), Arg("blocking", false), Arg("tensor_name", tee_tensor),
+            Arg("max_in_flight", uint64_t { 1 }));
+        // The tee carries no metadata: a second metadata consumer off the stamp races
+        // MetadataDictionary::update under the multithreaded scheduler (same reason the
+        // single-process build disables metadata on its whole load branch).
+        sender->enable_metadata(false);
+
+        // Tee at graph.tee, which on the sensor-bridge path is the CORRECTED Bayer frame rather
+        // than the CSI converter's output. ImageProcessorOp works IN PLACE, so a sender reading
+        // the converter was serialising a frame that the correction was concurrently rewriting --
+        // a race that corrupted whatever the consumer roles received. Sending the corrected frame
+        // also means the consumers no longer repeat the correction.
+        add_flow(graph.tee, sender, { { graph.tee_port, "in" } });
+
+        // Second tee, only if the camera viewer was asked for. Same async/non-blocking contract
+        // as the AI tee, so a stalled or absent viewer cannot push back on the critical path.
         if (cfg_.show_camera) {
             auto cam_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_cam",
                 Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 1),
                 Arg("listen", true));
             auto cam_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_cam",
                 Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
-                Arg("blocking", false), Arg("tensor_name", std::string("frame")),
+                Arg("blocking", false), Arg("tensor_name", tee_tensor),
                 Arg("max_in_flight", uint64_t { 1 }));
             cam_sender->enable_metadata(false);
-            add_flow(format_converter, cam_sender, { { "tensor", "in" } });
+            add_flow(graph.tee, cam_sender, { { graph.tee_port, "in" } });
         }
 
-        std::vector<std::shared_ptr<Operator>> critical_ops {
-            std::static_pointer_cast<Operator>(source),
-            std::static_pointer_cast<Operator>(stamp),
-            std::static_pointer_cast<Operator>(format_converter),
-            std::static_pointer_cast<Operator>(prep_stamp),
-            std::static_pointer_cast<Operator>(instrumentation),
-        };
+        // K1/K2. The load-branch vector is EMPTY by construction: in this topology the AI workload
+        // is a different process entirely, so there is no load branch to pin off the critical core
+        // -- the process split has already done that job more thoroughly than K2 can. K2 still
+        // gives the critical branch its own pinned worker.
+        //
+        // The ingest operators come from the source rather than being listed here: which ones
+        // exist depends on the transport, so a hand-maintained list goes stale the first time one
+        // is added.
+        std::vector<std::shared_ptr<Operator>> critical_ops = graph.operators;
+        critical_ops.push_back(std::static_pointer_cast<Operator>(prep_stamp));
+        critical_ops.push_back(std::static_pointer_cast<Operator>(instrumentation));
         if (critical_op) {
             critical_ops.push_back(critical_op);
         }
@@ -371,218 +345,13 @@ public:
         return nullptr;
     }
 
-#ifdef HAVE_HOLOLINK
-    void compose_hsb()
-    {
-        using namespace holoscan;
-
-        CudaCheck(cuInit(0));
-        CUdevice cu_device;
-        CudaCheck(cuDeviceGet(&cu_device, 0));
-        CudaCheck(cuDevicePrimaryCtxRetain(&cu_context_, cu_device));
-
-        channel_metadata_ = hololink::Enumerator::find_channel(cfg_.hololink_ip);
-        hololink_channel_ = std::make_unique<hololink::DataChannel>(channel_metadata_);
-        camera_ = std::make_shared<hololink::sensors::NativeImx274Sensor>(
-            *hololink_channel_, cfg_.expander_configuration);
-        const auto mode
-            = static_cast<hololink::sensors::imx274_mode::Mode>(cfg_.camera_mode_index);
-        camera_->set_mode(mode);
-
-        auto hololink = hololink_channel_->hololink();
-        hololink->start();
-        if (!cfg_.skip_reset) {
-            hololink->reset(); // resets the FPGA, which DROPS the PTP lock
-            std::cout << "Waiting for PTP sync." << std::endl;
-            if (!hololink->ptp_synchronize()) {
-                // Same fallback as the single-process build: PTP_SYNC_STAT only reports that sync
-                // messages were recently SEEN, and after a reset it can read 0 while the servo is
-                // actually tracking. Observed here as a cold start refusing to launch with
-                // PTP_SYNC_STAT=0x0 while FPGA_PTP_OFM read -8 ns. Trust the offset, which is the
-                // thing the measurement depends on, rather than the status bit.
-                const auto offset_ns
-                    = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-                if (std::abs(offset_ns) < 100000) {
-                    std::cout << "PTP_SYNC_STAT is clear, but offset-from-master is " << offset_ns
-                              << " ns -- the clock is tracking; continuing." << std::endl;
-                } else {
-                    throw std::runtime_error("Failed to synchronize PTP (offset-from-master "
-                        + std::to_string(offset_ns) + " ns); is ptp4l running on this machine?");
-                }
-            }
-            std::cout << "PTP sync messages seen; waiting for offset convergence." << std::endl;
-            wait_for_ptp_convergence(hololink);
-            std::cout << "PTP converged." << std::endl;
-        } else {
-            std::cout << "Skipping reset (warm restart); assuming PTP already converged."
-                      << std::endl;
-        }
-        camera_->setup_clock();
-        camera_->configure(mode);
-        camera_->set_digital_gain_reg(4);
-
-        auto condition = cfg_.frame_limit
-            ? std::static_pointer_cast<Condition>(
-                  make_condition<CountCondition>("count", cfg_.frame_limit))
-            : std::static_pointer_cast<Condition>(make_condition<BooleanCondition>("ok", true));
-
-        // K3 (green context) if requested, otherwise an explicit stream pool -- GXF's internal
-        // default caps at 5 streams and the prep chain pushes the critical branch past that, at
-        // which point allocation fails silently every frame.
-        auto gc = determinism_lab::make_green_context_pools(*this, cfg_.knob_cfg);
-        ArgList crit_stream;
-        if (gc.active) {
-            crit_stream.add(Arg("cuda_stream_pool", gc.critical));
-        } else {
-            crit_stream.add(Arg("cuda_stream_pool",
-                make_resource<CudaStreamPool>("sp_critical", 0, 0, 0, 1, 24)));
-        }
-
-        // 8, not 4, and for the same reason every other pool here is 8: block count has to cover
-        // the pipeline's in-flight depth, which is set by the SLOWEST consumer rather than by this
-        // operator. This one was missed when the others were raised, and it starved as soon as the
-        // depth viewer started doing real work -- "failed to create out_message", which aborts the
-        // role outright instead of degrading.
-        auto csi_pool = make_resource<BlockMemoryPool>("csi_pool", 1,
-            camera_->get_width() * sizeof(uint16_t) * camera_->get_height(), 8);
-        auto csi_to_bayer = make_operator<hololink::operators::CsiToBayerOp>("csi_to_bayer",
-            Arg("allocator", csi_pool), Arg("cuda_device_ordinal", 0));
-        camera_->configure_converter(csi_to_bayer);
-
-        // Receiver choice is a HARDWARE fact, not a preference: RoceReceiverOp needs an RDMA
-        // NIC, which the Mini does not have. LinuxReceiverOp takes the same HSB stream over
-        // ordinary sockets and derives from the same BaseReceiverOp, so everything downstream --
-        // including the t1 stamp and the frame metadata the instrumentation reads -- is identical.
-        const ArgList receiver_common {
-            Arg("frame_size", csi_to_bayer->get_csi_length()), Arg("frame_context", cu_context_),
-            Arg("hololink_channel", hololink_channel_.get()),
-            Arg("device_start", std::function<void()>([this] { camera_->start(); })),
-            Arg("device_stop", std::function<void()>([this] { camera_->stop(); })),
-        };
-        std::shared_ptr<Operator> receiver;
-#ifdef HAVE_ROCE
-        if (cfg_.source != "linux") {
-            receiver = make_operator<hololink::operators::RoceReceiverOp>("receiver", condition,
-                receiver_common, Arg("ibv_name", cfg_.ibv_name), Arg("ibv_port", cfg_.ibv_port));
-        }
-#endif
-        if (!receiver) {
-            receiver = make_operator<hololink::operators::LinuxReceiverOp>(
-                "receiver", condition, receiver_common);
-            std::cout << "receiver: LinuxReceiverOp (sockets)" << std::endl;
-        }
-
-        std::shared_ptr<Operator> critical_op;
-        if (cfg_.kernel == "nbody") {
-            critical_op = make_operator<determinism_lab::NBodyOp>("nbody",
-                Arg("bodies", cfg_.bodies), Arg("roi_width", 128), Arg("roi_height", 128),
-                crit_stream);
-        } else if (cfg_.kernel != "off") {
-            critical_op = make_operator<determinism_lab::RoiReduceOp>("roi_reduce",
-                Arg("roi_width", 128), Arg("roi_height", 128), crit_stream);
-        }
-
-        auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
-            Arg("record_capacity", int64_t { 4096 }), Arg("print_every", int64_t { 60 }),
-            Arg("metrics_file", cfg_.metrics_file));
-
-        // The UCXX tee. listen=true: this side is the server, so it can be up and measuring
-        // before the AI app exists. blocking=false so a missing or slow AI app causes DROPS
-        // rather than backpressure into the critical path -- the single most important setting
-        // in this file.
-        auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
-            Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
-            Arg("listen", true));
-        auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
-            Arg("tag", cfg_.ucxx_tag), Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
-        // The tee carries no metadata: a second metadata consumer off the stamp races
-        // MetadataDictionary::update under the multithreaded scheduler (same reason the
-        // single-app build disables metadata on its whole load branch).
-        sender->enable_metadata(false);
-
-        // Frame preparation, measured as its own span -- same chain and same reasoning as the
-        // single-process build, so the two topologies stay directly comparable. Without this the
-        // distributed build would report an empty Frame Preparation row and a Critical Compute
-        // figure that silently included ingestion, i.e. the exact mislabelling we just removed.
-        const auto prep_bayer_format = camera_->get_bayer_format();
-        auto prep_image_processor = make_operator<hololink::operators::ImageProcessorOp>(
-            "prep_image_processor", Arg("optical_black", 50),
-            Arg("bayer_format", static_cast<int>(prep_bayer_format)),
-            Arg("pixel_format", static_cast<int>(camera_->get_pixel_format())));
-        // 8 blocks, not 3: the block count has to cover the pipeline's in-flight depth, and that
-        // depth is set by how slow the CRITICAL KERNEL is. Three was sized against the 0.5 ms
-        // ROI kernel; N-Body at 128k takes ~10 ms per frame, so buffers pile up and the pool
-        // runs dry with "Too many chunks allocated, memory of size 66355200 not available" --
-        // every frame, which looked like N-Body simply refusing to start.
-        auto prep_demosaic_pool = make_resource<BlockMemoryPool>("prep_demosaic_pool", 1,
-            static_cast<uint64_t>(camera_->get_width()) * 4 * sizeof(uint16_t)
-                * camera_->get_height(),
-            8);
-        auto prep_demosaic = make_operator<ops::BayerDemosaicOp>("prep_demosaic",
-            Arg("pool", prep_demosaic_pool), Arg("generate_alpha", true),
-            Arg("alpha_value", 65535),
-            Arg("bayer_grid_pos", static_cast<int>(prep_bayer_format)),
-            Arg("interpolation_mode", 0), crit_stream);
-        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
-
-        add_flow(receiver, csi_to_bayer, { { "output", "input" } });
-        add_flow(csi_to_bayer, prep_image_processor, { { "output", "input" } });
-        add_flow(prep_image_processor, prep_demosaic, { { "output", "receiver" } });
-        add_flow(prep_demosaic, prep_stamp, { { "transmitter", "input" } });
-        if (critical_op) {
-            add_flow(prep_stamp, critical_op, { { "output", "input" } });
-            add_flow(critical_op, instrumentation, { { "output", "input" } });
-        } else {
-            add_flow(prep_stamp, instrumentation, { { "output", "input" } });
-        }
-        // Tee AFTER the correction, not from csi_to_bayer. ImageProcessorOp works IN PLACE on
-        // the buffer it is handed, so a sender reading csi_to_bayer's output was serialising a
-        // frame that prep_image_processor was concurrently rewriting -- a race that corrupted
-        // whatever the consumer roles received. Sending the corrected frame also means the
-        // consumers no longer repeat the correction, which was a second in-place pass.
-        add_flow(prep_image_processor, sender, { { "output", "in" } });
-
-        // K1/K2. Note the load-branch vector is EMPTY here by construction: in this topology the
-        // AI workload is a different process entirely, so there is no load branch to pin off the
-        // critical core -- the process split has already done that job more thoroughly than K2
-        // can. K2 still gives the critical branch its own pinned worker.
-        std::vector<std::shared_ptr<Operator>> critical_ops {
-            std::static_pointer_cast<Operator>(receiver),
-            std::static_pointer_cast<Operator>(csi_to_bayer),
-            std::static_pointer_cast<Operator>(prep_image_processor),
-            std::static_pointer_cast<Operator>(prep_demosaic),
-            std::static_pointer_cast<Operator>(prep_stamp),
-            std::static_pointer_cast<Operator>(instrumentation),
-        };
-        if (critical_op) {
-            critical_ops.push_back(critical_op);
-        }
-        determinism_lab::apply_thread_pinning(*this, cfg_.knob_cfg, critical_ops, {});
-
-        // Second tee, only if the camera viewer was asked for. Same async/non-blocking contract
-        // as the AI tee, so a stalled or absent viewer cannot push back on the critical path.
-        if (cfg_.show_camera) {
-            auto cam_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_cam",
-                Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 1),
-                Arg("listen", true));
-            auto cam_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_cam",
-                Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
-                Arg("blocking", false), Arg("max_in_flight", uint64_t { 1 }));
-            cam_sender->enable_metadata(false);
-            add_flow(prep_image_processor, cam_sender, { { "output", "in" } });
-        }
-    }
-
-#endif // HAVE_HOLOLINK
-
 private:
     const Config cfg_;
-#ifdef HAVE_HOLOLINK
-    CUcontext cu_context_ = nullptr;
-    hololink::Metadata channel_metadata_;
-    std::unique_ptr<hololink::DataChannel> hololink_channel_;
-    std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera_;
-#endif
+    // Ingest, in one member. This used to be a CUcontext, a Metadata, a DataChannel and a camera
+    // -- all hololink types, all built inside compose(), which is why the sensor-bridge graph had
+    // to be a separate method behind an #ifdef. Bring-up now happens in main() through
+    // BridgeSession, and what reaches this class is a description of where frames come from.
+    const determinism_lab::CaptureConfig capture_cfg_;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -994,39 +763,32 @@ int main(int argc, char** argv)
 
     // Only the critical role produces measurements; the ai role is a pure antagonist.
     if (cfg.role == "critical" && !cfg.metrics_dir.empty() && cfg.metrics_file.empty()) {
-        const std::time_t now_t = std::time(nullptr);
-        std::tm tm_buf {};
-        localtime_r(&now_t, &tm_buf);
-        char stamp[32];
-        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_buf);
-        const std::string run_id
-            = std::string("run_") + stamp + "_host" + std::to_string(cfg.host_id);
-        cfg.metrics_file = cfg.metrics_dir + "/" + run_id + ".bin";
-        const std::string sidecar = cfg.metrics_dir + "/" + run_id + ".json";
-        if (std::FILE* j = std::fopen(sidecar.c_str(), "w")) {
-            // source/gpu_target were hardcoded to roce/dgpu here with the note "this build is HSB
-            // + dGPU only". That stopped being true once this app ran on the Mini (no RDMA NIC ->
-            // LinuxReceiverOp, no discrete GPU) and the Spark (--source v4l2 -> USB webcam, GB10
-            // iGPU), and the dashboard drew the wrong front-end box and row titles for both.
-            const int64_t sidecar_source = (cfg.source == "v4l2")
-                ? determinism_lab::kSourceUsb
-                : determinism_lab::hsb_source_code();
-            const int64_t sidecar_gpu = determinism_lab::gpu_target_code();
-            std::fprintf(j,
-                "{\"run_id\":\"%s\",\"start_unix_s\":%lld,\"host_id\":%lld,\"source\":%lld,"
-                "\"gpu_target\":%lld,\"knobs\":0,\"load\":true,\"show_camera\":false,"
-                "\"show_depth\":false,\"camera_mode\":%d,\"frame_limit\":%lld,"
-                "\"kernel\":\"%s\",\"bodies\":%d,\"ai_input_size\":%d,"
-                "\"wire_version\":%d,\"distributed\":true}\n",
-                run_id.c_str(), static_cast<long long>(now_t),
-                static_cast<long long>(cfg.host_id),
-                static_cast<long long>(sidecar_source), static_cast<long long>(sidecar_gpu),
-                cfg.camera_mode_for_sidecar,
-                static_cast<long long>(cfg.frame_limit), cfg.kernel.c_str(),
-                static_cast<int>(cfg.bodies), static_cast<int>(cfg.ai_input_size), static_cast<int>(determinism_lab::kMetricsVersion));
-            std::fclose(j);
-        }
-        std::cout << "metrics run: " << cfg.metrics_file << std::endl;
+        determinism_lab::RunDescription run;
+        run.host_id = cfg.host_id;
+        // source/gpu_target were hardcoded to roce/dgpu here with the note "this build is HSB +
+        // dGPU only". That stopped being true once this app ran on the Mini (no RDMA NIC ->
+        // LinuxReceiverOp, no discrete GPU) and the Spark (--source v4l2 -> USB webcam, GB10
+        // iGPU), and the dashboard drew the wrong front-end box and row titles for both.
+        run.source = (cfg.source == "v4l2") ? determinism_lab::kSourceUsb
+                                            : determinism_lab::hsb_source_code();
+        run.gpu_target = determinism_lab::gpu_target_code();
+        // These four are reported exactly as they were before this shared the writer with
+        // critical_under_load. knobs=0 is questionable -- the knobs ARE applied a few lines below
+        // -- and load=true is a statement about the topology (the AI role is a separate process
+        // that run_app.sh starts) rather than about a flag on this command line. Both are left
+        // alone deliberately: changing what a run REPORTS moves numbers on the dashboard, and
+        // that belongs in its own commit rather than riding along inside a refactor.
+        run.knobs = 0;
+        run.load = true;
+        run.show_camera = false;
+        run.show_depth = false;
+        run.distributed = true;
+        run.camera_mode = cfg.camera_mode_for_sidecar;
+        run.frame_limit = cfg.frame_limit;
+        run.kernel = cfg.kernel;
+        run.bodies = cfg.bodies;
+        run.ai_input_size = cfg.ai_input_size;
+        cfg.metrics_file = determinism_lab::write_run_sidecar(cfg.metrics_dir, run);
     }
 
     // Translate the comma list into the KnobConfig the shared layer expects, and gate K1 on an
@@ -1077,7 +839,66 @@ int main(int argc, char** argv)
         determinism_lab::configure_scheduler(*app);
         app->run();
     } else if (cfg.role == "critical") {
-        auto app = holoscan::make_application<CriticalApp>(cfg);
+        // Everything the capture layer needs. The sensor-bridge fields stay null on the webcam
+        // path, where no bridge is brought up at all.
+        determinism_lab::CaptureConfig capture_cfg;
+        // `--source` here predates `--transport` in critical_under_load and names the same thing
+        // in older words. Map rather than rename, because run_app.sh and the dashboard both pass
+        // --source and a flag rename is a bigger change than this refactor should carry.
+        //
+        //   roce  -> AUTO, not "roce"       linux -> sockets
+        //   v4l2  -> USB webcam             anything else (auto, coe) passes straight through
+        //
+        // "roce" has to become "auto", and getting that wrong broke the Mini immediately:
+        //     transport 'roce' is not in this build; available: v4l2, sockets, coe
+        // run_app.sh passes --source roce on every sensor-bridge host, and the old code read it as
+        // "use RDMA if this build has it", silently falling through to LinuxReceiverOp where it
+        // did not. So the flag never meant RDMA specifically -- it meant "the sensor bridge, by
+        // whatever route this machine has". That is exactly what auto resolves, and it checks the
+        // NIC is actually present rather than merely compiled in.
+        capture_cfg.transport = (cfg.source == "roce")     ? "auto"
+            : (cfg.source == "linux")                      ? "sockets"
+                                                           : cfg.source;
+        capture_cfg.video_device = cfg.video_device;
+        capture_cfg.video_width = cfg.video_width;
+        capture_cfg.video_height = cfg.video_height;
+        capture_cfg.video_fps = cfg.video_fps;
+        capture_cfg.video_format = cfg.video_format;
+        capture_cfg.ibv_name = cfg.ibv_name;
+        capture_cfg.ibv_port = cfg.ibv_port;
+        capture_cfg.camera_mode = cfg.camera_mode_index;
+
+        const bool needs_bridge = (capture_cfg.transport != "v4l2");
+#ifndef HAVE_HOLOLINK
+        if (needs_bridge) {
+            std::cerr << "critical_ucxx was built without the HSB front-end; use --source v4l2"
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+#else
+        // Outlives the app, which holds raw pointers into it through CaptureConfig.
+        //
+        // This is the shared bring-up, not a second copy. The copy that used to live inside
+        // CriticalApp::compose_hsb() never received the fix that FPGA_PTP_OFM == 0 means "no PTP
+        // at all" rather than "locked to within 0 ns", so this topology would start against a
+        // free-running bridge and report photon->memory computed from a counter.
+        std::unique_ptr<determinism_lab::BridgeSession> bridge;
+        if (needs_bridge) {
+            determinism_lab::BridgeOptions bridge_opts;
+            bridge_opts.hololink_ip = cfg.hololink_ip;
+            bridge_opts.expander_configuration = cfg.expander_configuration;
+            bridge_opts.camera_mode = cfg.camera_mode_index;
+            bridge_opts.skip_reset = cfg.skip_reset;
+            bridge = determinism_lab::bring_up_bridge(bridge_opts);
+
+            capture_cfg.cuda_context = bridge->cuda_context();
+            capture_cfg.cuda_device_ordinal = bridge->cuda_device_ordinal();
+            capture_cfg.channel = bridge->channel();
+            capture_cfg.camera = bridge->camera();
+        }
+#endif
+
+        auto app = holoscan::make_application<CriticalApp>(cfg, capture_cfg);
         app->enable_metadata(true);
         // The measured role, so this matters most: without it this build ran the default greedy
         // scheduler while critical_under_load ran the busy-poll EventBasedScheduler, and the two

@@ -53,6 +53,7 @@ ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
 | `Too many chunks allocated, memory of size N not available` every frame | Same cause, non-fatal variant | Same fix |
 | `CudaStreamPool reached capacity(5)` plus huge spikes | Operators fell back to GXF's default stream pool, whose max size is small | Give each branch an explicitly sized stream pool |
 | Roles exit right after "Loading extensions from configs" (`exit 139`) | Segfault building the graph — usually a null operator, e.g. a consumer built the sensor-bridge graph on a host without that stack | Ensure consumers are told which front-end is on the wire |
+| `Tensor '' not found in message.`, zero frames recorded, on **one front-end only** | A consumer used an operator's default `in_tensor_name` of `""`. The webcam ingest emits a **named** tensor (`"frame"` — its critical kernels need a TensorMap), the sensor bridge emits an unnamed one, so the default matches exactly one of them | Ask the source: `CaptureSource::tee_tensor_name()`. Note the critical kernels survive this because they iterate the map instead of naming a key — so the app "works" while the AI branch is dead |
 
 ### It runs but a chart is empty
 

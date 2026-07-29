@@ -6,36 +6,52 @@ hand.
 
 ## The path
 
+**Run all of this from a laptop or a spare PC, reaching the device over SSH — never from a
+session on the machine being measured.** A compile, or an agent, on the measured host perturbs
+the very numbers the lab exists to produce.
+
 ```
-determinism-lab-onboard         reach it, discover what it can do, build the container image
+determinism-lab-start-here      ON YOUR LAPTOP: set up the repo, run the dashboard.
+        ↓                       Nothing can precede it — the dashboard holds the registry.
+   Settings → Add New Host Device        (in the UI, or the agent POSTs to /hosts)
         ↓
-determinism-lab-setup           build the measurement apps on it
+determinism-lab-onboard         reach the device, discover what it can do, build its image
+        ↓
+determinism-lab-setup           build the measurement apps ON that device
         ↓
 determinism-lab-build-engines   build the AI-workload engines for its GPU architecture
         ↓
 determinism-lab-smoke-test      prove every configuration still measures what it should
         ↓
-determinism-lab-dashboard       add it to the live dashboard
-        ↓
 determinism-lab-benchmark       compare configurations, knobs and platforms honestly
 
-determinism-lab-troubleshoot    ← when any of the above misbehaves
+determinism-lab-troubleshoot    ← when any of the above misbehaves. Deliberately NOT in the
+                                  chain: it is what you reach for when the chain broke, so it
+                                  must be usable from any state.
 ```
 
-Onboarding a machine end to end is roughly: discover (minutes) → image build (long, mostly
+The dashboard used to sit sixth here. That stopped being true when the device registry moved into
+it: a machine brought up without it is a machine that never appears in the UI.
+
+Bringing a device up end to end is roughly: discover (minutes) → image build (long, mostly
 unattended) → app build (minutes) → engines (long, unattended) → smoke test (~2 min/host).
 
 ## What each one is for
 
 | Skill | Use it when |
 |---|---|
+| **start-here** | First time, or any day you need the dashboard running or misbehaving |
 | **onboard** | A new machine is joining, or a capability is missing/unexplained |
-| **setup** | Apps need building or deploying; a host is running a stale binary |
+| **setup** | Apps need building or deploying **to a device**; a host runs a stale binary |
 | **build-engines** | No engine, wrong architecture, or choosing model size for a GPU class |
 | **smoke-test** | Before deploying, after any rebuild, after adding a machine |
-| **dashboard** | Running the UI, adding a host to it, or a chart is misbehaving |
 | **benchmark** | Comparing configurations, quantifying a knob, preparing results |
 | **troubleshoot** | Anything is broken and you want the cause rather than a guess |
+
+Note **start-here** and **setup** are easy to confuse and the distinction matters: `start-here`
+is your *laptop*, `setup` is a *device*. Their descriptions say so explicitly, because a
+first-time "install determinism-lab for me" otherwise lands on the device-build skill and starts
+rsyncing to a machine that has not been registered yet.
 
 ## Design notes
 

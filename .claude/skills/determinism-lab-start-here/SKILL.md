@@ -1,9 +1,9 @@
 ---
-name: determinism-lab-dashboard
-description: Run and maintain the Determinism Lab dashboard - the aggregator that tails metrics from every device over SSH and serves the live charts, flow diagram and run controls. Use when starting or restarting the dashboard, adding a newly onboarded machine to it, when a host shows as offline or unreachable, when a chart is empty or lagging or shows stale data, when a run is rejected for wire version, or when someone asks how the UI gets its numbers or what a row means.
+name: determinism-lab-start-here
+description: START HERE for the Determinism Lab - set the repo up on a LAPTOP or spare PC and get the dashboard running. This is the first thing to do and a prerequisite for everything else, because the dashboard holds the device registry. Use whenever someone has just cloned the repo, says "set up determinism-lab", "set it up on my laptop/PC/Mac", "get me started", "how do I run the UI", "where do I begin", or has no dashboard running yet. ALSO use for running, restarting and maintaining the dashboard day to day - a host showing offline or unreachable, a chart empty or lagging or stale, a run rejected for wire version, or questions about how the UI gets its numbers. NOTE this skill is about the WORKSTATION that watches the devices. Building and installing the measurement apps ON a device is determinism-lab-setup, which comes later and must not be used for the laptop.
 ---
 
-# Running the Determinism Lab dashboard
+# Start here: the repo and the dashboard, on your laptop
 
 **This is step one for a new lab.** The dashboard holds the device registry, so until it is
 running there is nowhere to put a machine. The order is: run this → add the device in

@@ -14,7 +14,9 @@ numbers look worse.** The lab is built so that the over-budget regime, the knob 
 flat, and the platform that lacks a real-time kernel are all reachable and visible, because a demo
 that can only succeed teaches nothing.
 
-Full design spec and rationale: [`ACT1_DETERMINISM_LAB.md`](ACT1_DETERMINISM_LAB.md).
+The design spec and rationale are kept internally rather than in this repository. What a reader
+needs to work on the code is here and in the source comments; `env/README.md` indexes what was
+measured and how each conclusion was reached.
 
 ---
 

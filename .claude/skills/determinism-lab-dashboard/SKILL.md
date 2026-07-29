@@ -32,7 +32,28 @@ strays after repeated restarts.
 
 ## Add a machine
 
-**One entry in `dashboard/server/platform_profile.py`.** That is the whole edit, for the whole
+**From the UI: ⚙ Settings → Add New Host Device.** Give an IP (or ssh alias), a name, and pick a
+device family — or **Other**, which asks the machine what it is. It is written to
+`env/registry.json`, which is gitignored because it holds addresses.
+
+A newly added device gets a tab, but its pane shows **"New host device. Please set up using
+agents."** instead of controls. That is deliberate: nothing has been built on it, so every button
+would fail. Bringing a device up is a dozen steps across `determinism-lab-setup`,
+`determinism-lab-build-engines` and the PTP bring-up — the expectation is that you onboard here
+and then set it up with agents.
+
+`setup_complete` flips to true **by itself** the first time real records arrive from that host.
+Data is the proof: a run file with a sidecar means the source synced, cmake configured, the
+binaries built and (on a bridge host) PTP converged. Nobody has to remember to tick a box, which
+is the only way that flag stays honest.
+
+*(A registry written before this flag existed has no such key; those hosts are treated as set up,
+because they were working — that is why they were in the file.)*
+
+## Add a PLATFORM the lab has never seen
+
+Different job, and it is a code change. **One entry in `dashboard/server/platform_profile.py`
+FAMILIES.** That is the whole edit, for the whole
 lab: the browser is *told* the machine's geometry (so `index.html` carries no per-host table at
 all), and `scripts/smoke_test.py` derives its test matrix from the same entry.
 

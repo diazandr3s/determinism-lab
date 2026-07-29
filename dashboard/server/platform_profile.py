@@ -208,13 +208,30 @@ class HostEntry:
     # the curated label wins -- it is shorter and fits the chip -- and this shows in the tooltip.
     reported_product: str = ""
 
+    # Has this machine been BROUGHT UP -- source synced, cmake configured, apps built, engines
+    # built for its architecture, PTP running where there is a bridge?
+    #
+    # False for anything just onboarded, and the dashboard shows that host an empty pane saying
+    # so rather than a full set of controls that would all fail. Bringing a device up is a dozen
+    # steps across several skills; the assumption is that an operator onboards it here and then
+    # sets it up with agents, so the UI's job is to say which state it is in, not to pretend.
+    #
+    # Flipped to True automatically the first time real records arrive from it -- data IS the
+    # proof of setup, and a flag someone has to remember to clear is a flag that lies.
+    setup_complete: bool = False
+
 
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
 # file exists it wins, because an operator may have renamed or re-cabled something.
 DEFAULT_HOSTS = [
-    HostEntry(1, "T7000", "t7000", "igx-thor-t7000", "roce", "192.168.0.3", 1),
-    HostEntry(2, "Mini", "mini", "igx-thor-t5000", "roce", "192.168.0.2", 0),
-    HostEntry(3, "Spark", "spark", "dgx-spark", "v4l2", has_display=False),
+    # setup_complete on the seed: these three are built, engined and measuring. A fresh registry
+    # describing an already-working bench should not tell its operator to go set it up.
+    HostEntry(1, "T7000", "t7000", "igx-thor-t7000", "roce", "192.168.0.3", 1,
+              setup_complete=True),
+    HostEntry(2, "Mini", "mini", "igx-thor-t5000", "roce", "192.168.0.2", 0,
+              setup_complete=True),
+    HostEntry(3, "Spark", "spark", "dgx-spark", "v4l2", has_display=False,
+              setup_complete=True),
 ]
 
 # Display names that used to be the family key, before slugs. A registry written by an older
@@ -252,6 +269,7 @@ class PlatformProfile:
     has_display: bool
     known_family: bool
     reported_product: str
+    setup_complete: bool
 
     def ui_dict(self) -> dict:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
@@ -261,6 +279,7 @@ class PlatformProfile:
             "device_family": self.device_family,
             "family_slug": self.family_slug,
             "known_family": self.known_family,
+            "setup_complete": self.setup_complete,
             "reported_product": self.reported_product,
             "source": self.source,
             "nbody_critical_sms": self.nbody_critical_sms,
@@ -294,6 +313,7 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         hsb_ip=entry.hsb_ip, expander=entry.expander, nvsmi_index=fam.nvsmi_index,
         bodies=fam.bodies, ai_size=fam.ai_size, has_display=entry.has_display,
         known_family=known, reported_product=entry.reported_product,
+        setup_complete=entry.setup_complete,
     )
 
 
@@ -309,6 +329,11 @@ def load_registry() -> list:
         # Tolerate a registry written by an older/newer UI: unknown keys are ignored and missing
         # ones take their defaults, so a partial file degrades instead of crashing the dashboard.
         fields = {k: r[k] for k in HostEntry.__dataclass_fields__ if k in r}
+        # A registry written BEFORE setup_complete existed has no such key, and those hosts were
+        # working -- that is why they were in the file. Absent means "predates the flag", so
+        # treat it as set up. Defaulting to False instead would greet an operator with "please
+        # set up using agents" on a bench that has been measuring for weeks.
+        fields.setdefault("setup_complete", True)
         try:
             out.append(HostEntry(**fields))
         except TypeError:
@@ -329,6 +354,26 @@ def _write(entries) -> None:
 def save_registry(entries) -> None:
     with _registry_lock:
         _write(entries)
+
+
+def mark_setup_complete(host_id: int) -> bool:
+    """Record that this machine has produced real data, so it is evidently set up.
+
+    Called when records first arrive. Idempotent and cheap to call repeatedly -- it returns early
+    unless something actually changes, so the collector can call it without thinking about cost.
+
+    Data is the right proof. A flag an operator has to clear by hand is a flag that eventually
+    lies, and "the app ran and wrote records" is exactly the condition the empty-state is waiting
+    on: it means the source synced, cmake configured, the binaries built and (on a bridge host)
+    PTP converged.
+    """
+    entries = load_registry()
+    for e in entries:
+        if e.host_id == host_id and not e.setup_complete:
+            e.setup_complete = True
+            save_registry(entries)
+            return True
+    return False
 
 
 def profiles() -> dict:

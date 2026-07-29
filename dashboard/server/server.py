@@ -481,6 +481,13 @@ def host_worker(host_id, alias, rdir):
                 st["frames"].clear()
                 st["run_id"] = cfg.get("run_id")
                 st["config"] = cfg
+            # A run file with a config sidecar means this machine has the source, a build, and
+            # (on a bridge host) a converged clock. That is the definition of "set up", so retire
+            # the empty-state here rather than waiting for someone to tick a box. Outside the
+            # lock: it touches the registry file.
+            platform_profile.mark_setup_complete(host_id)
+            with _lock:
+                st = state[host_id]
                 st["run_max"] = 0.0
                 st["run_max_transport"] = 0.0
                 st["run_max_prep"] = 0.0
@@ -874,8 +881,14 @@ class Handler(BaseHTTPRequestHandler):
             # Read-only and safe against a box that is off or unreachable: an unknown family is a
             # perfectly good answer, and the host is still usable with K3 disabled.
             alias = str(body.get("alias", ""))[:120]
+            families = [{"slug": s, "label": f.label}
+                        for s, f in sorted(platform_profile.FAMILIES.items(),
+                                           key=lambda kv: kv[1].label)]
             if not alias:
-                return self._json({"ok": False, "error": "no address given"})
+                # No address: the caller just wants the family list, which is what the Settings
+                # dropdown needs before anyone has typed anything.
+                return self._json({"ok": True, "reachable": None, "probe": {},
+                                   "family": None, "families": families})
             rc, fields = control.ssh_probe(alias)
             fam = platform_profile.recognise(fields) if rc == 0 else None
             return self._json({
@@ -884,9 +897,7 @@ class Handler(BaseHTTPRequestHandler):
                 # "the box answered but has no GPU" without reading the server's log.
                 "probe": fields,
                 "family": fam,
-                "families": [{"slug": s, "label": f.label}
-                             for s, f in sorted(platform_profile.FAMILIES.items(),
-                                                key=lambda kv: kv[1].label)],
+                "families": families,
             })
 
         if op == "add":
@@ -931,7 +942,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "host_id": host_id,
                                "family": family or None, "probe": probe,
                                "restart_required": True,
-                               "note": "Added. Restart the aggregator with this host in --hosts "
+                               "note": "Added. Set it up with agents, then restart the dashboard "
                                        "to start streaming its metrics."})
 
         if op == "update":

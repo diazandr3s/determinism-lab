@@ -63,6 +63,14 @@
   .hostrow .addr { color: var(--muted); font-size: 12px; flex: 1 1 100px; }
   .danger { color: #f2707a; border-color: #4a2226 !important; }
   #probe-result { margin: 6px 0; white-space: pre-wrap; }
+  /* Device family, left of Status. Deliberately understated: it is context for reading
+     everything else on the row, not a live value competing with the status pill. */
+  .devfamchip { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 12px;
+                font-weight: 600; color: var(--text); background: #12171e;
+                border: 1px solid var(--edge); margin-right: 10px; }
+  /* An unmeasured platform is marked, not hidden -- K3 is off and sizing is conservative, and
+     someone needs to be able to see why without opening Settings. */
+  .devfamchip.unknownfam { color: #e0a33e; border-color: #4a3a1c; background: #1d1710; }
   #tabs { display: flex; gap: 4px; padding: 8px 18px 0; margin: 0; flex-wrap: wrap; }
   .tab { display: flex; align-items: center; gap: 8px; padding: 9px 16px 10px; cursor: pointer;
          font-size: 13px; font-weight: 600; color: var(--muted); position: relative;
@@ -768,7 +776,10 @@ function mkPane(hostId) {
   el.className = "pane";
   el.innerHTML = `
     <div class="panehead">
-      <!-- the tab already names the machine, so this only labels what follows -->
+      <!-- WHAT the machine is, before HOW it is doing. The tab carries the name you gave it,
+           which by design says nothing about the silicon; this says which platform's numbers
+           you are looking at, and it is the first thing you need in order to read the rest. -->
+      <span class="devfam" id="devfam-${hostId}"></span>
       <h2>Status:</h2>
       <span class="status" id="status-${hostId}"></span>
       <span class="gpus" id="gpuload-${hostId}"></span>
@@ -1603,6 +1614,17 @@ function refresh(hostId) {
       gpuLoadHtml(Object.assign({__hostId: hostId}, h));
   }
 
+  // Device family, in its own slot left of Status. Keyed on the family itself rather than folded
+  // into glKey: that key is GPU utilisation and clock state, which change every few seconds,
+  // while this changes only when someone re-families the machine in Settings. Sharing a key
+  // would repaint it constantly; giving it none would never repaint it at all.
+  const prof = profileOf(hostId) || {};
+  const famKey = `${prof.device_family}|${prof.known_family}`;
+  if (p.lastFamKey !== famKey) {
+    p.lastFamKey = famKey;
+    document.getElementById(`devfam-${hostId}`).innerHTML = deviceFamilyChip(hostId);
+  }
+
   refreshBench(hostId);
 
   // Start/Restart + Stop live up next to the status, not down in the config block — the rows
@@ -1876,25 +1898,35 @@ function esc(s) {
 function deviceFamilyChip(hostId) {
   const p = profileOf(hostId);
   if (!p || !p.device_family) return "";
-  return `<span class="gpuload tip" data-tip="Device family, from the lab's host profile.&#10;` +
-    `This is the ARCHITECTURE, not the name you gave the machine -- the SM count, the ` +
-    `green-context step size and the realistic frame budget all follow from it.">` +
-    `<b>${p.device_family}</b></span>`;
+  // An unrecognised platform is shown as such rather than dressed up. It is a real state with
+  // real consequences (K3 off, conservative sizing) and hiding it would leave someone wondering
+  // why the green-context control is missing on a machine that plainly has a GPU.
+  const unknown = p.known_family === false;
+  const tip = unknown
+    ? `This platform is not one we have measured numbers for.&#10;` +
+      `It runs with K3 (green context) OFF and conservative workload sizing, because guessing an ` +
+      `SM geometry does not fail politely -- an unrealizable split dies at graph activation.&#10;` +
+      `Set its family in Settings if you know it.`
+    : `Device family, identified from the board itself.&#10;` +
+      `This is the ARCHITECTURE, not the name you gave the machine: the SM count, the ` +
+      `green-context step size, the engine build and a realistic frame budget all follow from it.` +
+      (p.reported_product ? `&#10;The board reports itself as: ${p.reported_product}` : ``);
+  return `<span class="devfamchip tip${unknown ? " unknownfam" : ""}" data-tip="${tip}">` +
+    `${p.device_family}${unknown ? " ?" : ""}</span>`;
 }
 
 function gpuLoadHtml(h) {
   // One readout PER GPU. The T7000 has two (Thor iGPU + RTX PRO 6000) and a single anonymous
   // "GPU" figure hid that completely -- which matters, because the iGPU-graphics plan depends on
   // there being a second device to move rendering onto. Hovering names the device.
-  const family = deviceFamilyChip(+h.__hostId);
   const gpus = h.gpus || [];
   if (!gpus.length) {
     const g = h.gpu_load || {};
     if (g.util === undefined) return family;
-    return family + gpuChip("GPU", g, "");
+    return gpuChip("GPU", g, "");
   }
   const measured = MEASURED_GPU_INDEX[+h.__hostId] ;
-  return family + gpus.map(g => {
+  return gpus.map(g => {
     // Short label: the marketing names are far too long for a header chip.
     const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
     const isMeasured = measured === undefined || g.index === measured;

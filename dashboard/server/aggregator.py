@@ -944,8 +944,12 @@ class Handler(BaseHTTPRequestHandler):
             # host_id byte and into run filenames; reusing a freed one is fine and keeps them
             # dense rather than climbing forever.
             host_id = next(i for i in range(1, 256) if i not in by_id)
+            # Keep what the board called itself even when we recognised it: it is the display name
+            # for a platform we do NOT know, and the tooltip's corroboration for one we do.
+            reported = (probe.get("product") or probe.get("model") or "")[:120]
             entries.append(platform_profile.HostEntry(
                 host_id=host_id, name=name, alias=alias, family=family,
+                reported_product=reported,
                 source=str(body.get("source", "roce"))[:16],
                 hsb_ip=(str(body.get("hsb_ip", ""))[:64] or None),
                 expander=(int(body["expander"]) if str(body.get("expander", "")).strip() != ""

@@ -201,6 +201,13 @@ class HostEntry:
     has_display: bool = True         # fallback only; probed at run time
     results_dir: str = "~/determinism-lab/results"
 
+    # What the board called ITSELF when it was probed (DMI product_name, or the device-tree
+    # model). Recorded because it is the best display name we have for a platform we do NOT
+    # recognise: "NVIDIA Jetson AGX Thor T4000" is far more use on a chip than "Unknown", and it
+    # is the machine's own answer rather than something anyone typed. For a family we DO know,
+    # the curated label wins -- it is shorter and fits the chip -- and this shows in the tooltip.
+    reported_product: str = ""
+
 
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
 # file exists it wins, because an operator may have renamed or re-cabled something.
@@ -244,6 +251,7 @@ class PlatformProfile:
     ai_size: int
     has_display: bool
     known_family: bool
+    reported_product: str
 
     def ui_dict(self) -> dict:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
@@ -253,6 +261,7 @@ class PlatformProfile:
             "device_family": self.device_family,
             "family_slug": self.family_slug,
             "known_family": self.known_family,
+            "reported_product": self.reported_product,
             "source": self.source,
             "nbody_critical_sms": self.nbody_critical_sms,
             "models": sorted(self.engines.keys()),
@@ -271,15 +280,20 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
                if known else {})
     return PlatformProfile(
         host_id=entry.host_id, name=entry.name, alias=entry.alias,
-        # The LABEL is what the UI shows; the slug is what the registry stores. An unrecognised
-        # family shows whatever the registry holds, so the operator can see what they typed.
-        device_family=(fam.label if known else (entry.family or "Unknown")),
+        # The LABEL is what the UI shows; the slug is what the registry stores.
+        #
+        # For an unrecognised platform, prefer what the BOARD called itself over anything typed
+        # or a bare "Unknown". A chip reading "NVIDIA Jetson AGX Thor T4000" tells you what you
+        # are looking at even though we have no measured numbers for it; "Unknown" tells you
+        # nothing and invites the guess that the machine is broken.
+        device_family=(fam.label if known
+                       else (entry.reported_product or entry.family or "Unknown platform")),
         family_slug=slug,
         results_dir=entry.results_dir, source=entry.source,
         greenctx=fam.greenctx, nbody_critical_sms=fam.nbody_critical_sms, engines=engines,
         hsb_ip=entry.hsb_ip, expander=entry.expander, nvsmi_index=fam.nvsmi_index,
         bodies=fam.bodies, ai_size=fam.ai_size, has_display=entry.has_display,
-        known_family=known,
+        known_family=known, reported_product=entry.reported_product,
     )
 
 

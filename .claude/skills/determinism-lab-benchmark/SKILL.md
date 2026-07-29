@@ -30,13 +30,35 @@ definition it used.
 Photon→memory is reported because users care about glass-to-algorithm latency, but treat its
 absolute value as the bridge's, not the machine's.
 
-**It is also the lab's only bridge health check, so read it even when it is not what you are
-measuring.** The bridge accumulates delivery latency over its uptime — measured at ~330 ms, about
-twenty frame periods — and nothing else reveals it: every host-side span stays healthy, the
-pipeline runs at full frame rate and drops nothing. It is simply late. Above roughly one frame
-period the bridge is buffering; power cycle it (a restart will not do, and neither will a cold
-start with a full FPGA reset). The dashboard warns automatically. See
-`env/hsb_transport_power_cycle.md`.
+**It is the one span that crosses clock domains, and therefore the one that can be wrong while
+everything looks fine.** `t0` is stamped by the FPGA and `t1` by the host; the clocks are aligned
+once at startup and then free-run. At 1 ppm that is **86 ms/day** of latency that does not exist,
+and this bench measures 0.36–2.6 ppm — enough to have produced a convincing 330 ms "bridge
+backlog" that was nothing but drift. It goes both ways: a negative drift can push the span *below*
+the sensor readout time, which is impossible and is the clearest tell.
+
+On a two-host bench the usual cause is the OTHER host: both end up in one PTP domain, BMCA elects
+one grandmaster, and if that host's clock is undisciplined this host inherits the error. **Run one
+bridge host at a time.**
+
+So before quoting it: check the **CLOCK DRIFT** pill, and prefer the **readout** component
+(`tm − t0`), stamped entirely by the bridge and unable to drift — 15.85 ms with std 0.00 on the
+IMX274 at 4K60. If you need true end-to-end latency, measure it from the pixels rather than the
+clocks: `--latency-probe` plus `scripts/probe_latency.py` steps the sensor gain and reports which
+frame the change lands in (~30 ms, 1.8 frames, on a healthy rig).
+See `env/ptp_two_hosts_one_bridge.md`.
+
+**Drift corrupts the STANDARD DEVIATION, not just the median** — which matters more, because std
+is the determinism metric. A linear ramp of amplitude A across the sample window contributes
+roughly `A/sqrt(12)` to the std. At 236 ppm over a 33 s window that is ~2 ms of pure artefact
+sitting on top of ~0.1 ms of real jitter. So a drifting clock does not merely shift photon→memory,
+it makes its jitter unreadable. The dashboard now says so beside that row's title.
+
+Do **not** detrend it to make the number look better: removing the ramp hides a real fault in the
+rig. Fix the clock.
+
+The other three spans are immune: all are differences between two host stamps in a single clock
+domain.
 
 ## What you can vary
 

@@ -15,7 +15,10 @@
 namespace determinism_lab {
 
 constexpr uint32_t kMetricsMagic = 0x31424C44; // 'DLB1' little-endian
-constexpr uint8_t kMetricsVersion = 2;
+// v3 adds tm_ns (the bridge's end-of-frame stamp). Bumping is what keeps a layout change from
+// silently producing plausible nonsense: the aggregator refuses a run whose version it does not
+// speak, and says to rebuild, rather than reading epoch timestamps as latencies.
+constexpr uint8_t kMetricsVersion = 3;
 
 // source field
 enum class Source : uint8_t { kUsb = 0, kLinux = 1, kCoe = 2, kRoce = 3 };
@@ -51,16 +54,35 @@ static_assert(sizeof(MetricsHeader) == 16, "MetricsHeader must be 16 bytes");
 //   ai_ns      AI workload         Depth Anything end-to-end, the soft-real-time branch
 // Splitting prep from compute matters because "critical compute" previously included CsiToBayer,
 // i.e. ingestion work, which made the headline number mean something other than what it said.
+// WHICH CLOCK STAMPED WHAT — this is not bookkeeping, it decides which spans are trustworthy.
+//
+//   t0, tm   the FPGA's clock, on the sensor bridge
+//   t1, tf, t2   the host's clock (CLOCK_REALTIME)
+//
+// A span between two stamps from the SAME clock is a real elapsed time. A span that crosses from
+// one clock to the other is elapsed time PLUS however far the two clocks have drifted apart, and
+// the clocks are aligned only once at startup. Measured on this bench: 0.36–2.6 ppm, which is
+// 30–220 ms of accumulated error PER DAY. That is what made photon->memory read 330 ms with the
+// bridge behaving perfectly (env/clock_drift_not_bridge_backlog.md).
+//
+// So of the spans below, only t1->tf, tf->t2 and tm->t0 are drift-free. t1-t0 is not.
 struct MetricsRecord {
     uint64_t frame_idx; // HSB frame number (or local counter)
-    int64_t t0_ns; // PTP at FPGA (frame start) — NOTE: absolute is bench-unreliable
-    int64_t t1_ns; // host receive (end of frame)
-    int64_t tf_ns; // host, after frame preparation (unpack + demosaic); 0 = not measured
-    int64_t t2_ns; // host, after critical-branch result ready
+    int64_t t0_ns; // FPGA clock: frame start
+    int64_t t1_ns; // HOST clock: receive complete (end of frame)
+    int64_t tf_ns; // HOST clock: after frame preparation (unpack + demosaic); 0 = not measured
+    int64_t t2_ns; // HOST clock: after critical-branch result ready
     int64_t ai_ns; // AI-branch latency for this frame, ns; 0 = AI branch not running
     uint64_t aux; // (drops << 32) | roi_result_bits
+    // v3. FPGA clock: when the bridge emitted the end-of-frame metadata block. Same clock as t0,
+    // so tm - t0 is a DRIFT-FREE readout time -- the only part of photon->memory that can be
+    // trusted absolutely. It also makes the cross-domain hop (t1 - tm) visible on its own, and a
+    // NEGATIVE value there is proof of clock skew rather than a latency. It was decoded but
+    // discarded before v3, printed only to a console line, which is why an impossible negative
+    // split survived a full day of measurement without anyone seeing it. 0 = not supplied.
+    int64_t tm_ns;
 };
-static_assert(sizeof(MetricsRecord) == 56, "MetricsRecord must be 56 bytes");
+static_assert(sizeof(MetricsRecord) == 64, "MetricsRecord must be 64 bytes");
 #pragma pack(pop)
 
 constexpr int kMetricsDefaultPort = 55123; // status stream on +1

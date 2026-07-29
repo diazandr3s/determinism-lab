@@ -211,6 +211,9 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
         slot.tf_ns = tf_ns;
         slot.t2_ns = t2_ns;
         slot.ai_ns = ai_ns;
+        // v3: the bridge's own end-of-frame stamp. Same clock as t0, so the dashboard can show a
+        // drift-free readout time and isolate the one cross-clock hop that cannot be trusted.
+        slot.tm_ns = tm_ns;
         slot.aux = (static_cast<uint64_t>(drops_.load(std::memory_order_relaxed)) << 32)
             | roi_bits;
         ring_head_.store(head + 1, std::memory_order_release);

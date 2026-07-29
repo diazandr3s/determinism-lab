@@ -168,6 +168,12 @@ case "$ACTION" in
     [ -n "${LOAD_CORE:-}" ]       && APP_FLAGS+=(--load-core "$LOAD_CORE")
     [ -n "${DISPATCHER_CORE:-}" ] && APP_FLAGS+=(--dispatcher-core "$DISPATCHER_CORE")
     [ -n "${CRITICAL_SMS:-}" ]    && APP_FLAGS+=(--critical-sms "$CRITICAL_SMS")
+    # PTP_MONITOR=1 samples the FPGA's offset-from-master once a second alongside the run, which
+    # is what separates clock drift from real latency growth from PTP being knocked over.
+    [ -n "${PTP_MONITOR:-}" ]     && APP_FLAGS+=(--ptp-monitor)
+    # LATENCY_PROBE=1 steps the sensor gain periodically; the frame the change lands in
+    # gives TRUE end-to-end latency, independent of any timestamp.
+    [ -n "${LATENCY_PROBE:-}" ]   && APP_FLAGS+=(--latency-probe)
     [ -n "${LOAD_SMS:-}" ]        && APP_FLAGS+=(--load-sms "$LOAD_SMS")
 
     # MPS must be up BEFORE any app creates its CUDA context.

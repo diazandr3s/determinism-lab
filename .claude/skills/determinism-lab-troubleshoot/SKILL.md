@@ -28,7 +28,7 @@ Is data reaching disk? This separates "the app is broken" from "the dashboard is
 ```bash
 ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
   a=$(stat -c%s $F); sleep 5; b=$(stat -c%s $F); \
-  echo "$(( (b-a)/56 )) records in 5s"'
+  echo "$(( (b-a)/64 )) records in 5s"'
 ```
 
 ## Symptom → cause
@@ -104,9 +104,11 @@ next to a comment -- store the question and ask the machine.
 | One machine dramatically slower than a comparable one | A workload dial sized for a different class of GPU | Sweep it down; the knee is usually sharp |
 | Two platforms' AI numbers not comparable | Different model variants, or different engine shape policy | Same model everywhere before comparing |
 | A knob measures flat | Possibly real — some kernels are insensitive to it. Also possibly the knob degraded silently (e.g. RT priority on a non-RT kernel) | Check the knob actually engaged before concluding it does nothing |
-| **Photon→memory is many times the frame period** (e.g. 330 ms at 60 fps) while every other span looks healthy and nothing is dropped | The sensor bridge is buffering: it hands over frames it captured many frame periods ago. It accumulates over the bridge's uptime. This is invisible everywhere else — the pipeline still runs at full frame rate, it is just late | **Power cycle the bridge.** A restart does not fix it and neither does a cold start with a full FPGA reset — measured. The dashboard warns above one frame period; see `env/hsb_transport_power_cycle.md` |
-| Photon→memory is large *and* stable to a few tens of µs | Note the standard deviation before theorising: a genuinely slow path jitters, whereas a saturated queue drains at exactly the rate it fills and sits rock-steady. Constant-and-huge means backlog, or a clock offset (below) | Distinguish the two — do not guess |
-| Photon→memory looks implausible in either direction | `t0` comes from the FPGA and `t1` from the host, so a PTP offset between the clocks is **indistinguishable** from real latency by looking at the span alone | Check for `PTP converged.` in the app log from a **cold** start. That gate requires the FPGA's offset-from-master under 10 µs, so anything far larger is real latency. Warm restarts skip the gate |
+| **Photon→memory grows without bound** (300 ms, 685 ms, still climbing) while every other span is healthy and nothing is dropped | The bridge is stamping frames from a clock that is not the one this host measures arrivals with. **On a two-host bench this is usually the OTHER host's clock**: the bridge has one time base, the two hosts end up in one PTP domain, and BMCA elects one grandmaster for both. If that host's `phc2sys` is dead, its clock free-runs and *this* host inherits the error | Check the **other** host: `systemctl is-active hsb-ptp4l hsb-phc2sys`. See `env/ptp_two_hosts_one_bridge.md`. **Run one bridge host at a time** |
+| Photon→memory is large *and* rock-steady | Steadiness proves nothing — a constant clock offset is perfectly steady. This is what made a bad clock look like a queue draining at the rate it fills | Do not reason from the std. `scripts/ptp_vs_latency.py` puts the FPGA's offset next to the latency on one timeline |
+| Photon→memory *below* the sensor readout time (e.g. 12 ms when readout is 15.85 ms) | Impossible as a latency — a span cannot be shorter than the readout it contains. It is accumulated clock offset, in the direction that makes the host clock run behind | Trust `readout` (`tm − t0`), which is stamped entirely by the bridge and cannot drift |
+| `t0` comes back as a small number (tens of seconds) rather than an epoch time | The bridge has **no PTP at all** and is running a counter from reset. `PTP_SYNC_STAT=0x0` and `FPGA_PTP_OFM=0` | Some host must master PTP toward the bridge. Note `FPGA_PTP_OFM == 0` means *no sync*, not *perfect sync* |
+| Frames seem impossibly late but nothing has the memory to hold them | Do not infer — measure. `--latency-probe` steps the sensor gain and `scripts/probe_latency.py` finds which frame the change lands in. ~2 frames = the frames are on time and the timestamps are lying | The pixel probe beats any timestamp argument, because the timestamp is the suspect |
 | Numbers drift over a session, or an A/B will not reproduce | GPU clocks not locked, so the governor is moving underneath the measurement. Locks are runtime-only, so a reboot silently reverts a machine that has no boot unit installed | `systemctl is-active determinism-clocks.service`, then check the clocks themselves; see `determinism-lab-setup` |
 
 ## Two habits that save the most time

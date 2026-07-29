@@ -219,8 +219,8 @@ def read_spans(alias, path, n_records=200):
     # Refuse a run this script cannot parse, instead of reinterpreting its bytes. The
     # sidecar records the version the APP wrote; a mismatch means one of the two is stale.
     sc = path[:-4] + ".json"
-    ver = sh(alias, f"python3 -c \"import json;print(json.load(open('{sc}'))['wire_version'])\" "
-                    f"2>/dev/null || true")
+    _rc, ver = sh(alias, f"python3 -c \"import json;"
+                         f"print(json.load(open('{sc}'))['wire_version'])\" 2>/dev/null || true")
     ver = (ver or "").strip()
     if ver.isdigit() and int(ver) != WIRE_VERSION:
         raise RuntimeError(

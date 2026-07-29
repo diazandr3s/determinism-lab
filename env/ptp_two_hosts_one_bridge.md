@@ -63,6 +63,35 @@ implied 690 ms. Nothing was ever buffered.
 including when the bridge had no PTP at all. Both stamps come from the same counter, so they agree
 with each other regardless of whether that counter agrees with anything else.
 
+## Validated one host at a time (Zhijin's method)
+
+**Phase 1 — T7000 alone (Mini's PTP stopped).** The bridge lost time entirely: `PTP_SYNC_STAT=0x0`,
+`FPGA_PTP_OFM=0`, `t0` = 25.8 s since reset. **The T7000 cannot supply the bridge's clock.** It
+cannot be fixed in isolation.
+
+**Phase 2 — Mini alone (its PTP restored and made persistent).** Correct, immediately:
+
+```
+PTP converged.
+t1 - t0        15.961 -> 16.388 ms over 11 min
+drift rate     +0.655 ppm      (was +36.6 ppm)
+```
+
+**16.4 ms is the physically correct answer** — readout 15.85 ms plus ~0.5 ms transmit — and it is
+what Zhijin predicted from the arithmetic on day one, when he pointed out that a span containing a
+16 ms readout cannot itself be 12 ms.
+
+Drift is **56× better** and still improving; the servo was mid-convergence after correcting an
+845 ms step (offset range −0.8 to +1.8 ms across the window, trending down). Expect it to settle
+further. 0.655 ppm is 57 ms/day, versus 3 s/day before.
+
+**Phase 3 — both hosts at once.** Not attempted. On the evidence it cannot be made correct for the
+T7000 by host configuration alone: the bridge takes PTP only from the Mini's port, so the T7000
+will always measure its own arrivals against the Mini's clock. The only route is to synchronise the
+two hosts to each other (chrony peering over the management LAN), which reduces the error to their
+mutual offset rather than eliminating it. Worth trying; not required for the demo, since the lab
+should run one bridge host at a time regardless.
+
 ## What this corrects
 
 `ptp/FINDINGS.md` (July) concluded **per-channel clock domains** from an experiment on the

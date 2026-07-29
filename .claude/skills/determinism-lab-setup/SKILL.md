@@ -90,6 +90,34 @@ Build failures that mean something specific, rather than "it broke":
 - `No rule to make target 'X'` — the build directory predates a new subdirectory. Re-run cmake.
 - `'cuda.h' file not found` in an editor but not on the device — that is the local language
   server lacking CUDA headers. Only the device build matters.
+- `undefined reference to vtable for holoscan::ops::<Op>` — the operator is *used* on a code path
+  the compiler always sees, but *linked* only inside an `if(HAVE_…)` block in CMakeLists. Move
+  the link line out of the guard. Availability and selection are different questions: an op with
+  no hololink dependency belongs in the unconditional link list even if only one front-end
+  calls it.
+
+### The configuration no bench machine builds
+
+Every machine here builds with the full capability set. So a capability-guard mistake compiles on
+every host you would normally try, and fails only on the leanest one — which is, by definition,
+the machine you do not have in front of you.
+
+```bash
+scripts/build_matrix.sh <host>       # full, no-roce, no-hololink
+```
+
+It builds three *real* deployments (not arbitrary flag combinations) in scratch directories and
+removes them on success, leaving `./build` untouched. Roughly three minutes.
+
+Run it after changing a `#ifdef HAVE_…` guard, a `target_link_libraries` block, or the set of
+operators an app constructs. It earns its keep immediately: merging the webcam app into the
+sensor-bridge one left the single graph naming `BayerDemosaicOp` in a branch a webcam host
+compiles but never takes, while that op was linked only under `HAVE_HOLOLINK`. All three bench
+hosts built and ran perfectly; `-DHAVE_HOLOLINK=OFF` failed at link.
+
+Its cleanup runs *inside* the container, and yours should too. The build runs as root there, so a
+plain `ssh … rm -rf` on a build tree emits several hundred `Permission denied` lines and deletes
+nothing.
 
 ## 4. Verify what actually got linked
 

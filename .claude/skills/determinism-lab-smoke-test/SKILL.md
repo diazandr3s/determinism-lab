@@ -134,3 +134,23 @@ newly-failing case looks unrelated to what you changed. In this project, fixing 
 routinely reveals a second, older bug that the first was masking — for instance, making a
 viewer's data path work for the first time can add enough real load to expose a buffer pool that
 was always too shallow.
+
+### A better-than-expected result deserves the same suspicion
+
+The score going *up* without a fix that explains it is evidence about the bench, not about your
+change — and it is more dangerous than a failure, because nobody investigates good news.
+
+Verifying the front-end merge, a full run came back 15/15 against a 10/15 baseline whose five
+failures were a known PTP topology problem nobody had fixed. Re-running the five host1 cases
+**alone** reproduced 0/5 immediately. The full suite had simply happened to run inside a window
+where the bridge was disciplined; the earlier cases' bring-up is part of what creates that window,
+so running the whole matrix can hide a fault that running one case exposes.
+
+So when a case flips from fail to pass and you did not fix its cause:
+
+```bash
+python3 scripts/smoke_test.py --hosts <n> --cases <the ones that changed>
+```
+
+A minute, and it tells you whether you fixed something or were lucky. Record which one it was —
+a flattering number nobody can reproduce is worse than a failure everybody understands.

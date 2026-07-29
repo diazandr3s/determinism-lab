@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch/stop the critical_path app on THIS devkit as a systemd unit, so it
 # survives the controlling SSH session. Driven by the Mac dashboard's /control API
-# (aggregator.py) for the fast-restart choreography: toggling Depth Anything load or
+# (dashboard/server/) for the fast-restart choreography: toggling Depth Anything load or
 # a knob is a clean stop + relaunch with new flags, with the dashboard trace persisting.
 #
 # Usage:

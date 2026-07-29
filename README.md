@@ -123,7 +123,10 @@ determinism-lab/
 │       │                         critical | ai | camviz | depthviz, joined by UCXX
 │       └── spike_greenctx_pinning/  Python spike used to establish green-context geometry
 ├── dashboard/
-│   ├── server/aggregator.py   runs on your laptop, pulls from every device over SSH
+│   ├── server/server.py       runs on your laptop — HTTP, SSE, the page
+│   ├── server/collector.py    pulls from every device over SSH, decodes, computes stats
+│   ├── server/control.py      acts ON devices: start/stop the app, probe what a box is
+│   ├── server/platform_profile.py  who is in the lab (registry) + what each platform IS
 │   ├── server/bench.py        registered experiments, fixed-N capture, benchmark driver
 │   └── web/index.html         single-file UI (uPlot), no build step
 ├── scripts/           run_app.sh (launcher), smoke_test.py, engine builds,
@@ -146,7 +149,7 @@ off the isolated cores. Zero dependencies beyond the Python standard library.
 
 ```bash
 # 1. Dashboard (on your laptop; SSH alias + key auth per device already configured)
-cd dashboard/server && python3 aggregator.py --hosts 1,2,3
+cd dashboard/server && python3 server.py
 #    then open http://localhost:8000
 
 # 2. Everything else is driven from the UI: pick a configuration, press Start.

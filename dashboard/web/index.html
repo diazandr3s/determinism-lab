@@ -58,10 +58,20 @@
   #settings input, #settings select { background: #12171e; color: var(--text);
              border: 1px solid var(--edge); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
   #settings input { min-width: 0; }
-  .hostrow, .addrow { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
-  .hostrow input.hname { width: 150px; }
-  .hostrow .hf { font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
-  .hostrow .hf i { color: var(--muted); font-style: normal; }
+  .addrow { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  /* One card per registered device. A flat list of four run-on rows is unreadable, and the card
+     boundary is also what makes "which Remove did I just press" unambiguous. */
+  .hostcard { background: #12171e; border: 1px solid var(--edge); border-radius: 8px;
+              padding: 10px 12px; margin: 8px 0; }
+  .hostcard .hf { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 3px 0; }
+  .hostcard .hf i { color: var(--muted); font-style: normal; width: 44px; flex: none; }
+  .hostcard .hf span { color: var(--text); }
+  .hostcard input.hname { flex: 1 1 auto; max-width: 240px; }
+  .hostbtns { display: flex; gap: 6px; margin-top: 9px; padding-top: 9px;
+              border-top: 1px solid var(--edge); }
+  /* Green once the name actually differs -- the button going from grey to green IS the signal
+     that there is something to save. */
+  .hostbtns .hsave:not([disabled]) { color: #3fb950; border-color: #23482c; background: #101b13; }
   .addgrid { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center;
              margin-top: 8px; }
   .addgrid label { font-size: 12px; color: var(--muted); }
@@ -528,16 +538,22 @@ function renderSettings() {
   const rows = Object.keys(last).map(Number).sort((a, b) => a - b).map(hid => {
     const p = profileOf(hid) || {};
     const esc = s => String(s || "").replace(/"/g, "&quot;");
-    return `<div class="hostrow" data-host="${hid}">` +
-      `<span class="hf"><i>Type:</i> ${p.device_family || "—"}</span>` +
-      `<span class="hf"><i>IP:</i> ${p.alias || "—"}</span>` +
-      `<span class="hf"><i>Name:</i> <input class="hname" value="${esc(p.name)}" ` +
-        `data-orig="${esc(p.name)}"></span>` +
-      // Rename starts disabled and enables on edit: a button that does nothing when pressed is
-      // worse than one that is visibly not offering anything.
-      `<button class="pagebtn hsave" disabled>Rename</button>` +
-      `<button class="pagebtn danger hdel">Remove</button>` +
-      `</div>`;
+    // The resolved address, not the ssh alias: "IP: mini" is not an IP. Falls back to whatever
+    // was typed if ssh config cannot resolve it.
+    const ip = p.address || p.alias || "—";
+    // One card per device rather than a flat row. Four devices of run-on text is unreadable, and
+    // the card is also what makes "which Remove button did I just press" unambiguous.
+    return `<div class="hostcard" data-host="${hid}">` +
+      `<div class="hf"><i>Type</i><span>${p.device_family || "—"}</span></div>` +
+      `<div class="hf"><i>IP</i><span>${ip}</span></div>` +
+      `<div class="hf"><i>Name</i><input class="hname" value="${esc(p.name)}" ` +
+        `data-orig="${esc(p.name)}"></div>` +
+      // Buttons on their own line, so a mis-click cannot land on Remove while reaching for a
+      // text field. Rename starts disabled and turns green once the name actually differs.
+      `<div class="hostbtns">` +
+        `<button class="pagebtn hsave" disabled>Rename</button>` +
+        `<button class="pagebtn danger hdel">Remove</button>` +
+      `</div></div>`;
   });
   document.getElementById("host-rows").innerHTML = rows.join("") ||
     `<p class="hint">No devices yet.</p>`;
@@ -547,7 +563,7 @@ function renderSettings() {
 // Enable Rename only once the name actually differs from what is stored.
 document.addEventListener("input", (e) => {
   if (!e.target.classList.contains("hname")) return;
-  const row = e.target.closest(".hostrow");
+  const row = e.target.closest(".hostcard");
   const btn = row && row.querySelector(".hsave");
   if (btn) btn.disabled = (e.target.value.trim() === e.target.dataset.orig.trim())
                           || !e.target.value.trim();
@@ -562,7 +578,7 @@ document.addEventListener("click", async (e) => {
   if (e.target.id === "settings-btn") return settingsOpen(true);
   if (e.target.id === "settings-close" || e.target.id === "settings-scrim") return settingsOpen(false);
 
-  const row = e.target.closest(".hostrow");
+  const row = e.target.closest(".hostcard");
   if (row && e.target.classList.contains("hsave")) {
     const hid = +row.dataset.host;
     const input = row.querySelector(".hname");
@@ -1939,7 +1955,7 @@ function gpuLoadHtml(h) {
   const gpus = h.gpus || [];
   if (!gpus.length) {
     const g = h.gpu_load || {};
-    if (g.util === undefined) return family;
+    if (g.util === undefined) return "";
     return gpuChip("GPU", g, "");
   }
   const measured = MEASURED_GPU_INDEX[+h.__hostId] ;

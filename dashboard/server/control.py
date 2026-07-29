@@ -20,6 +20,40 @@ from platform_profile import AI_MODELS, PROFILES, greenctx_split
 DEFAULT_AI_MODEL = "DA3-BASE"
 
 
+_addr_cache = {}
+
+
+def resolve_address(alias):
+    """The real IP behind an ssh alias, or the alias itself if it is already an address.
+
+    The registry stores WHAT YOU TYPED, which for the original three hosts is an ssh alias -- so
+    Settings showed "IP: mini", which is not an IP and not what anyone wants to read. The address
+    itself lives in ~/.ssh/config, and `ssh -G` is how you ask for it without connecting.
+
+    Deliberately NOT written back to the registry. It is derived, it changes when the ssh config
+    or DHCP changes, and one fewer place holding a management address on disk is worth having.
+
+    Cached because it is a per-render lookup that cannot change while the process runs without
+    someone editing ssh config, and shelling out per host per repaint would be silly.
+    """
+    if not alias:
+        return ""
+    if alias in _addr_cache:
+        return _addr_cache[alias]
+    host = alias.rsplit("@", 1)[-1]
+    out = host
+    try:
+        p = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True, timeout=6)
+        for line in p.stdout.splitlines():
+            if line.startswith("hostname "):
+                out = line.split(None, 1)[1].strip() or host
+                break
+    except (subprocess.SubprocessError, OSError):
+        pass  # no ssh, or a malformed config: fall back to whatever was typed
+    _addr_cache[alias] = out
+    return out
+
+
 def ssh_probe(alias):
     """Ask a machine what GPU and board it is. Read-only, short timeout, never raises.
 

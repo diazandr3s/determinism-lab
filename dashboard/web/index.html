@@ -1618,18 +1618,37 @@ function esc(s) {
 // Live GPU duty cycle for the measurement GPU, sampled by the aggregator every 5 s. This is the
 // direct answer to "is the AI workload actually loading the GPU?" — it is how we found that the
 // antagonist only reaches ~10% because it is frame-rate limited.
+// Which MACHINE this is, as opposed to which GPU is in it.
+//
+// The tab says whatever the host has been named -- and once names are editable, a tab reading
+// "bench-3" tells you nothing about what the numbers mean. Device family does: an SM count, a
+// green-context granularity and a frame budget all follow from it, and "why is the Mini slower"
+// is not a sensible question until you can see that it IS a Mini.
+//
+// Served by the aggregator (platform_profile.py), not derived in the browser, so it stays in step
+// with the geometry the same profile supplies.
+function deviceFamilyChip(hostId) {
+  const p = profileOf(hostId);
+  if (!p || !p.device_family) return "";
+  return `<span class="gpuload tip" data-tip="Device family, from the lab's host profile.&#10;` +
+    `This is the ARCHITECTURE, not the name you gave the machine -- the SM count, the ` +
+    `green-context step size and the realistic frame budget all follow from it.">` +
+    `<b>${p.device_family}</b></span>`;
+}
+
 function gpuLoadHtml(h) {
   // One readout PER GPU. The T7000 has two (Thor iGPU + RTX PRO 6000) and a single anonymous
   // "GPU" figure hid that completely -- which matters, because the iGPU-graphics plan depends on
   // there being a second device to move rendering onto. Hovering names the device.
+  const family = deviceFamilyChip(+h.__hostId);
   const gpus = h.gpus || [];
   if (!gpus.length) {
     const g = h.gpu_load || {};
-    if (g.util === undefined) return "";
-    return gpuChip("GPU", g, "");
+    if (g.util === undefined) return family;
+    return family + gpuChip("GPU", g, "");
   }
   const measured = MEASURED_GPU_INDEX[+h.__hostId] ;
-  return gpus.map(g => {
+  return family + gpus.map(g => {
     // Short label: the marketing names are far too long for a header chip.
     const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
     const isMeasured = measured === undefined || g.index === measured;

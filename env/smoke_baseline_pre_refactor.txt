@@ -1,0 +1,22 @@
+[ RUN  ] host1/baseline                     [ FAIL ] host1/baseline                        26s  missing spans: transport  (n=400 spans={compute,prep})
+[ RUN  ] host1/load                         [ FAIL ] host1/load                            27s  missing spans: transport  (n=400 spans={ai,compute,prep})
+[ RUN  ] host1/load+cam+depth               [ FAIL ] host1/load+cam+depth                  27s  missing spans: transport  (n=400 spans={ai,compute,prep})
+[ RUN  ] host1/dist+load                    [ FAIL ] host1/dist+load                       28s  missing spans: transport  (n=400 spans={ai,compute,prep})
+[ RUN  ] host1/dist+load+viewers            [ FAIL ] host1/dist+load+viewers               29s  missing spans: transport  (n=400 spans={ai,compute,prep})
+[ RUN  ] host2/baseline                     [  OK  ] host2/baseline                        27s  n=400 spans={compute,prep,transport}
+[ RUN  ] host2/load                         [  OK  ] host2/load                            27s  n=400 spans={ai,compute,prep,transport}
+[ RUN  ] host2/load+cam+depth               [  OK  ] host2/load+cam+depth                  27s  n=400 spans={ai,compute,prep,transport}
+[ RUN  ] host2/dist+load                    [  OK  ] host2/dist+load                       28s  n=400 spans={ai,compute,prep,transport}
+[ RUN  ] host2/dist+load+viewers            [  OK  ] host2/dist+load+viewers               28s  n=400 spans={ai,compute,prep,transport}
+[ RUN  ] host3/baseline                     [  OK  ] host3/baseline                        24s  n=400 spans={compute,prep}
+[ RUN  ] host3/load                         [  OK  ] host3/load                            25s  n=400 spans={ai,compute,prep}
+[ RUN  ] host3/load+cam+depth               [  OK  ] host3/load+cam+depth                  25s  n=400 spans={ai,compute,prep}
+[ RUN  ] host3/dist+load                    [  OK  ] host3/dist+load                       26s  n=400 spans={ai,compute,prep}
+[ RUN  ] host3/dist+load+viewers            [  OK  ] host3/dist+load+viewers               26s  n=400 spans={ai,compute,prep}
+
+10/15 passed in 406s
+  FAIL host1/baseline: missing spans: transport  (n=400 spans={compute,prep})
+  FAIL host1/load: missing spans: transport  (n=400 spans={ai,compute,prep})
+  FAIL host1/load+cam+depth: missing spans: transport  (n=400 spans={ai,compute,prep})
+  FAIL host1/dist+load: missing spans: transport  (n=400 spans={ai,compute,prep})
+  FAIL host1/dist+load+viewers: missing spans: transport  (n=400 spans={ai,compute,prep})

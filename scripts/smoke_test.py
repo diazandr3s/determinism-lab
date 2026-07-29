@@ -41,6 +41,7 @@ Exit status is 0 only if every case passed, so it can gate a deploy.
 import argparse
 import base64
 import struct
+import pathlib
 import subprocess
 import sys
 import time
@@ -371,6 +372,20 @@ def main():
                 skip = "" if viewers_possible(h, c) else "   [viewers ignored: headless]"
                 print(f"    {c.name:20s} expect={{{','.join(sorted(expected_spans(h, c)))}}}{skip}")
         return 0
+
+    # PRE-FLIGHT: does the Python mirror still match the C++ that writes the records?
+    #
+    # Cheap, local, and it runs before anything is launched, because THIS SCRIPT was one of the
+    # five things a wire-format bump broke: it read 64-byte records with a 56-byte stride and
+    # manufactured a phantom `ai` span, which read as a regression in unrelated work. A smoke test
+    # that misreports because it cannot parse the file is worse than no smoke test.
+    rc = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent
+                                             / "check_wire_agreement.py")],
+                        capture_output=True, text=True)
+    if rc.returncode != 0:
+        print(rc.stdout + rc.stderr, end="")
+        print("\nRefusing to run: this script cannot trust what it reads. Fix the mirror first.")
+        return 1
 
     results = []
     t_start = time.time()

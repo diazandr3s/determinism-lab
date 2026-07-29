@@ -82,6 +82,11 @@
   .notsetup { margin: 40px 18px; padding: 26px; border: 1px dashed var(--edge); border-radius: 10px;
               text-align: center; color: var(--muted); }
   .notsetup b { display: block; color: var(--text); font-size: 15px; margin-bottom: 8px; }
+  /* Experiments page: one block per device, all visible at once. Comparing what is queued on two
+     machines is the normal reason to be here, so a tab strip would hide the point. */
+  .expblock { margin: 16px 18px; border: 1px solid var(--edge); border-radius: 10px;
+              background: var(--panel); padding: 4px 14px 14px; }
+  .expblock h3 { margin: 12px 0 2px; font-size: 14px; }
   .danger { color: #f2707a; border-color: #4a2226 !important; }
   #probe-result { margin: 6px 0; white-space: pre-wrap; }
   /* Device family, left of Status. Deliberately understated: it is context for reading
@@ -810,7 +815,10 @@ function mkPane(hostId) {
     <div id="panebody-${hostId}">
       <div class="tags" id="tags-${hostId}"></div>
       <div class="controls" id="controls-${hostId}"></div>
-      <div id="bench-${hostId}"></div>
+      <!-- The benchmark section used to sit here. It now lives on the Experiments page:
+           registering a sweep and watching a live latency chart are different activities, and
+           having the form between the controls and the flow diagram meant scrolling past a
+           thing you were not using to reach the thing you were. -->
       <div class="flow" id="flow-${hostId}"></div>
       <div class="mtabs" id="mtabs-${hostId}"></div>
       ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
@@ -831,6 +839,22 @@ function mkPane(hostId) {
     histP: document.getElementById(`hist-p-${hostId}`),
     histA: document.getElementById(`hist-a-${hostId}`),
   };
+}
+
+// One block per device on the Experiments page. The benchmark markup itself is unchanged and
+// still addressed as `bench-<id>`; only where that element hangs has moved, so refreshBench and
+// every handler inside it keep working exactly as they did.
+//
+// All devices are shown at once rather than following the Hosts tab selection: comparing what is
+// queued on one machine with what is queued on another is the normal reason to be on this page,
+// and a tab strip here would hide exactly that.
+function mkExpBlock(hostId) {
+  const el = document.createElement("section");
+  el.className = "expblock";
+  el.id = `expblock-${hostId}`;
+  el.innerHTML = `<h3 id="expname-${hostId}">${hostName(hostId)}</h3>` +
+                 `<div id="bench-${hostId}"></div>`;
+  document.getElementById("experiments-body").appendChild(el);
 }
 
 function mkTab(hostId) {
@@ -1003,10 +1027,26 @@ function drawHist(canvas, vals, p99, color) {
   ctx.fillStyle = "#f778ba"; ctx.fillText("p99", Math.min(W - 24, px + 3), 12);
 }
 
+// Anything registered and not yet run, on any device. The dot exists because the whole point of
+// a queue is that you fill it on one page and go back to watching another -- and an experiment
+// you forgot to press Run on looks identical to one that has not finished.
+//
+// A RUNNING queue does not count as pending: it is already doing what you asked, and a flashing
+// reminder for something in progress is noise.
+function updatePendingDot(hosts) {
+  const pending = Object.values(hosts).some(h => {
+    const b = h.bench;
+    return b && b.queue && b.queue.length && !(b.run && b.run.active);
+  });
+  const dot = document.getElementById("pending-dot");
+  if (dot && dot.hidden === pending) dot.hidden = !pending;
+}
+
 function render(msg) {
+  updatePendingDot(msg.hosts);
   for (const [hid, h] of Object.entries(msg.hosts)) {
     const hostId = +hid;
-    if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); }
+    if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); mkExpBlock(hostId); }
     if (activeHost === null) setActive(hostId);
     const p = panes[hostId];
     // Keep showing what the user asked for until the probe confirms it (or we time out and let
@@ -1021,6 +1061,9 @@ function render(msg) {
     // from Settings shows up -- the next payload carries the new name and the tab follows.
     const tn = document.getElementById(`tab-name-${hostId}`);
     if (tn && tn.textContent !== hostName(hostId)) tn.textContent = hostName(hostId);
+    // The Experiments heading carries the same name, so a rename shows in both places.
+    const en = document.getElementById(`expname-${hostId}`);
+    if (en && en.textContent !== hostName(hostId)) en.textContent = hostName(hostId);
     if (!ui[hostId]) {
       // first sight: seed the desired config from whatever's actually running. `desired` is what
       // the buttons show (sticky); `applied` is what the running pipeline was last (re)started

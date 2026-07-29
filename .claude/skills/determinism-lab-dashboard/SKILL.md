@@ -5,6 +5,19 @@ description: Run and maintain the Determinism Lab dashboard - the aggregator tha
 
 # Running the Determinism Lab dashboard
 
+**This is step one for a new lab.** The dashboard holds the device registry, so until it is
+running there is nowhere to put a machine. The order is: run this → add the device in
+**Settings → Add New Host Device** → `determinism-lab-onboard` → `-setup` → `-build-engines` →
+`-smoke-test` → measure. The Quick start in `determinism-lab/README.md` walks it end to end.
+
+Prerequisites are **Python 3.9+ and passwordless SSH to each device**, and nothing else — no pip,
+no virtualenv, no node. A demo that will not start because a dependency moved is not a demo.
+
+```bash
+ssh-copy-id <user>@<device-ip>     # once per device
+ssh <user>@<device-ip> hostname    # must print with no prompt before the UI can reach it
+```
+
 The dashboard runs on a **workstation**, not on the devices. Devices only append to local files;
 the aggregator reaches out over SSH, tails those files, and serves the UI. That asymmetry is
 deliberate — devkits often cannot route back to the workstation, and the measurement host should

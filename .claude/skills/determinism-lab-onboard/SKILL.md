@@ -13,6 +13,32 @@ establishes.
 Work in this order. Each step's output decides the next one, so resist the urge to skip ahead
 to building.
 
+## 0. Is it registered in the dashboard? Check FIRST
+
+The dashboard holds the lab's device registry. A machine that is not in it will never appear in
+the UI no matter how perfectly the rest of this goes — thirty seconds here saves discovering that
+after an hour of building.
+
+```bash
+python3 - <<'PY'
+import sys; sys.path.insert(0, "determinism-lab/dashboard/server")
+import platform_profile as pp
+for h in pp.load_registry():
+    print(f"  {h.host_id}  {h.name:12} {h.alias:24} {h.family or '(unrecognised)':22} "
+          f"setup_complete={h.setup_complete}")
+PY
+```
+
+- **Present?** Note its `host_id`. Everything downstream uses it — `--host-id`, run filenames, and
+  the wire record's host byte. Carry on to step 1.
+- **Absent?** Register it before continuing, preferably the way a user would: start the dashboard
+  (`cd determinism-lab/dashboard/server && python3 server.py`) and use **Settings → Add New Host
+  Device**. Adding the entry to `env/registry.json` directly works too — same file.
+
+Do **not** set `setup_complete` by hand. It flips on its own the first time the machine produces
+records, and that is the only version of the flag that stays honest: data is the proof that the
+source synced, cmake configured, the binaries built and — on a bridge host — PTP converged.
+
 ## 1. Reach the machine
 
 You need passwordless SSH and passwordless `sudo` (the launcher uses `systemd-run` and
@@ -138,7 +164,21 @@ Onboarding is complete when you can state, with evidence:
 - what the image supports (RoCE / CoE / neither)
 - whether it has a display, and whether the kernel is RT
 
-Then continue with `determinism-lab-setup` to build the apps.
+Then continue down the chain. This skill builds the **container image**, which is per-machine and
+built once; the next one builds the **apps**, which are rebuilt whenever the source changes. That
+is the whole distinction between them, and it is worth knowing before wondering which you need.
+
+| next | skill | |
+|---|---|---|
+| → | `determinism-lab-setup` | sync source, configure cmake, build the apps, verify what linked |
+| → | `determinism-lab-build-engines` | TensorRT engines for **this GPU's architecture** |
+| → | `determinism-lab-smoke-test` | prove every combination on this machine produces its spans |
+
+The dashboard needs no further action: the device's pane stops saying "New host device. Please
+set up using agents." by itself, the moment records arrive.
+
+If anything above misbehaves, `determinism-lab-troubleshoot` maps symptoms to causes. It is
+deliberately outside this sequence — it is what you reach for when the sequence broke.
 
 ## Adding a genuinely new platform class
 

@@ -66,8 +66,29 @@ with each other regardless of whether that counter agrees with anything else.
 ## Validated one host at a time (Zhijin's method)
 
 **Phase 1 — T7000 alone (Mini's PTP stopped).** The bridge lost time entirely: `PTP_SYNC_STAT=0x0`,
-`FPGA_PTP_OFM=0`, `t0` = 25.8 s since reset. **The T7000 cannot supply the bridge's clock.** It
-cannot be fixed in isolation.
+`FPGA_PTP_OFM=0`, `t0` = 25.8 s since reset.
+
+I first wrote this up as *"the T7000 cannot supply the bridge's clock"*, which Zhijin rightly called
+absurd. It is not a property of the T7000. **The bridge has ONE PTP client and it is attached to one
+port.** Packet capture, with a clean stable grandmaster on each side:
+
+```
+Mini's port,  12 s:   74 pkts from 00:00:5e:00:53:02  (the Mini, master)
+                      23 pkts from 00:00:5e:00:53:01  (THE BRIDGE, answering)
+
+T7000's port, 12 s:   42 pkts from 00:00:5e:00:53:03  (the T7000, master)
+                       0 pkts from the bridge
+```
+
+The bridge answers PTP on the Mini's port and is silent on the T7000's. Consistent with the
+register map, which has a single board-level PTP block — `FPGA_PTP_CTRL` 0x104,
+`FPGA_PTP_PROFILE` 0x108, `FPGA_PTP_DOMAIN` 0x11C — not one per port.
+
+Cabling on the T7000 is correct and was verified: the HSB (192.168.0.3) routes over
+`enP4p3s0f1np1`, which is exactly the interface `ptp4l` runs on, and it is the only SFP port up.
+
+**So whichever host is on the PTP-attached port owns the bridge's clock, and the other host
+inherits it.** Today that is the Mini. That is a property of the bridge, not of either host.
 
 **Phase 2 — Mini alone (its PTP restored and made persistent).** Correct, immediately:
 
@@ -85,12 +106,25 @@ Drift is **56× better** and still improving; the servo was mid-convergence afte
 845 ms step (offset range −0.8 to +1.8 ms across the window, trending down). Expect it to settle
 further. 0.655 ppm is 57 ms/day, versus 3 s/day before.
 
-**Phase 3 — both hosts at once.** Not attempted. On the evidence it cannot be made correct for the
-T7000 by host configuration alone: the bridge takes PTP only from the Mini's port, so the T7000
-will always measure its own arrivals against the Mini's clock. The only route is to synchronise the
-two hosts to each other (chrony peering over the management LAN), which reduces the error to their
-mutual offset rather than eliminating it. Worth trying; not required for the demo, since the lab
-should run one bridge host at a time regardless.
+**Phase 3 — making the T7000 correct.** Three routes, cheapest first:
+
+1. **Swap the cables.** Put the T7000 on the port the bridge does PTP on. It then owns the bridge's
+   clock and its photon→memory is correct, exactly as the Mini's is today. Thirty seconds, fully
+   reversible, and it also *proves* the port theory: if PTP follows the cable, it is the port; if it
+   stays with the Mini, it is something host-side. **This is the test to run next.**
+2. **Synchronise the two hosts' system clocks to each other** (chrony peering over the management
+   LAN). Then it stops mattering which host owns the bridge clock, because both agree. Bounds the
+   error at their mutual offset — sub-0.1 ppm with chrony, versus the 36 ppm seen here.
+3. **Ask whether the second port's PTP can be enabled.** The registers exist (0x104 / 0x108 /
+   0x11C). If it is a configuration bit rather than a hardware binding, both ports could run PTP.
+
+Not required for the demo either way: one bridge host at a time remains the right operating rule.
+
+A correction worth recording: I also briefly reconfigured the T7000 as a PTP *slave*, on the
+mistaken reading that `"LISTENING to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES"` meant it had been
+a slave. It does not — that is the normal startup path for a lone master, which hears no better
+clock and promotes itself. The bridge does **not** relay PTP between its ports, so the two hosts
+are in separate domains and July's per-channel conclusion was right about that much.
 
 ## What this corrects
 

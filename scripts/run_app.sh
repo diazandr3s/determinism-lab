@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch/stop the critical_under_load app on THIS devkit as a systemd unit, so it
+# Launch/stop the critical_path app on THIS devkit as a systemd unit, so it
 # survives the controlling SSH session. Driven by the Mac dashboard's /control API
 # (aggregator.py) for the fast-restart choreography: toggling Depth Anything load or
 # a knob is a clean stop + relaunch with new flags, with the dashboard trace persisting.
@@ -11,10 +11,10 @@
 set -u
 
 ACTION="${1:-start}"; shift || true
-UNIT=cul-app
-# Topology: DISTRIBUTED=1 runs the critical_ucxx TWO-PROCESS build (role critical + role ai,
+UNIT=critical-path
+# Topology: DISTRIBUTED=1 runs the critical_path_distributed TWO-PROCESS build (role critical + role ai,
 # joined by the holohub UCXX operators over CUDA IPC) instead of the single-process
-# critical_under_load. Two extra units, so stop_app has to clean up all three.
+# critical_path. Two extra units, so stop_app has to clean up all three.
 DISTRIBUTED="${DISTRIBUTED:-}"
 # CUDA MPS. Host-level state like gdm, not an app flag: clients bind to MPS when their CUDA
 # context is created, so the daemon must already be up before the apps start. Verified on this
@@ -23,10 +23,14 @@ DISTRIBUTED="${DISTRIBUTED:-}"
 MPS="${MPS:-}"
 MPS_PIPE_DIR=/tmp/nvidia-mps
 MPS_LOG_DIR=/var/log/nvidia-mps
-UNIT_CRIT=ucxx-critical
-UNIT_AI=ucxx-ai
-UNIT_CAM=ucxx-cam
-UNIT_DEPTH=ucxx-depth
+UNIT_CRIT=dist-critical
+UNIT_AI=dist-ai
+UNIT_CAM=dist-cam
+UNIT_DEPTH=dist-depth
+# Unit names before 2026-07-29, torn down by stop_app so a host that ran the old launcher does
+# not keep a container holding the camera or the RoCE queue pair. Safe to delete once every
+# device has been through one stop with this version.
+LEGACY_UNITS="cul-app ucxx-critical ucxx-ai ucxx-cam ucxx-depth"
 UCXX_PORT="${UCXX_PORT:-13337}"
 HOST_ID="${HOST_ID:-1}"
 GPU="${GPU:-0}"
@@ -91,7 +95,7 @@ stop_mps() {
 stop_app() {
   # Always tear down BOTH topologies: the user can switch between them, and a leftover
   # container from the other one would hold the camera / the RoCE queue pair.
-  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH"; do
+  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH" $LEGACY_UNITS; do
     sudo systemctl stop "$u" 2>/dev/null || true
     sudo systemctl reset-failed "$u" 2>/dev/null || true
     docker rm -f "$u" 2>/dev/null || true
@@ -316,7 +320,7 @@ case "$ACTION" in
         -v /sys/kernel/mm/hugepages:/sys/kernel/mm/hugepages -v "$HOME_DIR":/work
         -e CUDA_VISIBLE_DEVICES=0
         -e UCX_TLS=all "${MPS_ARGS[@]}")
-      DIST_BIN=/work/build/apps/critical_ucxx/critical_ucxx
+      DIST_BIN=/work/build/apps/critical_path_distributed/critical_path_distributed
       # role critical: owns the camera, writes the metrics the dashboard tails.
       sudo systemd-run --unit="$UNIT_CRIT" --collect \
         docker run --rm --name "$UNIT_CRIT" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
@@ -410,7 +414,7 @@ case "$ACTION" in
         -e NVIDIA_VISIBLE_DEVICES=all -e CUDA_VISIBLE_DEVICES="$GPU" \
         --ipc=host --pid=host "${MPS_ARGS[@]}" \
         hololink-demo:2.7.0 \
-        /work/build/apps/critical_under_load/critical_under_load \
+        /work/build/apps/critical_path/critical_path \
         --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
         --host-id "$HOST_ID" "$@"
     echo "started (host_id=$HOST_ID gpu=$GPU frames=$FRAMES flags=$*)"

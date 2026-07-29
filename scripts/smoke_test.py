@@ -271,7 +271,7 @@ def read_ai_stream(alias, host_id, n_records=200):
 
 
 def roles_active(alias, distributed):
-    units = ["ucxx-critical", "ucxx-ai", "ucxx-cam", "ucxx-depth"] if distributed else ["cul-app"]
+    units = ["dist-critical", "dist-ai", "dist-cam", "dist-depth"] if distributed else ["critical-path"]
     rc, out = sh(alias, "; ".join(f"printf '%s ' $(systemctl is-active {u} 2>/dev/null)"
                                   for u in units))
     return dict(zip(units, out.split()))
@@ -313,14 +313,14 @@ def run_case(host: Host, case: Case, settle: int, verbose: bool):
     dead = [u for u, s in active.items() if s != "active"]
     # Viewer roles are only expected when this host can actually present.
     if case.distributed:
-        want_units = ["ucxx-critical"]
+        want_units = ["dist-critical"]
         if case.load:
-            want_units.append("ucxx-ai")
+            want_units.append("dist-ai")
         if viewers_possible(host, case):
             if case.cam:
-                want_units.append("ucxx-cam")
+                want_units.append("dist-cam")
             if case.depth and case.load:
-                want_units.append("ucxx-depth")
+                want_units.append("dist-depth")
         dead = [u for u in want_units if active.get(u) != "active"]
 
     want = expected_spans(host, case)

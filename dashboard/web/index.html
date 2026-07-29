@@ -378,7 +378,7 @@ const HOST_CAPS = {
 // `distributed` here is only a FALLBACK for the moment before the host has been probed. The
 // authoritative answer is h.distributed_built, which the aggregator reads off the machine.
 //
-// This entry used to be hardcoded false with the note "critical_ucxx is only built where the HSB
+// This entry used to be hardcoded false with the note "critical_path_distributed is only built where the HSB
 // stack is". That was true when written and later simply wrong: the webcam host got the
 // distributed build, runs both distributed smoke cases, and still had the button greyed out --
 // the UI was refusing a capability the machine actually had. Ask the host, do not assume.
@@ -751,7 +751,7 @@ function render(msg) {
       // button is what actually applies `desired`. dirty = desired != applied (see isDirty).
       const seed = {
         load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
-        distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_ucxx)
+        distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_path_distributed)
         mps: !!h.mps,                     // CUDA MPS (host daemon; restart-gated)
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
@@ -1096,7 +1096,7 @@ function refresh(hostId) {
   // Probe wins; the static table only covers the gap before the first probe lands.
   const distOk = (h.distributed_built === null || h.distributed_built === undefined)
     ? cap.distributed : h.distributed_built;
-  if (!distOk) d.distributed = false;  // no critical_ucxx build on this machine
+  if (!distOk) d.distributed = false;  // no critical_path_distributed build on this machine
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
   const primaryLabel = running ? "Restart" : "Start";
@@ -1927,7 +1927,7 @@ function stop(hostId) {
 function ctl(hostId, action, d) {
   // Determinism knobs: the merged "Real-Time CPU" button is K1+K2; Green Context is K3. Sent as
   // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. `distributed` selects the
-  // critical_ucxx two-process build instead of critical_under_load (aggregator -> DISTRIBUTED).
+  // critical_path_distributed two-process build instead of critical_path (aggregator -> DISTRIBUTED).
   const ks = [];
   if (d.rtos) ks.push("k1");      // RT scheduling policy
   if (d.pin) ks.push("k2");       // dedicated worker threads + core affinity

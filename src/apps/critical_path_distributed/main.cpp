@@ -1,5 +1,9 @@
 /*
- * critical_ucxx: the V2 architecture of the Determinism Lab demo, done properly.
+ * critical_path_distributed: the SAME measured pipeline as critical_path, split across processes.
+ *
+ * Named for what it is rather than for how the processes talk to each other -- it was
+ * `critical_path_distributed` until 2026-07-29, which named the transport, an implementation detail that
+ * could change without changing anything a reader cares about.
  *
  * TWO ORDINARY HOLOSCAN APPLICATIONS, one per role, with the holohub UCXX operators carrying the
  * frame between them:
@@ -32,8 +36,8 @@
  *     failed).
  *
  * Launch (critical listens; start it first, then attach the AI app):
- *   critical_ucxx --role critical --ucxx-port 13337 [--metrics-dir ...]
- *   critical_ucxx --role ai       --ucxx-host 127.0.0.1 --ucxx-port 13337
+ *   critical_path_distributed --role critical --ucxx-port 13337 [--metrics-dir ...]
+ *   critical_path_distributed --role ai       --ucxx-host 127.0.0.1 --ucxx-port 13337
  *
  * STATUS (2026-07-26): WORKING AND MEASURED.
  *
@@ -87,7 +91,7 @@
 #include <thread>
 
 // Sensor-bridge BRING-UP only. The receiver and CSI-converter headers that used to be here went
-// with the ingest chain into src/capture, so like critical_under_load this file no longer names a
+// with the ingest chain into src/capture, so like critical_path this file no longer names a
 // single hololink operator.
 #ifdef HAVE_HOLOLINK
 #include "capture/bridge_bringup.hpp"
@@ -143,7 +147,7 @@ struct Config {
     std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
     int32_t ai_input_size = 714;
     std::string metrics_file;
-    // Same convention as critical_under_load so the dashboard can discover these runs: given a
+    // Same convention as critical_path so the dashboard can discover these runs: given a
     // directory, write <dir>/run_<ts>_host<N>.bin plus a .json sidecar describing the config.
     std::string metrics_dir;
     std::string ai_metrics_file;
@@ -220,7 +224,7 @@ public:
      *
      * This class used to hold compose_v4l2() and compose_hsb(), ~300 lines that built the same
      * shape twice -- ingest, prep stamp, kernel, instrumentation, UCXX tee -- differing only in
-     * how pixels arrived. That is the identical duplication critical_under_load carried until
+     * how pixels arrived. That is the identical duplication critical_path carried until
      * UsbBaselineApp was deleted, and it had the identical consequence: the webcam path's UCXX
      * sender needed tensor_name="frame" and nobody noticed for months, because the HSB copy emits
      * unnamed tensors and worked. Every frame was dropped with "No sendable buffer found in input
@@ -773,7 +777,7 @@ int main(int argc, char** argv)
                                             : determinism_lab::hsb_source_code();
         run.gpu_target = determinism_lab::gpu_target_code();
         // These four are reported exactly as they were before this shared the writer with
-        // critical_under_load. knobs=0 is questionable -- the knobs ARE applied a few lines below
+        // critical_path. knobs=0 is questionable -- the knobs ARE applied a few lines below
         // -- and load=true is a statement about the topology (the AI role is a separate process
         // that run_app.sh starts) rather than about a flag on this command line. Both are left
         // alone deliberately: changing what a run REPORTS moves numbers on the dashboard, and
@@ -842,7 +846,7 @@ int main(int argc, char** argv)
         // Everything the capture layer needs. The sensor-bridge fields stay null on the webcam
         // path, where no bridge is brought up at all.
         determinism_lab::CaptureConfig capture_cfg;
-        // `--source` here predates `--transport` in critical_under_load and names the same thing
+        // `--source` here predates `--transport` in critical_path and names the same thing
         // in older words. Map rather than rename, because run_app.sh and the dashboard both pass
         // --source and a flag rename is a bigger change than this refactor should carry.
         //
@@ -871,7 +875,7 @@ int main(int argc, char** argv)
         const bool needs_bridge = (capture_cfg.transport != "v4l2");
 #ifndef HAVE_HOLOLINK
         if (needs_bridge) {
-            std::cerr << "critical_ucxx was built without the HSB front-end; use --source v4l2"
+            std::cerr << "critical_path_distributed was built without the HSB front-end; use --source v4l2"
                       << std::endl;
             return EXIT_FAILURE;
         }
@@ -901,7 +905,7 @@ int main(int argc, char** argv)
         auto app = holoscan::make_application<CriticalApp>(cfg, capture_cfg);
         app->enable_metadata(true);
         // The measured role, so this matters most: without it this build ran the default greedy
-        // scheduler while critical_under_load ran the busy-poll EventBasedScheduler, and the two
+        // scheduler while critical_path ran the busy-poll EventBasedScheduler, and the two
         // topologies' numbers were being compared as though the apparatus were identical.
         determinism_lab::configure_scheduler(*app);
         app->run();

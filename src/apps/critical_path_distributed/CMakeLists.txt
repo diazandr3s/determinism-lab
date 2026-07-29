@@ -5,9 +5,9 @@
 # Built on EVERY host. The V4L2 front-end and the whole UCXX/inference/benchmark tail need no
 # hololink at all; only the HSB/RoCE front-end is conditional. Gating the whole app on RoCE would
 # have excluded exactly the hosts (Spark, Mini) that the V4L2 path exists to serve.
-add_executable(critical_ucxx main.cpp)
+add_executable(critical_path_distributed main.cpp)
 
-target_link_libraries(critical_ucxx
+target_link_libraries(critical_path_distributed
   PRIVATE
     holoscan::core
     holoscan::ops::format_converter
@@ -35,11 +35,11 @@ target_link_libraries(critical_ucxx
 # hololink link lines and its own HAVE_ROCE / HAVE_COE decisions -- so which receiver this binary
 # can use is settled in exactly one place instead of being restated per app.
 if(HAVE_HOLOLINK)
-  target_link_libraries(critical_ucxx
+  target_link_libraries(critical_path_distributed
     PRIVATE
       hololink::common
       hololink::core
       hololink::sensors::native_imx274_camera_sensor
   )
-  target_compile_definitions(critical_ucxx PRIVATE HAVE_HOLOLINK=1)
+  target_compile_definitions(critical_path_distributed PRIVATE HAVE_HOLOLINK=1)
 endif()

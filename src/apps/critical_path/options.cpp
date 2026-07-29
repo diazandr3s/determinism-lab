@@ -1,4 +1,4 @@
-#include "apps/critical_under_load/options.hpp"
+#include "apps/critical_path/options.hpp"
 
 #include <fstream>
 #include <iostream>

@@ -1,5 +1,5 @@
 /*
- * What critical_under_load can be asked to do, and how to read it off a command line.
+ * What critical_path can be asked to do, and how to read it off a command line.
  *
  * WHY THIS IS ITS OWN FILE
  * ------------------------
@@ -13,7 +13,7 @@
  * else-if chain inside a function that also retained CUDA contexts. Now it is a struct you can
  * read in one screen and a table next to it.
  *
- * The hazard this arrangement is meant to keep visible: critical_ucxx must ACCEPT every flag
+ * The hazard this arrangement is meant to keep visible: critical_path_distributed must ACCEPT every flag
  * run_app.sh passes, because the launcher hands the same list to both topologies. It does not
  * have to act on them, but a flag missing from its table is not ignored -- glibc resolves unknown
  * long options by PREFIX, so `--load` once silently became `--load-core`, ate the next argv token

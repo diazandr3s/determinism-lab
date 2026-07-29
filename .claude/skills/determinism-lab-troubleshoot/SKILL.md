@@ -15,7 +15,7 @@ dashboard will only ever tell you *that* something failed.
 
 ```bash
 # single-process app
-ssh <host> 'systemctl is-active cul-app; sudo journalctl -u cul-app --since "-5 min" --no-pager -o cat | tail -30'
+ssh <host> 'systemctl is-active critical-path; sudo journalctl -u critical-path --since "-5 min" --no-pager -o cat | tail -30'
 
 # distributed roles
 ssh <host> 'for u in ucxx-critical ucxx-ai ucxx-cam ucxx-depth; do

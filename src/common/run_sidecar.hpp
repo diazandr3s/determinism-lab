@@ -17,7 +17,7 @@
  * One writer means the sidecar cannot disagree with itself about what a run is.
  *
  * NOTE ON VALUES: this shares the FORMAT, not the values. Each caller fills the fields exactly as
- * it did before, including where a value looks questionable (critical_ucxx reports knobs=0 even
+ * it did before, including where a value looks questionable (critical_path_distributed reports knobs=0 even
  * when knobs are applied). Changing what a run reports is a decision about the dashboard, not a
  * refactor, and belongs in its own commit where it can be seen.
  */

@@ -32,8 +32,9 @@ strays after repeated restarts.
 
 ## Add a machine
 
-**One entry in `dashboard/server/platform_profile.py`.** That is the whole edit — the browser is
-*told* the machine's geometry, so `index.html` carries no per-host table at all.
+**One entry in `dashboard/server/platform_profile.py`.** That is the whole edit, for the whole
+lab: the browser is *told* the machine's geometry (so `index.html` carries no per-host table at
+all), and `scripts/smoke_test.py` derives its test matrix from the same entry.
 
 | Field | Holds | Needed when |
 |---|---|---|

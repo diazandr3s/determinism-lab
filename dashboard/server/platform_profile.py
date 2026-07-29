@@ -82,6 +82,18 @@ class PlatformProfile:
     # CUDA_VISIBLE_DEVICES=0 selects the dGPU, which nvidia-smi enumerates as 1.
     nvsmi_index: int = 0
 
+    # ---- workload sizing, shared with the smoke test ------------------------------------------
+    # NOT cosmetic. The N-body default of 32768 is a dGPU number; on a Thor iGPU it blows the
+    # frame budget so hard that every span inflates from queueing (prep 1.1 ms -> 34.6 ms), and a
+    # test using it would "fail" a perfectly healthy machine.
+    bodies: int = 32768
+    ai_size: int = 714
+
+    # FALLBACK only -- display presence is PROBED at run time, because it is not a fixed property
+    # of the machine: the lab has a control that stops the desktop to free the measurement GPU.
+    # A static flag reports a failure when an operator has deliberately turned graphics off.
+    has_display: bool = True
+
     def ui_dict(self) -> dict:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
         d = {
@@ -115,6 +127,8 @@ PROFILES = {
         hsb_ip="192.168.0.3",
         expander=1,
         nvsmi_index=1,
+        bodies=32768,
+        ai_size=714,
     ),
     2: PlatformProfile(
         alias="mini",
@@ -131,6 +145,11 @@ PROFILES = {
         hsb_ip="192.168.0.2",
         expander=0,
         nvsmi_index=0,
+        # An eighth of the T7000's body count and well under half its AI resolution: the Thor iGPU
+        # is a fundamentally smaller device, and using the dGPU numbers here does not stress it,
+        # it queues it.
+        bodies=8192,
+        ai_size=294,
     ),
     3: PlatformProfile(
         alias="spark",
@@ -148,6 +167,9 @@ PROFILES = {
             "DA3-BASE": "/work/models/da3_DA3-BASE_gb10.engine",
         },
         nvsmi_index=0,
+        bodies=16384,
+        ai_size=294,
+        has_display=False,   # headless in the rack; probed at run time regardless
     ),
 }
 

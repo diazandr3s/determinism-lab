@@ -94,19 +94,33 @@ class Host:
         return self.frontend == "hsb"
 
 
-HOSTS = {
-    1: Host("t7000", 1, "hsb", True,
-            {"HOLOLINK_IP": "192.168.0.3", "EXPANDER": "1",
-             "ENGINE": "/work/models/da3_DA3-BASE_dgpu.engine"},
-            bodies=32768, ai_size=714),
-    2: Host("mini", 2, "hsb", True,
-            {"HOLOLINK_IP": "192.168.0.2", "EXPANDER": "0",
-             "ENGINE": "/work/models/da3_DA3-BASE_igpu.engine"},
-            bodies=8192, ai_size=294),
-    3: Host("spark", 3, "v4l2", False,
-            {"ENGINE": "/work/models/da3_DA3-BASE_gb10.engine"},
-            bodies=16384, ai_size=294),
-}
+# DERIVED from the one description per machine, not restated.
+#
+# This was a second hand-written table, overlapping the dashboard's in six fields. Two tables for
+# one set of machines is how the pair drifts -- and a smoke test that disagrees with the dashboard
+# about which engine or which expander a host uses reports failures the operator cannot reproduce
+# from the UI, or passes a host the UI cannot start.
+#
+# The test matrix keeps its OWN dataclass, though. What a test needs to know (does this platform
+# produce a transport span?) is not what the dashboard needs to know (what is the SM geometry?),
+# and collapsing them would make each carry the other's fields. One source, two views.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
+from platform_profile import PROFILES  # noqa: E402
+
+
+def _host_from_profile(host_id, p) -> Host:
+    env = {"ENGINE": p.engines["DA3-BASE"]} if p.engines else {}
+    if p.hsb_ip is not None:
+        env["HOLOLINK_IP"] = p.hsb_ip
+        env["EXPANDER"] = str(p.expander)
+    return Host(alias=p.alias, host_id=host_id,
+                # The dashboard says "roce"/"v4l2" (which ingest); the test asks a coarser
+                # question -- is there a sensor bridge at all, i.e. should there be a t0.
+                frontend="v4l2" if p.source == "v4l2" else "hsb",
+                has_display=p.has_display, env=env, bodies=p.bodies, ai_size=p.ai_size)
+
+
+HOSTS = {hid: _host_from_profile(hid, p) for hid, p in PROFILES.items()}
 
 
 @dataclass

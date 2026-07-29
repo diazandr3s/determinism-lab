@@ -123,7 +123,7 @@ determinism-lab/
 │       │                         critical | ai | camviz | depthviz, joined by UCXX
 │       └── spike_greenctx_pinning/  Python spike used to establish green-context geometry
 ├── dashboard/
-│   ├── server/server.py       runs on your laptop — HTTP, SSE, the page
+│   ├── server/server.py       the entry point — HTTP, SSE, the page
 │   ├── server/collector.py    pulls from every device over SSH, decodes, computes stats
 │   ├── server/control.py      acts ON devices: start/stop the app, probe what a box is
 │   ├── server/platform_profile.py  who is in the lab (registry) + what each platform IS
@@ -203,8 +203,10 @@ measurements — nothing to tick off.
 
 ### 4. Measure
 
-Everything from here is the UI: pick a configuration on the **Hosts** page and press Start, or
-queue A/B comparisons on the **Experiments** page (`determinism-lab-benchmark`).
+Everything from here is the UI. **Hosts** is one tab per device — status, device family,
+controls, flow diagram, the four charts. **Experiments** holds the benchmark queue and results
+for every device at once; a flashing dot on that button means something is registered and not
+running, i.e. you queued it and never pressed Run. See `determinism-lab-benchmark`.
 
 When something misbehaves at any point above, go to `determinism-lab-troubleshoot` — it maps
 symptoms to causes and is deliberately not part of this sequence.

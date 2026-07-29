@@ -39,6 +39,28 @@ python3 server.py            # every host in the registry; --hosts 1,2 to watch 
 Stdlib only, no dependencies. To run it detached, `nohup ... &` and keep the log somewhere you
 will actually read.
 
+`server.py` is the entry point and only serves. Running `collector.py` directly will tell you so
+rather than starting half a dashboard.
+
+| file | job | if it breaks |
+|---|---|---|
+| `server.py` | routes, SSE, the page | blank page |
+| `collector.py` | ssh tail workers, wire decode, windows, statistics | a chart goes empty |
+| `control.py` | acts ON a device: start/stop, probe | a camera left held open, an app nobody started |
+| `platform_profile.py` | the registry + what each platform IS | wrong geometry, silent K3 no-op |
+| `bench.py` | experiment queue and driver | benchmarks only |
+
+Those were one 1200-line file. They are split by **failure mode**, not by size — knowing which
+of those five sentences describes your symptom is most of the diagnosis.
+
+## The two pages
+
+**Hosts** — one tab per device: status, device family, controls, flow diagram, the four charts.
+**Experiments** — the benchmark queue and results, all devices at once (comparing what is queued
+on two machines is the usual reason to be there). A **flashing dot** on the Experiments button
+means something is registered and *not running* — i.e. you queued it and never pressed Run. A
+queue that is actively running does not light it.
+
 The aggregator needs passwordless SSH to every host it is given. It spawns one long-lived
 `tail` per stream, so if you kill it uncleanly those can be orphaned on the devices — check for
 strays after repeated restarts.

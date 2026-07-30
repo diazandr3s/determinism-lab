@@ -73,6 +73,16 @@ assert(/Start Experiment/.test(h), "Start belongs to the registered section");
 assert(/2 points · 3 runs/.test(h), "count points AND runs -- repeats are what costs bench time");
 assert(/<th[^>]*>Registered<\/th>/.test(h), "a registration timestamp column: " + h.slice(0, 700));
 assert(/removeExp\(/.test(h), "delete must go through the confirm, not straight to unregister");
+// The label reaches an onclick attribute. JSON.stringify adds real double quotes, so it has to be
+// escaped AFTER stringifying -- escaping first leaves them raw, the attribute ends early, and the
+// handler is cut off mid-call ("Unexpected end of input"). That shipped once.
+R({1: {bench: {queue: [{id: 7, label: 'has "quotes" & <angles>', repeats: 1, samples: 2000,
+                        config: {}}], results: [], run: null}}});
+const del = body.innerHTML.match(/onclick="removeExp\([^"]*"/);
+assert(del, "the remove handler must survive a label with quotes in it");
+assert(!/removeExp\([^"]*[^;&]"[a-z]/i.test(body.innerHTML),
+       "a raw quote inside the onclick attribute: " + del[0]);
+console.log("ok  a label with quotes does not break the remove handler");
 console.log("ok  registered points list above; results stay empty");
 
 // A point registered before the timestamp existed shows an em dash rather than an invented time.
@@ -126,6 +136,18 @@ h = body.innerHTML;
 assert(/baseline/.test(h), "orphaned result dropped from the table");
 assert(/Nothing registered yet/.test(h), "...while the queue above is correctly empty");
 console.log("ok  orphaned results survive an unregister");
+
+// A measured row keeps the name it was RECORDED under. Renaming the queue entry afterwards must
+// not reach back and relabel history -- a table exported last week would stop matching.
+// (setName is declared below; this predates it, so set the profile directly.)
+vm.runInContext(`last[1] = {profile: {name: "H"}}`, ctx);
+R({1: {bench: {queue: [{id: 11, label: "RENAMED LATER", repeats: 1, samples: 2000, config: {}}],
+               results: [Object.assign({}, res, {label: "as measured"})], run: null}}});
+h = body.innerHTML;
+assert(/as measured/.test(h), "the results row must show its recorded label");
+assert(!/H · RENAMED LATER/.test(h), "renaming must not rewrite an already-measured row: " + h);
+assert(/RENAMED LATER/.test(h), "...while the registered table shows the new name");
+console.log("ok  renaming affects future runs only, not measured rows");
 
 // --- 5. the device name is prepended from the registry, at render time -------------------------
 // On RESULTS rows: the registered table has a Device column of its own, so it needs no prefix.

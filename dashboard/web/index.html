@@ -88,10 +88,15 @@
               background: var(--panel); padding: 4px 14px 14px; }
   .expblock h3 { margin: 12px 0 2px; font-size: 14px; }
   /* Home */
+  /* Full width, like every other card on the page. It used to be capped at 860px to keep prose
+     readable, but the cap applied to the whole card -- so the DEVICE TABLE was squeezed into half
+     the window too, which is the one thing here that wants the room. The cap belongs on the
+     paragraphs, which are the only part that gets harder to read as it gets wider. */
   .homecard { margin: 16px 18px; border: 1px solid var(--edge); border-radius: 10px;
-              background: var(--panel); padding: 16px 18px; max-width: 860px; }
+              background: var(--panel); padding: 16px 18px; }
   .homecard h3 { margin: 0 0 8px; font-size: 15px; }
-  .homecard p { margin: 6px 0; line-height: 1.55; }
+  .homecard p { margin: 6px 0; line-height: 1.55; max-width: 78ch; }
+  .homecard pre { max-width: 78ch; }
   .homecount { font-size: 15px; margin-bottom: 10px; }
   .homecount b { font-size: 22px; }
   .homelist { border-collapse: collapse; width: 100%; }
@@ -189,8 +194,25 @@
   .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
               color: var(--muted); min-width: 118px; }
   /* Run controls sit inline with the status in the pane header. */
-  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
-  .actions .hint { margin: 0; color: #f0883e; font-weight: 700; }
+  .actions { display: flex; align-items: center; gap: 8px; }
+  /* Run controls, their own row under the status line. */
+  .runbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+            padding: 10px 18px 0; }
+  .benchgroup { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .benchslot { margin-left: auto; }
+  /* FIXED width, and the same for both. "Start" becomes "Restart" once a run is up, and a button
+     that changes size under the pointer is a button you mis-click. */
+  .runbtn { min-width: 118px; justify-content: center; text-align: center;
+            font-size: 13px; padding: 9px 14px; }
+  /* Reserved whether or not there is anything to say -- see the note in mkPane. min-height keeps
+     the row's space even when empty, so nothing below shifts when the warning arrives. */
+  .pendbar { min-height: 26px; padding: 6px 18px 0; }
+  .pendmsg { color: #f0883e; font-weight: 700; font-size: 12px;
+             animation: pendflash 1.1s ease-out 2; }
+  @keyframes pendflash {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: .25; }
+  }
   /* Breathing room above (controls) and below (measurement tabs). The diagram had 4px on top and
      read as if it were part of the button block; it is a separate thing and should look like one. */
   .flow { margin: 16px 0 18px; }
@@ -942,8 +964,19 @@ function mkPane(hostId) {
       <h2>Status:</h2>
       <span class="status" id="status-${hostId}"></span>
       <span class="gpus" id="gpuload-${hostId}"></span>
-      <span class="actions" id="actions-${hostId}"></span>
     </div>
+    <!-- RUN CONTROLS on their own row, not crowded into the status line. Start/Stop on the left
+         because they are what you reach for; registering on the right because it is the other
+         thing you do to a configured device. -->
+    <div class="runbar">
+      <span class="actions" id="actions-${hostId}"></span>
+      <span class="benchslot" id="bench-${hostId}"></span>
+    </div>
+    <!-- RESERVED, always present, usually empty. The pending-changes warning used to appear
+         beside the buttons and shove them sideways as it arrived -- so the thing you were about
+         to click moved at the moment you were told to click it. Giving it its own line costs one
+         row of whitespace and makes the buttons stay put. -->
+    <div class="pendbar" id="pending-${hostId}"></div>
     <!-- A device that is registered but not yet brought up. Every control below would fail on it
          -- there is no build to start and no engine to load -- so it gets this instead. -->
     <div class="notsetup" id="notsetup-${hostId}" hidden>
@@ -956,11 +989,6 @@ function mkPane(hostId) {
     <div id="panebody-${hostId}">
       <div class="tags" id="tags-${hostId}"></div>
       <div class="controls" id="controls-${hostId}"></div>
-      <!-- REGISTERING belongs here, directly under the config and knobs you just set: the whole
-           gesture is "dial in a configuration, then capture it". Only the results table and the
-           run controls moved to the Experiments page, because reading numbers and comparing
-           devices is a different activity from configuring one. -->
-      <div id="bench-${hostId}"></div>
       <div class="flow" id="flow-${hostId}"></div>
       <div class="mtabs" id="mtabs-${hostId}"></div>
       ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
@@ -1074,6 +1102,8 @@ function registeredTable(hosts, run) {
     rows.map(({hid, e}) =>
       `<tr><td class="lbl">${esc(hostName(hid))}</td>` +
       `<td><input class="txt regedit" value="${esc(e.label)}" ${active ? "disabled" : ""} ` +
+        `title="Renaming affects FUTURE runs only. Measurements already taken keep the name they ` +
+        `were recorded under — they are records, and some of them have been exported." ` +
         `onchange="editExp(${hid},${e.id},'label',this.value)"></td>` +
       // Points registered before this column existed have no stamp. "—" says so rather than
       // inventing one from the id, which is monotonic but carries no wall-clock meaning.
@@ -1087,7 +1117,11 @@ function registeredTable(hosts, run) {
       `<td class="lbl qmeta" title="${esc(JSON.stringify(e.config || {}))}">` +
         `${esc(describeCfg(e.config || {}))}</td>` +
       `<td>${active ? `` : `<button class="qdel" title="remove" ` +
-        `onclick="removeExp(${hid},${e.id},${JSON.stringify(esc(e.label))})">✕</button>`}</td></tr>`
+        // ORDER MATTERS: stringify FIRST, then escape. JSON.stringify adds real double quotes,
+        // so escaping before it leaves those quotes raw inside an onclick="..." attribute -- the
+        // attribute ends at the first one and the handler is cut off mid-call ("Unexpected end of
+        // input"). Escaping after turns them into &quot; and the attribute survives.
+        `onclick="removeExp(${hid},${e.id},${esc(JSON.stringify(e.label))})">✕</button>`}</td></tr>`
     ).join("") +
     `</tbody></table></div></div>`;
 }
@@ -1140,10 +1174,20 @@ function renderExperiments(hosts) {
   for (const hid of ids) {
     const b = hosts[hid].bench || {queue: [], results: []};
     for (const r of (b.results || [])) {
+      // The label here is ALWAYS the RECORDED one, never the queue's current one.
+      //
+      // A measured row is a record: it has a timestamp, a clock-lock state, a configuration, and
+      // it has very likely already been exported to CSV. Renaming the queue entry afterwards must
+      // not reach back and relabel it -- that would silently rewrite history, and a table someone
+      // printed last week would stop matching the dashboard.
+      //
+      // The consequence is deliberate and visible: rename a point after one repeat has run and
+      // the next repeat records under the new name, so the same experiment shows two names. That
+      // is the truth about what happened.
       const exp = (b.queue || []).find(e => e.id === r.experiment_id);
       rows.push({hid, res: r, rep: r.repeat,
-                 exp: exp || {id: r.experiment_id, label: r.label, repeats: r.repeats,
-                              samples: r.samples_target, config: r.config},
+                 exp: {id: r.experiment_id, label: r.label, repeats: r.repeats,
+                       samples: r.samples_target, config: r.config},
                  orphan: !exp});
     }
   }
@@ -2593,13 +2637,20 @@ function refresh(hostId) {
   if (p.lastActKey !== actKey) {
     p.lastActKey = actKey;
     document.getElementById(`actions-${hostId}`).innerHTML =
-      // Hint sits to the LEFT of the buttons so it grows away from them instead of shoving
-      // them around when it appears.
-      (running && dirty ? `<span class="hint">pending changes — click Restart to apply</span>` : ``) +
-      `<button class="${primaryCls}" onclick="apply(${hostId})" ` +
+      `<button class="${primaryCls} runbtn" onclick="apply(${hostId})" ` +
       `${primaryEnabled && ds !== "unreachable" ? "" : "disabled"}>${primaryLabel}</button>` +
-      `<button class="btn stop" onclick="stop(${hostId})" ` +
+      `<button class="btn stop runbtn" onclick="stop(${hostId})" ` +
       `${ds === "offline" || ds === "unreachable" ? "disabled" : ""}>Stop</button>`;
+  }
+
+  // The pending-changes warning, on its own reserved line. Repainted on its own key so it can
+  // flash when it ARRIVES without the buttons above being rebuilt underneath the pointer.
+  const pend = document.getElementById(`pending-${hostId}`);
+  const wantPend = !!(running && dirty);
+  if (pend && (pend.dataset.on === "1") !== wantPend) {
+    pend.dataset.on = wantPend ? "1" : "0";
+    pend.innerHTML = wantPend
+      ? `<span class="pendmsg">pending changes — click Restart to apply</span>` : ``;
   }
 }
 
@@ -2721,7 +2772,7 @@ function refreshBench(hostId) {
   // capture. What gets registered is the configuration STAGED IN THE CONTROLS ABOVE, which is why
   // this row is here at all and not on the Experiments page with the rest of the queue.
   document.getElementById(`bench-${hostId}`).innerHTML =
-    `<div class="cfgrow benchrow">` +
+    `<span class="benchgroup">` +
       `<button class="btn tip" id="regbtn-${hostId}" ${active ? "disabled" : ""} ` +
         `onclick="registerExperiment(${hostId})" ` +
         `data-tip="Adds the configuration currently staged in the controls above — not what is ` +
@@ -2736,7 +2787,7 @@ function refreshBench(hostId) {
         `value="${esc(f.label)}" oninput="setBench(${hostId},'label',this.value)" ` +
         `title="Names this point in the Registered Experiments table. Left blank, one is ` +
         `generated from the configuration.">` +
-    `</div>`;
+    `</span>`;
 }
 
 function esc(s) {

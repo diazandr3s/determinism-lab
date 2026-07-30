@@ -48,7 +48,7 @@ assert(typeof R === "function", "renderExperiments not defined");
 // --- 1. nothing registered anywhere -----------------------------------------------------------
 R({1: {bench: {queue: [], results: [], run: null}}});
 assert(/Registered Experiments/.test(body.innerHTML), "the registered section is always present");
-assert(/Nothing registered yet/.test(body.innerHTML), "empty registered state missing");
+assert(/No experiments registered yet/.test(body.innerHTML), "empty registered state missing");
 assert(/No measurements yet/.test(body.innerHTML), "empty results state missing");
 assert(!/<table/.test(body.innerHTML), "neither empty state should draw a table");
 console.log("ok  both empty states");
@@ -134,7 +134,7 @@ console.log("ok  statistic selector switches every column");
 R({1: {bench: {queue: [], results: [res], run: null}}});
 h = body.innerHTML;
 assert(/baseline/.test(h), "orphaned result dropped from the table");
-assert(/Nothing registered yet/.test(h), "...while the queue above is correctly empty");
+assert(/No experiments registered yet/.test(h), "...while the queue above is correctly empty");
 console.log("ok  orphaned results survive an unregister");
 
 // A measured row keeps the name it was RECORDED under. Renaming the queue entry afterwards must

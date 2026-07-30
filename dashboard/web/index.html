@@ -97,8 +97,11 @@
   .homecard h3 { margin: 0 0 8px; font-size: 15px; }
   .homecard p { margin: 6px 0; line-height: 1.55; max-width: 78ch; }
   .homecard pre { max-width: 78ch; }
-  .homecount { font-size: 15px; margin-bottom: 10px; }
-  .homecount b { font-size: 22px; }
+  /* The example agent prompt: inline, monospaced, selectable in one go. */
+  code.prompt { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 12px; background: #0d1117; border: 1px solid var(--edge);
+                border-radius: 6px; padding: 4px 8px; margin: 3px 0; color: var(--text);
+                white-space: pre-wrap; }
   .homelist { border-collapse: collapse; width: 100%; }
   .homelist td { padding: 5px 12px 5px 0; border-top: 1px solid var(--edge); font-size: 13px; }
   .okpill { color: #3fb950; font-size: 12px; font-weight: 600; }
@@ -107,7 +110,6 @@
   .prompt { background: #12171e; border: 1px solid var(--edge); border-radius: 7px;
             padding: 10px 12px; font-size: 12.5px; white-space: pre-wrap; color: var(--text);
             margin: 8px 0; }
-  .homehint { opacity: .82; }
   .danger { color: #f2707a; border-color: #4a2226 !important; }
   #probe-result { margin: 6px 0; white-space: pre-wrap; }
   /* Device family, left of Status. Deliberately understated: it is context for reading
@@ -209,8 +211,15 @@
   .benchslot { border-left: 1px solid var(--edge); padding-left: 12px; }
   /* FIXED width, and the same for both. "Start" becomes "Restart" once a run is up, and a button
      that changes size under the pointer is a button you mis-click. */
-  .runbtn { min-width: 110px; justify-content: center; text-align: center;
-            font-size: 13px; padding: 8px 14px; }
+  /* Every control on this row shares one height, so it reads as one row rather than three
+     stacked things. The buttons were noticeably taller than the count pill beside them. */
+  .runbar .btn { padding: 5px 12px; font-size: 12px; line-height: 1.5; white-space: nowrap; }
+  .runbtn { min-width: 100px; justify-content: center; text-align: center; }
+  /* Wide enough for "Register Experiment" on ONE line: it was wrapping to two, which made it
+     twice the height of everything beside it. */
+  .benchgroup .btn { min-width: 170px; }
+  .runbar .expcount { padding: 5px 10px; }
+  .runbar .txt { padding: 5px 9px; font-size: 12px; }
   /* Reserved whether or not there is anything to say -- see the note in mkPane. min-height keeps
      the row's space even when empty, so nothing below shifts when the warning arrives. No padding:
      it belongs to the button group, not to a band of its own. */
@@ -1103,10 +1112,8 @@ function registeredTable(hosts, run) {
 
   if (!rows.length) {
     return `<div class="expcard">${head}` +
-      `<p class="hint">Nothing registered yet. Go to a device on the <b>Hosts</b> page, set the ` +
-      `app configuration and knobs you want to measure, then press <b>Register</b>.</p>` +
-      `<p class="hint">Register again with one thing changed and you have a comparison; the ` +
-      `queue becomes your matrix.</p></div>`;
+      `<p class="hint">No experiments registered yet. Go to <b>Hosts</b> to register ` +
+      `experiments.</p></div>`;
   }
 
   return `<div class="expcard">${head}` +
@@ -1253,8 +1260,8 @@ function renderExperiments(hosts) {
     // says the one thing left to say: nothing has been measured.
     el.innerHTML = registeredTable(hosts, run) +
       `<div class="expcard"><div class="exphead"><b class="secttl">Results</b></div>` +
-      `<p class="hint">No measurements yet. Press <b>Start Experiment</b> above and the rows ` +
-      `will land here as each point finishes.</p></div>`;
+      `<p class="hint">No measurements yet. Press <b>Start Experiment</b> to start capture.</p>` +
+      `</div>`;
     return;
   }
 
@@ -1592,7 +1599,9 @@ function renderHome(hosts) {
     ? `<table class="homelist"><tbody>` + ids.map((id, i) => {
         const p = profs[i];
         const set = p.setup_complete !== false;
-        return `<tr><td><b>${hostName(id)}</b></td>` +
+        // The name from THIS snapshot, not hostName() -- that reads `last`, which on the first
+        // paint has not been filled in yet, so every row read "host 1", "host 2"...
+        return `<tr><td><b>${esc(p.name || `host ${id}`)}</b></td>` +
           `<td class="qmeta">${p.device_family || "—"}</td>` +
           `<td class="qmeta">${p.address || p.alias || ""}</td>` +
           `<td>${set ? `<span class="okpill">ready</span>`
@@ -1611,36 +1620,24 @@ function renderHome(hosts) {
       <p class="qmeta">Pick its device family if you know it, or choose <b>Other</b> and the
          dashboard will ask the machine what it is.</p>`;
   } else if (pending) {
-    next = `<h3>${pending} device${pending > 1 ? "s" : ""} registered but not set up</h3>
-      <p>Nothing has been built on ${pending > 1 ? "them" : "it"} yet. Bringing a device up is a
-         dozen steps, so hand it to an agent:</p>
-      <pre class="prompt">Onboard the device at &lt;ip&gt;: check what it can do, build its
-image, build the apps and engines, then run the smoke test.</pre>
-      <p class="qmeta">Its page here fills in on its own once it produces its first
-         measurements — nothing to tick off.</p>`;
+    next = `<h3>Set Up New Host Device</h3>
+      <p>Use AI agents — skills are provided.<br>
+         Example prompt: <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device
+at &lt;IP address&gt;</code><br>
+         For more agent prompt examples, refer to README.md.</p>`;
   } else {
     next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>
       <p>Go to <b>Hosts</b> to configure a run and press Start, or <b>Experiments</b> to queue
          A/B comparisons and let the driver work through them.</p>`;
   }
 
+  // No count line above the table: it said "4 devices · 3 ready · 1 needs setup" directly above a
+  // table with four rows and a ready/needs-setup pill on each. And no "what this measures"
+  // explainer -- that is the README's job, and this page is read every day by people who already
+  // know.
   el.innerHTML =
-    `<div class="homecard">
-       <div class="homecount"><b>${ids.length}</b> device${ids.length === 1 ? "" : "s"} registered
-         ${ids.length ? `<span class="qmeta">· ${ready} ready · ${pending} needs setup</span>` : ""}
-       </div>
-       ${list}
-     </div>
-     <div class="homecard">${next}</div>
-     <div class="homecard homehint">
-       <h3>What this measures</h3>
-       <p>Four spans on one frame's journey — <b>photon→memory</b>, <b>frame preparation</b>,
-          <b>critical compute</b> and the <b>AI workload</b> — while a heavy model contends for
-          the same GPU. The determinism knobs (K1–K3) are there to be toggled one at a time so
-          you can watch which layer of jitter each one removes.</p>
-       <p class="qmeta">Run this dashboard on a laptop, never on the machine being measured: an
-          editor, a compile or a browser on the measured host lands in the measurement.</p>
-     </div>`;
+    `<div class="homecard"><h3>All Host Devices</h3>${list}</div>
+     <div class="homecard">${next}</div>`;
 }
 
 function render(msg) {

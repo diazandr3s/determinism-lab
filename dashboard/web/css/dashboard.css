@@ -38,7 +38,12 @@
   #settings-btn { margin-left: auto; margin-right: 18px; }
   /* Pending-experiment indicator: registered but not yet run. Flashes because the whole point is
      that it is easy to queue an experiment on one page and forget it while reading another. */
-  .pending { position: absolute; top: 3px; right: 4px; width: 7px; height: 7px; border-radius: 50%;
+  /* SCOPED to the nav button. Unscoped, this rule hijacked anything else that happened to use the
+     class name -- and something did: the Restart button carries `btn restart pending` to pulse
+     when there are staged changes, so mid-run it matched this, became a 7x7 absolutely-positioned
+     dot and flew to the page corner. Two unrelated meanings of "pending", one global selector. */
+  .pagebtn > .pending {
+             position: absolute; top: 3px; right: 4px; width: 7px; height: 7px; border-radius: 50%;
              background: var(--warn, #e0a33e); animation: pendpulse 1.4s ease-in-out infinite; }
   @keyframes pendpulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
   .page[hidden] { display: none; }

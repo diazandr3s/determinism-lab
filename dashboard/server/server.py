@@ -315,6 +315,11 @@ class Handler(BaseHTTPRequestHandler):
             exp = BENCH.register(host_id, body.get("config") or {}, body.get("label", ""),
                                  body.get("repeats", 1), body.get("samples", 0))
             return self._json({"ok": True, "experiment": exp})
+        if action == "update_exp":
+            ok, err = BENCH.update(host_id, int(body.get("id", 0)),
+                                   label=body.get("label"), repeats=body.get("repeats"),
+                                   samples=body.get("samples"))
+            return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "unregister":
             BENCH.unregister(host_id, int(body.get("id", 0)))
             return self._json({"ok": True})

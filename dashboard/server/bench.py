@@ -254,6 +254,34 @@ class Bench:
             self._save()
         return exp
 
+    def update(self, host_id, exp_id, label=None, repeats=None, samples=None):
+        """Change one's mind about a registered point, without re-registering it.
+
+        Only the three things that do not affect WHAT is measured: its name, how many times, and
+        how many samples. The CONFIG is deliberately not editable -- it was captured from the
+        controls at registration, and letting it be edited here would break the one guarantee the
+        queue makes, that a row describes the configuration the dashboard actually staged.
+
+        Refuses while a run is active: the driver expanded the queue into points when it started,
+        so an edit now would show in the table without changing what is being measured.
+        """
+        with self._lock:
+            if self.run and self.run.get("active"):
+                return False, "a benchmark is running"
+            for e in self.queue.get(host_id, []):
+                if e["id"] != exp_id:
+                    continue
+                if label is not None:
+                    e["label"] = str(label)[:120]
+                if repeats is not None:
+                    e["repeats"] = max(1, min(20, int(repeats)))
+                if samples is not None:
+                    e["samples"] = max(100, min(200000, int(samples))) if int(samples) else \
+                        DEFAULT_SAMPLES
+                self._save()
+                return True, ""
+            return False, f"no experiment {exp_id} on host {host_id}"
+
     def unregister(self, host_id, exp_id):
         with self._lock:
             self.queue[host_id] = [e for e in self.queue.get(host_id, []) if e["id"] != exp_id]

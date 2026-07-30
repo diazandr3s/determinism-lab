@@ -204,9 +204,11 @@ measurements — nothing to tick off.
 ### 4. Measure
 
 Everything from here is the UI. **Hosts** is one tab per device — status, device family,
-controls, flow diagram, the four charts, and **Register Experiment** underneath them.
-**Experiments** is one table for the whole lab: a row per registered point, a column per span, and
-a **Start Experiment** button that runs every device's queue. A flashing dot on that button means
+controls, flow diagram, the four charts, and a one-line **Experiments** row with a **Register**
+button underneath them. **Experiments** holds two tables for the whole lab: **Registered
+Experiments** — the queue, in run order, with label/repeats/samples editable in place and the
+**Start Experiment** button — and **Results** below it, a row per completed run and a column per
+span. A flashing dot on that button means
 something is registered and not running, i.e. you queued it and never pressed Start. See
 `determinism-lab-benchmark`.
 

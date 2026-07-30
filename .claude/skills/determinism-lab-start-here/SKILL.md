@@ -222,14 +222,19 @@ knowing before concluding a control "did nothing".
 The charts show what a machine is doing now. The **Benchmark** section answers the other question
 — what a configuration measures, reproducibly, so it can go in a table next to another one.
 
-- **Register Experiment** (Hosts page) adds the configuration currently *staged in the controls* —
-  not what is running — to that host's queue, with a label, a repeat count and a sample target. The
-  device's name is prepended to the label automatically, because one table now holds points from
-  every machine and a bare label does not say which box produced it. Dial in a config, register,
-  change one thing, register again: the queue is your matrix. Registering never disturbs a run in
-  progress, and the queue is persisted, so it survives an aggregator restart.
-- **Start Experiment** (Experiments page) runs every device's queue in order. Each point is
-  launched, given a settle window, then sampled to its target, and the table fills in as it goes.
+- **Register** (Hosts page) adds the configuration currently *staged in the controls* — not what is
+  running — to that host's queue, with a label, a repeat count and a sample target. The host tab
+  shows only a count: the queue itself lives on the Experiments page, because listing it per host
+  meant four lists for one matrix and no way to see the run order. Registering never disturbs a run
+  in progress, and the queue is persisted, so it survives an aggregator restart.
+- **Registered Experiments** (Experiments page) is that queue, for the whole lab, in the order the
+  driver will take it. Label, repeats and samples are editable in place — changing your mind about
+  them is not changing the experiment, since none of them affect *what* is measured. The
+  configuration is shown but not editable: it was captured from the controls at registration, and
+  that is the only guarantee the queue makes. Editing is refused while a run is active.
+- **Start Experiment** sits in that section's header, because it acts on that list. Each point is
+  launched, given a settle window, then sampled to its target, and the **Results** table below
+  fills in as each one finishes.
 
 Two decisions inside that loop are worth knowing, because they are what make the rows comparable:
 

@@ -47,30 +47,35 @@ assert(typeof R === "function", "renderExperiments not defined");
 
 // --- 1. nothing registered anywhere -----------------------------------------------------------
 R({1: {bench: {queue: [], results: [], run: null}}});
-assert(/No registered experiments/.test(body.innerHTML), "empty state missing");
-assert(!/<table/.test(body.innerHTML), "empty state should not draw a table");
-console.log("ok  empty state");
+assert(/Registered Experiments/.test(body.innerHTML), "the registered section is always present");
+assert(/Nothing registered yet/.test(body.innerHTML), "empty registered state missing");
+assert(/No measurements yet/.test(body.innerHTML), "empty results state missing");
+assert(!/<table/.test(body.innerHTML), "neither empty state should draw a table");
+console.log("ok  both empty states");
 
-// --- 2. two hosts with queued points, nothing measured ----------------------------------------
-const q = (id, label, repeats) => ({id, label, repeats, samples: 2000, config: {kernel: "roi"}});
+// --- 2. registered but not yet run --------------------------------------------------------------
+// The queue is the section ABOVE; the results table stays empty. Showing queued rows in both would
+// be the same list twice, once full of dashes.
+const q = (id, label, repeats) => ({id, label, repeats, samples: 2000,
+                                    config: {kernel: "nbody", bodies: 32768, knobs: "k1,k2"}});
 const snap2 = {
-  1: {bench: {queue: [q(11, "T7000 · baseline", 2)], results: [], run: null}},
-  2: {bench: {queue: [q(21, "Mini · baseline", 1)], results: [], run: null}},
+  1: {bench: {queue: [q(11, "baseline", 2)], results: [], run: null}},
+  2: {bench: {queue: [q(21, "baseline", 1)], results: [], run: null}},
 };
 R(snap2);
 let h = body.innerHTML;
-assert(/<table class="res"/.test(h), "table missing");
-assert(/Start Experiment/.test(h), "start button missing");
-assert(!/disabled/.test(h.split("Start Experiment")[0].slice(-120)), "start button wrongly disabled");
-// 2 repeats on host 1 + 1 on host 2 = 3 rows
-assert.strictEqual((h.match(/<tr class="rrun"|<tr>/g) || []).length, 4, "expected 4 <tr> (1 head + 3 rows)");
-assert(/1\/2/.test(h) && /2\/2/.test(h) && /1\/1/.test(h), "repeat counters wrong");
-assert((h.match(/queued/g) || []).length >= 3, "rows should read queued");
-console.log("ok  queued rows, both hosts, repeats expanded");
+assert(/regtable/.test(h), "the registered table is missing: " + h.slice(0, 300));
+assert(/No measurements yet/.test(h), "results must stay empty until something is measured");
+assert((h.match(/<input class="txt regedit"/g) || []).length === 2,
+       "one editable label per registered point");
+assert(/nbody 32k · K1,K2/.test(h) || /nbody 32k/.test(h), "the configuration is summarised");
+assert(/Start Experiment/.test(h), "Start belongs to the registered section");
+assert(/2 points · 3 runs/.test(h), "count points AND runs -- repeats are what costs bench time");
+console.log("ok  registered points list above; results stay empty");
 
-// --- 3. one point measured, one running, statistic selector ------------------------------------
+// --- 3. one point measured, one running ---------------------------------------------------------
 const res = {
-  host_id: 1, experiment_id: 11, label: "T7000 · baseline", repeat: 1, repeats: 2,
+  host_id: 1, experiment_id: 11, label: "baseline", repeat: 1, repeats: 2,
   at: "2026-07-30 09:00:00", samples_target: 2000, short: false, aborted: null,
   clocks: {locked: true}, gaps: 3, deadline_miss_pct: 0.1, budget_ms: 16.67,
   config: {kernel: "roi"},
@@ -79,21 +84,23 @@ const res = {
           ai: {n: 2000, p50: 12.0, p99: 14.0, std: 0.4, max: 20.0}},
 };
 const snap3 = {
-  1: {bench: {queue: [q(11, "T7000 · baseline", 2)], results: [res],
-              run: {active: true, host_id: 1, total: 3, index: 1, point: "T7000 · baseline",
+  1: {bench: {queue: [q(11, "baseline", 2)], results: [res],
+              run: {active: true, host_id: 1, total: 3, index: 1, point: "baseline",
                     repeat: 2, phase: "capturing", captured: 500, target: 2000, message: ""}}},
-  2: {bench: {queue: [q(21, "Mini · baseline", 1)], results: [], run: null}},
+  2: {bench: {queue: [q(21, "baseline", 1)], results: [], run: null}},
 };
 R(snap3);
 h = body.innerHTML;
 assert(/1\.23/.test(h), "p50 of compute not shown by default");
 assert(/n\/a/.test(h), "transport should render n/a when the span is absent");
-assert(/class="rrun"/.test(h), "the running point should be highlighted");
+assert(/class="rrun"/.test(h), "the point being measured must still appear before it finishes");
 assert(/capturing…/.test(h), "running row should show the phase");
-assert(/Stop</.test(h) && !/Start Experiment/.test(h), "Stop should replace Start during a run");
-assert(!/Clear results/.test(h), "Clear must be hidden during a run");
+assert(/Stop</.test(h) && !/Start Experiment/.test(h), "Stop replaces Start during a run");
 assert(/dropped: 3 frames/.test(h), "provenance tooltip missing");
-console.log("ok  measured + running row, provenance tooltip");
+assert(!/regedit"[^>]*>/.test(h.split("</table>")[0].replace(/disabled/g, "")) ||
+       /disabled/.test(h.split("</table>")[0]),
+       "editing must be disabled while a run is active");
+console.log("ok  a measured row, a live row, and editing locked during a run");
 
 ctx.setExpStat("p99");
 R(snap3);
@@ -102,43 +109,51 @@ assert(/2\.34/.test(h) && !/1\.23/.test(h), "statistic selector did not switch t
 assert(/p99 ms/.test(h), "unit row did not follow the selector");
 console.log("ok  statistic selector switches every column");
 
-// --- 4. a result whose experiment was unregistered still shows ---------------------------------
+// --- 4. a result whose experiment was unregistered still shows -----------------------------------
 R({1: {bench: {queue: [], results: [res], run: null}}});
 h = body.innerHTML;
-assert(/T7000 · baseline/.test(h), "orphaned result dropped from the table");
-assert(!/qdel/.test(h), "orphaned row should have no remove button");
+assert(/baseline/.test(h), "orphaned result dropped from the table");
+assert(/Nothing registered yet/.test(h), "...while the queue above is correctly empty");
 console.log("ok  orphaned results survive an unregister");
 
 // --- 5. the device name is prepended from the registry, at render time -------------------------
-// profileOf() reads the same `last` map the rest of the page does.
+// On RESULTS rows: the registered table has a Device column of its own, so it needs no prefix.
 const setName = (id, name) =>
   vm.runInContext(`last[${id}] = {profile: {name: ${JSON.stringify(name)}}}`, ctx);
+const resFor = (hid, id, label) => ({
+  host_id: hid, experiment_id: id, label, repeat: 1, repeats: 1, at: "2026-07-30 09:00:00",
+  samples_target: 2000, short: false, aborted: null, clocks: {locked: true}, gaps: 0,
+  deadline_miss_pct: 0, budget_ms: 16.67, config: {kernel: "roi"},
+  spans: {compute: {n: 2000, p50: 1.0, p99: 2.0, std: 0.1, max: 3.0}},
+});
 setName(1, "Bench T7000");
 setName(2, "Mini");
-R({1: {bench: {queue: [q(11, "baseline", 1)], results: [], run: null}},
-   2: {bench: {queue: [q(21, "baseline", 1)], results: [], run: null}}});
+R({1: {bench: {queue: [], results: [resFor(1, 11, "baseline")], run: null}},
+   2: {bench: {queue: [], results: [resFor(2, 21, "baseline")], run: null}}});
 h = body.innerHTML;
 assert(/Bench T7000 · baseline/.test(h) && /Mini · baseline/.test(h),
-       "device names not prepended: " + h.slice(0, 400));
-console.log("ok  each row is labelled with the device that produced it");
-
-// A label with no name in it gets one.
-R({1: {bench: {queue: [q(31, "nbody 32k", 1)], results: [], run: null}}});
-h = body.innerHTML;
-assert(/Bench T7000 · nbody 32k/.test(h), "device name not prepended: " + h.slice(0, 400));
-console.log("ok  a bare label gets the device name");
+       "device names not prepended on result rows: " + h.slice(-500));
+console.log("ok  each result row is labelled with the device that produced it");
 
 // Renaming the device relabels its rows rather than splitting them across two names.
 setName(1, "Renamed Box");
-R({1: {bench: {queue: [q(31, "nbody 32k", 1)], results: [], run: null}}});
-h = body.innerHTML;
-assert(/Renamed Box · nbody 32k/.test(h), "rename did not repaint the table");
+R({1: {bench: {queue: [], results: [resFor(1, 31, "nbody 32k")], run: null}}});
+assert(/Renamed Box · nbody 32k/.test(body.innerHTML), "rename did not repaint the table");
 console.log("ok  renaming a device relabels its rows");
 
 // An empty label falls back to just the device name rather than a leading separator.
-R({1: {bench: {queue: [q(41, "", 1)], results: [], run: null}}});
+R({1: {bench: {queue: [], results: [resFor(1, 41, "")], run: null}}});
 assert(/Renamed Box<\/td>/.test(body.innerHTML), "empty label should be just the device name");
 console.log("ok  an empty label is just the device name");
+
+// The registered table names the device in its own column, so it must NOT double up.
+setName(1, "Bench T7000");
+R({1: {bench: {queue: [q(11, "baseline", 1)], results: [], run: null}}});
+h = body.innerHTML;
+assert(/Bench T7000/.test(h), "the registered table must name the device");
+assert(!/Bench T7000 · baseline/.test(h),
+       "...in its own column, not prefixed onto the editable label: " + h.slice(0, 600));
+console.log("ok  the registered table has a Device column instead of a prefix");
 
 // --- 6. the clock-drift pill, in the Photon->Memory row header ---------------------------------
 const pill = mkEl("driftpill-1"), dnote = mkEl("driftnote-1");

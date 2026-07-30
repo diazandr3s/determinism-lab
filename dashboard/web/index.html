@@ -270,17 +270,12 @@
   /* ---------------- benchmark ---------------- */
   .bench { border-top: 1px solid var(--edge); margin-top: 10px; padding-top: 4px; }
   .bench > summary { color: var(--crit); }
-  /* The queue is the matrix you are about to spend bench minutes on, so it is a list you can
-     read down, not a row of chips. */
-  .qlist { display: flex; flex-direction: column; gap: 3px; margin: 4px 0; }
-  .qitem { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 8px;
-           border: 1px solid var(--edge); border-radius: 6px; background: #0d1117; }
-  .qitem .qlabel { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-                   white-space: nowrap; }
-  .qitem .qmeta { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
-  .qitem .qdel { cursor: pointer; color: var(--muted); border: 0; background: none; font-size: 14px;
-                 line-height: 1; padding: 0 2px; }
-  .qitem .qdel:hover { color: #f85149; }
+  /* Remove-a-row. UNSCOPED deliberately: this button used to live inside .qitem and the rule was
+     written `.qitem .qdel`, so moving the queue to the Experiments page would have left it
+     unstyled -- the same shape of bug as a [hidden] element with its own display rule. */
+  .qdel { cursor: pointer; color: var(--muted); border: 0; background: none; font-size: 14px;
+          line-height: 1; padding: 0 2px; }
+  .qdel:hover { color: #f85149; }
   .qempty { font-size: 12px; color: var(--muted); padding: 4px 2px; }
   .bprog { display: flex; align-items: center; gap: 10px; font-size: 12px;
            font-variant-numeric: tabular-nums; }
@@ -376,6 +371,20 @@
   /* Start/Stop, the statistic selector and the exports live on one line above the table, because
      they are the only three things you do here and none of them is worth a section. */
   .exphead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .exphead .spacer { flex: 1 1 auto; }
+  /* Section titles, so the two tables on this page are visibly two answers to two questions:
+     what WILL run, and what DID. */
+  .secttl { font-size: 13px; letter-spacing: .01em; }
+  /* Editable cells in the registered table. Sized to their content class rather than stretched --
+     a full-width box around a repeat count reads as a text field for a paragraph. */
+  .regtable .regedit { padding: 3px 7px; font-size: 12px; }
+  .regtable td .regedit:not(.num) { width: 100%; min-width: 90px; }
+  .regtable .txt.num { width: 68px; }
+  .regtable td { vertical-align: middle; }
+  /* The host tab's one-line experiment row. */
+  .expcount { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+              color: var(--crit); border: 1px solid var(--edge); background: #0d1117;
+              border-radius: 999px; padding: 4px 10px; white-space: nowrap; }
   .expmeasure { display: flex; align-items: center; gap: 4px; margin-left: auto;
                 font-size: 11px; color: var(--muted); }
   .mbtn { font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
@@ -990,49 +999,159 @@ function expLabel(hid, label) {
   return label ? `${nm} · ${label}` : nm;
 }
 
+/*
+ * REGISTERED EXPERIMENTS: the queue for the whole lab, in one editable table.
+ *
+ * It used to live on each host tab, four lists in four places for one matrix -- so comparing what
+ * was queued on two machines meant clicking between them, and nothing ever showed the run order.
+ * Here it is one list in the order the driver will take it.
+ *
+ * Label, repeats and samples are editable in place, because changing your mind about them is not
+ * changing the experiment: they do not affect WHAT is measured. The CONFIG is deliberately not
+ * editable -- it was captured from the controls at registration, and that is the only guarantee
+ * the queue makes.
+ *
+ * Start Experiment sits in THIS section's header, not the results': it acts on this list, and a
+ * button lives next to the thing it acts on. It is also the first thing on the page, which is the
+ * right place for the one control that costs bench minutes.
+ */
+function registeredTable(hosts, run) {
+  const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
+  const rows = [];
+  for (const hid of ids) {
+    for (const e of ((hosts[hid].bench || {}).queue || [])) {
+      rows.push({hid, e});
+    }
+  }
+  const active = !!(run && run.active);
+  const head =
+    `<div class="exphead">` +
+      `<b class="secttl">Registered Experiments</b>` +
+      `<span class="qmeta">${rows.length ? `${rows.length} point${rows.length > 1 ? "s" : ""} · ` +
+        `${rows.reduce((a, r) => a + (r.e.repeats || 1), 0)} run${
+          rows.reduce((a, r) => a + (r.e.repeats || 1), 0) > 1 ? "s" : ""}` : ``}</span>` +
+      `<span class="spacer"></span>` +
+      (active
+        ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
+        : `<button class="btn start" ${rows.length ? "" : "disabled"} ` +
+          `onclick="benchRunAll('run_all')" title="Runs every point below, on every device, in ` +
+          `order, repeats included. Each is launched, allowed to settle, then sampled to its ` +
+          `target.">Start Experiment</button>`) +
+    `</div>`;
+
+  if (!rows.length) {
+    return `<div class="expcard">${head}` +
+      `<p class="hint">Nothing registered yet. Go to a device on the <b>Hosts</b> page, set the ` +
+      `app configuration and knobs you want to measure, then press <b>Register</b>.</p>` +
+      `<p class="hint">Register again with one thing changed and you have a comparison; the ` +
+      `queue becomes your matrix.</p></div>`;
+  }
+
+  return `<div class="expcard">${head}` +
+    `<div class="rwrap"><table class="res regtable"><thead><tr>` +
+      `<th>Device</th><th>Label</th><th title="How many times to run this point">Repeats</th>` +
+      `<th title="Samples captured per run, after the settle window">Samples</th>` +
+      `<th>Configuration</th><th></th>` +
+    `</tr></thead><tbody>` +
+    rows.map(({hid, e}) =>
+      `<tr><td class="lbl">${esc(hostName(hid))}</td>` +
+      `<td><input class="txt regedit" value="${esc(e.label)}" ${active ? "disabled" : ""} ` +
+        `onchange="editExp(${hid},${e.id},'label',this.value)"></td>` +
+      `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
+        `${active ? "disabled" : ""} onchange="editExp(${hid},${e.id},'repeats',this.value)"></td>` +
+      `<td><input class="txt num regedit" type="number" min="100" step="100" ` +
+        `value="${e.samples}" ${active ? "disabled" : ""} ` +
+        `onchange="editExp(${hid},${e.id},'samples',this.value)"></td>` +
+      // The configuration is shown, not offered: it is what makes the row reproducible.
+      `<td class="lbl qmeta" title="${esc(JSON.stringify(e.config || {}))}">` +
+        `${esc(describeCfg(e.config || {}))}</td>` +
+      `<td>${active ? `` : `<button class="qdel" title="remove" ` +
+        `onclick="benchPost(${hid},{action:'unregister',id:${e.id}})">✕</button>`}</td></tr>`
+    ).join("") +
+    `</tbody></table></div></div>`;
+}
+
+// A short human summary of a registered configuration, for the column that says what a row will
+// actually run. Names only what is ON -- a label listing every default reads as noise, and the
+// full config is one hover away.
+function describeCfg(c) {
+  const bits = [];
+  bits.push(c.kernel === "nbody" ? `nbody ${fmtK(c.bodies || 0)}`
+          : c.kernel === "off" ? "no kernel" : "roi");
+  if (c.load) bits.push(`${(c.ai_model || "AI").replace("DA3-", "")}@${c.ai_size}`);
+  const knobs = String(c.knobs || "").split(",").filter(Boolean);
+  if (knobs.length) bits.push(knobs.join("+").toUpperCase());
+  if (c.distributed) bits.push("distributed");
+  if (c.mps) bits.push("MPS");
+  if (c.show_camera || c.show_depth) bits.push("viewers");
+  return bits.join(" · ");
+}
+
+// Editing a registered point. Only the three fields that do not change WHAT is measured; the
+// server refuses while a run is active, because the driver expanded the queue into points when it
+// started and an edit now would show in the table without changing what is being measured.
+function editExp(hostId, expId, field, value) {
+  const body = {action: "update_exp", id: expId};
+  body[field] = field === "label" ? value : (parseInt(value, 10) || 0);
+  benchPost(hostId, body);
+}
+
 function renderExperiments(hosts) {
   const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
   const run = ids.map(h => (hosts[h].bench || {}).run).find(r => r && r.active) || null;
 
-  // Flatten: every queued point from every host, with its results (one per repeat) attached.
+  // MEASURED rows only. What is merely queued is the section above, in the order it will run --
+  // showing it here too would be the same list twice, once full of dashes.
+  //
+  // A result whose experiment has since been unregistered still belongs here: the run happened,
+  // and dropping measured rows because the queue was tidied is the worst kind of quiet data loss.
+  // That is also why this table is not derived from the queue at all any more.
   const rows = [];
   for (const hid of ids) {
     const b = hosts[hid].bench || {queue: [], results: []};
-    for (const exp of (b.queue || [])) {
-      const done = (b.results || []).filter(r => r.experiment_id === exp.id);
-      for (let rep = 1; rep <= exp.repeats; rep++) {
-        rows.push({hid, exp, rep, res: done.find(r => r.repeat === rep) || null});
-      }
-    }
-    // Results whose experiment has since been unregistered still belong in the table: the run
-    // happened, and silently dropping measured rows because the queue was tidied would be the
-    // worst kind of quiet data loss.
     for (const r of (b.results || [])) {
-      if (!(b.queue || []).some(e => e.id === r.experiment_id)) {
-        rows.push({hid, exp: {id: r.experiment_id, label: r.label, repeats: r.repeats,
-                              samples: r.samples_target}, rep: r.repeat, res: r, orphan: true});
-      }
+      const exp = (b.queue || []).find(e => e.id === r.experiment_id);
+      rows.push({hid, res: r, rep: r.repeat,
+                 exp: exp || {id: r.experiment_id, label: r.label, repeats: r.repeats,
+                              samples: r.samples_target, config: r.config},
+                 orphan: !exp});
+    }
+  }
+  // The point being measured right now has no result row yet, so it would vanish from the page
+  // between starting and finishing. Show it, once, at the end.
+  if (run && run.active && run.point) {
+    const already = rows.some(r => r.hid === run.host_id && r.exp.label === run.point
+                                   && r.rep === run.repeat);
+    if (!already) {
+      rows.push({hid: run.host_id, res: null, rep: run.repeat || 1, live: true,
+                 exp: {id: -1, label: run.point, repeats: run.repeat || 1, samples: run.target,
+                       config: {}}});
     }
   }
 
-  const anyQueued = ids.some(h => ((hosts[h].bench || {}).queue || []).length);
   const el = document.getElementById("experiments-body");
   // Names are in the key because they are resolved at render time: renaming a device in Settings
   // has to relabel its rows, and without this the table would keep the old name until the next
   // time something else about it changed.
   const key = JSON.stringify([rows.map(r => [r.hid, r.exp.id, r.rep, !!r.res]),
-                              ids.map(h => hostName(h)),
+                              // The registered table is drawn from here too, and its label /
+                              // repeats / samples are editable -- without them an edit would save
+                              // and then not appear until something else moved.
+                              ids.map(h => [hostName(h),
+                                ((hosts[h].bench || {}).queue || [])
+                                  .map(e => [e.id, e.label, e.repeats, e.samples])]),
                               run && [run.phase, run.index, run.repeat, run.captured, run.message],
                               expStat]);
   if (el.dataset.key === key) return;
   el.dataset.key = key;
 
   if (!rows.length) {
-    el.innerHTML = `<div class="homecard"><h3>No registered experiments</h3>
-      <p>Go to a device on the <b>Hosts</b> page, set the app configuration and knobs you want to
-         measure, then press <b>Register Experiment</b> underneath them.</p>
-      <p class="qmeta">Register again with one thing changed and you have a comparison; the
-         queue becomes your matrix. Every point is labelled with the device it came from.</p></div>`;
+    // Registered-but-not-yet-run is NOT a row here any more -- it is the section above. So this
+    // says the one thing left to say: nothing has been measured.
+    el.innerHTML = registeredTable(hosts, run) +
+      `<div class="expcard"><div class="exphead"><b class="secttl">Results</b></div>` +
+      `<p class="hint">No measurements yet. Press <b>Start Experiment</b> above and the rows ` +
+      `will land here as each point finishes.</p></div>`;
     return;
   }
 
@@ -1086,12 +1205,10 @@ function renderExperiments(hosts) {
     : 0;
 
   el.innerHTML =
+    registeredTable(hosts, run) +
     `<div class="expcard">
       <div class="exphead">
-        ${run
-          ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
-          : `<button class="btn start" ${anyQueued ? "" : "disabled"}
-               onclick="benchRunAll('run_all')" title="Runs every queued point on every device, in order, repeats included. Each point is launched, allowed to settle, then sampled to its target.">Start Experiment</button>`}
+        <b class="secttl">Results</b>
         <span class="expmeasure">show
           ${["p50", "p99", "std", "max"].map(m =>
             `<button class="mbtn${m === M ? " on" : ""}" onclick="setExpStat('${m}')">${m}</button>`).join("")}
@@ -1111,7 +1228,7 @@ function renderExperiments(hosts) {
         <th title="CSI unpack + demosaic">Frame Prep<br><span class="unit">${M} ms</span></th>
         <th title="the application kernel">Critical Compute<br><span class="unit">${M} ms</span></th>
         <th title="Depth Anything, end to end">AI Workload<br><span class="unit">${M} ms</span></th>
-        <th>Status</th><th></th>
+        <th>Status</th>
       </tr></thead><tbody>` +
       rows.map(r =>
         `<tr${running(r) ? ` class="rrun"` : ``}>` +
@@ -1120,10 +1237,6 @@ function renderExperiments(hosts) {
         `<td class="na">${r.rep}/${r.exp.repeats}</td>` +
         cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
         `<td>${statusOf(r)}</td>` +
-        // Removing a queued point mid-run would reshuffle the schedule under the driver's feet,
-        // so the control is simply absent while anything is running.
-        `<td>${r.orphan || run ? "" :
-          `<button class="qdel" title="remove" onclick="benchPost(${r.hid},{action:'unregister',id:${r.exp.id}})">✕</button>`}</td>` +
         `</tr>`).join("") +
       `</tbody></table></div>
     </div>`;
@@ -2523,98 +2636,56 @@ function refreshBench(hostId) {
   const h = last[hostId], p = panes[hostId];
   if (!h || !p) return;
   const b = h.bench || {queue: [], results: [], run: null};
-  const run = b.run;
   const f = bform(hostId);
-  // Repaint key: the queue, the driver's progress, and the result count. Without this the whole
-  // section would be replaced 15 times a second and the inputs would be untypeable — the same
-  // failure that made the measurement tabs unclickable.
   // A run covers every device's queue, but only the machine currently being measured carries it in
-  // its snapshot -- so "is a benchmark running" has to be asked of the whole lab. Otherwise the two
-  // machines waiting their turn would let you delete points the driver has already scheduled.
+  // its snapshot -- so "is a benchmark running" has to be asked of the whole lab.
   const active = Object.values(last).some(x => x && x.bench && x.bench.run && x.bench.run.active);
-  // Repaint key: the queue, the driver's progress, and the result count. Without this the whole
-  // section would be replaced 15 times a second and the inputs would be untypeable — the same
-  // failure that made the measurement tabs unclickable.
-  const key = [b.queue.map(e => `${e.id}:${e.repeats}:${e.samples}`).join(","),
-               run ? `${run.phase}|${run.index}|${run.repeat}|${run.captured}|${run.message}` : "-",
-               b.results.length, active, activeHost].join("~");
+  const n = b.queue.length;
+  // Repaint key. Without it this row would be replaced 15 times a second and the inputs would be
+  // untypeable -- the same failure that once made the measurement tabs unclickable.
+  const key = [n, active, activeHost].join("~");
   if (p.lastBenchKey === key) return;
   p.lastBenchKey = key;
 
-  const settle = b.settle_s ?? 10;
   const dflt = b.default_samples ?? 2000;
 
-  const queueHtml = b.queue.length
-    ? `<div class="qlist">` + b.queue.map(e =>
-        `<div class="qitem"><span class="qlabel">${esc(e.label)}</span>` +
-        `<span class="qmeta">×${e.repeats} · ${e.samples} samples</span>` +
-        `<button class="qdel" title="remove" ${active ? "disabled" : ""} ` +
-        `onclick="benchPost(${hostId},{action:'unregister',id:${e.id}})">✕</button></div>`).join("")
-      + `</div>`
-    : `<div class="qempty">Nothing registered yet. Set the controls above to a configuration, ` +
-      `then Register Experiment. Registering again with different settings adds another point.</div>`;
-
-  const total = run ? run.total : 0;
-  const doneFrac = run
-    ? Math.min(1, (run.index + (run.target ? run.captured / run.target : 0)) / Math.max(1, total))
-    : 0;
-  const progress = run
-    ? `<div class="bprog"><span class="phase">${run.phase}</span>` +
-      `<span>${run.point ? esc(run.point) : ""}</span>` +
-      (run.total ? `<span class="qmeta">point ${Math.min(run.index + 1, run.total)}/${run.total}` +
-        (run.repeat ? ` · repeat ${run.repeat}` : "") +
-        (run.phase === "capturing" ? ` · ${run.captured}/${run.target} samples` : "") +
-        `</span>` : "") +
-      `<span class="bbar"><i style="width:${(doneFrac * 100).toFixed(1)}%"></i></span>` +
-      (run.message ? `<span class="qmeta">${esc(run.message)}</span>` : "") +
-      `</div>`
-    : "";
-
+  // ONE row. The queue itself lives on the Experiments page now: this host tab is where you dial
+  // a configuration in, and listing the queue in four places was four places for it to disagree.
+  // What stays here is the act of registering, because what gets registered is the configuration
+  // STAGED IN THE CONTROLS ABOVE -- that sentence only parses next to those controls.
   document.getElementById(`bench-${hostId}`).innerHTML =
-    `<details class="ctlsec bench"${(f.open ? " open" : "")} ` +
-    `ontoggle="bform(${hostId}).open=this.open">` +
-    `<summary>Benchmark</summary><div class="ctlrows">` +
-
-    `<div class="cfgrow"><span class="rowlabel">Register</span>` +
+    `<div class="cfgrow benchrow">` +
+      `<span class="rowlabel">Experiments</span>` +
+      `<span class="expcount tip" data-tip="` +
+        `How many points are registered for THIS device. They are listed, editable and runnable ` +
+        `on the Experiments page.">${n} registered</span>` +
       `<input class="txt" id="blabel-${hostId}" placeholder="label (optional)" ` +
-      `style="flex:1;min-width:150px" value="${esc(f.label)}" ` +
-      `oninput="setBench(${hostId},'label',this.value)">` +
+        `style="flex:1;min-width:120px" value="${esc(f.label)}" ` +
+        `oninput="setBench(${hostId},'label',this.value)">` +
       `<span class="slider tip" data-tip="` +
-      `How many times to run this point. Repeats are the only honest way to tell a real ` +
-      `difference from session drift — these machines move with thermal state and with whatever ` +
-      `else is running, so two runs of the SAME config bound how much of a gap between two ` +
-      `different configs you are entitled to believe.&#10;` +
-      `Default 1 because most points get compared against a re-measured baseline instead. Raise ` +
-      `it when a difference is small enough to argue about.">` +
-      `repeats <input class="txt num" type="number" min="1" max="20" value="${f.repeats || 1}" ` +
-      `oninput="setBench(${hostId},'repeats',this.value)"></span>` +
+        `How many times to run this point. Repeats are the only honest way to tell a real ` +
+        `difference from session drift — these machines move with thermal state and with whatever ` +
+        `else is running, so two runs of the SAME config bound how much of a gap between two ` +
+        `different configs you are entitled to believe.&#10;` +
+        `Default 1 because most points get compared against a re-measured baseline instead.">` +
+        `repeats <input class="txt num" type="number" min="1" max="20" value="${f.repeats || 1}" ` +
+        `oninput="setBench(${hostId},'repeats',this.value)"></span>` +
       `<span class="slider tip" data-tip="` +
-      `Samples per point. Blank uses the default of ${dflt}.&#10;` +
-      `A percentile needs roughly n ≥ 10/(1−p) before it stops being decided by which particular ` +
-      `frames happened to be slow: 1000 for p99, 10000 for p99.9. ${dflt} is twice the p99 ` +
-      `requirement — p99 is the 20th worst sample rather than the 2nd — and costs about ` +
-      `${Math.round(dflt / 60)} s per point at 60 fps.&#10;` +
-      `It is deliberately NOT enough for p99.9, which is why nothing here reports one.">` +
-      `samples <input class="txt num" type="number" min="100" step="100" ` +
-      `placeholder="${dflt}" value="${f.samples || ""}" ` +
-      `oninput="setBench(${hostId},'samples',this.value)"></span>` +
+        `Samples per point. Blank uses the default of ${dflt}.&#10;` +
+        `A percentile needs roughly n ≥ 10/(1−p) before it stops being decided by which particular ` +
+        `frames happened to be slow: 1000 for p99, 10000 for p99.9. ${dflt} is twice the p99 ` +
+        `requirement and costs about ${Math.round(dflt / 60)} s per point at 60 fps.&#10;` +
+        `Deliberately NOT enough for p99.9, which is why nothing here reports one.">` +
+        `samples <input class="txt num" type="number" min="100" step="100" ` +
+        `placeholder="${dflt}" value="${f.samples || ""}" ` +
+        `oninput="setBench(${hostId},'samples',this.value)"></span>` +
       `<button class="btn tip" ${active ? "disabled" : ""} onclick="registerExperiment(${hostId})" ` +
-      `data-tip="Adds the configuration currently staged in the controls above to the queue — ` +
-      `not what is running. Dial in a configuration, register it, change one thing, register ` +
-      `again: the queue becomes your matrix.&#10;` +
-      `Registering never disturbs a run in progress.">Register Experiment</button>` +
-    `</div>` +
-
-    // Registered points for THIS host, so you can see what you have already queued without
-    // leaving the page you are configuring on. Running them, and reading the numbers, is the
-    // Experiments page's job.
-    queueHtml +
-    `<div class="cfgrow"><span class="qmeta">` +
-      (b.queue.length
-        ? `Queued here. Run them from the <b>Experiments</b> page — it drives every device.`
-        : ``) +
-    `</span></div>` +
-    `</div></details>`;
+        `data-tip="Adds the configuration currently staged in the controls above — not what is ` +
+        `running. Dial in a configuration, register it, change one thing, register again: the ` +
+        `queue becomes your matrix.&#10;` +
+        `Registering never disturbs a run in progress. Edit or remove points on the Experiments ` +
+        `page.">Register</button>` +
+    `</div>`;
 }
 
 function esc(s) {

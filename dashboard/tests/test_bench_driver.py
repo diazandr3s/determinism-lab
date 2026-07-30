@@ -89,8 +89,6 @@ ok3, err3 = b.start([1, 2])
 assert not ok3 and "no experiments" in err3, (ok3, err3)
 print("ok  empty queue refused")
 
-print("ok  empty queue refused")
-
 # --- the one-time label migration -------------------------------------------------------------
 # A queue written by the build that baked the device name into the label must come back clean, so
 # the UI's unconditional prepend does not print the machine twice.
@@ -131,5 +129,30 @@ print("ok  the migration does not run twice")
 csv_text = b.csv()
 assert csv_text.splitlines()[0].split(",")[:3] == ["at", "host_id", "host"], csv_text.splitlines()[0]
 print("ok  csv export carries a host name column")
+
+# --- editing a registered point -----------------------------------------------------------------
+# Changing your mind about a label, a repeat count or a sample target is not changing the
+# experiment: none of them affect WHAT is measured. The config deliberately is not editable -- it
+# was captured from the controls at registration, and that is the only guarantee the queue makes.
+b.register(1, {"kernel": "roi"}, "editable", repeats=1, samples=500)
+eid = b.queue[1][-1]["id"]
+ok, err = b.update(1, eid, label="renamed", repeats=5, samples=4000)
+e = [x for x in b.queue[1] if x["id"] == eid][0]
+assert ok and (e["label"], e["repeats"], e["samples"]) == ("renamed", 5, 4000), (ok, err, e)
+print("ok  a registered point can be relabelled and re-dialled")
+
+assert b.update(1, eid, repeats=999)[0] and \
+    [x for x in b.queue[1] if x["id"] == eid][0]["repeats"] == 20, "repeats must be clamped"
+assert not b.update(1, 999999, label="x")[0], "an unknown id must be refused, not silently ignored"
+print("ok  edits are clamped, and an unknown point is refused")
+
+# Refused while a run is active: the driver expanded the queue into points when it started, so an
+# edit now would change the table without changing what is being measured.
+b.run = {"active": True}
+ok, err = b.update(1, eid, label="mid-run")
+assert not ok and "running" in err, (ok, err)
+assert [x for x in b.queue[1] if x["id"] == eid][0]["label"] == "renamed", "and must not apply"
+b.run = None
+print("ok  editing is refused while a run is active")
 
 print("\nall bench driver checks passed")

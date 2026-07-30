@@ -94,9 +94,19 @@ def ssh_probe(alias):
 # a re-cabling raises -- which bridge is on the other end, and is that bridge taking its clock
 # from THIS host.
 #
-# Finding the interface: the HSB link is, by definition, the one ptp4l is bound to, so it is read
-# out of the running daemon rather than guessed or stored. Via /proc/<pid>/cmdline, not `ps | grep`
-# -- the same self-matching trap that once made run_app.sh build a docker volume named "\([^".
+# THE ADDRESS IS ENUMERATED, NOT GUESSED. The bridge broadcasts an announcement carrying its own
+# peer_ip, MAC, serial and sensor_number, so this needs no stored value, no ARP cache and no prior
+# traffic -- which is what lets the address stop being something anybody types. An earlier version
+# pinged candidates out of the neighbour table, which works only once something has already talked
+# to the bridge, and that seed value was the entire reason there was an input box for it.
+#
+# Enumeration lives inside the hololink container (it is hololink's own protocol), hence `docker`.
+# That needs no sudo -- the operator is in the docker group -- so the ONLY sudo below is pmc's.
+#
+# The interface is passed when we can name it (the HSB link is by definition the one ptp4l is
+# bound to, read from /proc/<pid>/cmdline rather than `ps | grep`, which once matched its own
+# command line). An empty string means "every interface", which is also correct and is what makes
+# this work on a host whose PTP daemons are not running yet.
 _BRIDGE_PROBE = r"""
 set -u
 pid=$(systemctl show hsb-ptp4l -p MainPID --value 2>/dev/null || true)
@@ -108,24 +118,23 @@ echo "iface=$iface"
 echo "ptp4l=$(systemctl is-active hsb-ptp4l 2>/dev/null || true)"
 echo "phc2sys=$(systemctl is-active hsb-phc2sys 2>/dev/null || true)"
 
-# Which bridge answers on this link? The stored address first, then every neighbour the host
-# already knows about that interface -- which after a re-cable includes BOTH the old address and
-# the new one, so the swap is discoverable without scanning a /24.
-cands="${STORED:-}"
-if [ -n "$iface" ]; then
-  cands="$cands $(ip neigh show dev "$iface" 2>/dev/null | awk '{print $1}')"
-fi
-found=""; mac=""
-for ip in $cands; do
-  [ -n "$ip" ] || continue
-  if ping -c1 -W1 "$ip" >/dev/null 2>&1; then
-    found="$ip"
-    mac=$(ip neigh show "$ip" dev "$iface" 2>/dev/null | awk '{print $3}')
-    break
-  fi
-done
-echo "bridge_ip=$found"
-echo "bridge_mac=$mac"
+# Listen for the bridge's own announcement. Only the port THIS host is cabled to can answer, so
+# what comes back is by construction the bridge on the other end of this cable.
+docker run --rm --net host "${IMAGE:-hololink-demo:2.7.0}" python3 -c "
+import hololink as hl, json
+seen = []
+def cb(md):
+    d = dict(md)
+    seen.append({k: d.get(k) for k in
+                 (\"peer_ip\", \"mac_id\", \"serial_number\", \"board_description\",
+                  \"sensor_number\")})
+    return False
+try:
+    hl.Enumerator(\"$iface\").enumerated(cb, hl.Timeout(6))
+except Exception:
+    pass
+print(\"enum=\" + json.dumps(seen[0] if seen else {}))
+" 2>/dev/null | grep '^enum=' || echo "enum={}"
 
 # Is the bridge slaving to US, right now? rx_Delay_Req only advances while something is asking
 # this host for delay measurements. Sampled TWICE: a total is worthless here, because a counter
@@ -148,23 +157,27 @@ def ssh_probe_bridge(alias, stored_ip=""):
     Read-only and never raises: a box that is off, has no linuxptp, or has no bridge returns what
     it could find and empty strings for the rest. An unknown answer is a legitimate state.
 
-    Needs one passwordless `sudo` for `pmc`, which binds ptp4l's management socket. That is a
-    single query to the local daemon -- deliberately not `tcpdump`, which would need promiscuous
-    capture and ~15 s to say less.
+    `stored_ip` is NOT used to find the bridge -- enumeration does that from nothing. It is passed
+    only so the caller can be told whether the address changed.
+
+    Needs one passwordless `sudo`, for `pmc` alone: enumeration goes through docker, which needs
+    none. pmc is a single query to the local ptp4l -- deliberately not `tcpdump`, which would want
+    promiscuous capture and ~15 s to say less.
 
     Returns (rc, dict) like ssh_probe, plus derived fields:
+        bridge_ip / bridge_mac / serial_number / board_description / sensor_number
+                       what the bridge announced about itself
         serving        True  = the bridge is taking its clock from this host
                        False = it is not (so photon->memory here is measured against someone
                                else's clock, or against a free-running counter)
                        None  = could not tell (pmc unavailable, ptp4l down)
         delay_req_rate requests per second, the evidence behind `serving`
     """
-    import shlex
-    cmd = "STORED=" + shlex.quote(str(stored_ip or "")) + "\n" + _BRIDGE_PROBE
+    import json
     try:
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
-            capture_output=True, text=True, timeout=30)
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, _BRIDGE_PROBE],
+            capture_output=True, text=True, timeout=60)
     except (subprocess.SubprocessError, OSError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
     fields = {}
@@ -172,6 +185,23 @@ def ssh_probe_bridge(alias, stored_ip=""):
         k, _, v = line.partition("=")
         if k:
             fields[k.strip()] = v.strip()
+
+    # Unpack what the bridge said about itself into the same flat shape as the rest.
+    try:
+        enum = json.loads(fields.pop("enum", "{}")) or {}
+    except ValueError:
+        enum = {}
+    fields["bridge_ip"] = enum.get("peer_ip") or ""
+    fields["bridge_mac"] = enum.get("mac_id") or ""
+    fields["serial_number"] = enum.get("serial_number") or ""
+    fields["board_description"] = enum.get("board_description") or ""
+    # The camera the bridge says this channel carries. expander_configuration selects which I2C
+    # expander OUTPUT is enabled (1 -> OUTPUT_2, else OUTPUT_1), i.e. exactly "which camera port",
+    # which is what sensor_number names. Evidence so far: the .2 channel enumerates sensor_number
+    # 0 and expander 0 is what produces frames on it. One confirmed port, so this is offered as a
+    # detected DEFAULT rather than treated as authoritative -- see the caller's write rule.
+    fields["sensor_number"] = enum.get("sensor_number")
+    fields["stored_ip"] = str(stored_ip or "")
 
     # The sample window is 3 s in the script above; keep the two together.
     window_s = 3.0

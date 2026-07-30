@@ -58,20 +58,31 @@ of those five sentences describes your symptom is most of the diagnosis.
 **Hosts** — one tab per device: status, device family, controls, flow diagram, the four charts, and
 **Register Experiment** directly beneath them.
 
-App Configuration carries a **Source** row — what is cabled to that machine. For a sensor-bridge
-host it also holds the bridge address, a **Detect** button and a PTP verdict. Detect asks the
-machine (not you) which bridge is on the other end and whether that bridge is taking its clock
-*from this host*, then saves the address it finds. That second question is the one that decides
-whether photon→memory means anything: the bridge has one PTP client on one port, so a host cabled
-elsewhere is measuring against another machine's clock and cannot tell from the numbers.
+App Configuration carries a **Source** row — what is cabled to that machine. It is a dropdown and
+a state glyph, and **nothing is typed and nothing is pressed**: the sensor bridge broadcasts its
+own address, MAC, serial and camera number, so the dashboard asks it the first time a host comes
+up and writes the answer into the registry.
 
-If Detect reports the address changed, it says the cable moved — which means the **camera channel
-beside it is probably wrong too**, and that one fails silently: link up, PTP converged, receiver
-started, zero frames, no error. Unlike the rest of App Configuration these are saved immediately,
-because they are cabling: the launcher and the smoke test read them from the registry, not from a
-run. Registering lives here rather than on the
-Experiments page because what you register is the configuration *staged in the controls above it* —
-put that button anywhere else and it is no longer obvious what "this configuration" refers to.
+The glyph has four states, and three of them look alike from a distance:
+
+| | |
+|---|---|
+| ◐ | asking — takes ~10 s, it listens for the bridge's announcement inside the hololink container |
+| ✓ | found, and the bridge takes its clock from **this** host, so photon→memory here is a real latency |
+| **!** | found, but the bridge's clock comes from somewhere else. The board has one PTP client on one port; a host cabled elsewhere measures its own arrival times against another machine's clock and cannot tell from the numbers. Move this host's cable to the other port |
+| ✕ | nothing announced itself — cable out, bridge down, or this machine has no bridge |
+
+If the address changes, the row says **CABLE MOVED** unasked, and the camera follows the address.
+That warning only earns its keep by arriving on its own: behind a button it would only ever be
+seen by someone already thinking about cabling.
+
+The ⚙ beside it is the manual override — address and camera — for a bridge that cannot be reached
+or a value you know better than detection does. These are saved immediately rather than staged,
+because they are cabling: the launcher and the smoke test read them from the registry, not a run.
+
+**Register Experiment** lives here rather than on the Experiments page because what you register is
+the configuration *staged in the controls above it* — put that button anywhere else and it is no
+longer obvious what "this configuration" refers to.
 
 **Experiments** — one table for the whole lab, a row per registered point per repeat and a column
 per span, with a **Start Experiment** button that runs every device's queue. A **flashing dot** on

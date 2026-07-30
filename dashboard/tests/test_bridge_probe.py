@@ -69,48 +69,75 @@ def stub_ssh(stdout, rc=0):
     control.subprocess = _S()
 
 
-PROBE = ("iface=enP4p3s0f1np1\nptp4l=active\nphc2sys=active\n"
-         "bridge_ip={ip}\nbridge_mac=00:00:5e:00:53:01\n"
-         "delay_req_a={a}\ndelay_req_b={b}\nport_state=MASTER\nphc=... offset -12 s2 freq -6968\n")
+# The device-side script emits the bridge's own announcement as one JSON line. Enumeration, not
+# ARP: the bridge broadcasts peer_ip/mac/serial/sensor_number, which is what lets the address stop
+# being something anybody types.
+PROBE = ('iface=enP4p3s0f1np1\nptp4l=active\nphc2sys=active\n'
+         'enum={{"peer_ip": "{ip}", "mac_id": "00:00:5e:00:53:01", '
+         '"serial_number": "10105f4343534c", "board_description": "hololink-lite", '
+         '"sensor_number": {sn}}}\n'
+         'delay_req_a={a}\ndelay_req_b={b}\nport_state=MASTER\n'
+         'phc=... offset -12 s2 freq -6968\n')
+
+import collector  # noqa: E402
+
+
+def detect():
+    """Run the SAME path the automatic detection uses; the button delegates to it."""
+    collector.detect_bridge(1, "fixture-a")
+    return dict(collector.state[1].get("bridge") or {})
+
 
 # --- 1. the bridge is slaving to us -------------------------------------------------------------
-stub_ssh(PROBE.format(ip="203.0.113.9", a="1000", b="1006"))
-code, out = hosts({"op": "probe_bridge", "host_id": 1})
-check(out["ok"], f"probe rejected: {out}")
-check(out["probe"]["serving"] is True, f"serving should be True: {out['probe']}")
-check(out["probe"]["delay_req_rate"] == 2.0,
-      f"rate should be (1006-1000)/3 = 2.0, got {out['probe']['delay_req_rate']}")
-check(out["moved"] is False, "the address did not change, so nothing moved")
+stub_ssh(PROBE.format(ip="203.0.113.9", sn=1, a="1000", b="1006"))
+b = detect()
+check(b["status"] == "ok", f"detection should succeed: {b}")
+check(b["serving"] is True, f"serving should be True: {b}")
+check(b["rate"] == 2.0, f"rate should be (1006-1000)/3 = 2.0, got {b['rate']}")
+check(b["moved"] is False, "the address did not change, so nothing moved")
+check(b["board"] == "hololink-lite" and b["serial"] == "10105f4343534c",
+      f"the bridge's own description should be carried through: {b}")
 print("ok  a bridge slaving to this host reads as serving, with a rate")
 
 # --- 2. the bridge is NOT slaving to us ---------------------------------------------------------
 # The counter is NON-ZERO but static: this is the case a total would call healthy, and it is
 # exactly what a stale counter from before a re-cable looks like.
-stub_ssh(PROBE.format(ip="203.0.113.9", a="18711", b="18711"))
-code, out = hosts({"op": "probe_bridge", "host_id": 1})
-check(out["probe"]["serving"] is False,
-      f"a static counter must read as NOT serving: {out['probe']}")
-check(out["probe"]["delay_req_rate"] == 0.0, "rate should be 0")
+stub_ssh(PROBE.format(ip="203.0.113.9", sn=1, a="18711", b="18711"))
+b = detect()
+check(b["serving"] is False, f"a static counter must read as NOT serving: {b}")
+check(b["rate"] == 0.0, "rate should be 0")
+check(b["status"] == "ok", "the bridge WAS found; only its clock role is wrong")
 print("ok  a large but static counter is not mistaken for a healthy link")
 
-# --- 3. we could not tell -----------------------------------------------------------------------
-stub_ssh("iface=\nptp4l=inactive\nphc2sys=inactive\nbridge_ip=\nbridge_mac=\n"
+# --- 3. nothing announced itself ----------------------------------------------------------------
+stub_ssh("iface=\nptp4l=inactive\nphc2sys=inactive\nenum={}\n"
          "delay_req_a=\ndelay_req_b=\nport_state=\nphc=\n")
-code, out = hosts({"op": "probe_bridge", "host_id": 1})
-check(out["probe"]["serving"] is None,
-      f"no pmc answer must be None, not False: {out['probe']}")
-check(out["probe"]["delay_req_rate"] is None, "rate should be None, not 0")
-print("ok  'could not tell' is distinct from 'not serving'")
+b = detect()
+check(b["status"] == "failed", f"no enumeration answer means detection failed: {b}")
+check(b["serving"] is None, "and pmc could not tell either -- None, not False")
+print("ok  'no bridge answered' is distinct from 'found, but not the clock source'")
 
 # --- 4. the cable moved -------------------------------------------------------------------------
-stub_ssh(PROBE.format(ip="203.0.113.2", a="10", b="16"))
-code, out = hosts({"op": "probe_bridge", "host_id": 1})
-check(out["moved"] is True, f"a changed address must be flagged as moved: {out}")
-check(out["previous_ip"] == "203.0.113.9", f"previous address wrong: {out['previous_ip']}")
+# The address is authoritative and is taken. The camera FOLLOWS it, because a moved cable means a
+# different channel -- and that is the one that fails silently.
+stub_ssh(PROBE.format(ip="203.0.113.2", sn=0, a="10", b="16"))
+b = detect()
+check(b["moved"] is True, f"a changed address must be flagged as moved: {b}")
+check(b["previous_ip"] == "203.0.113.9", f"previous address wrong: {b['previous_ip']}")
 check(pp.PROFILES[1].hsb_ip == "203.0.113.2", "the detected address must be auto-saved")
+check(pp.PROFILES[1].expander == 0,
+      f"a moved cable must take the camera with it, got {pp.PROFILES[1].expander}")
+print("ok  a moved cable auto-saves the address and brings the camera with it")
+
+# ...but a hand-set camera on a bench that has NOT been re-cabled is left alone. The sensor_number
+# mapping is confirmed on one port so far, so a value someone chose deliberately outranks it.
+hosts({"op": "update", "host_id": 1, "expander": 1})
+stub_ssh(PROBE.format(ip="203.0.113.2", sn=0, a="10", b="16"))
+b = detect()
+check(b["moved"] is False, "same address, so nothing moved")
 check(pp.PROFILES[1].expander == 1,
-      "the expander must NOT be changed by a probe -- it cannot be known, only flagged")
-print("ok  a moved cable auto-saves the address and leaves the camera channel alone (flagged)")
+      "a deliberate camera setting must survive a detection that disagrees")
+print("ok  detection does not overwrite a hand-set camera without evidence of a re-cable")
 
 # --- 5. editing cabling by hand -----------------------------------------------------------------
 code, out = hosts({"op": "update", "host_id": 1, "hsb_ip": "203.0.113.7"})

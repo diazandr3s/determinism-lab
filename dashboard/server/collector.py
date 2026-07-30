@@ -310,6 +310,89 @@ def ai_tail_worker(host_id, alias, rdir):
         time.sleep(2)   # the file may simply not exist yet; retry
 
 
+_bridge_inflight = set()
+
+
+def detect_bridge(host_id, alias):
+    """Ask the bridge who it is, record it, and reconcile the registry with the answer.
+
+    Runs on its own thread: enumeration waits for a broadcast inside a container, so it takes
+    ~10 s, and the 5 s poll loop must not stall behind it.
+    """
+    prof = PROFILES.get(host_id)
+    stored = (prof.hsb_ip if prof else "") or ""
+    with _lock:
+        state[host_id]["bridge"] = {"status": "detecting"}
+    rc, f = control.ssh_probe_bridge(alias, stored)
+    found = f.get("bridge_ip") or ""
+    moved = bool(found) and bool(stored) and found != stored
+
+    if found:
+        entries = platform_profile.load_registry()
+        changed = False
+        for e in entries:
+            if e.host_id != host_id:
+                continue
+            if e.hsb_ip != found:
+                # The ADDRESS is authoritative: the bridge said it about itself, so nothing a
+                # human typed can be more correct.
+                e.hsb_ip = found
+                changed = True
+            sn = f.get("sensor_number")
+            # The CAMERA is not. It is offered as a detected default when nothing is set, and
+            # corrected when the cable has demonstrably moved -- but a value someone chose by hand
+            # on a working bench is left alone, because the sensor_number mapping has been
+            # confirmed on one port so far and a wrong camera setting is silent (link up, PTP
+            # converged, receiver started, zero frames).
+            if isinstance(sn, int) and (e.expander is None or moved) and e.expander != sn:
+                e.expander = sn
+                changed = True
+        if changed:
+            platform_profile.save_registry(entries)
+
+    with _lock:
+        state[host_id]["bridge"] = {
+            "status": "ok" if found else "failed",
+            "ip": found, "mac": f.get("bridge_mac"),
+            "serial": f.get("serial_number"), "board": f.get("board_description"),
+            "sensor_number": f.get("sensor_number"),
+            "serving": f.get("serving"), "rate": f.get("delay_req_rate"),
+            "iface": f.get("iface"), "ptp4l": f.get("ptp4l"),
+            "moved": moved, "previous_ip": stored,
+            "at": time.time(),
+        }
+
+
+def maybe_detect_bridge(host_id, alias, reachable):
+    """Kick a detection when this host needs one, at most one at a time.
+
+    Only for sensor-bridge hosts -- a webcam host has no bridge, and a probe there would spend ten
+    seconds proving it. Re-armed when a host goes away, so a machine that is re-cabled while it is
+    down is re-detected when it comes back, which is exactly when a cable is likely to have moved.
+    """
+    prof = PROFILES.get(host_id)
+    if not prof or prof.source != "roce":
+        return
+    with _lock:
+        st = state[host_id].get("bridge")
+        if not reachable:
+            if st:
+                state[host_id]["bridge"] = None   # re-arm; it will be re-detected on return
+            return
+        if st is not None or host_id in _bridge_inflight:
+            return
+        _bridge_inflight.add(host_id)
+
+    def run():
+        try:
+            detect_bridge(host_id, alias)
+        finally:
+            with _lock:
+                _bridge_inflight.discard(host_id)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def host_probe(alias, nvsmi_index):
     """One ssh round-trip for the two host facts the dashboard needs:
 
@@ -451,6 +534,12 @@ def run_poller(host_id, alias, rdir, switch):
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
         g, gpu = host_probe(alias, PROFILES[host_id].nvsmi_index)
+        # Cabling detection, once per host per time it comes up. NOT on a timer: a cable does not
+        # move while nobody is at the bench, and this costs a container start. Doing it here rather
+        # than behind a button is the point -- the warning it produces ("the bridge address
+        # changed, so your camera channel is probably wrong") is only useful to somebody who is
+        # NOT already thinking about cabling, and a button is only ever pressed by somebody who is.
+        maybe_detect_bridge(host_id, alias, reachable=(g is not None))
         with _lock:
             state[host_id]["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items()
@@ -803,6 +892,9 @@ def snapshot():
                 # genuinely has. Same class of assumption as the hardcoded source/gpu_target
                 # that made the Mini claim RoCE.
                 "transport_available": transport_available,
+                # What the bridge said about itself, detected once per time this host came up.
+                # None while nothing has been asked yet; the UI shows that as "detecting".
+                "bridge": st.get("bridge"),
                 # Clock health, and the drift-free decomposition of photon->memory.
                 "clock": clock_health(st),
                 "stats_readout": stats(list(st["readout"])),   # tm-t0, FPGA clock only

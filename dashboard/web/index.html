@@ -307,6 +307,34 @@
                      text-overflow: ellipsis; }
   table.res tr:hover td { background: #161b22; }
   table.res td.na { color: var(--muted); }
+  /* ---------------- source row ---------------- */
+  /* Detection state. One glyph, because the row's job is to say "this is handled" -- everything
+     that explains it lives in the hover panel, where it is read once rather than every glance. */
+  .srcstate { font-size: 13px; font-weight: 700; line-height: 1; padding: 4px 7px;
+              border-radius: 6px; border: 1px solid var(--edge); background: #0d1117; }
+  .srcstate.ok   { color: #3fb950; border-color: #23502f; }
+  .srcstate.warn { color: var(--tran); border-color: #5a4a1e; background: #241d0f; }
+  .srcstate.bad  { color: #f85149; border-color: #5c2626; background: #24120f; }
+  .srcstate.busy { color: var(--muted); }
+  .gearbtn { font-size: 12px; line-height: 1; padding: 5px 8px; border-radius: 6px; cursor: pointer;
+             border: 1px solid var(--edge); background: #21262d; color: var(--muted); }
+  .gearbtn:hover { color: var(--text); border-color: #58a6ff; }
+  /* The override panel. Modal because it is a detour: you came here to measure, not to configure
+     cabling, and it should get out of the way again. */
+  #srccfg { position: fixed; inset: 0; z-index: 90; background: rgba(1,4,9,.66);
+            display: flex; align-items: center; justify-content: center; }
+  .srcpanel { width: 460px; max-width: 92vw; background: var(--panel); padding: 18px 20px;
+              border: 1px solid var(--edge); border-radius: 10px;
+              box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+  .srcpanel h4 { margin: 0 0 6px; font-size: 14px; }
+  .srcpanel .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; margin: 6px 0 12px; }
+  .srcpanel code { color: var(--text); }
+  .srcrow { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .srcrow i { color: var(--muted); font-style: normal; font-size: 12px; width: 74px; flex: none; }
+  .srcrow .txt { flex: 1 1 auto; min-width: 0; }
+  .srcrow .txt.num { flex: 0 0 74px; }
+  .srcbtns { display: flex; justify-content: flex-end; margin-top: 14px; }
+
   /* ---------------- experiments page ---------------- */
   /* Deliberately NOT .homecard: that one is capped at 860px because prose stops being readable
      past about 90 characters a line. A results table is the opposite -- every column you cannot
@@ -484,6 +512,10 @@
 <!-- Settings drawer. Not a page: it is a thing you do TO the lab, briefly, and then dismiss --
      making it a page would imply you might sit on it, and it would need a place in the nav that
      competes with the two things you actually watch. -->
+<!-- Manual override for a host's source. Deliberately a small panel rather than another row: both
+     values are detected, so this is the exception, not the interface. -->
+<div id="srccfg" hidden onclick="if(event.target===this) closeSourceCfg()"></div>
+
 <div id="settings-scrim" hidden></div>
 <aside id="settings" hidden>
   <div class="sethead">
@@ -1720,11 +1752,6 @@ function displayStatus(hostId, h) {
 
 // Render tags + controls from the DESIRED state. Rebuilt only when something changes, so the
 // flashing "starting up" tag keeps animating (re-setting innerHTML would restart the CSS anim).
-// Last bridge-probe answer per host. Kept out of the DOM so a repaint does not lose it, and out of
-// the stream so the dashboard never runs a probe nobody asked for -- it needs a sudo on the device
-// and it is a question about CABLING, which only changes when somebody is standing at the bench.
-const bridgeProbe = {};
-
 /*
  * SOURCE: what is cabled to this machine, and how it is configured.
  *
@@ -1741,11 +1768,12 @@ const bridgeProbe = {};
  */
 function sourceRow(hostId) {
   const p = profileOf(hostId) || {};
+  const h = last[hostId] || {};
   const src = (p.source || "roce");
   // Every host's CURRENT value must be representable, even where the tail is not built yet --
   // otherwise a webcam host's row would read "HSB" and mislabel the machine, which is the exact
   // class of bug the per-run source reporting was introduced to kill.
-  const SOURCES = [["roce", "Sensor bridge (HSB)"], ["v4l2", "USB camera"]];
+  const SOURCES = [["roce", "HSB"], ["v4l2", "USB camera"]];
   const sel = `<select class="sel tip" onchange="setSource(${hostId}, this.value)" data-tip="` +
     `What is physically cabled to this machine. Saved immediately -- it is cabling, not a staged ` +
     `setting -- and applied on the next start.&#10;` +
@@ -1761,147 +1789,156 @@ function sourceRow(hostId) {
       `(a webcam gives no hardware timestamp).</span></div>`;
   }
 
-  const pr = bridgeProbe[hostId] || {};
+  // Nothing to type and nothing to press. The bridge announces its own address, so the row is a
+  // READOUT: a state icon, and a gear for the rare case where detection cannot answer or you know
+  // better than it does.
   return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
-    `<input class="txt" style="width:130px" id="hsbip-${hostId}" placeholder="bridge IP" ` +
-      `value="${esc(p.hsb_ip || "")}" onchange="setHsbIp(${hostId}, this.value)" ` +
-      `title="Address of the sensor bridge on this host's HSB link. Detect fills it in from ` +
-      `whatever actually answers.">` +
-    `<button class="btn sm tip" id="probe-${hostId}" onclick="probeBridge(${hostId})" data-tip="` +
-      `Asks the MACHINE what is on the other end of its HSB link, and whether that bridge is ` +
-      `taking its clock from this host right now.&#10;` +
-      `Takes about 5 s. Read-only, and safe to run while measuring.&#10;` +
-      `The address it finds is saved automatically. The camera channel is not touched — nothing ` +
-      `on the bridge reports which camera is attached.">Detect</button>` +
-    ptpPill(pr) +
-    `<span class="slider tip" data-tip="` +
-      `Which camera channel of the bridge this host drives. It differs per camera and it is the ` +
-      `one setting that fails SILENTLY: with the wrong value the link comes up, PTP converges, ` +
-      `the receiver starts, and then ZERO frames arrive with no error at all.&#10;` +
-      `Cannot be probed — the bridge does not report which camera is attached. If Detect says the ` +
-      `bridge address changed, the cable moved and this is probably wrong too.">` +
-      `camera <select class="sel" onchange="setExpander(${hostId}, this.value)">` +
-      [0, 1].concat(p.expander > 1 ? [p.expander] : []).map(v =>
-        `<option value="${v}"${v === p.expander ? " selected" : ""}>ch ${v}</option>`).join("") +
-      `</select></span>` +
-    (pr.moved
-      ? `<span class="rflag bad" title="Detect found the bridge at ${esc(pr.found)}, not ` +
-        `${esc(pr.previous || "(unset)")}. The cable moved, so the camera channel above is ` +
-        `probably wrong too — and that failure is silent.">CABLE MOVED · CHECK CAMERA</span>`
+    bridgeIcon(hostId, h.bridge) +
+    `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" data-tip="` +
+      `Manual override: the bridge address and the camera.&#10;` +
+      `Both are detected automatically — this is for a bridge that cannot be reached, or a ` +
+      `value you know to be right when detection disagrees.">⚙</button>` +
+    ((h.bridge && h.bridge.moved)
+      ? `<span class="rflag bad" title="The bridge now answers at ${esc(h.bridge.ip)}, not ` +
+        `${esc(h.bridge.previous_ip || "(unset)")} — the cable moved. The camera was updated to ` +
+        `match; check it under ⚙ if frames do not arrive.">CABLE MOVED</span>`
       : ``) +
     `</div>`;
 }
 
 /*
- * The PTP verdict.
+ * The one thing the Source row shows about a sensor bridge: did detection work.
  *
- * "Is the bridge taking its clock from THIS host" is the question that decides whether
- * photon→memory on this machine means anything: the bridge has one PTP client on one port, so a
- * host cabled to the other port measures its own arrival times against somebody else's clock --
- * or, with nothing on the PTP port at all, against a counter since reset.
- *
- * Three states, not two. "Not checked" and "no" are different, and so are "no" and "could not
- * tell" -- pmc being unavailable is a fact about our probe, not about the bridge, and showing it
- * as a failure would send someone to re-cable a working bench.
+ * Four outcomes rather than the obvious two. "Found it" and "found it, but it is not the clock
+ * source" are both successful DETECTIONS and completely different situations to be in -- the
+ * second one means photon->memory on this machine is measured against another host's clock, which
+ * is the fault that read 685 ms with the bridge behaving perfectly. Collapsing them into one green
+ * tick would hide the more expensive of the two.
  */
-function ptpPill(pr) {
-  if (!pr.at) {
-    return `<span class="gpuload tip" data-tip="` +
-      `Nothing has asked the machine yet. Press Detect.` +
-      `"><span class="lbl">PTP</span> not checked</span>`;
+function bridgeIcon(hostId, b) {
+  const wrap = (cls, glyph, tip) =>
+    `<span class="srcstate ${cls} tip" data-tip="${tip}">${glyph}</span>`;
+  if (!b || b.status === "detecting") {
+    return wrap("busy", "◐",
+      `Asking the bridge who it is. Takes about ten seconds — it listens for the bridge's own ` +
+      `announcement inside the hololink container.`);
   }
-  if (pr.serving === true) {
-    return `<span class="gpuload tip" data-tip="` +
-      `The bridge is sending delay requests to this host's ptp4l (${pr.rate}/s), so it is taking ` +
-      `its clock from HERE.&#10;` +
-      `That is what makes photon→memory on this machine a real latency: t0 comes from the ` +
-      `bridge's counter, disciplined by this host, and t1 comes from this host.&#10;` +
-      `Measured as a RATE, not a total — a counter left over from before a re-cable reads exactly ` +
-      `like a healthy link.` +
-      `"><span class="lbl">PTP</span> slaving here · ${pr.rate}/s</span>`;
+  if (b.status !== "ok") {
+    return wrap("bad", "✕",
+      `No bridge answered on this host's link.&#10;` +
+      `Nothing announced itself on ${esc(b.iface || "any interface")} — the cable is out, the ` +
+      `bridge is powered down, or this machine is not cabled to one at all.&#10;` +
+      `This host cannot capture from a sensor bridge until that is fixed.`);
   }
-  // "Nothing answered on the link" is NOT "the bridge is on the wrong port", and the advice
-  // differs completely. Telling someone to move a cable that is not plugged in is the kind of
-  // confident wrong instruction that costs an afternoon -- and this is the state a host lands in
-  // the moment its cable comes out, which is exactly when someone is reading this pill.
-  if (pr.serving === false && !pr.found) {
-    return `<span class="gpuload tip clkbad" data-tip="` +
-      `Nothing answered on this host's HSB link — no bridge at the stored address, and no ` +
-      `neighbour on the interface ptp4l is bound to (${esc(pr.iface || "?")}).&#10;` +
-      `The cable is out, the bridge is powered down, or the address is wrong.&#10;` +
-      `This host cannot capture from a sensor bridge until that is fixed. The other three spans ` +
-      `would still measure if it could.` +
-      `"><span class="lbl">PTP</span> no bridge on this link</span>`;
+  const who = `${esc(b.board || "bridge")} at ${esc(b.ip)}&#10;` +
+    `MAC ${esc(b.mac || "?")}&#10;serial ${esc(b.serial || "?")}&#10;` +
+    `camera ${b.sensor_number}&#10;`;
+  if (b.serving === true) {
+    return wrap("ok", "✓", who +
+      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests), so ` +
+      `photon→memory here is a real latency.`);
   }
-  if (pr.serving === false) {
-    return `<span class="gpuload tip clkbad" data-tip="` +
-      `The bridge at ${esc(pr.found)} is NOT taking its clock from this host — zero delay ` +
-      `requests in the sample window.&#10;` +
-      `The bridge has ONE PTP client, bound to ONE of its ports. Whichever host is cabled there ` +
-      `owns the board's clock; everyone else measures against it. If no host is on that port, the ` +
-      `bridge has no time at all and t0 is a counter since reset.&#10;` +
-      `Frame preparation, critical compute and the AI branch are UNAFFECTED — those are host-clock ` +
-      `differences in a single domain. Only photon→memory is.&#10;` +
-      `Fix: move this host's cable to the bridge's other port, then press Detect again.` +
-      `"><span class="lbl">PTP</span> not served here</span>`;
+  if (b.serving === false) {
+    return wrap("warn", "!", who +
+      `PTP: the bridge is NOT taking its clock from this host — zero delay requests.&#10;` +
+      `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
+      `clock; everyone else measures their own arrival times against it. If no host is on that ` +
+      `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
+      `Frame preparation, critical compute and the AI branch are UNAFFECTED — only photon→memory ` +
+      `is. Fix: move this host's cable to the bridge's other port.`);
   }
-  return `<span class="gpuload tip" data-tip="` +
-    `Could not tell. ptp4l is ${esc(pr.ptp4l || "?")} and pmc did not answer — linuxptp missing, ` +
-    `the daemon down, or passwordless sudo unavailable.&#10;` +
-    `This says nothing about the bridge.` +
-    `"><span class="lbl">PTP</span> unknown</span>`;
+  return wrap("ok", "✓", who +
+    `PTP: could not tell — pmc did not answer (ptp4l ${esc(b.ptp4l || "?")}, or no passwordless ` +
+    `sudo). That says nothing about the bridge.`);
 }
 
-async function probeBridge(hostId) {
-  const btn = document.getElementById(`probe-${hostId}`);
-  if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
-  const res = await hostsApi({op: "probe_bridge", host_id: hostId});
-  const f = (res && res.probe) || {};
-  bridgeProbe[hostId] = {
-    at: Date.now(),
-    serving: f.serving,
-    rate: f.delay_req_rate,
-    ptp4l: f.ptp4l,
-    iface: f.iface,
-    found: f.bridge_ip,
-    moved: !!(res && res.moved),
-    previous: res && res.previous_ip,
-  };
-  // Apply the returned profile locally: the server may have saved a new address, and waiting for
-  // the next stream tick would leave the field showing the old one for a beat.
+/*
+ * Manual override, behind the gear.
+ *
+ * Deliberately not on the row. Both values are detected, and an input box on the main line
+ * invites typing an address the machine already knows -- which is how this started, and why the
+ * address was being maintained by hand at all.
+ */
+function openSourceCfg(hostId) {
+  const p = profileOf(hostId) || {};
+  const b = (last[hostId] || {}).bridge || {};
+  const el = document.getElementById("srccfg");
+  el.innerHTML =
+    `<div class="srcpanel">` +
+      `<h4>Source — ${esc(hostName(hostId))}</h4>` +
+      `<p class="hint">Both of these are detected automatically. Change them only when detection ` +
+      `cannot reach the bridge, or when you know better than it does.</p>` +
+      `<div class="srcrow"><i>Bridge IP</i>` +
+        `<input class="txt" id="cfg-ip" value="${esc(p.hsb_ip || "")}" placeholder="detected" ` +
+          `oninput="srcDirty('ip')">` +
+        `<button class="pagebtn" onclick="srcDetect(${hostId})" id="cfg-detect">Detect</button>` +
+        `<button class="pagebtn" onclick="srcSave(${hostId},'ip')" id="cfg-ip-save" disabled>` +
+          `Save</button></div>` +
+      `<div class="srcrow"><i>Camera</i>` +
+        `<input class="txt num" id="cfg-exp" type="number" min="0" max="7" ` +
+          `value="${p.expander === null || p.expander === undefined ? 0 : p.expander}" ` +
+          `oninput="srcDirty('exp')">` +
+        `<button class="pagebtn" onclick="srcSave(${hostId},'exp')" id="cfg-exp-save" disabled>` +
+          `Save</button></div>` +
+      `<p class="hint">Camera selects which of the bridge's camera ports is enabled ` +
+        `(<code>expander_configuration</code>). Detected as <b>${b.sensor_number ?? "—"}</b> for ` +
+        `the bridge on this link. Getting it wrong is silent: the link comes up, PTP converges, ` +
+        `the receiver starts, and no frames ever arrive.</p>` +
+      `<div class="srcbtns"><button class="pagebtn" onclick="closeSourceCfg()">Close</button>` +
+      `</div></div>`;
+  el.hidden = false;
+}
+
+function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }
+
+// Save stays disabled until the value actually differs — a Save that does nothing is a Save you
+// stop reading.
+function srcDirty(which) {
+  const inp = document.getElementById(which === "ip" ? "cfg-ip" : "cfg-exp");
+  const btn = document.getElementById(which === "ip" ? "cfg-ip-save" : "cfg-exp-save");
+  if (btn) btn.disabled = !inp.value.trim();
+}
+
+async function srcSave(hostId, which) {
+  const body = {op: "update", host_id: hostId};
+  if (which === "ip") body.hsb_ip = document.getElementById("cfg-ip").value.trim();
+  else body.expander = +document.getElementById("cfg-exp").value;
+  const res = await hostsApi(body);
+  const btn = document.getElementById(which === "ip" ? "cfg-ip-save" : "cfg-exp-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true;
+             setTimeout(() => { btn.textContent = "Save"; }, 1400); }
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
 }
 
+async function srcDetect(hostId) {
+  const btn = document.getElementById("cfg-detect");
+  if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
+  const res = await hostsApi({op: "probe_bridge", host_id: hostId});
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  const ip = document.getElementById("cfg-ip");
+  if (ip && res && res.probe && res.probe.bridge_ip) ip.value = res.probe.bridge_ip;
+  if (btn) { btn.disabled = false; btn.textContent = "Detect"; }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+}
+
+
+
 function setSource(hostId, value) {
   hostsApi({op: "update", host_id: hostId, source: value}).then(res => {
     if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-    // A different front-end means the previous probe describes a link that is no longer in use.
-    delete bridgeProbe[hostId];
+    // The server re-arms detection when the front-end changes: the previous answer describes a
+    // link that is no longer in use, and holding on to it would show a bridge for a webcam host.
+    if (last[hostId]) last[hostId].bridge = null;
     if (panes[hostId]) panes[hostId].lastCtlKey = null;
     refresh(hostId);
   });
 }
 
-function setHsbIp(hostId, value) {
-  hostsApi({op: "update", host_id: hostId, hsb_ip: value.trim()}).then(res => {
-    if (res && res.ok === false) { alert(res.error || "could not save that address"); }
-    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-    if (panes[hostId]) panes[hostId].lastCtlKey = null;
-    refresh(hostId);
-  });
-}
 
-function setExpander(hostId, value) {
-  hostsApi({op: "update", host_id: hostId, expander: +value}).then(res => {
-    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-    // The warning has been acted on; stop shouting.
-    if (bridgeProbe[hostId]) bridgeProbe[hostId].moved = false;
-    if (panes[hostId]) panes[hostId].lastCtlKey = null;
-    refresh(hostId);
-  });
-}
 
 function refresh(hostId) {
   const h = last[hostId], p = panes[hostId], u = ui[hostId];
@@ -1953,7 +1990,7 @@ function refresh(hostId) {
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
                + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
-               + `|${(bridgeProbe[hostId] || {}).at}`;
+               + `|${JSON.stringify(h.bridge || null)}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).

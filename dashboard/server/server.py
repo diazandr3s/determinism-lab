@@ -205,6 +205,11 @@ class Handler(BaseHTTPRequestHandler):
             # typo would reach run_app.sh as SOURCE=<garbage> and fall through to the sensor-bridge
             # branch, i.e. a host with no bridge would try to bring one up.
             if "source" in body and str(body["source"]) in ("roce", "v4l2"):
+                if e.source != str(body["source"]):
+                    # Re-arm detection: the cached answer describes a link this host no longer
+                    # uses, and keeping it would show a sensor bridge on a webcam host.
+                    with _lock:
+                        state[host_id]["bridge"] = None
                 e.source = str(body["source"])
             if "hsb_ip" in body:
                 ip = str(body["hsb_ip"]).strip()[:45]
@@ -232,24 +237,18 @@ class Handler(BaseHTTPRequestHandler):
             e = by_id.get(host_id)
             if not e:
                 return self._json({"ok": False, "error": f"no host {host_id}"})
-            rc, f = control.ssh_probe_bridge(e.alias, e.hsb_ip or "")
-            found = f.get("bridge_ip") or ""
-            was = e.hsb_ip
-            # AUTO-SAVE the address: it is the machine's own answer, not a guess.
-            #
-            # The expander is deliberately NOT touched. Nothing on the bridge reports which camera
-            # is attached, so it cannot be probed -- but a CHANGED address means the cable moved,
-            # which means the camera channel is probably wrong too. Saying so is the whole value
-            # here: that inference is the one whose failure is silent (link up, PTP converged,
-            # receiver started, zero frames, no error).
-            moved = bool(found) and found != was
-            if moved:
-                e.hsb_ip = found
-                platform_profile.save_registry(entries)
+            # Delegates to the SAME function the automatic detection uses, rather than repeating
+            # the reconcile-with-the-registry rules here. Two implementations of "what do we do
+            # with the answer" would drift, and the pressed-by-hand path is the one people would
+            # trust when they disagreed.
+            collector.detect_bridge(host_id, e.alias)
+            with _lock:
+                b = dict(state[host_id].get("bridge") or {})
             p = platform_profile.PROFILES.get(host_id)
             return self._json({
-                "ok": rc == 0, "reachable": rc == 0,
-                "probe": f, "moved": moved, "previous_ip": was,
+                "ok": b.get("status") == "ok", "bridge": b,
+                "probe": {"bridge_ip": b.get("ip"), "sensor_number": b.get("sensor_number")},
+                "moved": b.get("moved"), "previous_ip": b.get("previous_ip"),
                 "profile": p.ui_dict() if p else None,
             })
 

@@ -181,48 +181,58 @@ const chips = ctx.gpuLoadHtml({gpus: [], clocks: {}, transport_available: true,
 assert(!/CLOCK DRIFT/.test(chips), "drift pill still in the status strip: " + chips);
 console.log("ok  the status strip no longer carries the drift pill");
 
-// --- 7. the Source row's PTP pill --------------------------------------------------------------
-// Four states, and three of them look alike from a distance. Getting them confused means giving
-// confident wrong instructions at a bench, which is worse than saying nothing.
-const P = ctx.ptpPill;
-assert(typeof P === "function", "ptpPill not defined");
+// --- 7. the Source row -------------------------------------------------------------------------
+// It is a READOUT now: a dropdown, a detection-state glyph, and a gear. No input box and no
+// button, because the bridge announces its own address -- an input invites typing something the
+// machine already knows, which is how the address came to be maintained by hand at all.
+const SR = ctx.sourceRow, BI = ctx.bridgeIcon;
+assert(typeof SR === "function" && typeof BI === "function", "sourceRow/bridgeIcon not defined");
 
-assert(/not checked/.test(P({})), "before a probe the pill must say so, not guess");
+// Four detection states, and three of them look alike from a distance.
+assert(/busy/.test(BI(1, null)), "nothing known yet must read as in-progress, not as failure");
+assert(/busy/.test(BI(1, {status: "detecting"})), "detecting state");
 
-let s = P({at: 1, serving: true, rate: 2.0, found: "203.0.113.2"});
-assert(/slaving here/.test(s) && /2/.test(s), "serving state should name the rate: " + s);
-assert(!/clkbad/.test(s), "a healthy link must not be flagged");
+let icon = BI(1, {status: "failed", iface: "mgbe0_0"});
+assert(/bad/.test(icon) && /No bridge answered/.test(icon), "failed state: " + icon);
+assert(/mgbe0_0/.test(icon), "name the interface it listened on");
 
-s = P({at: 1, serving: false, found: "203.0.113.2", iface: "eth0"});
-assert(/not served here/.test(s), "bridge present but not serving: " + s);
-assert(/other port/.test(s), "that state's fix is to move the cable to the other port");
+icon = BI(1, {status: "ok", ip: "203.0.113.2", mac: "00:00:5e:00:53:01", board: "hololink-lite",
+              serial: "abc", sensor_number: 0, serving: true, rate: 2.0});
+assert(/srcstate ok/.test(icon) && /203\.0\.113\.2/.test(icon), "serving state: " + icon);
+assert(/taking its clock from THIS host/.test(icon), "say what serving means");
 
-s = P({at: 1, serving: false, found: "", iface: "mgbe0_0"});
-assert(/no bridge on this link/.test(s), "nothing on the link: " + s);
-assert(!/other port/.test(s),
-       "must NOT tell someone to move a cable that is not plugged in");
-assert(/mgbe0_0/.test(s), "name the interface it looked at");
+icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: false});
+assert(/warn/.test(icon), "found but not the clock source is a WARNING, not a plain success");
+assert(/other port/.test(icon), "and its fix is to move the cable to the bridge's other port");
 
-s = P({at: 1, serving: null, ptp4l: "inactive"});
-assert(/unknown/.test(s), "could-not-tell state: " + s);
-assert(!/clkbad/.test(s), "our probe failing is not a fault of the bridge");
-console.log("ok  the PTP pill separates serving / not-served / no-bridge / unknown");
+icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: null, ptp4l: "inactive"});
+assert(/srcstate ok/.test(icon), "a failed pmc is not a failed detection");
+assert(/says nothing about the bridge/.test(icon), "our probe failing must not implicate the bridge");
+console.log("ok  the detection glyph separates busy / found / found-but-not-clock / none");
 
-// The Source row itself: a webcam host must not render HSB controls, and must not claim HSB.
-const SR = ctx.sourceRow;
+// The row itself carries no text input and no Detect button -- that is the whole design.
 setName(1, "Fixture");
-vm.runInContext(`last[1].profile = {name:"Fixture", source:"v4l2"}`, ctx);
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"roce", hsb_ip:"203.0.113.2", ` +
+                `expander:0}; last[1].bridge = {status:"ok", ip:"203.0.113.2", serving:true, ` +
+                `rate:2, sensor_number:0}`, ctx);
 let rowHtml = SR(1);
-assert(/USB camera/.test(rowHtml), "the row must be able to represent a webcam host");
-assert(!/Detect/.test(rowHtml), "a webcam host has no bridge to detect");
-assert(/no photon→memory/.test(rowHtml), "say why the transport row is unavailable here");
+assert(!/<input/.test(rowHtml), "no input on the row: the address is announced, not typed");
+assert(!/>Detect</.test(rowHtml), "no Detect button: detection is automatic");
+assert(/srcstate/.test(rowHtml) && /gearbtn/.test(rowHtml), "state glyph + gear: " + rowHtml);
+assert(/>HSB</.test(rowHtml), "the HSB option is labelled simply 'HSB'");
+console.log("ok  the Source row is a readout, not a form");
 
-vm.runInContext(
-  `last[1].profile = {name:"Fixture", source:"roce", hsb_ip:"203.0.113.2", expander:0}`, ctx);
+// A re-cable is announced on the row, unasked -- the whole reason detection is automatic.
+vm.runInContext(`last[1].bridge = {status:"ok", ip:"203.0.113.9", serving:true, rate:2, ` +
+                `sensor_number:1, moved:true, previous_ip:"203.0.113.2"}`, ctx);
+assert(/CABLE MOVED/.test(SR(1)), "a moved cable must announce itself without being asked");
+console.log("ok  a moved cable is announced on the row");
+
+// A webcam host must not claim a bridge.
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"v4l2"}; last[1].bridge = null`, ctx);
 rowHtml = SR(1);
-assert(/Detect/.test(rowHtml) && /203\.0\.113\.2/.test(rowHtml), "HSB tail missing: " + rowHtml);
-assert(/ch 0<\/option>/.test(rowHtml), "camera channel selector missing");
-assert(/selected>ch 0/.test(rowHtml), "the stored camera channel must be the selected one");
-console.log("ok  the Source row matches the host's front-end");
+assert(/USB camera/.test(rowHtml) && !/srcstate/.test(rowHtml),
+       "a webcam host has no bridge to detect: " + rowHtml);
+console.log("ok  a webcam host shows no bridge state");
 
 console.log("\nall renderExperiments checks passed");

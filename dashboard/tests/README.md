@@ -9,7 +9,7 @@ cd determinism-lab/dashboard
 node tests/test_experiments_ui.js      # the Experiments table, the drift pill, the Source row
 python3 tests/test_bench_driver.py     # the multi-host benchmark driver
 python3 tests/test_benchmark_routes.py # /benchmark routing
-python3 tests/test_bridge_probe.py     # sensor-bridge detection and cabling edits
+python3 tests/test_bridge_probe.py     # sensor-bridge detection, auto-save, cabling edits
 ```
 
 No dependencies: Node's `vm` with a ~20-line DOM stub, and Python's stdlib. Nothing to install,

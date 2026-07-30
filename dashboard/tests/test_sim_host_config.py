@@ -124,10 +124,14 @@ print("ok  a sim host launches with its transport and payload size")
 control.launch(1, "start", {"sim_transport": "tcp"},
                {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
 check("SIM_TRANSPORT=tcp" in sent[-1][-1], f"per-run transport override ignored: {sent[-1][-1]}")
+# A bad staged value falls back to the HOST'S REGISTERED transport, not to a hardcoded default:
+# the registry is what this machine is configured to do, and silently switching it to something
+# else would be a second wrong answer on top of the first.
+hosts({"op": "update", "host_id": 1, "sim_transport": "pcie"})
 control.launch(1, "start", {"sim_transport": "smoke-signals"},
                {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
-check("SIM_TRANSPORT=memory" in sent[-1][-1],
-      f"a bad per-run transport must fall back, not interpolate: {sent[-1][-1]}")
+check("SIM_TRANSPORT=pcie" in sent[-1][-1],
+      f"a bad per-run transport must fall back to the registered one: {sent[-1][-1]}")
 print("ok  a per-run transport override applies, and nonsense falls back")
 
 # A host with a real front-end must carry no SIM_* at all -- an unused env var here is a claim

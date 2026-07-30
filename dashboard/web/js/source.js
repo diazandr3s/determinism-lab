@@ -210,6 +210,7 @@ function bridgeIcon(hostId, b) {
  */
 function openSourceCfg(hostId) {
   const p = profileOf(hostId) || {};
+  const d = (ui[hostId] || {}).desired || {};
   const b = (last[hostId] || {}).bridge || {};
   const el = document.getElementById("srccfg");
   // Labels carry their explanation on hover rather than as body text. Everything in here is
@@ -224,6 +225,22 @@ function openSourceCfg(hostId) {
         `reached.">Bridge IP</i>` +
         `<input class="txt" id="cfg-ip" value="${esc(p.hsb_ip || "")}" placeholder="detected" ` +
           `oninput="srcDirty()"></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Which ingest carries frames from the bridge.&#10;` +
+        `auto — the fastest this machine can actually do right now: RDMA if a device is present, ` +
+        `sockets otherwise. Cabling an RDMA NIC then changes a config value instead of needing a ` +
+        `rebuild, which is why it is the default.&#10;` +
+        `roce — RDMA. sockets — the same stream over UDP, available anywhere.&#10;` +
+        `coe — Camera-over-Ethernet. On THIS bench the bridge has never emitted a single CoE ` +
+        `frame (host stack verified end to end, -110 ETIMEDOUT, hw_write_idx=0), which is why ` +
+        `auto never picks it. Selecting it is how you retest that, not how you get frames.&#10;` +
+        `A DIAL, not cabling: it is captured when you register an experiment, so two points can ` +
+        `differ by transport alone.">Transport</i>` +
+        `<select class="sel" onchange="setDial(${hostId},'transport',this.value)">` +
+        [["auto", "auto — best available"], ["roce", "RoCE (RDMA)"],
+         ["sockets", "UDP sockets"], ["coe", "CoE — never seen a frame here"]].map(([v, t]) =>
+          `<option value="${v}"${v === d.transport ? " selected" : ""}>${t}</option>`).join("") +
+        `</select></div>` +
       `<div class="srcrow"><i class="tip" data-tip="` +
         `Which of the bridge's camera ports is enabled (expander_configuration).&#10;` +
         `Detected as ${b.sensor_number ?? "—"} for the bridge on this link.&#10;` +
@@ -288,7 +305,8 @@ function openCamCfg(hostId) {
   // Offer what the camera SAYS it can do rather than a free-text box: the whole point of detecting
   // the mode list is that an unsupported combination is accepted silently by capture.
   const modes = (c.modes || []);
-  const cur = `${v.format}|${v.width}|${v.height}|${v.fps}`;
+  const d = (ui[hostId] || {}).desired || {};
+  const cur = `${d.video_format}|${d.video_width}|${d.video_height}|${d.video_fps}`;
   const opts = modes.map(m => {
     const val = `${m.fourcc}|${m.width}|${m.height}|${m.fps}`;
     return `<option value="${val}"${val === cur ? " selected" : ""}>` +
@@ -313,7 +331,7 @@ function openCamCfg(hostId) {
         `Pixel format, resolution and frame rate.&#10;` +
         `Only modes this camera reports are offered — an unsupported combination does not fail, ` +
         `it silently falls back, and on the C615 that is 30 fps versus 5.">Mode</i>` +
-        `<select class="sel" id="cfg-mode">` +
+        `<select class="sel" onchange="setDial(${hostId},'vmode',this.value)">` +
           (opts || `<option selected>${esc(v.format)} ${v.width}×${v.height} @${v.fps}` +
                    ` (not enumerated)</option>`) +
         `</select></div>` +
@@ -326,20 +344,15 @@ function openCamCfg(hostId) {
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
-  // Both selects arm the one Save: device and mode are saved together because they describe one
-  // thing, and a mode is only meaningful for the device that reported it.
-  for (const id of ["cfg-dev", "cfg-mode"]) {
-    const sel2 = document.getElementById(id);
-    if (sel2) sel2.onchange = srcDirty;
-  }
+  // Only the DEVICE arms Save now -- it is cabling. The mode is a staged dial and applies on the
+  // next start, like every other dial.
+  const dev = document.getElementById("cfg-dev");
+  if (dev) dev.onchange = srcDirty;
 }
 
 async function camSave(hostId) {
   const dev = document.getElementById("cfg-dev").value;
-  const [fmt, w, hgt, fps] = document.getElementById("cfg-mode").value.split("|");
-  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
-                              video_format: fmt, video_width: +w, video_height: +hgt,
-                              video_fps: +fps});
+  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev});
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
@@ -367,8 +380,14 @@ async function camDetect(hostId) {
  * costs: how much data, and what carries it. Nothing here is detected -- there is no hardware to
  * ask -- so unlike the other two panels these are the source of truth, not an override.
  */
+// Resolutions offered for the synthetic source, chosen to span the range that matters: a 4K-Bayer
+// equivalent at the top (the HSB puts 16.6 MB on the wire), 1080p as the default, and small ones
+// where the transport rather than the payload is what you are looking at.
+const SIM_RES = [[640, 480], [1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
+
 function openSimCfg(hostId) {
   const p = profileOf(hostId) || {};
+  const d = (ui[hostId] || {}).desired || {};
   const sim = p.sim || {};
   const el = document.getElementById("srccfg");
   el.innerHTML =
@@ -381,42 +400,55 @@ function openSimCfg(hostId) {
         `udp / tcp — loopback, so the kernel network stack is inside the measured span&#10;` +
         `These four are directly comparable with each other on one machine. They are NOT ` +
         `comparable with a sensor bridge: there is no lens, exposure or readout here.">Transport` +
-      `</i><select class="sel" id="cfg-simtr">` +
+      `</i><select class="sel" onchange="setDial(${hostId},'sim_transport',this.value)">` +
         ["memory", "pcie", "udp", "tcp"].map(v =>
-          `<option value="${v}"${v === sim.transport ? " selected" : ""}>${v} — ` +
+          `<option value="${v}"${v === d.sim_transport ? " selected" : ""}>${v} — ` +
           `${esc(SIM_HOW[v])}</option>`).join("") +
       `</select></div>` +
+      // ONE dial for size, not two. Payload is width x height x 4 -- there is only one quantity
+      // here, and offering both a resolution and a byte count meant two controls for it where one
+      // silently overrode half the other. Resolution is the better of the two: it is what a frame
+      // IS, it is what the downstream kernels operate on, and it is the unit every other
+      // front-end is described in, so "sim at 1920x1080" is comparable with "webcam at
+      // 1920x1080". (--sim-bytes survives as a CLI convenience for scripting a sweep.)
       `<div class="srcrow"><i class="tip" data-tip="` +
-        `Payload per frame. 0 uses the stored width and height.&#10;` +
-        `Rounded UP to a whole row, so the achieved size can exceed this by up to one row — the ` +
-        `frame stays a real image, which is what keeps every downstream operator working. The ` +
-        `achieved figure is what is shown beside it.">Frame size</i>` +
-        `<input class="txt num" id="cfg-simb" type="number" min="0" step="1048576" ` +
-          `value="${sim.bytes || 0}" oninput="srcDirty()">` +
-        `<span class="qmeta">B → ${sim.width}×${sim.height} · ` +
-          `${((sim.bytes || sim.width * sim.height * 4) / 1048576).toFixed(1)} MB</span></div>` +
-      `<div class="srcbtns">` +
-        `<span class="spacer"></span>` +
-        `<button class="pagebtn go" onclick="simSave(${hostId})" id="cfg-save" disabled>Save` +
-        `</button>` +
+        `Frame geometry. The payload is width × height × 4 (RGBA), shown beside it.&#10;` +
+        `A DIAL, not cabling: captured when you register an experiment, so a payload sweep is a ` +
+        `column of rows rather than a setting you keep changing by hand.">Resolution</i>` +
+        `<select class="sel" onchange="setDial(${hostId},'simres',this.value)">` +
+        SIM_RES.map(([w, hh]) =>
+          `<option value="${w}x${hh}"${w === d.sim_width && hh === d.sim_height ? " selected" : ""}>` +
+          `${w}×${hh} — ${(w * hh * 4 / 1048576).toFixed(1)} MB</option>`).join("") +
+        `</select></div>` +
+      `<div class="srcbtns"><span class="spacer"></span>` +
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
-  const tr = document.getElementById("cfg-simtr");
-  if (tr) tr.onchange = srcDirty;
 }
 
-async function simSave(hostId) {
-  const res = await hostsApi({op: "update", host_id: hostId,
-                              sim_transport: document.getElementById("cfg-simtr").value,
-                              sim_bytes: +document.getElementById("cfg-simb").value || 0});
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+
+/*
+ * Set a staged ingest dial and mark the pane dirty.
+ *
+ * These do NOT go to /hosts like the cabling beside them. A registry value cannot be swept --
+ * there is one per host, and registering an experiment captures this staged config, not the
+ * registry -- so two experiments differing only by transport would be impossible. Staging them
+ * means the Restart button lights up, the change lands on the next start, and the value travels
+ * into any experiment registered afterwards.
+ */
+function setDial(hostId, which, value) {
+  const d = ui[hostId].desired;
+  if (which === "vmode") {
+    const [f, w, h, fps] = String(value).split("|");
+    d.video_format = f; d.video_width = +w; d.video_height = +h; d.video_fps = +fps;
+  } else if (which === "simres") {
+    const [w, h] = String(value).split("x").map(Number);
+    d.sim_width = w; d.sim_height = h;
+  } else {
+    d[which] = value;
+  }
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
-  openSimCfg(hostId);   // redraw: the achieved geometry is recomputed server-side
 }
 
 function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }

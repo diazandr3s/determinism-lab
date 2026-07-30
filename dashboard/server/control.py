@@ -408,26 +408,56 @@ def launch(host_id, action, body, hosts, state, lock):
     # Webcam capture mode, from the registry rather than run_app.sh's built-in defaults. The
     # difference is not cosmetic: MJPG and YUYV both do 1920x1080 on the C615, at 30 fps and 5.
     # Coerced to literals -- this is interpolated into an ssh command line.
+    # INGEST DIALS come from the staged config (`body`), falling back to the registry. That order
+    # is the whole point: a registry value is one per host and cannot be swept, while `body` is
+    # what a registered experiment captured -- so two points differing only by transport or
+    # capture mode replay correctly. Cabling (device node, bridge address) still comes from the
+    # registry, because one truth per host is right for it.
+    def dial(key, fallback, allowed=None, lo=None, hi=None):
+        v = body.get(key, None)
+        if v is None or v == "":
+            return fallback
+        if allowed is not None:
+            return v if v in allowed else fallback
+        if lo is None:
+            return v          # a free string (validated by the caller's own regex)
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return fallback
+        return max(lo, min(hi, v))
+
     video_env = ""
     if source == "v4l2" and profile:
         dev = str(profile.video_device or "/dev/video0")
         if not re.fullmatch(r"/dev/video\d+", dev):
             dev = "/dev/video0"
-        fmt = str(profile.video_format or "MJPG")
+        fmt = str(dial("video_format", profile.video_format or "MJPG"))
         if not re.fullmatch(r"[A-Za-z0-9]{1,4}", fmt):
             fmt = "MJPG"
-        video_env = (f" VIDEO_DEVICE={dev} VIDEO_WIDTH={int(profile.video_width)}"
-                     f" VIDEO_HEIGHT={int(profile.video_height)} VIDEO_FORMAT={fmt}"
-                     f" VIDEO_FPS={int(profile.video_fps)}")
+        video_env = (
+            f" VIDEO_DEVICE={dev}"
+            f" VIDEO_WIDTH={dial('video_width', profile.video_width, lo=32, hi=7680)}"
+            f" VIDEO_HEIGHT={dial('video_height', profile.video_height, lo=32, hi=4320)}"
+            f" VIDEO_FORMAT={fmt}"
+            f" VIDEO_FPS={dial('video_fps', profile.video_fps, lo=1, hi=480)}")
     # Synthetic front-end: the UI may override the transport and the payload size per run, because
     # those are the two things anyone using this source actually wants to sweep. Everything else
     # comes from the registry. Both are coerced to literals -- this string is interpolated into an
     # ssh command line, so nothing from the client reaches it raw.
+    # The sensor bridge's ingest. `auto` resolves on the device to the fastest it can actually do
+    # now, which is why it is the default and why cabling an RDMA NIC needs no rebuild. CoE is
+    # selectable but never automatic: on this bench the bridge has never emitted a CoE frame.
+    hsb_transport_env = ""
+    if source == "roce":
+        t = dial("transport", "auto", allowed=("auto", "roce", "sockets", "coe"))
+        if t != "auto":
+            hsb_transport_env = f" TRANSPORT={t}"
+
     sim_env = ""
     if source == "sim":
-        sim_transport = str(body.get("sim_transport", "") or profile.sim_transport)
-        if sim_transport not in ("memory", "pcie", "udp", "tcp"):
-            sim_transport = "memory"
+        sim_transport = dial("sim_transport", profile.sim_transport,
+                             allowed=("memory", "pcie", "udp", "tcp"))
         try:
             sim_bytes = int(body.get("sim_bytes") or profile.sim_bytes)
         except (TypeError, ValueError):
@@ -436,14 +466,16 @@ def launch(host_id, action, body, hosts, state, lock):
         # the generator pins a host buffer of this size, and an unbounded value from a browser
         # would be an out-of-memory kill on the device rather than a rejected request.
         sim_bytes = max(0, min(268435456, sim_bytes))
-        sim_env = (f" SIM_TRANSPORT={sim_transport} SIM_WIDTH={int(profile.sim_width)}"
-                   f" SIM_HEIGHT={int(profile.sim_height)} SIM_FPS={int(profile.sim_fps)}")
+        sim_env = (f" SIM_TRANSPORT={sim_transport}"
+                   f" SIM_WIDTH={dial('sim_width', profile.sim_width, lo=64, hi=16384)}"
+                   f" SIM_HEIGHT={dial('sim_height', profile.sim_height, lo=64, hi=16384)}"
+                   f" SIM_FPS={int(profile.sim_fps)}")
         if sim_bytes:
             sim_env += f" SIM_BYTES={sim_bytes}"
     env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env \
-        + video_env + sim_env
+        + video_env + sim_env + hsb_transport_env
     # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
     # per-host default. Clamped server-side too -- an unrealizable split does not fail
     # politely, it dies at graph activation.

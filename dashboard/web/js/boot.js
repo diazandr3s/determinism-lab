@@ -23,6 +23,13 @@ function registerExperiment(hostId) {
                   kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                   critical_sms: d.critical_sms, ai_size: d.ai_size || 714,
                   ai_model: d.ai_model || "DA3-BASE",
+                  // INGEST DIALS, captured so two points can differ by transport or capture
+                  // resolution alone -- which is the entire reason they are staged rather than
+                  // stored per host.
+                  transport: d.transport, sim_transport: d.sim_transport,
+                  sim_width: d.sim_width, sim_height: d.sim_height,
+                  video_format: d.video_format, video_width: d.video_width,
+                  video_height: d.video_height, video_fps: d.video_fps,
                   // Carried for the label and the exported table, not for the launcher.
                   rtos: !!d.rtos, pin: !!d.pin, greenctx: !!d.greenctx,
                   cam: !!d.cam, depth: !!d.depth};

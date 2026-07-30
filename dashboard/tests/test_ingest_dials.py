@@ -1,0 +1,111 @@
+"""Ingest dials are STAGED, not stored per host -- which is what makes them sweepable.
+
+A registry value cannot be swept: there is one per host, and registering an experiment captures
+the staged config, not the registry. So two experiments differing only by transport would be
+impossible if transport lived beside the bridge address. These three -- HSB transport, synthetic
+transport and resolution, USB capture mode -- are dials; the cabling next to them in the same panel
+(bridge address, camera port, /dev/videoN) stays in the registry, where one truth per host is right.
+
+The launcher therefore reads them from `body` first and the registry second, and that order is
+what this file pins.
+"""
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
+import platform_profile as pp
+
+pp.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
+pp.save_registry([
+    pp.HostEntry(1, "Bridge", "fx-a", "igx-thor-t7000", "roce", "203.0.113.2", 0,
+                 setup_complete=True),
+    pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True),
+    pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True),
+])
+
+import control  # noqa: E402
+
+bad = 0
+sent = []
+
+
+def check(cond, msg):
+    global bad
+    if not cond:
+        print(f"  MISMATCH  {msg}")
+        bad = 1
+
+
+class _S:
+    def __getattr__(self, n):
+        return getattr(subprocess, n)
+
+    @staticmethod
+    def Popen(argv, **kw):
+        sent.append(argv[-1])
+        return type("P", (), {})()
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+control.subprocess = _S()
+HOSTS = {1: ("fx-a", "~/r"), 2: ("fx-b", "~/r"), 3: ("fx-c", "~/r")}
+STATE = {1: {}, 2: {}, 3: {}}
+
+
+def go(hid, body):
+    control.launch(hid, "start", body, HOSTS, STATE, _NoLock())
+    return dict(kv.split("=", 1) for kv in sent[-1].split() if "=" in kv)
+
+# --- HSB transport: never exposed before, and `auto` must stay the default ----------------------
+e = go(1, {"transport": "sockets"})
+check(e.get("TRANSPORT") == "sockets", f"staged transport not passed: {e.get('TRANSPORT')}")
+e = go(1, {})
+check("TRANSPORT" not in e, "auto must pass NO transport -- the device resolves it at startup")
+e = go(1, {"transport": "coe"})
+check(e.get("TRANSPORT") == "coe", "CoE is selectable: that is how you retest it")
+e = go(1, {"transport": "; rm -rf /"})
+check("TRANSPORT" not in e, "an unknown transport must fall back to auto, not interpolate")
+print("ok  HSB transport stages, defaults to auto, and refuses anything else")
+
+# --- USB capture mode: MJPG vs YUYV is a 6x frame-rate difference on the C615 -------------------
+e = go(2, {"video_format": "YUYV", "video_width": 640, "video_height": 480, "video_fps": 5})
+check((e.get("VIDEO_FORMAT"), e.get("VIDEO_WIDTH"), e.get("VIDEO_FPS")) == ("YUYV", "640", "5"),
+      f"staged capture mode not passed: {e}")
+check(e.get("VIDEO_DEVICE") == "/dev/video0",
+      "the device node is CABLING and still comes from the registry")
+e = go(2, {"video_format": "; rm -rf /"})
+check(e.get("VIDEO_FORMAT") == "MJPG", "a non-fourcc format must fall back, not interpolate")
+e = go(2, {})
+check(e.get("VIDEO_FORMAT") == "MJPG" and e.get("VIDEO_WIDTH") == "1920",
+      "with nothing staged, the registry is the fallback")
+print("ok  USB capture mode stages; the device node stays cabling")
+
+# --- synthetic transport and resolution --------------------------------------------------------
+e = go(3, {"sim_transport": "udp", "sim_width": 1280, "sim_height": 720})
+check((e.get("SIM_TRANSPORT"), e.get("SIM_WIDTH"), e.get("SIM_HEIGHT")) == ("udp", "1280", "720"),
+      f"staged sim dials not passed: {e}")
+e = go(3, {"sim_transport": "carrier-pigeon"})
+check(e.get("SIM_TRANSPORT") == "memory", "an unknown sim transport must fall back")
+e = go(3, {"sim_width": 10 ** 9})
+check(int(e["SIM_WIDTH"]) <= 16384, "a browser-supplied geometry must be clamped")
+print("ok  synthetic transport and resolution stage, and are clamped")
+
+# --- and a host on one front-end carries none of the others' env -------------------------------
+e = go(1, {})
+check(not any(k.startswith(("VIDEO_", "SIM_")) for k in e), f"HSB host carried foreign env: {e}")
+e = go(3, {})
+check("TRANSPORT" not in e and not any(k.startswith("VIDEO_") for k in e),
+      f"sim host carried foreign env: {e}")
+print("ok  each front-end carries only its own dials")
+
+print("\nall ingest-dial checks passed" if not bad else "\ningest-dial checks FAILED")
+sys.exit(bad)

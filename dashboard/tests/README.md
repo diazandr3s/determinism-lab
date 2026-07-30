@@ -14,6 +14,7 @@ python3 tests/test_no_duplicate_defs.py # nothing in the front-end is defined tw
 node tests/test_experiments_ui.js       # the Experiments table + the clock-drift pill
 python3 tests/test_bench_driver.py      # the multi-host benchmark driver
 python3 tests/test_benchmark_routes.py  # /benchmark routing
+python3 tests/test_ingest_dials.py      # transport / resolution are staged, not per-host
 python3 tests/test_sim_geometry.py      # the synthetic-frame geometry rule (two languages)
 python3 tests/test_sim_host_config.py   # /hosts -> registry -> run_app.sh, for --source sim
 ```
@@ -32,6 +33,7 @@ Each check exists because something was actually wrong:
 | `test_bench_driver.py` | the cold priming start being done once per run rather than once per host, which would have left every machine after the first with an incomparable first row |
 | `test_benchmark_routes.py` | whole-lab actions 400-ing because they were checked after the per-host lookup |
 | `test_bridge_probe.py` | a *static* `rx_Delay_Req` total reading as a healthy PTP link — the exact shape of a counter left over from before a re-cable; and a capture mode the camera cannot actually do at the configured rate |
+| `test_ingest_dials.py` | a dial stored in the registry cannot be swept — one value per host, and a registered experiment captures the staged config, not the registry |
 | `test_sim_geometry.py` | the `--sim-bytes` rounding rule, which exists in C++ *and* Python — the same duplication that broke the wire format five separate times |
 | `test_no_duplicate_defs.py` | a scripted edit that duplicated a whole panel block — JS keeps the LAST declaration, so the stale copy was live while every test passed; plus two CSS rules whose later copy silently killed the earlier |
 | `test_sim_host_config.py` | a front-end string reaching `run_app.sh` unvalidated, which falls through to the sensor-bridge branch on a machine with no bridge |

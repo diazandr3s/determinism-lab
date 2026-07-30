@@ -161,6 +161,7 @@ function render(msg) {
     const tn = document.getElementById(`tab-name-${hostId}`);
     if (tn && tn.textContent !== hostName(hostId)) tn.textContent = hostName(hostId);
     if (!ui[hostId]) {
+      const prof = profileOf(hostId) || {};
       // first sight: seed the desired config from whatever's actually running. `desired` is what
       // the buttons show (sticky); `applied` is what the running pipeline was last (re)started
       // with. Buttons never restart on click — they only mutate `desired`; the Start/Restart
@@ -179,6 +180,22 @@ function render(msg) {
         // K3 split. Kernel-dependent, because the measured floor is: see defaultSms.
         critical_sms: defaultSms(hostId, h.kernel || "roi"),
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
+        // INGEST DIALS. Staged like everything else here, NOT stored in the registry -- a
+        // registry value cannot be swept, because there is one per host and registering an
+        // experiment captures this staged config rather than the registry. Transport and capture
+        // resolution are exactly the things you want two experiments to differ by, so they have
+        // to live here. Cabling (bridge address, camera port, /dev/videoN) stays in the registry,
+        // where one truth per host is right.
+        //
+        // Seeded from the profile so a host that has always run one way keeps running that way.
+        transport: "auto",                        // HSB: auto|roce|sockets|coe
+        sim_transport: (prof.sim || {}).transport || "memory",
+        sim_width: (prof.sim || {}).width || 1920,
+        sim_height: (prof.sim || {}).height || 1080,
+        video_format: (prof.video || {}).format || "MJPG",
+        video_width: (prof.video || {}).width || 1920,
+        video_height: (prof.video || {}).height || 1080,
+        video_fps: (prof.video || {}).fps || 30,
       };
       ui[hostId] = {
         desired: { ...seed }, applied: { ...seed },

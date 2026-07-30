@@ -30,6 +30,7 @@ The routes:
 
 import argparse
 import json
+import re
 import subprocess
 import threading
 import time
@@ -221,6 +222,16 @@ class Handler(BaseHTTPRequestHandler):
                     e.hsb_ip = ip or None
                 else:
                     return self._json({"ok": False, "error": f"'{ip}' is not an IPv4 address"})
+            for k, pat in (("video_device", r"/dev/video\d+"), ("video_format", r"[A-Za-z0-9]{1,4}")):
+                if k in body and re.fullmatch(pat, str(body[k])):
+                    setattr(e, k, str(body[k]))
+            for k, lo, hi in (("video_width", 32, 7680), ("video_height", 32, 4320),
+                              ("video_fps", 1, 480)):
+                if k in body:
+                    try:
+                        setattr(e, k, max(lo, min(hi, int(body[k]))))
+                    except (TypeError, ValueError):
+                        pass
             if "expander" in body:
                 try:
                     e.expander = max(0, min(7, int(body["expander"])))
@@ -229,6 +240,20 @@ class Handler(BaseHTTPRequestHandler):
             platform_profile.save_registry(entries)
             p = platform_profile.PROFILES.get(host_id)
             return self._json({"ok": True, "profile": p.ui_dict() if p else None})
+
+        if op == "probe_camera":
+            # The webcam twin of probe_bridge, delegating to the same detection the automatic path
+            # runs so the hand-pressed button cannot answer differently from the automatic one.
+            host_id = int(body.get("host_id", 0))
+            e = by_id.get(host_id)
+            if not e:
+                return self._json({"ok": False, "error": f"no host {host_id}"})
+            collector.detect_camera(host_id, e.alias)
+            with _lock:
+                c = dict(state[host_id].get("camera") or {})
+            p = platform_profile.PROFILES.get(host_id)
+            return self._json({"ok": c.get("status") == "ok", "camera": c,
+                               "profile": p.ui_dict() if p else None})
 
         if op == "probe_bridge":
             # Ask the machine what sensor bridge is actually cabled to it, and whether that bridge

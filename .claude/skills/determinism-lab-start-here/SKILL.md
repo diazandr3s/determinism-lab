@@ -76,8 +76,15 @@ If the address changes, the row says **CABLE MOVED** unasked, and the camera fol
 That warning only earns its keep by arriving on its own: behind a button it would only ever be
 seen by someone already thinking about cabling.
 
-The ⚙ beside it is the manual override — address and camera — for a bridge that cannot be reached
-or a value you know better than detection does. These are saved immediately rather than staged,
+**USB hosts get the same shape**, because they have the same two questions and neither is
+answerable by looking: a UVC camera exposes several `/dev/videoN` with the *same name* and only one
+captures, and a mode the camera does not offer is accepted silently — the C615 does 1920×1080 at
+30 fps in MJPG and at **5** in YUYV, so the wrong one makes the webcam the slowest stage in a
+pipeline that exists to measure the GPU. `!` there means the configured mode is not on offer.
+
+The ⚙ beside it is the manual override — bridge address and camera, or capture device and mode —
+for hardware that cannot be reached or a value you know better than detection does. The mode is a
+dropdown of what the camera actually reported, not a free-text box. These are saved immediately rather than staged,
 because they are cabling: the launcher and the smoke test read them from the registry, not a run.
 
 **Register Experiment** lives here rather than on the Experiments page because what you register is

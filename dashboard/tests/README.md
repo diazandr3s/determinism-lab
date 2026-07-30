@@ -9,7 +9,7 @@ cd determinism-lab/dashboard
 node tests/test_experiments_ui.js      # the Experiments table, the drift pill, the Source row
 python3 tests/test_bench_driver.py     # the multi-host benchmark driver
 python3 tests/test_benchmark_routes.py # /benchmark routing
-python3 tests/test_bridge_probe.py     # sensor-bridge detection, auto-save, cabling edits
+python3 tests/test_bridge_probe.py     # bridge AND camera detection, auto-save, cabling edits
 ```
 
 No dependencies: Node's `vm` with a ~20-line DOM stub, and Python's stdlib. Nothing to install,
@@ -22,7 +22,7 @@ Each check exists because something was actually wrong:
 | `test_experiments_ui.js` | a label prefix that stacked device names after a rename; a `n/a` span rendering as if it had been measured |
 | `test_bench_driver.py` | the cold priming start being done once per run rather than once per host, which would have left every machine after the first with an incomparable first row |
 | `test_benchmark_routes.py` | whole-lab actions 400-ing because they were checked after the per-host lookup |
-| `test_bridge_probe.py` | a *static* `rx_Delay_Req` total reading as a healthy PTP link — the exact shape of a counter left over from before a re-cable |
+| `test_bridge_probe.py` | a *static* `rx_Delay_Req` total reading as a healthy PTP link — the exact shape of a counter left over from before a re-cable; and a capture mode the camera cannot actually do at the configured rate |
 
 The UI test loads `web/index.html`'s scripts into a `vm` context. That means it also fails on a
 plain syntax error or an undefined top-level reference anywhere in the page — which is worth more

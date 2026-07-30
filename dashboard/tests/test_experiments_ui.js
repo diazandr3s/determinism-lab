@@ -228,11 +228,37 @@ vm.runInContext(`last[1].bridge = {status:"ok", ip:"203.0.113.9", serving:true, 
 assert(/CABLE MOVED/.test(SR(1)), "a moved cable must announce itself without being asked");
 console.log("ok  a moved cable is announced on the row");
 
-// A webcam host must not claim a bridge.
-vm.runInContext(`last[1].profile = {name:"Fixture", source:"v4l2"}; last[1].bridge = null`, ctx);
+// A webcam host gets the SAME shape -- glyph and gear -- because it has the same two questions:
+// which /dev/videoN captures, and does this camera do the configured mode.
+const CI = ctx.cameraIcon;
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"v4l2", ` +
+  `video:{device:"/dev/video0", width:1920, height:1080, format:"MJPG", fps:30}}; ` +
+  `last[1].bridge = null; last[1].camera = {status:"ok", device:"/dev/video0", ` +
+  `card:"HD Webcam C615", nodes:[{device:"/dev/video0",name:"HD Webcam C615"},` +
+  `{device:"/dev/video1",name:"HD Webcam C615"}], supported:true, modes:[]}`, ctx);
 rowHtml = SR(1);
-assert(/USB camera/.test(rowHtml) && !/srcstate/.test(rowHtml),
-       "a webcam host has no bridge to detect: " + rowHtml);
-console.log("ok  a webcam host shows no bridge state");
+assert(/USB camera/.test(rowHtml), "the row must represent a webcam host");
+assert(/srcstate/.test(rowHtml) && /openCamCfg/.test(rowHtml),
+       "a webcam host gets its own glyph and gear: " + rowHtml);
+assert(!/HSB/.test(rowHtml.split("</select>")[1] || ""),
+       "and nothing about a bridge after the dropdown");
+console.log("ok  a webcam host gets a camera glyph, not a bridge one");
+
+// The mode check is the one that hides a 6x frame-rate cliff, so it must be a WARNING, not a tick.
+let ci = CI(1, {status: "ok", device: "/dev/video0", card: "HD Webcam C615",
+                nodes: [{device: "/dev/video0", name: "HD Webcam C615"}],
+                supported: false, modes: [{fourcc: "MJPG", width: 1920, height: 1080, fps: 30}]});
+assert(/warn/.test(ci), "an unsupported capture mode must warn: " + ci);
+assert(/MJPG 1920x1080@30/.test(ci), "name the best mode the camera does offer");
+assert(/slowest stage/.test(ci), "say why it matters -- it does not fail loudly");
+
+ci = CI(1, {status: "failed"});
+assert(/bad/.test(ci) && /No capture device/.test(ci), "no camera at all: " + ci);
+
+ci = CI(1, {status: "ok", device: "/dev/video0", supported: null,
+            nodes: [{device: "/dev/video0", name: "c"}], modes: []});
+assert(/srcstate ok/.test(ci) && /v4l2-ctl is not installed/.test(ci),
+       "an unaskable question is not a failure of the camera: " + ci);
+console.log("ok  the camera glyph separates supported / unsupported-mode / none / unaskable");
 
 console.log("\nall renderExperiments checks passed");

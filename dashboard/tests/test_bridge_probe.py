@@ -183,5 +183,87 @@ check("hsb_ip" in d and "expander" in d and "source" in d,
       f"ui_dict must carry the cabling the Source row draws: {sorted(d)}")
 print("ok  ui_dict carries the cabling fields")
 
+# --- 7. the webcam half -------------------------------------------------------------------------
+# Same two questions as the bridge, and the second is the one that hides a 6x frame-rate cliff:
+# the C615 does 1920x1080 at 30 fps in MJPG and at 5 in YUYV, and picking wrong does not fail --
+# it silently makes the webcam the slowest stage in a pipeline that exists to measure the GPU.
+CAM = ("node=/dev/video0|HD Webcam C615\n"
+       "node=/dev/video1|HD Webcam C615\n"
+       "FMTS /dev/video0\n"
+       "\t[0]: 'YUYV' (YUYV 4:2:2)\n"
+       "\t\tSize: Discrete 1920x1080\n"
+       "\t\t\tInterval: Discrete 0.200s (5.000 fps)\n"
+       "\t[1]: 'MJPG' (Motion-JPEG, compressed)\n"
+       "\t\tSize: Discrete 1920x1080\n"
+       "\t\t\tInterval: Discrete 0.033s (30.000 fps)\n"
+       "ENDFMTS\n"
+       "FMTS /dev/video1\n"
+       "ENDFMTS\n"
+       "v4l2ctl=yes\n")
+
+hosts({"op": "update", "host_id": 1, "source": "v4l2"})
+stub_ssh(CAM)
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["device"] == "/dev/video0",
+      f"video1 has no capture modes, so video0 is the capture node: {c['device']}")
+check(c["supported"] is True, f"MJPG 1920x1080@30 is offered: {c}")
+check(len(c["nodes"]) == 2, "both nodes are reported -- that they share a name is the point")
+print("ok  the capture node is picked by which one enumerates modes, not by name")
+
+hosts({"op": "update", "host_id": 1, "video_format": "YUYV"})
+stub_ssh(CAM)
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["supported"] is False,
+      "YUYV at 1920x1080 caps at 5 fps, so 30 is NOT supported -- the silent-fallback case")
+check(c["modes"][0]["fourcc"] == "MJPG" and c["modes"][0]["fps"] == 30.0,
+      f"the best mode should head the list: {c['modes'][:1]}")
+print("ok  a mode the camera cannot do at the configured rate is caught")
+
+stub_ssh("v4l2ctl=no\n")
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["status"] == "failed" and c["supported"] is None,
+      f"no camera and no tool: failed, and the mode question unanswerable: {c}")
+print("ok  a host with no capture device says so")
+
+# The capture mode reaches the launcher rather than run_app.sh's built-in defaults.
+sent = []
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _SubprocessCapturingPopen:
+    def __getattr__(self, n):
+        return getattr(subprocess, n)
+
+    @staticmethod
+    def Popen(argv, **kw):
+        sent.append(argv)
+        return type("P", (), {})()
+
+
+control.subprocess = _SubprocessCapturingPopen()
+hosts({"op": "update", "host_id": 1, "video_format": "MJPG", "video_width": 1280,
+       "video_height": 720, "video_fps": 30})
+control.launch(1, "start", {}, {1: ("fixture-a", "~/determinism-lab/results")},
+               {1: {}}, _NoLock())
+cmd = sent[-1][-1]
+check("VIDEO_FORMAT=MJPG" in cmd and "VIDEO_WIDTH=1280" in cmd, f"VIDEO_* missing: {cmd}")
+check("SIM_" not in cmd, "no unrelated env")
+print("ok  the configured capture mode reaches the launcher")
+
+hosts({"op": "update", "host_id": 1, "video_device": "; rm -rf /"})
+check(pp.PROFILES[1].video_device == "/dev/video0",
+      "a device path that is not /dev/videoN must be refused -- it reaches an ssh command line")
+print("ok  the device path is validated")
+
 print("\nall bridge-probe checks passed" if not bad else "\nbridge-probe checks FAILED")
 sys.exit(bad)

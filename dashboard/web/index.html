@@ -1787,10 +1787,21 @@ function sourceRow(hostId) {
       `<option value="${v}"${v === src ? " selected" : ""}>${label}</option>`).join("") +
     `</select>`;
 
-  if (src !== "roce") {
+  // USB gets the same shape as HSB -- a glyph and a gear -- because it has the same two questions.
+  // "Which /dev/videoN" is not answerable by looking (a UVC camera exposes several nodes with the
+  // same name and only one captures), and "does this camera do the configured mode" hides a 6x
+  // frame-rate cliff: the C615 does 1920x1080 at 30 fps in MJPG and at 5 in YUYV, so getting it
+  // wrong makes the webcam the slowest stage in a pipeline that exists to measure the GPU.
+  if (src === "v4l2") {
     return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
-      `<span class="qmeta">USB capture — no bridge, no PTP, and no photon→memory span ` +
-      `(a webcam gives no hardware timestamp).</span></div>`;
+      cameraIcon(hostId, h.camera) +
+      `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" data-tip="` +
+        `Manual override: capture device and mode.&#10;` +
+        `Detected automatically — change these only when detection cannot see the camera, or ` +
+        `when you want a mode it did not choose.">⚙</button></div>`;
+  }
+  if (src !== "roce") {
+    return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}</div>`;
   }
 
   // Nothing to type and nothing to press. The bridge announces its own address, so the row is a
@@ -1897,6 +1908,127 @@ function openSourceCfg(hostId) {
   el.hidden = false;
 }
 
+/*
+ * The webcam's detection state. Same four-way split as the bridge's, for the same reason: two of
+ * these are successful detections and completely different situations to be in.
+ */
+function cameraIcon(hostId, c) {
+  const p = profileOf(hostId) || {};
+  const v = p.video || {};
+  const want = `${v.format} ${v.width}x${v.height}@${v.fps}`;
+  const wrap = (cls, glyph, tip) =>
+    `<span class="srcstate ${cls} tip" data-tip="${tip}">${glyph}</span>`;
+  if (!c || c.status === "detecting") {
+    return wrap("busy", "◐", `Asking the machine which video device captures, and what modes it ` +
+                             `offers.`);
+  }
+  if (c.status !== "ok") {
+    return wrap("bad", "✕",
+      `No capture device on this machine.&#10;` +
+      `Nothing under /dev/video* enumerates a capture mode — the camera is unplugged, or this ` +
+      `host has none. It cannot run the USB front-end until that is fixed.`);
+  }
+  const nodes = (c.nodes || []).map(n => n.device).join(", ") || "?";
+  const who = `${esc(c.card || "camera")} on ${esc(c.device)}&#10;` +
+    `nodes present: ${esc(nodes)} — only one of them captures, which is why this is detected&#10;`;
+  if (c.supported === false) {
+    const best = (c.modes || [])[0];
+    return wrap("warn", "!", who +
+      `The configured mode ${esc(want)} is NOT one this camera offers.&#10;` +
+      (best ? `Best available: ${esc(best.fourcc)} ${best.width}x${best.height}@${best.fps}.&#10;`
+            : ``) +
+      `This does not fail loudly — capture falls back, and the webcam quietly becomes the slowest ` +
+      `stage in a pipeline that exists to measure the GPU. Set a supported mode under ⚙.`);
+  }
+  if (c.supported === true) {
+    return wrap("ok", "✓", who + `Configured mode ${esc(want)} is supported.`);
+  }
+  return wrap("ok", "✓", who +
+    `Could not check the mode: v4l2-ctl is not installed on this host, so the format list could ` +
+    `not be read. The device itself was found.`);
+}
+
+function openCamCfg(hostId) {
+  const p = profileOf(hostId) || {};
+  const v = p.video || {};
+  const c = (last[hostId] || {}).camera || {};
+  // Offer what the camera SAYS it can do rather than a free-text box: the whole point of detecting
+  // the mode list is that an unsupported combination is accepted silently by capture.
+  const modes = (c.modes || []);
+  const cur = `${v.format}|${v.width}|${v.height}|${v.fps}`;
+  const opts = modes.map(m => {
+    const val = `${m.fourcc}|${m.width}|${m.height}|${m.fps}`;
+    return `<option value="${val}"${val === cur ? " selected" : ""}>` +
+           `${m.fourcc} ${m.width}×${m.height} @${m.fps}</option>`;
+  }).join("");
+  const el = document.getElementById("srccfg");
+  el.innerHTML =
+    `<div class="srcpanel">` +
+      `<h4>USB Camera Config</h4>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Which /dev/videoN to capture from.&#10;` +
+        `Detected: a UVC camera exposes several nodes with the SAME name and only one of them ` +
+        `enumerates capture modes, so this cannot be answered by looking.">Device</i>` +
+        `<select class="sel" id="cfg-dev">` +
+          ((c.nodes || []).length
+            ? c.nodes.map(n => `<option value="${esc(n.device)}"` +
+                `${n.device === v.device ? " selected" : ""}>${esc(n.device)} — ` +
+                `${esc(n.name)}</option>`).join("")
+            : `<option selected>${esc(v.device || "/dev/video0")}</option>`) +
+        `</select>` +
+        `<button class="pagebtn" onclick="camSave(${hostId})" id="cfg-cam-save" disabled>` +
+          `Save</button></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Pixel format, resolution and frame rate.&#10;` +
+        `Only modes this camera reports are offered — an unsupported combination does not fail, ` +
+        `it silently falls back, and on the C615 that is 30 fps versus 5.">Mode</i>` +
+        `<select class="sel" id="cfg-mode">` +
+          (opts || `<option selected>${esc(v.format)} ${v.width}×${v.height} @${v.fps}` +
+                   ` (not enumerated)</option>`) +
+        `</select></div>` +
+      `<div class="srcbtns">` +
+        `<button class="pagebtn" onclick="camDetect(${hostId})" id="cfg-camdetect">Detect` +
+        `</button>` +
+        `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
+    `</div>`;
+  el.hidden = false;
+  // Both selects arm the one Save: device and mode are saved together because they describe one
+  // thing, and a mode is only meaningful for the device that reported it.
+  for (const id of ["cfg-dev", "cfg-mode"]) {
+    const s = document.getElementById(id);
+    if (s) s.onchange = () => {
+      const b = document.getElementById("cfg-cam-save");
+      if (b) b.disabled = false;
+    };
+  }
+}
+
+async function camSave(hostId) {
+  const dev = document.getElementById("cfg-dev").value;
+  const [fmt, w, hgt, fps] = document.getElementById("cfg-mode").value.split("|");
+  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
+                              video_format: fmt, video_width: +w, video_height: +hgt,
+                              video_fps: +fps});
+  const btn = document.getElementById("cfg-cam-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true;
+             setTimeout(() => { btn.textContent = "Save"; }, 1400); }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+}
+
+async function camDetect(hostId) {
+  const btn = document.getElementById("cfg-camdetect");
+  if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
+  const res = await hostsApi({op: "probe_camera", host_id: hostId});
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  openCamCfg(hostId);          // redraw the panel with the modes it just learned
+  refresh(hostId);
+}
+
 function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }
 
 // Save stays disabled until the value actually differs — a Save that does nothing is a Save you
@@ -1997,7 +2129,8 @@ function refresh(hostId) {
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
                + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
-               + `|${JSON.stringify(h.bridge || null)}`;
+               + `|${JSON.stringify(cabling.video || null)}`
+               + `|${JSON.stringify(h.bridge || null)}|${JSON.stringify(h.camera || null)}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).

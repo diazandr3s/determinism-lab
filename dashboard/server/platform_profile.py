@@ -214,6 +214,17 @@ class HostEntry:
     has_display: bool = True         # fallback only; probed at run time
     results_dir: str = "~/determinism-lab/results"
 
+    # USB webcam front-end (source == "v4l2"). These were run_app.sh env defaults that nobody set,
+    # so a machine's capture mode was whatever the launcher happened to hardcode. They belong here
+    # for the same reason hsb_ip does: it is what this machine is cabled to, and it differs per
+    # camera. MJPG rather than YUYV is not cosmetic -- the C615 does 1920x1080 at 30 fps in MJPG
+    # and at 5 in YUYV, so the wrong one silently makes the webcam the slowest stage measured.
+    video_device: str = "/dev/video0"
+    video_width: int = 1920
+    video_height: int = 1080
+    video_format: str = "MJPG"
+    video_fps: int = 30
+
     # What the board called ITSELF when it was probed (DMI product_name, or the device-tree
     # model). Recorded because it is the best display name we have for a platform we do NOT
     # recognise: "NVIDIA Jetson AGX Thor T4000" is far more use on a chip than "Unknown", and it
@@ -283,6 +294,11 @@ class PlatformProfile:
     known_family: bool
     reported_product: str
     setup_complete: bool
+    video_device: str
+    video_width: int
+    video_height: int
+    video_format: str
+    video_fps: int
 
     def ui_dict(self) -> dict:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
@@ -307,6 +323,9 @@ class PlatformProfile:
             # a re-cabling operator will not look.
             "hsb_ip": self.hsb_ip,
             "expander": self.expander,
+            "video": {"device": self.video_device, "width": self.video_width,
+                      "height": self.video_height, "format": self.video_format,
+                      "fps": self.video_fps},
             "nbody_critical_sms": self.nbody_critical_sms,
             "models": sorted(self.engines.keys()),
             "greenctx": asdict(self.greenctx) if self.greenctx else None,
@@ -339,6 +358,9 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         bodies=fam.bodies, ai_size=fam.ai_size, has_display=entry.has_display,
         known_family=known, reported_product=entry.reported_product,
         setup_complete=entry.setup_complete,
+        video_device=entry.video_device, video_width=entry.video_width,
+        video_height=entry.video_height, video_format=entry.video_format,
+        video_fps=entry.video_fps,
     )
 
 

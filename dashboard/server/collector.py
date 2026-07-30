@@ -363,34 +363,78 @@ def detect_bridge(host_id, alias):
         }
 
 
-def maybe_detect_bridge(host_id, alias, reachable):
-    """Kick a detection when this host needs one, at most one at a time.
+def detect_camera(host_id, alias):
+    """Which video node captures on this host, and does it support the configured mode?
 
-    Only for sensor-bridge hosts -- a webcam host has no bridge, and a probe there would spend ten
-    seconds proving it. Re-armed when a host goes away, so a machine that is re-cabled while it is
-    down is re-detected when it comes back, which is exactly when a cable is likely to have moved.
+    The webcam half of the same question the bridge probe answers. Both are "what is actually
+    plugged into this machine", and neither should be something an operator types.
     """
     prof = PROFILES.get(host_id)
-    if not prof or prof.source != "roce":
+    with _lock:
+        state[host_id]["camera"] = {"status": "detecting"}
+    rc, f = control.ssh_probe_camera(
+        alias, prof.video_device if prof else "", prof.video_width if prof else 0,
+        prof.video_height if prof else 0, prof.video_format if prof else "",
+        prof.video_fps if prof else 0)
+    capture = f.get("capture") or ""
+
+    if capture and prof and capture != prof.video_device:
+        # The DEVICE NODE is authoritative when the configured one enumerates nothing: a UVC camera
+        # exposes several /dev/videoN with the same name and only one of them captures, so this is
+        # not a preference anyone can express by looking.
+        entries = platform_profile.load_registry()
+        for e in entries:
+            if e.host_id == host_id:
+                e.video_device = capture
+        platform_profile.save_registry(entries)
+
+    with _lock:
+        state[host_id]["camera"] = {
+            "status": "ok" if capture else "failed",
+            "device": capture, "card": f.get("card"), "nodes": f.get("nodes") or [],
+            "modes": f.get("modes") or [], "supported": f.get("supported"),
+            "v4l2ctl": f.get("v4l2ctl"), "at": time.time(),
+        }
+
+
+def maybe_detect_source(host_id, alias, reachable):
+    """Kick a detection when this host needs one, at most one at a time.
+
+    ONE function for both front-ends, because it is one question -- "what is plugged in" -- and the
+    arming rules are identical. Re-armed when a host goes away, so a machine that is re-cabled or
+    has a camera swapped while it is down is re-detected when it comes back, which is exactly when
+    that is likely to have happened. NOT re-armed by a front-end change: flipping the dropdown is
+    not a cabling event.
+    """
+    prof = PROFILES.get(host_id)
+    if not prof:
+        return
+    key, fn = ("bridge", detect_bridge) if prof.source == "roce" else \
+              ("camera", detect_camera) if prof.source == "v4l2" else (None, None)
+    if key is None:
         return
     with _lock:
-        st = state[host_id].get("bridge")
+        st = state[host_id].get(key)
         if not reachable:
             if st:
-                state[host_id]["bridge"] = None   # re-arm; it will be re-detected on return
+                state[host_id][key] = None   # re-arm; it will be re-detected on return
             return
-        if st is not None or host_id in _bridge_inflight:
+        if st is not None or (host_id, key) in _bridge_inflight:
             return
-        _bridge_inflight.add(host_id)
+        _bridge_inflight.add((host_id, key))
 
     def run():
         try:
-            detect_bridge(host_id, alias)
+            fn(host_id, alias)
         finally:
             with _lock:
-                _bridge_inflight.discard(host_id)
+                _bridge_inflight.discard((host_id, key))
 
     threading.Thread(target=run, daemon=True).start()
+
+
+# Kept as the old name so nothing that imported it breaks; the behaviour is now source-agnostic.
+maybe_detect_bridge = maybe_detect_source
 
 
 def host_probe(alias, nvsmi_index):
@@ -539,7 +583,7 @@ def run_poller(host_id, alias, rdir, switch):
         # than behind a button is the point -- the warning it produces ("the bridge address
         # changed, so your camera channel is probably wrong") is only useful to somebody who is
         # NOT already thinking about cabling, and a button is only ever pressed by somebody who is.
-        maybe_detect_bridge(host_id, alias, reachable=(g is not None))
+        maybe_detect_source(host_id, alias, reachable=(g is not None))
         with _lock:
             state[host_id]["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items()
@@ -895,6 +939,9 @@ def snapshot():
                 # What the bridge said about itself, detected once per time this host came up.
                 # None while nothing has been asked yet; the UI shows that as "detecting".
                 "bridge": st.get("bridge"),
+                # The webcam equivalent: which node captures, and whether the configured mode is
+                # one the camera actually offers.
+                "camera": st.get("camera"),
                 # Clock health, and the drift-free decomposition of photon->memory.
                 "clock": clock_health(st),
                 "stats_readout": stats(list(st["readout"])),   # tm-t0, FPGA clock only

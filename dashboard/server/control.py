@@ -11,6 +11,7 @@ dashboard's POST body is attacker-shaped by construction (it is JSON from a brow
 un-coerced field is a shell injection.
 """
 
+import re
 import subprocess
 import time
 
@@ -217,6 +218,127 @@ def ssh_probe_bridge(alias, stored_ip=""):
     return p.returncode, fields
 
 
+# What the camera probe runs ON the device. No sudo and no container: v4l2 is a kernel interface
+# and every answer here is a read.
+#
+# Ships the RAW `--list-formats-ext` output back and parses it on this side. The parsing is the
+# part with judgement in it -- "does this device support 1920x1080 MJPG at 30" is three nested
+# facts -- and doing it in awk on the far end would make it untestable, which for a check whose
+# whole job is to catch a silent misconfiguration is the wrong trade.
+_CAMERA_PROBE = r"""
+set -u
+for d in /sys/class/video4linux/video*; do
+  [ -e "$d/name" ] || continue
+  echo "node=/dev/${d##*/}|$(cat "$d/name" 2>/dev/null)"
+done
+for n in /dev/video*; do
+  [ -e "$n" ] || continue
+  echo "FMTS $n"
+  v4l2-ctl --device="$n" --list-formats-ext 2>/dev/null || true
+  echo "ENDFMTS"
+done
+command -v v4l2-ctl >/dev/null && echo "v4l2ctl=yes" || echo "v4l2ctl=no"
+"""
+
+
+def _parse_v4l2_modes(text):
+    """(fourcc, width, height, max_fps) triples out of `v4l2-ctl --list-formats-ext`.
+
+    The format lines look like    [1]: 'MJPG' (Motion-JPEG, compressed)
+    sizes like                    Size: Discrete 1920x1080
+    and intervals like            Interval: Discrete 0.033s (30.000 fps)
+
+    Only the FASTEST interval per size is kept: a mode is usable at its best rate, and the slower
+    ones are the same mode throttled.
+    """
+    modes, fourcc, size = [], None, None
+    for line in text.splitlines():
+        m = re.search(r"\[\d+\]:\s*'(\w+)'", line)
+        if m:
+            fourcc, size = m.group(1), None
+            continue
+        m = re.search(r"Size:\s*\w+\s*(\d+)x(\d+)", line)
+        if m:
+            size = (int(m.group(1)), int(m.group(2)))
+            continue
+        m = re.search(r"\(([\d.]+)\s*fps\)", line)
+        if m and fourcc and size:
+            fps = float(m.group(1))
+            for i, (f, w, h, old) in enumerate(modes):
+                if (f, w, h) == (fourcc,) + size:
+                    if fps > old:
+                        modes[i] = (f, w, h, fps)
+                    break
+            else:
+                modes.append((fourcc, size[0], size[1], fps))
+    return modes
+
+
+def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", want_fps=0):
+    """Which video node actually captures, and does it support the configured mode?
+
+    Both questions have bitten this bench in principle and one of them is invisible:
+
+    - a UVC camera exposes more than one /dev/videoN with the SAME name (the C615 gives video0 and
+      video1, and only video0 captures), so "which device" cannot be answered by looking
+    - MJPG at 1920x1080 runs at 30 fps on that camera and YUYV at the same size runs at 5. Picking
+      the wrong one does not fail; it quietly makes the webcam the slowest thing in the pipeline,
+      i.e. the front-end becomes what the lab is measuring.
+
+    Returns (rc, dict) with `nodes`, `capture` (the first node that enumerates any capture mode),
+    `card`, `modes`, and `supported` -- True/False/None where None means v4l2-ctl was unavailable
+    and the question could not be asked.
+    """
+    try:
+        p = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, _CAMERA_PROBE],
+            capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError) as e:
+        return 1, {"error": f"{type(e).__name__}: {e}"}
+
+    nodes, per_node, cur = [], {}, None
+    have_tool = "v4l2ctl=yes" in p.stdout
+    for line in p.stdout.splitlines():
+        if line.startswith("node="):
+            dev, _, name = line[5:].partition("|")
+            nodes.append({"device": dev, "name": name})
+        elif line.startswith("FMTS "):
+            cur = line[5:].strip()
+            per_node[cur] = []
+        elif line.startswith("ENDFMTS"):
+            cur = None
+        elif cur is not None:
+            per_node[cur].append(line)
+
+    modes_by_node = {d: _parse_v4l2_modes("\n".join(v)) for d, v in per_node.items()}
+    # The capture node is the one that enumerates modes. Prefer the configured device when it does
+    # -- an operator who chose a node deliberately should not be silently moved off it.
+    capture = ""
+    if want_device and modes_by_node.get(want_device):
+        capture = want_device
+    else:
+        for d in sorted(modes_by_node):
+            if modes_by_node[d]:
+                capture = d
+                break
+
+    modes = modes_by_node.get(capture, [])
+    supported = None
+    if have_tool and capture:
+        supported = any(f == want_fmt and w == want_w and h == want_h and fps + 0.5 >= want_fps
+                        for f, w, h, fps in modes) if (want_fmt and want_w and want_h) else None
+    card = next((n["name"] for n in nodes if n["device"] == capture), "")
+    return p.returncode, {
+        "nodes": nodes, "capture": capture, "card": card, "v4l2ctl": have_tool,
+        # Sorted by pixels then rate, so the head of the list is the most capable mode -- what an
+        # operator wants to see when the configured one is not available.
+        "modes": [{"fourcc": f, "width": w, "height": h, "fps": fps}
+                  for f, w, h, fps in sorted(modes, key=lambda m: (m[1] * m[2], m[3]),
+                                             reverse=True)][:12],
+        "supported": supported,
+    }
+
+
 def launch(host_id, action, body, hosts, state, lock):
     """Start / restart / stop the measurement app on a host with a given configuration.
 
@@ -283,9 +405,24 @@ def launch(host_id, action, body, hosts, state, lock):
     if engines:
         engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
     source = profile.source if profile else "roce"
+    # Webcam capture mode, from the registry rather than run_app.sh's built-in defaults. The
+    # difference is not cosmetic: MJPG and YUYV both do 1920x1080 on the C615, at 30 fps and 5.
+    # Coerced to literals -- this is interpolated into an ssh command line.
+    video_env = ""
+    if source == "v4l2" and profile:
+        dev = str(profile.video_device or "/dev/video0")
+        if not re.fullmatch(r"/dev/video\d+", dev):
+            dev = "/dev/video0"
+        fmt = str(profile.video_format or "MJPG")
+        if not re.fullmatch(r"[A-Za-z0-9]{1,4}", fmt):
+            fmt = "MJPG"
+        video_env = (f" VIDEO_DEVICE={dev} VIDEO_WIDTH={int(profile.video_width)}"
+                     f" VIDEO_HEIGHT={int(profile.video_height)} VIDEO_FORMAT={fmt}"
+                     f" VIDEO_FPS={int(profile.video_fps)}")
     env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-           f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env
+           f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env \
+        + video_env
     # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
     # per-host default. Clamped server-side too -- an unrealizable split does not fail
     # politely, it dies at graph activation.

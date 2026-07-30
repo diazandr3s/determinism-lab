@@ -248,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
             e = by_id.get(host_id)
             if not e:
                 return self._json({"ok": False, "error": f"no host {host_id}"})
-            collector.detect_camera(host_id, e.alias)
+            collector.detect_camera(host_id, e.alias, persist=False)
             with _lock:
                 c = dict(state[host_id].get("camera") or {})
             p = platform_profile.PROFILES.get(host_id)
@@ -268,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
             # the reconcile-with-the-registry rules here. Two implementations of "what do we do
             # with the answer" would drift, and the pressed-by-hand path is the one people would
             # trust when they disagreed.
-            collector.detect_bridge(host_id, e.alias)
+            collector.detect_bridge(host_id, e.alias, persist=False)
             with _lock:
                 b = dict(state[host_id].get("bridge") or {})
             p = platform_profile.PROFILES.get(host_id)

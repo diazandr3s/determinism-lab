@@ -265,5 +265,32 @@ check(pp.PROFILES[1].video_device == "/dev/video0",
       "a device path that is not /dev/videoN must be refused -- it reaches an ssh command line")
 print("ok  the device path is validated")
 
+# --- 8. probing and persisting are separate ------------------------------------------------------
+# The automatic path has nobody to confirm anything, so it writes. Detect inside the config panel
+# only fills the form -- otherwise it would enable a Save with nothing left to commit, which is
+# what the panel now promises the green button means.
+hosts({"op": "update", "host_id": 1, "source": "roce", "hsb_ip": "203.0.113.9", "expander": 1})
+stub_ssh(PROBE.format(ip="203.0.113.2", sn=0, a="1", b="7"))
+collector.state[1]["bridge"] = None
+collector.detect_bridge(1, "fixture-a", persist=False)
+check(pp.PROFILES[1].hsb_ip == "203.0.113.9",
+      f"a hand-pressed Detect must NOT write; Save does: {pp.PROFILES[1].hsb_ip}")
+check((collector.state[1].get("bridge") or {}).get("ip") == "203.0.113.2",
+      "...but it must still update the row's glyph")
+collector.state[1]["bridge"] = None
+collector.detect_bridge(1, "fixture-a")
+check(pp.PROFILES[1].hsb_ip == "203.0.113.2",
+      "automatic detection still persists -- there is nobody there to press Save")
+print("ok  hand-pressed Detect fills the form; automatic detection writes")
+
+hosts({"op": "update", "host_id": 1, "source": "v4l2", "video_device": "/dev/video9"})
+stub_ssh(CAM)
+collector.detect_camera(1, "fixture-a", persist=False)
+check(pp.PROFILES[1].video_device == "/dev/video9",
+      "the same rule for the camera: Detect proposes, Save disposes")
+collector.detect_camera(1, "fixture-a")
+check(pp.PROFILES[1].video_device == "/dev/video0", "automatic camera detection persists")
+print("ok  the same split holds for the camera")
+
 print("\nall bridge-probe checks passed" if not bad else "\nbridge-probe checks FAILED")
 sys.exit(bad)

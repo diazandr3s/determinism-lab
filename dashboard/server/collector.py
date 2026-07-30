@@ -313,11 +313,17 @@ def ai_tail_worker(host_id, alias, rdir):
 _bridge_inflight = set()
 
 
-def detect_bridge(host_id, alias):
-    """Ask the bridge who it is, record it, and reconcile the registry with the answer.
+def detect_bridge(host_id, alias, persist=True):
+    """Ask the bridge who it is, record it, and (optionally) reconcile the registry.
 
     Runs on its own thread: enumeration waits for a broadcast inside a container, so it takes
     ~10 s, and the 5 s poll loop must not stall behind it.
+
+    `persist` is the ONLY difference between the automatic and hand-pressed paths. Automatic
+    detection has no human to confirm anything, so it writes. Detect inside the config panel fills
+    the form and leaves the commit to Save -- otherwise the button would enable a Save with nothing
+    left to do. The probing and the write RULES each still exist once; only the composition
+    differs.
     """
     prof = PROFILES.get(host_id)
     stored = (prof.hsb_ip if prof else "") or ""
@@ -327,7 +333,7 @@ def detect_bridge(host_id, alias):
     found = f.get("bridge_ip") or ""
     moved = bool(found) and bool(stored) and found != stored
 
-    if found:
+    if found and persist:
         entries = platform_profile.load_registry()
         changed = False
         for e in entries:
@@ -363,7 +369,7 @@ def detect_bridge(host_id, alias):
         }
 
 
-def detect_camera(host_id, alias):
+def detect_camera(host_id, alias, persist=True):
     """Which video node captures on this host, and does it support the configured mode?
 
     The webcam half of the same question the bridge probe answers. Both are "what is actually
@@ -378,7 +384,7 @@ def detect_camera(host_id, alias):
         prof.video_fps if prof else 0)
     capture = f.get("capture") or ""
 
-    if capture and prof and capture != prof.video_device:
+    if capture and persist and prof and capture != prof.video_device:
         # The DEVICE NODE is authoritative when the configured one enumerates nothing: a UVC camera
         # exposes several /dev/videoN with the same name and only one of them captures, so this is
         # not a preference anyone can express by looking.

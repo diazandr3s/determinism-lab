@@ -340,13 +340,27 @@
   .srcrow .txt { flex: 1 1 auto; min-width: 0; }
   .srcrow .txt.num { flex: 0 0 74px; }
   /* A flex item will not shrink below its CONTENT unless min-width is cleared -- the default is
+     `auto`, not 0. A <select> holding "/dev/video0 — HD Webcam C615" pushed the Save button
+     straight out through the panel's edge. The camera's name is arbitrary text from the device, so
+     this has to hold for any length rather than be fixed by choosing a shorter label. */
+  .srcrow .sel { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .srcrow .pagebtn { flex: none; }
+  /* A flex item will not shrink below its CONTENT unless min-width is cleared -- the default is
      `auto`, not 0. A <select> holding "/dev/video0 — HD Webcam C615" therefore pushed the Save
      button straight out through the panel's right edge. The camera's name is arbitrary text from
      the device, so this has to hold for any length rather than be fixed by a shorter label. */
   .srcrow .sel { flex: 1 1 auto; min-width: 0; max-width: 100%; }
   /* ...and the buttons must not absorb the squeeze instead. */
   .srcrow .pagebtn { flex: none; }
-  .srcbtns { display: flex; justify-content: flex-end; margin-top: 14px; }
+  /* Detect on the left, Save and Close on the right. Save and Close share the last row because
+     they are the two ways out of the panel; Detect is a thing you do INSIDE it. */
+  .srcbtns { display: flex; align-items: center; gap: 8px; margin-top: 16px;
+             border-top: 1px solid var(--edge); padding-top: 14px; }
+  .srcbtns .spacer { flex: 1 1 auto; }
+  /* Green only when it will DO something. The colour and the enabled state are driven by the same
+     flag deliberately -- a green button that does nothing is a promise the panel is not keeping. */
+  .pagebtn.go:not([disabled]) { background: #238636; border-color: #2ea043; color: #fff; }
+  .pagebtn.go:not([disabled]):hover { background: #2ea043; }
 
   /* ---------------- experiments page ---------------- */
   /* Deliberately NOT .homecard: that one is capped at 860px because prose stops being readable
@@ -1898,10 +1912,7 @@ function openSourceCfg(hostId) {
         `Detected automatically — the bridge broadcasts it. Type one only when it cannot be ` +
         `reached.">Bridge IP</i>` +
         `<input class="txt" id="cfg-ip" value="${esc(p.hsb_ip || "")}" placeholder="detected" ` +
-          `oninput="srcDirty('ip')">` +
-        `<button class="pagebtn" onclick="srcDetect(${hostId})" id="cfg-detect">Detect</button>` +
-        `<button class="pagebtn" onclick="srcSave(${hostId},'ip')" id="cfg-ip-save" disabled>` +
-          `Save</button></div>` +
+          `oninput="srcDirty()"></div>` +
       `<div class="srcrow"><i class="tip" data-tip="` +
         `Which of the bridge's camera ports is enabled (expander_configuration).&#10;` +
         `Detected as ${b.sensor_number ?? "—"} for the bridge on this link.&#10;` +
@@ -1909,11 +1920,13 @@ function openSourceCfg(hostId) {
         `no frames ever arrive.">Camera</i>` +
         `<input class="txt num" id="cfg-exp" type="number" min="0" max="7" ` +
           `value="${p.expander === null || p.expander === undefined ? 0 : p.expander}" ` +
-          `oninput="srcDirty('exp')">` +
-        `<button class="pagebtn" onclick="srcSave(${hostId},'exp')" id="cfg-exp-save" disabled>` +
-          `Save</button></div>` +
-      `<div class="srcbtns"><button class="pagebtn" onclick="closeSourceCfg()">Close</button>` +
-      `</div></div>`;
+          `oninput="srcDirty()"></div>` +
+      `<div class="srcbtns">` +
+        `<button class="pagebtn" onclick="srcDetect(${hostId})" id="cfg-detect">Detect</button>` +
+        `<span class="spacer"></span>` +
+        `<button class="pagebtn go" onclick="srcSave(${hostId})" id="cfg-save" disabled>Save` +
+        `</button>` +
+        `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div></div>`;
   el.hidden = false;
 }
 
@@ -1984,9 +1997,7 @@ function openCamCfg(hostId) {
                 `${n.device === v.device ? " selected" : ""}>${esc(n.device)} — ` +
                 `${esc(n.name)}</option>`).join("")
             : `<option selected>${esc(v.device || "/dev/video0")}</option>`) +
-        `</select>` +
-        `<button class="pagebtn" onclick="camSave(${hostId})" id="cfg-cam-save" disabled>` +
-          `Save</button></div>` +
+        `</select></div>` +
       `<div class="srcrow"><i class="tip" data-tip="` +
         `Pixel format, resolution and frame rate.&#10;` +
         `Only modes this camera reports are offered — an unsupported combination does not fail, ` +
@@ -1998,17 +2009,17 @@ function openCamCfg(hostId) {
       `<div class="srcbtns">` +
         `<button class="pagebtn" onclick="camDetect(${hostId})" id="cfg-camdetect">Detect` +
         `</button>` +
+        `<span class="spacer"></span>` +
+        `<button class="pagebtn go" onclick="camSave(${hostId})" id="cfg-save" disabled>Save` +
+        `</button>` +
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
   // Both selects arm the one Save: device and mode are saved together because they describe one
   // thing, and a mode is only meaningful for the device that reported it.
   for (const id of ["cfg-dev", "cfg-mode"]) {
-    const s = document.getElementById(id);
-    if (s) s.onchange = () => {
-      const b = document.getElementById("cfg-cam-save");
-      if (b) b.disabled = false;
-    };
+    const sel2 = document.getElementById(id);
+    if (sel2) sel2.onchange = srcDirty;
   }
 }
 
@@ -2018,11 +2029,10 @@ async function camSave(hostId) {
   const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
                               video_format: fmt, video_width: +w, video_height: +hgt,
                               video_fps: +fps});
-  const btn = document.getElementById("cfg-cam-save");
+  const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true;
-             setTimeout(() => { btn.textContent = "Save"; }, 1400); }
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
 }
@@ -2035,29 +2045,43 @@ async function camDetect(hostId) {
   if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   openCamCfg(hostId);          // redraw the panel with the modes it just learned
+  // AFTER the redraw: that rebuilt the button, so arming it before would be undone. Detection
+  // filled the form and wrote nothing; Save is what commits.
+  if (res && res.camera && res.camera.device) srcDirty();
   refresh(hostId);
 }
 
 function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }
 
-// Save stays disabled until the value actually differs — a Save that does nothing is a Save you
-// stop reading.
-function srcDirty(which) {
-  const inp = document.getElementById(which === "ip" ? "cfg-ip" : "cfg-exp");
-  const btn = document.getElementById(which === "ip" ? "cfg-ip-save" : "cfg-exp-save");
-  if (btn) btn.disabled = !inp.value.trim();
+/*
+ * ONE Save per panel, on the last row beside Close, and green whenever it will do something.
+ *
+ * Armed by any modification from either direction -- typing, or pressing Detect. Detect used to
+ * write the registry itself, which would leave this button enabled with nothing left to commit,
+ * so the hand-pressed probe now only FILLS THE FORM and Save is the sole thing that writes.
+ * Automatic detection still persists on its own: there is nobody there to press anything.
+ *
+ * Shared by both panels deliberately -- they ask different questions but the commit gesture is
+ * the same, and two copies of "is there anything to save" is how one of them goes stale.
+ */
+function srcDirty() {
+  const b = document.getElementById("cfg-save");
+  if (b) { b.disabled = false; b.textContent = "Save"; }
 }
 
-async function srcSave(hostId, which) {
+async function srcSave(hostId) {
+  const ip = document.getElementById("cfg-ip");
+  const exp = document.getElementById("cfg-exp");
   const body = {op: "update", host_id: hostId};
-  if (which === "ip") body.hsb_ip = document.getElementById("cfg-ip").value.trim();
-  else body.expander = +document.getElementById("cfg-exp").value;
+  if (ip) body.hsb_ip = ip.value.trim();
+  if (exp) body.expander = +exp.value;
   const res = await hostsApi(body);
-  const btn = document.getElementById(which === "ip" ? "cfg-ip-save" : "cfg-exp-save");
+  const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true;
-             setTimeout(() => { btn.textContent = "Save"; }, 1400); }
+  // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
+  // again, and a button that re-arms itself after a moment invites a second pointless write.
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
 }
@@ -2066,10 +2090,15 @@ async function srcDetect(hostId) {
   const btn = document.getElementById("cfg-detect");
   if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
   const res = await hostsApi({op: "probe_bridge", host_id: hostId});
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (res && res.bridge && last[hostId]) last[hostId].bridge = res.bridge;
+  const found = res && res.probe && res.probe.bridge_ip;
+  const sn = res && res.probe && res.probe.sensor_number;
   const ip = document.getElementById("cfg-ip");
-  if (ip && res && res.probe && res.probe.bridge_ip) ip.value = res.probe.bridge_ip;
+  const exp = document.getElementById("cfg-exp");
+  if (ip && found) ip.value = found;
+  if (exp && typeof sn === "number") exp.value = sn;
   if (btn) { btn.disabled = false; btn.textContent = "Detect"; }
+  if (found) srcDirty();     // the form changed; Save is what writes it
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
 }

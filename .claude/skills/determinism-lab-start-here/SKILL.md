@@ -50,6 +50,12 @@ rather than starting half a dashboard.
 | `platform_profile.py` | the registry + what each platform IS | wrong geometry, silent K3 no-op |
 | `bench.py` | experiment queue and driver | benchmarks only |
 
+The browser side is `web/index.html` (markup only) plus `web/css/dashboard.css` and six files
+under `web/js/`, loaded in the order the `<script src>` tags list them. They were split out of one
+3200-line file **by line range, not by dependency**, so load order is the order the code was
+already in and the shared top-level scope is unchanged — there is no module system and no build
+step. **Do not reorder those tags.**
+
 Those were one 1200-line file. They are split by **failure mode**, not by size — knowing which
 of those five sentences describes your symptom is most of the diagnosis.
 
@@ -75,6 +81,12 @@ The glyph has four states, and three of them look alike from a distance:
 If the address changes, the row says **CABLE MOVED** unasked, and the camera follows the address.
 That warning only earns its keep by arriving on its own: behind a button it would only ever be
 seen by someone already thinking about cabling.
+
+**Simulated** is the third entry, for a machine with nothing plugged into it at all. It has no
+detection glyph — there is no hardware to ask — so it shows what it WILL generate instead
+(size, rate, transport), with a gear for the two dials that decide it. Uniquely, every timestamp on
+that path comes from one clock, so photon→memory there is a real elapsed time with no drift term.
+It is never selected automatically.
 
 **USB hosts get the same shape**, because they have the same two questions and neither is
 answerable by looking: a UVC camera exposes several `/dev/videoN` with the *same name* and only one
@@ -106,16 +118,14 @@ strays after repeated restarts.
 
 ## Add a machine
 
-**From the UI: ⚙ Settings → Add New Host Device.** Give an IP (or ssh alias), a name, and pick a
-device family — or **Other**, which asks the machine what it is. It is written to
-`env/registry.json`, which is gitignored because it holds addresses.
+**From the UI: ⚙ Settings → Add New Host Device**, which is the first thing in the drawer. Give an
+IP (or ssh alias), a name, and pick a device family — or **Other**, which asks the machine what it
+is. It is written to `env/registry.json`, which is gitignored because it holds addresses.
 
-Each device's card also carries **Input** — what is cabled to it: a sensor bridge, a USB camera,
-or **Simulated frames** for a machine with nothing attached. That last one is not a placeholder:
-the app manufactures frames at a size and over a transport you pick (`memory` / `pcie` / `udp` /
-`tcp`), and every other measurement works unchanged, so a bare devkit produces a full set of
-numbers. It is never selected automatically — a host that quietly measured manufactured frames
-instead of its sensor would produce numbers that look entirely real.
+Below it, **Host Devices** lists what is registered: type, address, name, Rename and Remove.
+Identity only. **What is CABLED to a device is not edited here** — that lives on the Hosts page, in
+the Source row, next to the detection that answers most of it for you. Two editors for one value
+drift apart, and the one beside the evidence is the one to keep.
 
 A newly added device gets a tab, but its pane shows **"New host device. Please set up using
 agents."** instead of controls. That is deliberate: nothing has been built on it, so every button

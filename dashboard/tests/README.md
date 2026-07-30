@@ -40,3 +40,13 @@ The UI test reads the `<script src>` tags out of `web/index.html` and loads thos
 plain syntax error or an undefined top-level reference anywhere in the page — which is worth more
 than the assertions on some days, because the page has no build step and a typo is otherwise found
 by opening the browser.
+
+## What these cannot see
+
+They run the page's scripts in a `vm` with a stub DOM, so **nothing is ever laid out**. A purely
+presentational failure passes every check while the page is unusable — that has happened twice
+here (a modal scrim that was never hidden, and a flex child that pushed a button out of its
+panel). `test_hidden_overrides.py` and `test_no_duplicate_defs.py` catch two narrow textual
+versions of that class; the general case needs a headless browser, which would be the first
+dependency in a project whose rule is "Python 3.9+ and SSH, nothing else". That trade has not been
+made, deliberately — but it is why CSS here is still verified by eye.

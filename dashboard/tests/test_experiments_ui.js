@@ -357,4 +357,25 @@ assert(/srcstate ok/.test(ci) && /v4l2-ctl is not installed/.test(ci),
        "an unaskable question is not a failure of the camera: " + ci);
 console.log("ok  the camera glyph separates supported / unsupported-mode / none / unaskable");
 
+// --- 8. the Settings drawer ---------------------------------------------------------------------
+// Nothing covered renderSettings, and a rebase resolution quietly stripped its `return` and card
+// markup -- leaving an orphan string expression that is VALID JavaScript, so the function returned
+// undefined for every host and the drawer read "No devices yet." on a four-device bench. Every
+// other suite stayed green. This is the cheap check that would have caught it.
+const RS = ctx.renderSettings;
+assert(typeof RS === "function", "renderSettings not defined");
+mkEl("host-rows");
+mkEl("add-family");
+vm.runInContext(`last[1] = {profile: {name: "T7000", device_family: "IGX Thor T7000", ` +
+                `address: "10.0.0.7"}}`, ctx);
+RS();
+const drawer = els["host-rows"].innerHTML;
+assert(!/No devices yet/.test(drawer), "a registered device must not read as none: " + drawer);
+assert(/hostcard/.test(drawer) && /T7000/.test(drawer) && /10\.0\.0\.7/.test(drawer),
+       "the card must carry type, address and name: " + drawer);
+assert(/hsave/.test(drawer) && /hdel/.test(drawer), "Rename and Remove must be there");
+assert(!/hsrc|hsimtr/.test(drawer),
+       "cabling is NOT edited here -- it lives on the Hosts page beside the detection");
+console.log("ok  the Settings drawer lists registered devices");
+
 console.log("\nall renderExperiments checks passed");

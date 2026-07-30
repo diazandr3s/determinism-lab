@@ -54,9 +54,8 @@
     <button id="settings-close" class="pagebtn">✕</button>
   </div>
 
-  <h4>Host Devices</h4>
-  <div id="host-rows"></div>
-
+  <!-- ADDING comes first: it is why most people open this drawer, and on a fresh lab the list
+       below it is empty. Renaming or removing a device is the rarer errand. -->
   <h4>Add New Host Device</h4>
   <div class="addgrid">
     <label>IP</label><input id="add-alias" placeholder="10.0.0.7  or  user@host">
@@ -65,6 +64,9 @@
     <span></span><button id="add-go" class="pagebtn">Add</button>
   </div>
   <div id="probe-result" class="hint"></div>
+
+  <h4>Host Devices</h4>
+  <div id="host-rows"></div>
 </aside>
 
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>

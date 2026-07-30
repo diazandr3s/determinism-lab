@@ -101,9 +101,15 @@ function renderSettings() {
     const ip = p.address || p.alias || "—";
     // One card per device rather than a flat row. Four devices of run-on text is unreadable, and
     // the card is also what makes "which Remove button did I just press" unambiguous.
-    // NOTE: what is cabled to a device is NOT edited here. It lives on the Hosts page, in the
-    // Source row, beside the detection that answers most of it for you -- two editors for one
-    // value drift apart, and the one next to the evidence is the one to keep.
+    //
+    // IDENTITY ONLY. What is CABLED to a device is not edited here -- that lives on the Hosts
+    // page, in the Source row, beside the detection that answers most of it for you. Two editors
+    // for one value drift apart, and the one next to the evidence is the one to keep.
+    return `<div class="hostcard" data-host="${hid}">` +
+      `<div class="hf"><i>Type</i><span>${p.device_family || "—"}</span></div>` +
+      `<div class="hf"><i>IP</i><span>${ip}</span></div>` +
+      `<div class="hf"><i>Name</i><input class="hname" value="${esc(p.name)}" ` +
+        `data-orig="${esc(p.name)}"></div>` +
       // Buttons on their own line, so a mis-click cannot land on Remove while reaching for a
       // text field. Rename starts disabled and turns green once the name actually differs.
       `<div class="hostbtns">` +

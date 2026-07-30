@@ -1720,6 +1720,189 @@ function displayStatus(hostId, h) {
 
 // Render tags + controls from the DESIRED state. Rebuilt only when something changes, so the
 // flashing "starting up" tag keeps animating (re-setting innerHTML would restart the CSS anim).
+// Last bridge-probe answer per host. Kept out of the DOM so a repaint does not lose it, and out of
+// the stream so the dashboard never runs a probe nobody asked for -- it needs a sudo on the device
+// and it is a question about CABLING, which only changes when somebody is standing at the bench.
+const bridgeProbe = {};
+
+/*
+ * SOURCE: what is cabled to this machine, and how it is configured.
+ *
+ * Lives in App Configuration between Graphics and Critical Workload, because it describes the
+ * front of the same pipeline the rows below describe. The dropdown comes first and the rest of the
+ * line belongs to whichever source is selected -- so adding the synthetic front-end, or USB with
+ * detection, is adding an entry and its own tail rather than another row.
+ *
+ * Unlike the rest of App Configuration these are NOT staged: `source`, `hsb_ip` and `expander` are
+ * cabling, and the launcher and the smoke test read them from the registry rather than from a run.
+ * Staging them would leave the registry stale and the smoke test disagreeing with the UI, so they
+ * are written the moment they change; the EFFECT still lands on the next start, like everything
+ * else here.
+ */
+function sourceRow(hostId) {
+  const p = profileOf(hostId) || {};
+  const src = (p.source || "roce");
+  // Every host's CURRENT value must be representable, even where the tail is not built yet --
+  // otherwise a webcam host's row would read "HSB" and mislabel the machine, which is the exact
+  // class of bug the per-run source reporting was introduced to kill.
+  const SOURCES = [["roce", "Sensor bridge (HSB)"], ["v4l2", "USB camera"]];
+  const sel = `<select class="sel tip" onchange="setSource(${hostId}, this.value)" data-tip="` +
+    `What is physically cabled to this machine. Saved immediately -- it is cabling, not a staged ` +
+    `setting -- and applied on the next start.&#10;` +
+    `Never inferred: a host that quietly measured the wrong front-end would produce numbers that ` +
+    `look entirely real.">` +
+    SOURCES.map(([v, label]) =>
+      `<option value="${v}"${v === src ? " selected" : ""}>${label}</option>`).join("") +
+    `</select>`;
+
+  if (src !== "roce") {
+    return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
+      `<span class="qmeta">USB capture — no bridge, no PTP, and no photon→memory span ` +
+      `(a webcam gives no hardware timestamp).</span></div>`;
+  }
+
+  const pr = bridgeProbe[hostId] || {};
+  return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
+    `<input class="txt" style="width:130px" id="hsbip-${hostId}" placeholder="bridge IP" ` +
+      `value="${esc(p.hsb_ip || "")}" onchange="setHsbIp(${hostId}, this.value)" ` +
+      `title="Address of the sensor bridge on this host's HSB link. Detect fills it in from ` +
+      `whatever actually answers.">` +
+    `<button class="btn sm tip" id="probe-${hostId}" onclick="probeBridge(${hostId})" data-tip="` +
+      `Asks the MACHINE what is on the other end of its HSB link, and whether that bridge is ` +
+      `taking its clock from this host right now.&#10;` +
+      `Takes about 5 s. Read-only, and safe to run while measuring.&#10;` +
+      `The address it finds is saved automatically. The camera channel is not touched — nothing ` +
+      `on the bridge reports which camera is attached.">Detect</button>` +
+    ptpPill(pr) +
+    `<span class="slider tip" data-tip="` +
+      `Which camera channel of the bridge this host drives. It differs per camera and it is the ` +
+      `one setting that fails SILENTLY: with the wrong value the link comes up, PTP converges, ` +
+      `the receiver starts, and then ZERO frames arrive with no error at all.&#10;` +
+      `Cannot be probed — the bridge does not report which camera is attached. If Detect says the ` +
+      `bridge address changed, the cable moved and this is probably wrong too.">` +
+      `camera <select class="sel" onchange="setExpander(${hostId}, this.value)">` +
+      [0, 1].concat(p.expander > 1 ? [p.expander] : []).map(v =>
+        `<option value="${v}"${v === p.expander ? " selected" : ""}>ch ${v}</option>`).join("") +
+      `</select></span>` +
+    (pr.moved
+      ? `<span class="rflag bad" title="Detect found the bridge at ${esc(pr.found)}, not ` +
+        `${esc(pr.previous || "(unset)")}. The cable moved, so the camera channel above is ` +
+        `probably wrong too — and that failure is silent.">CABLE MOVED · CHECK CAMERA</span>`
+      : ``) +
+    `</div>`;
+}
+
+/*
+ * The PTP verdict.
+ *
+ * "Is the bridge taking its clock from THIS host" is the question that decides whether
+ * photon→memory on this machine means anything: the bridge has one PTP client on one port, so a
+ * host cabled to the other port measures its own arrival times against somebody else's clock --
+ * or, with nothing on the PTP port at all, against a counter since reset.
+ *
+ * Three states, not two. "Not checked" and "no" are different, and so are "no" and "could not
+ * tell" -- pmc being unavailable is a fact about our probe, not about the bridge, and showing it
+ * as a failure would send someone to re-cable a working bench.
+ */
+function ptpPill(pr) {
+  if (!pr.at) {
+    return `<span class="gpuload tip" data-tip="` +
+      `Nothing has asked the machine yet. Press Detect.` +
+      `"><span class="lbl">PTP</span> not checked</span>`;
+  }
+  if (pr.serving === true) {
+    return `<span class="gpuload tip" data-tip="` +
+      `The bridge is sending delay requests to this host's ptp4l (${pr.rate}/s), so it is taking ` +
+      `its clock from HERE.&#10;` +
+      `That is what makes photon→memory on this machine a real latency: t0 comes from the ` +
+      `bridge's counter, disciplined by this host, and t1 comes from this host.&#10;` +
+      `Measured as a RATE, not a total — a counter left over from before a re-cable reads exactly ` +
+      `like a healthy link.` +
+      `"><span class="lbl">PTP</span> slaving here · ${pr.rate}/s</span>`;
+  }
+  // "Nothing answered on the link" is NOT "the bridge is on the wrong port", and the advice
+  // differs completely. Telling someone to move a cable that is not plugged in is the kind of
+  // confident wrong instruction that costs an afternoon -- and this is the state a host lands in
+  // the moment its cable comes out, which is exactly when someone is reading this pill.
+  if (pr.serving === false && !pr.found) {
+    return `<span class="gpuload tip clkbad" data-tip="` +
+      `Nothing answered on this host's HSB link — no bridge at the stored address, and no ` +
+      `neighbour on the interface ptp4l is bound to (${esc(pr.iface || "?")}).&#10;` +
+      `The cable is out, the bridge is powered down, or the address is wrong.&#10;` +
+      `This host cannot capture from a sensor bridge until that is fixed. The other three spans ` +
+      `would still measure if it could.` +
+      `"><span class="lbl">PTP</span> no bridge on this link</span>`;
+  }
+  if (pr.serving === false) {
+    return `<span class="gpuload tip clkbad" data-tip="` +
+      `The bridge at ${esc(pr.found)} is NOT taking its clock from this host — zero delay ` +
+      `requests in the sample window.&#10;` +
+      `The bridge has ONE PTP client, bound to ONE of its ports. Whichever host is cabled there ` +
+      `owns the board's clock; everyone else measures against it. If no host is on that port, the ` +
+      `bridge has no time at all and t0 is a counter since reset.&#10;` +
+      `Frame preparation, critical compute and the AI branch are UNAFFECTED — those are host-clock ` +
+      `differences in a single domain. Only photon→memory is.&#10;` +
+      `Fix: move this host's cable to the bridge's other port, then press Detect again.` +
+      `"><span class="lbl">PTP</span> not served here</span>`;
+  }
+  return `<span class="gpuload tip" data-tip="` +
+    `Could not tell. ptp4l is ${esc(pr.ptp4l || "?")} and pmc did not answer — linuxptp missing, ` +
+    `the daemon down, or passwordless sudo unavailable.&#10;` +
+    `This says nothing about the bridge.` +
+    `"><span class="lbl">PTP</span> unknown</span>`;
+}
+
+async function probeBridge(hostId) {
+  const btn = document.getElementById(`probe-${hostId}`);
+  if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
+  const res = await hostsApi({op: "probe_bridge", host_id: hostId});
+  const f = (res && res.probe) || {};
+  bridgeProbe[hostId] = {
+    at: Date.now(),
+    serving: f.serving,
+    rate: f.delay_req_rate,
+    ptp4l: f.ptp4l,
+    iface: f.iface,
+    found: f.bridge_ip,
+    moved: !!(res && res.moved),
+    previous: res && res.previous_ip,
+  };
+  // Apply the returned profile locally: the server may have saved a new address, and waiting for
+  // the next stream tick would leave the field showing the old one for a beat.
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+}
+
+function setSource(hostId, value) {
+  hostsApi({op: "update", host_id: hostId, source: value}).then(res => {
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    // A different front-end means the previous probe describes a link that is no longer in use.
+    delete bridgeProbe[hostId];
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
+}
+
+function setHsbIp(hostId, value) {
+  hostsApi({op: "update", host_id: hostId, hsb_ip: value.trim()}).then(res => {
+    if (res && res.ok === false) { alert(res.error || "could not save that address"); }
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
+}
+
+function setExpander(hostId, value) {
+  hostsApi({op: "update", host_id: hostId, expander: +value}).then(res => {
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    // The warning has been acted on; stop shouting.
+    if (bridgeProbe[hostId]) bridgeProbe[hostId].moved = false;
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
+}
+
 function refresh(hostId) {
   const h = last[hostId], p = panes[hostId], u = ui[hostId];
   if (!h || !p) return;
@@ -1763,8 +1946,14 @@ function refresh(hostId) {
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
+  // The Source row's inputs are in here too, so a probe result or a re-cabling repaints them.
+  // They are REGISTRY values rather than staged config, so they change from outside this tick --
+  // without them the row would keep showing the old bridge until something else happened to move.
+  const cabling = profileOf(hostId) || {};
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`;
+               + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
+               + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
+               + `|${(bridgeProbe[hostId] || {}).at}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
@@ -1810,6 +1999,8 @@ function refresh(hostId) {
         tog("cam", "Camera", d.cam, "cam-on", vizTip("the live camera feed")),
         tog("depth", "Depth Map", d.depth, "depth-on",
             vizTip("the Depth Anything output (requires the AI workload)"))) +
+
+      sourceRow(hostId) +
 
       row("Critical Workload",
         `<select class="sel tip" onchange="setKernel(${hostId}, this.value)" data-tip="` +

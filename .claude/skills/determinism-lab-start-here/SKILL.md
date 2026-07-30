@@ -56,7 +56,20 @@ of those five sentences describes your symptom is most of the diagnosis.
 ## The two pages
 
 **Hosts** — one tab per device: status, device family, controls, flow diagram, the four charts, and
-**Register Experiment** directly beneath them. Registering lives here rather than on the
+**Register Experiment** directly beneath them.
+
+App Configuration carries a **Source** row — what is cabled to that machine. For a sensor-bridge
+host it also holds the bridge address, a **Detect** button and a PTP verdict. Detect asks the
+machine (not you) which bridge is on the other end and whether that bridge is taking its clock
+*from this host*, then saves the address it finds. That second question is the one that decides
+whether photon→memory means anything: the bridge has one PTP client on one port, so a host cabled
+elsewhere is measuring against another machine's clock and cannot tell from the numbers.
+
+If Detect reports the address changed, it says the cable moved — which means the **camera channel
+beside it is probably wrong too**, and that one fails silently: link up, PTP converged, receiver
+started, zero frames, no error. Unlike the rest of App Configuration these are saved immediately,
+because they are cabling: the launcher and the smoke test read them from the registry, not from a
+run. Registering lives here rather than on the
 Experiments page because what you register is the configuration *staged in the controls above it* —
 put that button anywhere else and it is no longer obvious what "this configuration" refers to.
 

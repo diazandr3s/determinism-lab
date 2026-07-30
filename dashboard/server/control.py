@@ -90,6 +90,103 @@ def ssh_probe(alias):
     return p.returncode, fields
 
 
+# What the bridge probe runs ON the device. Read-only, bounded, and it answers the two questions
+# a re-cabling raises -- which bridge is on the other end, and is that bridge taking its clock
+# from THIS host.
+#
+# Finding the interface: the HSB link is, by definition, the one ptp4l is bound to, so it is read
+# out of the running daemon rather than guessed or stored. Via /proc/<pid>/cmdline, not `ps | grep`
+# -- the same self-matching trap that once made run_app.sh build a docker volume named "\([^".
+_BRIDGE_PROBE = r"""
+set -u
+pid=$(systemctl show hsb-ptp4l -p MainPID --value 2>/dev/null || true)
+iface=""
+if [ -n "${pid:-}" ] && [ "$pid" != "0" ] && [ -r "/proc/$pid/cmdline" ]; then
+  iface=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk 'p=="-i"{print;exit}{p=$0}')
+fi
+echo "iface=$iface"
+echo "ptp4l=$(systemctl is-active hsb-ptp4l 2>/dev/null || true)"
+echo "phc2sys=$(systemctl is-active hsb-phc2sys 2>/dev/null || true)"
+
+# Which bridge answers on this link? The stored address first, then every neighbour the host
+# already knows about that interface -- which after a re-cable includes BOTH the old address and
+# the new one, so the swap is discoverable without scanning a /24.
+cands="${STORED:-}"
+if [ -n "$iface" ]; then
+  cands="$cands $(ip neigh show dev "$iface" 2>/dev/null | awk '{print $1}')"
+fi
+found=""; mac=""
+for ip in $cands; do
+  [ -n "$ip" ] || continue
+  if ping -c1 -W1 "$ip" >/dev/null 2>&1; then
+    found="$ip"
+    mac=$(ip neigh show "$ip" dev "$iface" 2>/dev/null | awk '{print $3}')
+    break
+  fi
+done
+echo "bridge_ip=$found"
+echo "bridge_mac=$mac"
+
+# Is the bridge slaving to US, right now? rx_Delay_Req only advances while something is asking
+# this host for delay measurements. Sampled TWICE: a total is worthless here, because a counter
+# left over from before a re-cable reads exactly like a healthy link.
+a=$(sudo -n pmc -u -b 0 'GET PORT_STATS_NP' 2>/dev/null | awk '/rx_Delay_Req/{print $2}')
+sleep 3
+b=$(sudo -n pmc -u -b 0 'GET PORT_STATS_NP' 2>/dev/null | awk '/rx_Delay_Req/{print $2}')
+echo "delay_req_a=${a:-}"
+echo "delay_req_b=${b:-}"
+echo "port_state=$(sudo -n pmc -u -b 0 'GET PORT_DATA_SET' 2>/dev/null \
+                   | awk '/portState/{print $2}' || true)"
+# Our own clock discipline. s2 means the servo is locked; anything else and the offset is moving.
+echo "phc=$(sudo -n journalctl -u hsb-phc2sys -n 1 --no-pager -o cat 2>/dev/null | tail -1)"
+"""
+
+
+def ssh_probe_bridge(alias, stored_ip=""):
+    """What sensor bridge is cabled to this host, and does it take its clock from here?
+
+    Read-only and never raises: a box that is off, has no linuxptp, or has no bridge returns what
+    it could find and empty strings for the rest. An unknown answer is a legitimate state.
+
+    Needs one passwordless `sudo` for `pmc`, which binds ptp4l's management socket. That is a
+    single query to the local daemon -- deliberately not `tcpdump`, which would need promiscuous
+    capture and ~15 s to say less.
+
+    Returns (rc, dict) like ssh_probe, plus derived fields:
+        serving        True  = the bridge is taking its clock from this host
+                       False = it is not (so photon->memory here is measured against someone
+                               else's clock, or against a free-running counter)
+                       None  = could not tell (pmc unavailable, ptp4l down)
+        delay_req_rate requests per second, the evidence behind `serving`
+    """
+    import shlex
+    cmd = "STORED=" + shlex.quote(str(stored_ip or "")) + "\n" + _BRIDGE_PROBE
+    try:
+        p = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
+            capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError) as e:
+        return 1, {"error": f"{type(e).__name__}: {e}"}
+    fields = {}
+    for line in p.stdout.splitlines():
+        k, _, v = line.partition("=")
+        if k:
+            fields[k.strip()] = v.strip()
+
+    # The sample window is 3 s in the script above; keep the two together.
+    window_s = 3.0
+    try:
+        delta = int(fields.get("delay_req_b", "")) - int(fields.get("delay_req_a", ""))
+        fields["delay_req_rate"] = round(delta / window_s, 2)
+        fields["serving"] = delta > 0
+    except (TypeError, ValueError):
+        # pmc did not answer -- ptp4l down, sudo refused, or linuxptp not installed. "Unknown" is
+        # a different answer from "no", and the UI must not present it as a failure of the bridge.
+        fields["delay_req_rate"] = None
+        fields["serving"] = None
+    return p.returncode, fields
+
+
 def launch(host_id, action, body, hosts, state, lock):
     """Start / restart / stop the measurement app on a host with a given configuration.
 

@@ -44,6 +44,14 @@ import platform_profile
 from collector import BENCH, HOSTS, WEB_DIR, _lock, launch, snapshot, state
 
 
+def _looks_like_ipv4(s):
+    """Four dotted octets, each 0-255. Not a general address parser -- just enough that nothing
+    from a browser reaches an ssh command line unless it is unmistakably an address."""
+    parts = s.split(".")
+    return len(parts) == 4 and all(p.isdigit() and len(p) <= 3 and 0 <= int(p) <= 255
+                                   for p in parts)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -189,11 +197,61 @@ class Handler(BaseHTTPRequestHandler):
             e = by_id.get(host_id)
             if not e:
                 return self._json({"ok": False, "error": f"no host {host_id}"})
-            for k, cap in (("name", 60), ("alias", 120), ("family", 60), ("source", 16)):
+            for k, cap in (("name", 60), ("alias", 120), ("family", 60)):
                 if k in body:
                     setattr(e, k, str(body[k])[:cap])
+            # CABLING, not identity. These three decide what the launcher does, so they are
+            # validated against the values the apps actually implement rather than truncated: a
+            # typo would reach run_app.sh as SOURCE=<garbage> and fall through to the sensor-bridge
+            # branch, i.e. a host with no bridge would try to bring one up.
+            if "source" in body and str(body["source"]) in ("roce", "v4l2"):
+                e.source = str(body["source"])
+            if "hsb_ip" in body:
+                ip = str(body["hsb_ip"]).strip()[:45]
+                # Dotted quad or nothing. This is interpolated into an ssh command line by
+                # control.launch, so it is coerced to a literal rather than forwarded.
+                if ip == "" or _looks_like_ipv4(ip):
+                    e.hsb_ip = ip or None
+                else:
+                    return self._json({"ok": False, "error": f"'{ip}' is not an IPv4 address"})
+            if "expander" in body:
+                try:
+                    e.expander = max(0, min(7, int(body["expander"])))
+                except (TypeError, ValueError):
+                    pass   # leave the stored value; a bad number is not a reason to lose a good one
             platform_profile.save_registry(entries)
-            return self._json({"ok": True})
+            p = platform_profile.PROFILES.get(host_id)
+            return self._json({"ok": True, "profile": p.ui_dict() if p else None})
+
+        if op == "probe_bridge":
+            # Ask the machine what sensor bridge is actually cabled to it, and whether that bridge
+            # is taking its clock from this host. Both are things the host knows and nobody should
+            # have to type -- and the second one took a physical re-cable and two rounds of manual
+            # tcpdump to establish the first time.
+            host_id = int(body.get("host_id", 0))
+            e = by_id.get(host_id)
+            if not e:
+                return self._json({"ok": False, "error": f"no host {host_id}"})
+            rc, f = control.ssh_probe_bridge(e.alias, e.hsb_ip or "")
+            found = f.get("bridge_ip") or ""
+            was = e.hsb_ip
+            # AUTO-SAVE the address: it is the machine's own answer, not a guess.
+            #
+            # The expander is deliberately NOT touched. Nothing on the bridge reports which camera
+            # is attached, so it cannot be probed -- but a CHANGED address means the cable moved,
+            # which means the camera channel is probably wrong too. Saying so is the whole value
+            # here: that inference is the one whose failure is silent (link up, PTP converged,
+            # receiver started, zero frames, no error).
+            moved = bool(found) and found != was
+            if moved:
+                e.hsb_ip = found
+                platform_profile.save_registry(entries)
+            p = platform_profile.PROFILES.get(host_id)
+            return self._json({
+                "ok": rc == 0, "reachable": rc == 0,
+                "probe": f, "moved": moved, "previous_ip": was,
+                "profile": p.ui_dict() if p else None,
+            })
 
         if op == "remove":
             host_id = int(body.get("host_id", 0))

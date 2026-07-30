@@ -181,4 +181,48 @@ const chips = ctx.gpuLoadHtml({gpus: [], clocks: {}, transport_available: true,
 assert(!/CLOCK DRIFT/.test(chips), "drift pill still in the status strip: " + chips);
 console.log("ok  the status strip no longer carries the drift pill");
 
+// --- 7. the Source row's PTP pill --------------------------------------------------------------
+// Four states, and three of them look alike from a distance. Getting them confused means giving
+// confident wrong instructions at a bench, which is worse than saying nothing.
+const P = ctx.ptpPill;
+assert(typeof P === "function", "ptpPill not defined");
+
+assert(/not checked/.test(P({})), "before a probe the pill must say so, not guess");
+
+let s = P({at: 1, serving: true, rate: 2.0, found: "203.0.113.2"});
+assert(/slaving here/.test(s) && /2/.test(s), "serving state should name the rate: " + s);
+assert(!/clkbad/.test(s), "a healthy link must not be flagged");
+
+s = P({at: 1, serving: false, found: "203.0.113.2", iface: "eth0"});
+assert(/not served here/.test(s), "bridge present but not serving: " + s);
+assert(/other port/.test(s), "that state's fix is to move the cable to the other port");
+
+s = P({at: 1, serving: false, found: "", iface: "mgbe0_0"});
+assert(/no bridge on this link/.test(s), "nothing on the link: " + s);
+assert(!/other port/.test(s),
+       "must NOT tell someone to move a cable that is not plugged in");
+assert(/mgbe0_0/.test(s), "name the interface it looked at");
+
+s = P({at: 1, serving: null, ptp4l: "inactive"});
+assert(/unknown/.test(s), "could-not-tell state: " + s);
+assert(!/clkbad/.test(s), "our probe failing is not a fault of the bridge");
+console.log("ok  the PTP pill separates serving / not-served / no-bridge / unknown");
+
+// The Source row itself: a webcam host must not render HSB controls, and must not claim HSB.
+const SR = ctx.sourceRow;
+setName(1, "Fixture");
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"v4l2"}`, ctx);
+let rowHtml = SR(1);
+assert(/USB camera/.test(rowHtml), "the row must be able to represent a webcam host");
+assert(!/Detect/.test(rowHtml), "a webcam host has no bridge to detect");
+assert(/no photon→memory/.test(rowHtml), "say why the transport row is unavailable here");
+
+vm.runInContext(
+  `last[1].profile = {name:"Fixture", source:"roce", hsb_ip:"203.0.113.2", expander:0}`, ctx);
+rowHtml = SR(1);
+assert(/Detect/.test(rowHtml) && /203\.0\.113\.2/.test(rowHtml), "HSB tail missing: " + rowHtml);
+assert(/ch 0<\/option>/.test(rowHtml), "camera channel selector missing");
+assert(/selected>ch 0/.test(rowHtml), "the stored camera channel must be the selected one");
+console.log("ok  the Source row matches the host's front-end");
+
 console.log("\nall renderExperiments checks passed");

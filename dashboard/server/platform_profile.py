@@ -298,6 +298,15 @@ class PlatformProfile:
             "setup_complete": self.setup_complete,
             "reported_product": self.reported_product,
             "source": self.source,
+            # CABLING, edited from the Source row on the Hosts page. Sent for every host and read
+            # only where source == "roce"; a webcam host carries two nulls and no behaviour.
+            #
+            # `expander` differs per CAMERA and fails completely silently when wrong -- link up,
+            # PTP converged, receiver started, zero frames -- so the UI needs the stored value in
+            # order to show it next to the bridge it belongs to, rather than leaving it somewhere
+            # a re-cabling operator will not look.
+            "hsb_ip": self.hsb_ip,
+            "expander": self.expander,
             "nbody_critical_sms": self.nbody_critical_sms,
             "models": sorted(self.engines.keys()),
             "greenctx": asdict(self.greenctx) if self.greenctx else None,

@@ -161,6 +161,22 @@ hosts({"op": "update", "host_id": 1, "source": "webcam"})
 check(pp.PROFILES[1].source == "v4l2", "an unknown front-end must not be stored")
 print("ok  the front-end is validated against what the apps implement")
 
+# Flipping the dropdown is not a cabling event. Re-probing on every flip costs a container start
+# each time somebody looks around the UI, and the answer has not changed -- so the cache survives.
+collector.state[1]["bridge"] = {"status": "ok", "ip": "203.0.113.2", "serving": True}
+hosts({"op": "update", "host_id": 1, "source": "roce"})
+hosts({"op": "update", "host_id": 1, "source": "v4l2"})
+hosts({"op": "update", "host_id": 1, "source": "roce"})
+check((collector.state[1].get("bridge") or {}).get("ip") == "203.0.113.2",
+      "swapping the front-end must not discard a detection that is still true")
+print("ok  changing the front-end does not re-run detection")
+
+# What DOES re-arm it is the host going away: that is when a cable is actually likely to move.
+hosts({"op": "update", "host_id": 1, "source": "roce"})
+collector.maybe_detect_bridge(1, "fixture-a", reachable=False)
+check(collector.state[1].get("bridge") is None, "a host going away must re-arm detection")
+print("ok  a host going away re-arms detection for when it returns")
+
 # --- 6. the UI gets what it needs to draw the row -----------------------------------------------
 d = pp.PROFILES[1].ui_dict()
 check("hsb_ip" in d and "expander" in d and "source" in d,

@@ -1867,27 +1867,31 @@ function openSourceCfg(hostId) {
   const p = profileOf(hostId) || {};
   const b = (last[hostId] || {}).bridge || {};
   const el = document.getElementById("srccfg");
+  // Labels carry their explanation on hover rather than as body text. Everything in here is
+  // already detected, so the panel is a place you visit knowing what you came for -- prose would
+  // be read once and then be in the way every time after.
   el.innerHTML =
     `<div class="srcpanel">` +
-      `<h4>Source — ${esc(hostName(hostId))}</h4>` +
-      `<p class="hint">Both of these are detected automatically. Change them only when detection ` +
-      `cannot reach the bridge, or when you know better than it does.</p>` +
-      `<div class="srcrow"><i>Bridge IP</i>` +
+      `<h4>HSB Config</h4>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Address of the sensor bridge on this host's link.&#10;` +
+        `Detected automatically — the bridge broadcasts it. Type one only when it cannot be ` +
+        `reached.">Bridge IP</i>` +
         `<input class="txt" id="cfg-ip" value="${esc(p.hsb_ip || "")}" placeholder="detected" ` +
           `oninput="srcDirty('ip')">` +
         `<button class="pagebtn" onclick="srcDetect(${hostId})" id="cfg-detect">Detect</button>` +
         `<button class="pagebtn" onclick="srcSave(${hostId},'ip')" id="cfg-ip-save" disabled>` +
           `Save</button></div>` +
-      `<div class="srcrow"><i>Camera</i>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Which of the bridge's camera ports is enabled (expander_configuration).&#10;` +
+        `Detected as ${b.sensor_number ?? "—"} for the bridge on this link.&#10;` +
+        `Getting it wrong is SILENT: the link comes up, PTP converges, the receiver starts, and ` +
+        `no frames ever arrive.">Camera</i>` +
         `<input class="txt num" id="cfg-exp" type="number" min="0" max="7" ` +
           `value="${p.expander === null || p.expander === undefined ? 0 : p.expander}" ` +
           `oninput="srcDirty('exp')">` +
         `<button class="pagebtn" onclick="srcSave(${hostId},'exp')" id="cfg-exp-save" disabled>` +
           `Save</button></div>` +
-      `<p class="hint">Camera selects which of the bridge's camera ports is enabled ` +
-        `(<code>expander_configuration</code>). Detected as <b>${b.sensor_number ?? "—"}</b> for ` +
-        `the bridge on this link. Getting it wrong is silent: the link comes up, PTP converges, ` +
-        `the receiver starts, and no frames ever arrive.</p>` +
       `<div class="srcbtns"><button class="pagebtn" onclick="closeSourceCfg()">Close</button>` +
       `</div></div>`;
   el.hidden = false;
@@ -1934,9 +1938,8 @@ async function srcDetect(hostId) {
 function setSource(hostId, value) {
   hostsApi({op: "update", host_id: hostId, source: value}).then(res => {
     if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-    // The server re-arms detection when the front-end changes: the previous answer describes a
-    // link that is no longer in use, and holding on to it would show a bridge for a webcam host.
-    if (last[hostId]) last[hostId].bridge = null;
+    // The cached detection is deliberately kept across a front-end change -- sourceRow simply does
+    // not draw it while the host is on USB. Switching back shows it again without a re-probe.
     if (panes[hostId]) panes[hostId].lastCtlKey = null;
     refresh(hostId);
   });

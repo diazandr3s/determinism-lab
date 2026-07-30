@@ -204,12 +204,14 @@ class Handler(BaseHTTPRequestHandler):
             # validated against the values the apps actually implement rather than truncated: a
             # typo would reach run_app.sh as SOURCE=<garbage> and fall through to the sensor-bridge
             # branch, i.e. a host with no bridge would try to bring one up.
+            # Changing the front-end deliberately does NOT re-arm detection. Flipping the dropdown
+            # is not a cabling event, and re-probing on every flip means a container start each
+            # time somebody looks around the UI. The cached answer is kept and simply not shown
+            # while the host is on another front-end; switching back displays it immediately.
+            #
+            # What DOES re-arm it is the host going away and coming back, which is when a cable is
+            # actually likely to have moved -- see collector.maybe_detect_bridge.
             if "source" in body and str(body["source"]) in ("roce", "v4l2"):
-                if e.source != str(body["source"]):
-                    # Re-arm detection: the cached answer describes a link this host no longer
-                    # uses, and keeping it would show a sensor bridge on a webcam host.
-                    with _lock:
-                        state[host_id]["bridge"] = None
                 e.source = str(body["source"])
             if "hsb_ip" in body:
                 ip = str(body["hsb_ip"]).strip()[:45]

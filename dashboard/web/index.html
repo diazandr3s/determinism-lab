@@ -24,7 +24,10 @@
            display: flex; align-items: baseline; gap: 14px; }
   header h1 { font-size: 15px; margin: 0; font-weight: 600; }
   header .sub { color: var(--muted); font-size: 12px; }
-  #panes { display: grid; gap: 14px; padding: 16px;
+  /* padding 0, not 16: each .pane carries its own margin. A second `#panes { padding: 0 }` rule
+     further down used to override a 16px set here -- same selector, same property, one of them
+     dead. Folded into one. */
+  #panes { display: grid; gap: 14px; padding: 0;
            grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
   /* Browser-style tabs: every device always visible as a clickable tab (with a live
      status dot); clicking one swaps the viewport to that device's diagram + measurements. */
@@ -137,8 +140,6 @@
   .tab .tdot.live { color: var(--ok); }
   .tab .tdot.starting, .tab .tdot.restarting { color: #d29922; }
   .tab .tdot.stopping { color: #da3633; }
-  .tab .tdot.offline { color: #6e7681; }
-  #panes { padding: 0; }
   .pane { display: none; background: var(--panel); border: 1px solid var(--edge);
           border-radius: 0 0 10px 10px; padding: 14px; margin: 0 18px; }
   .pane.active { display: block; }
@@ -376,12 +377,6 @@
   .srcrow i { color: var(--muted); font-style: normal; font-size: 12px; width: 74px; flex: none; }
   .srcrow .txt { flex: 1 1 auto; min-width: 0; }
   .srcrow .txt.num { flex: 0 0 74px; }
-  /* A flex item will not shrink below its CONTENT unless min-width is cleared -- the default is
-     `auto`, not 0. A <select> holding "/dev/video0 — HD Webcam C615" pushed the Save button
-     straight out through the panel's edge. The camera's name is arbitrary text from the device, so
-     this has to hold for any length rather than be fixed by choosing a shorter label. */
-  .srcrow .sel { flex: 1 1 auto; min-width: 0; max-width: 100%; }
-  .srcrow .pagebtn { flex: none; }
   /* A flex item will not shrink below its CONTENT unless min-width is cleared -- the default is
      `auto`, not 0. A <select> holding "/dev/video0 — HD Webcam C615" therefore pushed the Save
      button straight out through the panel's right edge. The camera's name is arbitrary text from

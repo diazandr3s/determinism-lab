@@ -323,6 +323,10 @@
      cabling, and it should get out of the way again. */
   #srccfg { position: fixed; inset: 0; z-index: 90; background: rgba(1,4,9,.66);
             display: flex; align-items: center; justify-content: center; }
+  /* REQUIRED, not tidiness: an author `display` beats the UA stylesheet's `[hidden] {display:none}`,
+     so without this the scrim sits over the entire dashboard permanently. Same reason
+     #settings-scrim carries one. */
+  #srccfg[hidden] { display: none; }
   .srcpanel { width: 460px; max-width: 92vw; background: var(--panel); padding: 18px 20px;
               border: 1px solid var(--edge); border-radius: 10px;
               box-shadow: 0 10px 40px rgba(0,0,0,.6); }

@@ -474,7 +474,16 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
     //
     // Once, then reused -- see the note on stream_ for why allocating per frame is a trap here.
     if (stream_ == nullptr) {
-        stream_ = context.allocate_cuda_stream("synthetic_capture");
+        // Returns holoscan::expected<cudaStream_t, RuntimeError>, not a bare stream -- so it has
+        // to be unwrapped, and a failure has to be reported rather than silently yielding a null
+        // stream. A null here would run the fill kernel on the default stream, which is exactly
+        // the "K3 quietly does not reach this operator" failure the pool exists to prevent.
+        auto s = context.allocate_cuda_stream("synthetic_capture");
+        if (!s) {
+            throw std::runtime_error("SyntheticCaptureOp: could not allocate a CUDA stream from "
+                                     "the operator's pool");
+        }
+        stream_ = s.value();
     }
     const cudaStream_t stream = stream_;
 

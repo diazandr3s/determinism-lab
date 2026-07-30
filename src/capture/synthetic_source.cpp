@@ -51,7 +51,13 @@ CaptureGraph SyntheticSource::compose(holoscan::Application& app)
         Arg("transport", cfg_.sim_transport), Arg("width", static_cast<int32_t>(width_)),
         Arg("height", static_cast<int32_t>(height_)),
         Arg("fps", static_cast<float>(cfg_.sim_fps)),
-        Arg("tensor_name", std::string("frame")),
+        // UNNAMED, deliberately -- FormatConverterOp's `in_tensor_name` defaults to "" and this
+        // op feeds it directly, so naming the tensor here fails every frame with
+        //     Tensor '' not found in message.
+        // The V4L2 path works for exactly this reason: V4L2VideoCaptureOp emits unnamed too, and
+        // the converter is what puts the name on. tee_tensor_name() still reports "frame",
+        // because that is what consumers downstream of the CONVERTER actually see.
+        Arg("tensor_name", std::string("")),
         Arg("port", static_cast<int32_t>(cfg_.sim_port)), cfg_.stream);
 
     // The same RGBA8888 passthrough the webcam path uses, for the same two reasons: the critical

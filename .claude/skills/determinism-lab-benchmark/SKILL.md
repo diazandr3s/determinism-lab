@@ -70,22 +70,37 @@ domain.
 - viewers on/off — camera and depth Holoviz windows, real GPU rendering load
 - topology: single-process vs distributed (UCXX, separate processes and containers)
 
-**Ingest — but only on the synthetic front-end**
+**Ingest**
 
-On a machine using `--source sim` the frames are manufactured, so ingest itself becomes a dial:
+Each front-end exposes the choices it actually has, in the Source row's ⚙ on the Hosts page:
 
-- **payload size** — `SIM_BYTES` (or width × height). What it costs to move N bytes into GPU memory
-- **transport** — `SIM_TRANSPORT`: `memory` (fill straight into device memory: the floor) →
-  `pcie` (pinned host → H2D) → `udp` → `tcp` (loopback, so the kernel network stack is in the span)
+| Source | Dials |
+|---|---|
+| **HSB** | transport — `auto` (fastest this machine can do now) / `roce` / `sockets` / `coe` |
+| **Simulated** | transport — `memory` (device memory: the floor) / `pcie` (pinned host → H2D) / `udp` / `tcp` (loopback, so the kernel network stack is in the span); and resolution, which sets the payload |
+| **USB** | capture mode — MJPG vs YUYV is a **6× frame-rate difference** at 1080p on the C615 |
 
-This is the only axis that moves **photon→memory** by design, and it is the only path where that
-span is trustworthy in absolute terms: every stamp comes from one clock, so there is no drift
-term in it (see below for why that matters everywhere else).
+These are **staged config, not cabling**: they are captured when you register an experiment, so
+two points can differ by transport alone and the Registered table names which each one used. The
+cabling beside them in the same panel — bridge address, camera port, `/dev/videoN` — stays in the
+registry, because one truth per host is right for it.
 
-Two rules when you use it. The four `SIM_TRANSPORT` values on ONE machine are directly comparable
-— same generator, same graph, same downstream spine. A sim number and a sensor-bridge number are
-**not**: there is no lens, no exposure and no readout on the sim path, so quoting it as sensor
-latency is wrong even though the chart is labelled the same way.
+`HSB over sockets` is not hypothetical: it is what the Mini does, having no RDMA NIC. Same bridge,
+same sensor, same stream, different wire protocol — which is exactly the comparison
+`env/capture_paths_and_hsb_findings.md` is about.
+
+**`coe` is selectable and labelled "never seen a frame on this bench."** The bridge has never
+emitted one (`-110 ETIMEDOUT`, `hw_write_idx=0`), which is why `auto` never picks it. Choosing it
+is how you retest that after a bridge change, not how you get frames.
+
+Transport is the only axis that moves **photon→memory** by design, and on the synthetic path that
+span is uniquely trustworthy in absolute terms: every stamp comes from one clock, so there is no
+drift term in it (see below for why that matters everywhere else).
+
+Two rules. The four sim transports on ONE machine are directly comparable — same generator, same
+graph, same downstream spine. A sim number and a sensor-bridge number are **not**: there is no
+lens, no exposure and no readout on the sim path, so quoting it as sensor latency is wrong even
+though the chart is labelled the same way.
 
 **Determinism knobs**
 

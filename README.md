@@ -109,10 +109,16 @@ Full detail and the open questions for the sensor-bridge team:
 state most machines are in when someone is evaluating one. Two dials, because they are the two
 things that decide what ingest costs:
 
-- **size** — `--sim-width/--sim-height`, or `--sim-bytes` to dial the payload directly
+- **resolution** — the payload is width × height × 4, so this is the size dial. (`--sim-bytes`
+  survives as a CLI convenience for scripting a sweep; it holds the width and derives the height.)
 - **transport** — `memory` (fill straight into device memory: the floor), `pcie` (pinned host →
   H2D: the staging copy every non-RDMA front-end pays), `udp` and `tcp` (loopback, so the kernel
   network stack is in the span)
+
+Both are **staged config**, set in the Source row's ⚙ and captured when you register an
+experiment — so a transport or payload sweep is a column of rows rather than a setting you keep
+changing by hand. The same is true of the sensor bridge's transport (`auto` / `roce` / `sockets` /
+`coe`) and the webcam's capture mode.
 
 It earns its place beyond "no hardware here". **Every stamp comes from one clock**, so on this
 path photon→memory is a real elapsed time with no drift term — which is true of no other
@@ -207,7 +213,7 @@ asks the machine what it is over SSH.
 The device now has a tab, but its pane says **"New host device. Please set up using agents."**
 Nothing has been built on it yet, so there is nothing to drive.
 
-**Nothing attached to it?** Set **Input** on that device's card to *Simulated frames*. The lab then
+**Nothing attached to it?** Set **Source** on that device's Hosts tab to *Simulated*. The lab then
 manufactures the frames at a size and over a transport you choose, and every other measurement —
 the four spans, the kernels, the knobs, the benchmark driver — works unchanged. See
 [Simulated frames](#simulated-frames-for-a-machine-with-nothing-attached).

@@ -225,14 +225,24 @@ cadence — the fix is in how that tail is started, not in the app.
 
 ## Controls
 
-The UI can start, restart and stop runs on each host, and stage configuration (kernel, body
-count, AI resolution, viewers, knobs, topology) before applying it. A "restart" is a warm restart
-— it skips the sensor-bridge reset and PTP re-convergence, which saves a lot of time but assumes
-the bridge is already up. Use a cold start after power-cycling a bridge.
+**Run** and **Stop**, on their own row under the status line. One label, always "Run": it runs the
+pipeline with whatever is currently staged, whether or not something is already running, so
+"Restart" was never quite what it did. Change a control mid-run and the line below reads *pending
+changes — click Run again to run with changes applied*.
 
-Toggles that change **host** state (like stopping the desktop) apply immediately; toggles that
-change the **pipeline** are staged and applied on the next start. That distinction is worth
-knowing before concluding a control "did nothing".
+Pressing Run while a host is live is a **warm** restart — it skips the sensor-bridge reset and PTP
+re-convergence, which saves a lot of time but assumes the bridge is already up. Stop first, then
+Run, after power-cycling a bridge.
+
+Everything about the pipeline is **staged**: kernel, body count, AI resolution, viewers, knobs,
+topology, and the ingest dials in the Source row's ⚙ (transport, capture resolution). Nothing
+happens until you press Run, and what is staged is exactly what **Register Experiment** captures —
+which is why the dials are staged rather than stored per host: a registry value cannot be swept.
+
+The exceptions apply immediately, because they are **host** state rather than pipeline
+configuration: the Graphics toggle, and the cabling in the ⚙ (bridge address, camera port,
+`/dev/videoN`). That distinction is worth knowing before concluding a control "did nothing" —
+or before assuming one took effect.
 
 ## Registered experiments and the benchmark driver
 

@@ -329,7 +329,9 @@
   #srccfg[hidden] { display: none; }
   .srcpanel { width: 460px; max-width: 92vw; background: var(--panel); padding: 18px 20px;
               border: 1px solid var(--edge); border-radius: 10px;
-              box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+              box-shadow: 0 10px 40px rgba(0,0,0,.6);
+              /* Nothing may overhang the panel, whatever a device calls itself. */
+              overflow: hidden; }
   .srcpanel h4 { margin: 0 0 6px; font-size: 14px; }
   .srcpanel .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; margin: 6px 0 12px; }
   .srcpanel code { color: var(--text); }
@@ -337,6 +339,13 @@
   .srcrow i { color: var(--muted); font-style: normal; font-size: 12px; width: 74px; flex: none; }
   .srcrow .txt { flex: 1 1 auto; min-width: 0; }
   .srcrow .txt.num { flex: 0 0 74px; }
+  /* A flex item will not shrink below its CONTENT unless min-width is cleared -- the default is
+     `auto`, not 0. A <select> holding "/dev/video0 — HD Webcam C615" therefore pushed the Save
+     button straight out through the panel's right edge. The camera's name is arbitrary text from
+     the device, so this has to hold for any length rather than be fixed by a shorter label. */
+  .srcrow .sel { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  /* ...and the buttons must not absorb the squeeze instead. */
+  .srcrow .pagebtn { flex: none; }
   .srcbtns { display: flex; justify-content: flex-end; margin-top: 14px; }
 
   /* ---------------- experiments page ---------------- */

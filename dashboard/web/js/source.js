@@ -1,0 +1,455 @@
+/* Part of the Determinism Lab dashboard's front-end.
+ *
+ * SPLIT BY LINE RANGE, NOT BY DEPENDENCY. The files load in the order listed in
+ * index.html, which is the order this code was in when it was one file -- so execution
+ * order, hoisting and the shared top-level scope all behave exactly as before. Classic
+ * <script> tags share one global lexical scope, so `last`, `panes`, `ui` and friends are
+ * still one set of bindings; there is no module system and no build step.
+ *
+ * That means: DO NOT REORDER THE TAGS in index.html.
+ */
+// The clock-drift pill, between the Photon→Memory row's title and its grey subtitle, plus the
+// consequence line after that subtitle.
+//
+// Only this row: photon→memory is the one span that subtracts an FPGA stamp from a host stamp, so
+// it is the only one drift can corrupt. The other three are host-clock differences taken in a
+// single domain. It is a tab, so it is not always on screen — that is the cost of putting the
+// warning where it actually applies rather than over all four rows.
+//
+// The pill carries the number and the full explanation on hover; the consequence line carries what
+// it means for THIS row, and only when there is something to say, because a warning that is always
+// on screen stops being read. Worth spelling out because drift corrupts the STANDARD DEVIATION as
+// well as p50: a linear ramp of amplitude A across the window contributes ~A/sqrt(12) to the std,
+// which at 236 ppm over a 33 s window is ~2 ms of pure artefact on top of ~0.1 ms of real jitter.
+function updateDrift(hostId, h) {
+  const pill = document.getElementById(`driftpill-${hostId}`);
+  const note = document.getElementById(`driftnote-${hostId}`);
+  if (!pill || !note) return;
+  const c = h.clock || {};
+  const key = `${h.source}|${h.transport_available}|${c.ready}|${c.ppm}|${c.span_s}` +
+              `|${c.ms_per_day}|${c.drift_this_run_ms}`;
+  if (pill.dataset.k === key) return;
+  pill.dataset.k = key;
+  pill.innerHTML = bridgeChip(h);
+  const bad = h.transport_available && (h.source || "").toLowerCase() !== "sim"
+              && c.ready && Math.abs(c.ppm) >= 0.05;
+  const ramp = bad ? Math.abs(c.ppm) * 33 / 1000 : 0;    // ms across the ~33 s live window
+  note.innerHTML = bad
+    ? `<span class="driftbad">  ·  p50 and std are NOT usable here ` +
+      `(≈${ramp.toFixed(1)} ms of ramp in this window)</span>`
+    : ``;
+}
+
+// What status to SHOW. The real pipeline restart lags ~20-40 s; when we've just asked for a
+// start/restart we optimistically show "starting up" (flashing) until a NEW run goes live,
+// so the click feels instant. Falls back to the server status otherwise (and after a timeout,
+// so a start that never comes up doesn't flash forever).
+function displayStatus(hostId, h) {
+  const u = ui[hostId];
+  // Host itself not answering: nothing else we show about it is meaningful.
+  if (h.reachable === false) { u.pendingStart = false; u.pendingStop = false; return "unreachable"; }
+  if (u.pendingStop) {
+    if (h.status === "offline") { u.pendingStop = false; return "offline"; }
+    if (Date.now() - u.stopSince > 30000) { u.pendingStop = false; return h.status; }
+    return "stopping";
+  }
+  if (u.pendingStart) {
+    if (h.status === "live" && h.run_id != null && h.run_id !== u.runIdAtClick) {
+      u.pendingStart = false;
+      return "live";
+    }
+    if (Date.now() - u.pendingSince > 90000) { u.pendingStart = false; return h.status; }
+    return u.pendingIsRestart ? "restarting" : "starting";
+  }
+  return h.status;
+}
+
+// Render tags + controls from the DESIRED state. Rebuilt only when something changes, so the
+// flashing "starting up" tag keeps animating (re-setting innerHTML would restart the CSS anim).
+/*
+ * SOURCE: what is cabled to this machine, and how it is configured.
+ *
+ * Lives in App Configuration between Graphics and Critical Workload, because it describes the
+ * front of the same pipeline the rows below describe. The dropdown comes first and the rest of the
+ * line belongs to whichever source is selected -- so adding the synthetic front-end, or USB with
+ * detection, is adding an entry and its own tail rather than another row.
+ *
+ * Unlike the rest of App Configuration these are NOT staged: `source`, `hsb_ip` and `expander` are
+ * cabling, and the launcher and the smoke test read them from the registry rather than from a run.
+ * Staging them would leave the registry stale and the smoke test disagreeing with the UI, so they
+ * are written the moment they change; the EFFECT still lands on the next start, like everything
+ * else here.
+ */
+// How each synthetic transport is described, in one place: the Source row shows it, the flow
+// diagram labels its receiver box with it, and the config panel offers it.
+const SIM_HOW = {memory: "device memory", pcie: "pinned host → H2D",
+                 udp: "UDP loopback", tcp: "TCP loopback"};
+
+function sourceRow(hostId) {
+  const p = profileOf(hostId) || {};
+  const h = last[hostId] || {};
+  const src = (p.source || "roce");
+  // Every host's CURRENT value must be representable, even where the tail is not built yet --
+  // otherwise a webcam host's row would read "HSB" and mislabel the machine, which is the exact
+  // class of bug the per-run source reporting was introduced to kill.
+  const SOURCES = [["roce", "HSB"], ["v4l2", "USB camera"], ["sim", "Simulated"]];
+  const sel = `<select class="sel tip" onchange="setSource(${hostId}, this.value)" data-tip="` +
+    `What is physically cabled to this machine. Saved immediately -- it is cabling, not a staged ` +
+    `setting -- and applied on the next start.&#10;` +
+    `Never inferred: a host that quietly measured the wrong front-end would produce numbers that ` +
+    `look entirely real.">` +
+    SOURCES.map(([v, label]) =>
+      `<option value="${v}"${v === src ? " selected" : ""}>${label}</option>`).join("") +
+    `</select>`;
+
+  // USB gets the same shape as HSB -- a glyph and a gear -- because it has the same two questions.
+  // "Which /dev/videoN" is not answerable by looking (a UVC camera exposes several nodes with the
+  // same name and only one captures), and "does this camera do the configured mode" hides a 6x
+  // frame-rate cliff: the C615 does 1920x1080 at 30 fps in MJPG and at 5 in YUYV, so getting it
+  // wrong makes the webcam the slowest stage in a pipeline that exists to measure the GPU.
+  if (src === "v4l2") {
+    return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
+      cameraIcon(hostId, h.camera) +
+      `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" data-tip="` +
+        `Manual override: capture device and mode.&#10;` +
+        `Detected automatically — change these only when detection cannot see the camera, or ` +
+        `when you want a mode it did not choose.">⚙</button></div>`;
+  }
+  // Synthetic frames: nothing is plugged in, so there is nothing to detect -- the machine cannot
+  // tell you what it is generating. What it gets instead is a readout of what it WILL generate,
+  // and a gear for the two dials that decide it: how much data, and what carries it.
+  if (src === "sim") {
+    const sim = p.sim || {};
+    const mb = sim.bytes ? (sim.bytes / (1024 * 1024)).toFixed(1) : "?";
+    return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
+      `<span class="srcstate ok tip" data-tip="` +
+        `Frames are manufactured on this machine -- no sensor, no camera, no cable.&#10;` +
+        `${sim.width}×${sim.height} RGBA (${mb} MB) at ${sim.fps} fps over ${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}.&#10;` +
+        `Every timestamp comes from ONE clock here, so photon→memory is a real elapsed time with ` +
+        `no drift term -- true of no other front-end.&#10;` +
+        `NOT sensor latency: there is no lens, no exposure and no readout.">◆</span>` +
+      `<span class="qmeta">${sim.width}×${sim.height} · ${mb} MB · ${sim.fps} fps · ` +
+        `${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}</span>` +
+      `<button class="gearbtn tip" onclick="openSimCfg(${hostId})" data-tip="` +
+        `Payload size and transport — the two dials that decide what ingest costs here.">⚙` +
+      `</button></div>`;
+  }
+  if (src !== "roce") {
+    return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}</div>`;
+  }
+
+  // Nothing to type and nothing to press. The bridge announces its own address, so the row is a
+  // READOUT: a state icon, and a gear for the rare case where detection cannot answer or you know
+  // better than it does.
+  return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
+    bridgeIcon(hostId, h.bridge) +
+    `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" data-tip="` +
+      `Manual override: the bridge address and the camera.&#10;` +
+      `Both are detected automatically — this is for a bridge that cannot be reached, or a ` +
+      `value you know to be right when detection disagrees.">⚙</button>` +
+    ((h.bridge && h.bridge.moved)
+      ? `<span class="rflag bad" title="The bridge now answers at ${esc(h.bridge.ip)}, not ` +
+        `${esc(h.bridge.previous_ip || "(unset)")} — the cable moved. The camera was updated to ` +
+        `match; check it under ⚙ if frames do not arrive.">CABLE MOVED</span>`
+      : ``) +
+    `</div>`;
+}
+
+/*
+ * The one thing the Source row shows about a sensor bridge: did detection work.
+ *
+ * Four outcomes rather than the obvious two. "Found it" and "found it, but it is not the clock
+ * source" are both successful DETECTIONS and completely different situations to be in -- the
+ * second one means photon->memory on this machine is measured against another host's clock, which
+ * is the fault that read 685 ms with the bridge behaving perfectly. Collapsing them into one green
+ * tick would hide the more expensive of the two.
+ */
+function bridgeIcon(hostId, b) {
+  const wrap = (cls, glyph, tip) =>
+    `<span class="srcstate ${cls} tip" data-tip="${tip}">${glyph}</span>`;
+  if (!b || b.status === "detecting") {
+    return wrap("busy", "◐",
+      `Asking the bridge who it is. Takes about ten seconds — it listens for the bridge's own ` +
+      `announcement inside the hololink container.`);
+  }
+  if (b.status !== "ok") {
+    return wrap("bad", "✕",
+      `No bridge answered on this host's link.&#10;` +
+      `Nothing announced itself on ${esc(b.iface || "any interface")} — the cable is out, the ` +
+      `bridge is powered down, or this machine is not cabled to one at all.&#10;` +
+      `This host cannot capture from a sensor bridge until that is fixed.`);
+  }
+  const who = `${esc(b.board || "bridge")} at ${esc(b.ip)}&#10;` +
+    `MAC ${esc(b.mac || "?")}&#10;serial ${esc(b.serial || "?")}&#10;` +
+    `camera ${b.sensor_number}&#10;`;
+  if (b.serving === true) {
+    return wrap("ok", "✓", who +
+      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests), so ` +
+      `photon→memory here is a real latency.`);
+  }
+  if (b.serving === false) {
+    return wrap("warn", "!", who +
+      `PTP: the bridge is NOT taking its clock from this host — zero delay requests.&#10;` +
+      `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
+      `clock; everyone else measures their own arrival times against it. If no host is on that ` +
+      `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
+      `Frame preparation, critical compute and the AI branch are UNAFFECTED — only photon→memory ` +
+      `is. Fix: move this host's cable to the bridge's other port.`);
+  }
+  return wrap("ok", "✓", who +
+    `PTP: could not tell — pmc did not answer (ptp4l ${esc(b.ptp4l || "?")}, or no passwordless ` +
+    `sudo). That says nothing about the bridge.`);
+}
+
+/*
+ * Manual override, behind the gear.
+ *
+ * Deliberately not on the row. Both values are detected, and an input box on the main line
+ * invites typing an address the machine already knows -- which is how this started, and why the
+ * address was being maintained by hand at all.
+ */
+function openSourceCfg(hostId) {
+  const p = profileOf(hostId) || {};
+  const b = (last[hostId] || {}).bridge || {};
+  const el = document.getElementById("srccfg");
+  // Labels carry their explanation on hover rather than as body text. Everything in here is
+  // already detected, so the panel is a place you visit knowing what you came for -- prose would
+  // be read once and then be in the way every time after.
+  el.innerHTML =
+    `<div class="srcpanel">` +
+      `<h4>HSB Config</h4>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Address of the sensor bridge on this host's link.&#10;` +
+        `Detected automatically — the bridge broadcasts it. Type one only when it cannot be ` +
+        `reached.">Bridge IP</i>` +
+        `<input class="txt" id="cfg-ip" value="${esc(p.hsb_ip || "")}" placeholder="detected" ` +
+          `oninput="srcDirty()"></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Which of the bridge's camera ports is enabled (expander_configuration).&#10;` +
+        `Detected as ${b.sensor_number ?? "—"} for the bridge on this link.&#10;` +
+        `Getting it wrong is SILENT: the link comes up, PTP converges, the receiver starts, and ` +
+        `no frames ever arrive.">Camera</i>` +
+        `<input class="txt num" id="cfg-exp" type="number" min="0" max="7" ` +
+          `value="${p.expander === null || p.expander === undefined ? 0 : p.expander}" ` +
+          `oninput="srcDirty()"></div>` +
+      `<div class="srcbtns">` +
+        `<button class="pagebtn" onclick="srcDetect(${hostId})" id="cfg-detect">Detect</button>` +
+        `<span class="spacer"></span>` +
+        `<button class="pagebtn go" onclick="srcSave(${hostId})" id="cfg-save" disabled>Save` +
+        `</button>` +
+        `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div></div>`;
+  el.hidden = false;
+}
+
+/*
+ * The webcam's detection state. Same four-way split as the bridge's, for the same reason: two of
+ * these are successful detections and completely different situations to be in.
+ */
+function cameraIcon(hostId, c) {
+  const p = profileOf(hostId) || {};
+  const v = p.video || {};
+  const want = `${v.format} ${v.width}x${v.height}@${v.fps}`;
+  const wrap = (cls, glyph, tip) =>
+    `<span class="srcstate ${cls} tip" data-tip="${tip}">${glyph}</span>`;
+  if (!c || c.status === "detecting") {
+    return wrap("busy", "◐", `Asking the machine which video device captures, and what modes it ` +
+                             `offers.`);
+  }
+  if (c.status !== "ok") {
+    return wrap("bad", "✕",
+      `No capture device on this machine.&#10;` +
+      `Nothing under /dev/video* enumerates a capture mode — the camera is unplugged, or this ` +
+      `host has none. It cannot run the USB front-end until that is fixed.`);
+  }
+  const nodes = (c.nodes || []).map(n => n.device).join(", ") || "?";
+  const who = `${esc(c.card || "camera")} on ${esc(c.device)}&#10;` +
+    `nodes present: ${esc(nodes)} — only one of them captures, which is why this is detected&#10;`;
+  if (c.supported === false) {
+    const best = (c.modes || [])[0];
+    return wrap("warn", "!", who +
+      `The configured mode ${esc(want)} is NOT one this camera offers.&#10;` +
+      (best ? `Best available: ${esc(best.fourcc)} ${best.width}x${best.height}@${best.fps}.&#10;`
+            : ``) +
+      `This does not fail loudly — capture falls back, and the webcam quietly becomes the slowest ` +
+      `stage in a pipeline that exists to measure the GPU. Set a supported mode under ⚙.`);
+  }
+  if (c.supported === true) {
+    return wrap("ok", "✓", who + `Configured mode ${esc(want)} is supported.`);
+  }
+  return wrap("ok", "✓", who +
+    `Could not check the mode: v4l2-ctl is not installed on this host, so the format list could ` +
+    `not be read. The device itself was found.`);
+}
+
+function openCamCfg(hostId) {
+  const p = profileOf(hostId) || {};
+  const v = p.video || {};
+  const c = (last[hostId] || {}).camera || {};
+  // Offer what the camera SAYS it can do rather than a free-text box: the whole point of detecting
+  // the mode list is that an unsupported combination is accepted silently by capture.
+  const modes = (c.modes || []);
+  const cur = `${v.format}|${v.width}|${v.height}|${v.fps}`;
+  const opts = modes.map(m => {
+    const val = `${m.fourcc}|${m.width}|${m.height}|${m.fps}`;
+    return `<option value="${val}"${val === cur ? " selected" : ""}>` +
+           `${m.fourcc} ${m.width}×${m.height} @${m.fps}</option>`;
+  }).join("");
+  const el = document.getElementById("srccfg");
+  el.innerHTML =
+    `<div class="srcpanel">` +
+      `<h4>USB Camera Config</h4>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Which /dev/videoN to capture from.&#10;` +
+        `Detected: a UVC camera exposes several nodes with the SAME name and only one of them ` +
+        `enumerates capture modes, so this cannot be answered by looking.">Device</i>` +
+        `<select class="sel" id="cfg-dev">` +
+          ((c.nodes || []).length
+            ? c.nodes.map(n => `<option value="${esc(n.device)}"` +
+                `${n.device === v.device ? " selected" : ""}>${esc(n.device)} — ` +
+                `${esc(n.name)}</option>`).join("")
+            : `<option selected>${esc(v.device || "/dev/video0")}</option>`) +
+        `</select></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Pixel format, resolution and frame rate.&#10;` +
+        `Only modes this camera reports are offered — an unsupported combination does not fail, ` +
+        `it silently falls back, and on the C615 that is 30 fps versus 5.">Mode</i>` +
+        `<select class="sel" id="cfg-mode">` +
+          (opts || `<option selected>${esc(v.format)} ${v.width}×${v.height} @${v.fps}` +
+                   ` (not enumerated)</option>`) +
+        `</select></div>` +
+      `<div class="srcbtns">` +
+        `<button class="pagebtn" onclick="camDetect(${hostId})" id="cfg-camdetect">Detect` +
+        `</button>` +
+        `<span class="spacer"></span>` +
+        `<button class="pagebtn go" onclick="camSave(${hostId})" id="cfg-save" disabled>Save` +
+        `</button>` +
+        `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
+    `</div>`;
+  el.hidden = false;
+  // Both selects arm the one Save: device and mode are saved together because they describe one
+  // thing, and a mode is only meaningful for the device that reported it.
+  for (const id of ["cfg-dev", "cfg-mode"]) {
+    const sel2 = document.getElementById(id);
+    if (sel2) sel2.onchange = srcDirty;
+  }
+}
+
+async function camSave(hostId) {
+  const dev = document.getElementById("cfg-dev").value;
+  const [fmt, w, hgt, fps] = document.getElementById("cfg-mode").value.split("|");
+  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
+                              video_format: fmt, video_width: +w, video_height: +hgt,
+                              video_fps: +fps});
+  const btn = document.getElementById("cfg-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+}
+
+async function camDetect(hostId) {
+  const btn = document.getElementById("cfg-camdetect");
+  if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
+  const res = await hostsApi({op: "probe_camera", host_id: hostId});
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  openCamCfg(hostId);          // redraw the panel with the modes it just learned
+  // AFTER the redraw: that rebuilt the button, so arming it before would be undone. Detection
+  // filled the form and wrote nothing; Save is what commits.
+  if (res && res.camera && res.camera.device) srcDirty();
+  refresh(hostId);
+}
+
+/*
+ * Synthetic front-end config. Two dials, because they are the two things that decide what ingest
+ * costs: how much data, and what carries it. Nothing here is detected -- there is no hardware to
+ * ask -- so unlike the other two panels these are the source of truth, not an override.
+ */
+function openSimCfg(hostId) {
+  const p = profileOf(hostId) || {};
+  const sim = p.sim || {};
+  const el = document.getElementById("srccfg");
+  el.innerHTML =
+    `<div class="srcpanel">` +
+      `<h4>Simulated Source Config</h4>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `What carries the manufactured frame into GPU memory.&#10;` +
+        `memory — filled straight into device memory: the floor, no copy and no syscall&#10;` +
+        `pcie — pinned host memory then H2D: the staging copy every non-RDMA front-end pays&#10;` +
+        `udp / tcp — loopback, so the kernel network stack is inside the measured span&#10;` +
+        `These four are directly comparable with each other on one machine. They are NOT ` +
+        `comparable with a sensor bridge: there is no lens, exposure or readout here.">Transport` +
+      `</i><select class="sel" id="cfg-simtr">` +
+        ["memory", "pcie", "udp", "tcp"].map(v =>
+          `<option value="${v}"${v === sim.transport ? " selected" : ""}>${v} — ` +
+          `${esc(SIM_HOW[v])}</option>`).join("") +
+      `</select></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Payload per frame. 0 uses the stored width and height.&#10;` +
+        `Rounded UP to a whole row, so the achieved size can exceed this by up to one row — the ` +
+        `frame stays a real image, which is what keeps every downstream operator working. The ` +
+        `achieved figure is what is shown beside it.">Frame size</i>` +
+        `<input class="txt num" id="cfg-simb" type="number" min="0" step="1048576" ` +
+          `value="${sim.bytes || 0}" oninput="srcDirty()">` +
+        `<span class="qmeta">B → ${sim.width}×${sim.height} · ` +
+          `${((sim.bytes || sim.width * sim.height * 4) / 1048576).toFixed(1)} MB</span></div>` +
+      `<div class="srcbtns">` +
+        `<span class="spacer"></span>` +
+        `<button class="pagebtn go" onclick="simSave(${hostId})" id="cfg-save" disabled>Save` +
+        `</button>` +
+        `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
+    `</div>`;
+  el.hidden = false;
+  const tr = document.getElementById("cfg-simtr");
+  if (tr) tr.onchange = srcDirty;
+}
+
+async function simSave(hostId) {
+  const res = await hostsApi({op: "update", host_id: hostId,
+                              sim_transport: document.getElementById("cfg-simtr").value,
+                              sim_bytes: +document.getElementById("cfg-simb").value || 0});
+  const btn = document.getElementById("cfg-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+  openSimCfg(hostId);   // redraw: the achieved geometry is recomputed server-side
+}
+
+function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }
+
+/*
+ * ONE Save per panel, on the last row beside Close, and green whenever it will do something.
+ *
+ * Armed by any modification from either direction -- typing, or pressing Detect. Detect used to
+ * write the registry itself, which would leave this button enabled with nothing left to commit,
+ * so the hand-pressed probe now only FILLS THE FORM and Save is the sole thing that writes.
+ * Automatic detection still persists on its own: there is nobody there to press anything.
+ *
+ * Shared by both panels deliberately -- they ask different questions but the commit gesture is
+ * the same, and two copies of "is there anything to save" is how one of them goes stale.
+ */
+function srcDirty() {
+  const b = document.getElementById("cfg-save");
+  if (b) { b.disabled = false; b.textContent = "Save"; }
+}
+
+async function srcSave(hostId) {
+  const ip = document.getElementById("cfg-ip");
+  const exp = document.getElementById("cfg-exp");
+  const body = {op: "update", host_id: hostId};
+  if (ip) body.hsb_ip = ip.value.trim();
+  if (exp) body.expander = +exp.value;
+  const res = await hostsApi(body);
+  const btn = document.getElementById("cfg-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
+  // again, and a button that re-arms itself after a moment invites a second pointless write.
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
+}

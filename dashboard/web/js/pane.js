@@ -1,0 +1,467 @@
+/* Part of the Determinism Lab dashboard's front-end.
+ *
+ * SPLIT BY LINE RANGE, NOT BY DEPENDENCY. The files load in the order listed in
+ * index.html, which is the order this code was in when it was one file -- so execution
+ * order, hoisting and the shared top-level scope all behave exactly as before. Classic
+ * <script> tags share one global lexical scope, so `last`, `panes`, `ui` and friends are
+ * still one set of bindings; there is no module system and no build step.
+ *
+ * That means: DO NOT REORDER THE TAGS in index.html.
+ */
+function setActive(hostId) {
+  activeHost = hostId;
+  for (const id in panes) panes[id].el.classList.toggle("active", +id === hostId);
+  for (const id in tabs) tabs[id].classList.toggle("active", +id === hostId);
+  // The charts/hists were last sized/drawn while hidden (0-width); re-fit at real size.
+  fitPane(hostId);
+}
+
+let _resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(_resizeTimer);
+  _resizeTimer = setTimeout(() => { if (activeHost !== null) fitPane(activeHost); }, 120);
+});
+
+function drawHist(canvas, vals, p99, color) {
+  color = color || "#58a6ff";
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width = canvas.clientWidth, H = canvas.height = canvas.clientHeight;
+  ctx.clearRect(0, 0, W, H);
+  if (!vals.length) return;
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const BINS = 40, span = (hi - lo) || 1;
+  const bins = new Array(BINS).fill(0);
+  for (const v of vals) bins[Math.min(BINS - 1, Math.floor((v - lo) / span * BINS))]++;
+  const bmax = Math.max(...bins);
+  const bw = W / BINS;
+  ctx.fillStyle = color;
+  for (let i = 0; i < BINS; i++) {
+    const h = (bins[i] / bmax) * (H - 24);
+    ctx.fillRect(i * bw + 1, H - 16 - h, bw - 1.5, h);
+  }
+  // p99 marker
+  const px = (p99 - lo) / span * W;
+  ctx.strokeStyle = "#f778ba"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H - 16); ctx.stroke();
+  ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
+  ctx.fillText(lo.toFixed(2), 2, H - 4);
+  ctx.fillText(hi.toFixed(2) + " ms", W - 56, H - 4);
+  ctx.fillStyle = "#f778ba"; ctx.fillText("p99", Math.min(W - 24, px + 3), 12);
+}
+
+// Anything registered and not yet run, on any device. The dot exists because the whole point of
+// a queue is that you fill it on one page and go back to watching another -- and an experiment
+// you forgot to press Run on looks identical to one that has not finished.
+//
+// A RUNNING queue does not count as pending: it is already doing what you asked, and a flashing
+// reminder for something in progress is noise.
+function updatePendingDot(hosts) {
+  // "Registered and not running" is a fact about the LAB, not about one device. A run spans every
+  // device's queue but only the machine currently being measured carries `run` in its snapshot, so
+  // asking each host in isolation would light the dot for the two that are merely waiting their
+  // turn -- the dot would flash hardest exactly while the driver is working.
+  const active = Object.values(hosts).some(h => h.bench && h.bench.run && h.bench.run.active);
+  // NOT YET MEASURED, not merely registered. A point stays in the queue after it runs -- that is
+  // how you re-run it -- so "the queue is non-empty" flashed forever on a bench whose whole matrix
+  // had already been measured. A dot that is always on is a dot nobody reads.
+  const pending = !active && Object.values(hosts).some(h => {
+    const b = h.bench;
+    if (!b || !b.queue) return false;
+    return b.queue.some(e => {
+      const done = (b.results || []).filter(r => r.experiment_id === e.id).length;
+      return done < (e.repeats || 1);
+    });
+  });
+  const dot = document.getElementById("pending-dot");
+  if (dot && dot.hidden === pending) dot.hidden = !pending;
+}
+
+// The Home page. Deliberately the landing page, because the first time anyone opens this there
+// is nothing to chart — and a blank Hosts page with no tabs answers none of the questions a new
+// user actually has, which are "is anything registered?" and "what do I do next?".
+//
+// It states the count first because that is the single fact that decides everything else: zero
+// means go to Settings, some-but-unprovisioned means go and run the agents, all-ready means go
+// and measure.
+function renderHome(hosts) {
+  const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
+  const profs = ids.map(id => (hosts[id].profile) || {});
+  const ready = profs.filter(p => p.setup_complete !== false).length;
+  const pending = profs.length - ready;
+  const el = document.getElementById("home-body");
+
+  const key = `${ids.join(",")}|${ready}|${pending}|${profs.map(p => p.name).join(",")}`;
+  if (el.dataset.key === key) return;   // static content; repaint only when the lab changes
+  el.dataset.key = key;
+
+  const list = ids.length
+    ? `<table class="homelist"><tbody>` + ids.map((id, i) => {
+        const p = profs[i];
+        const set = p.setup_complete !== false;
+        // The name from THIS snapshot, not hostName() -- that reads `last`, which on the first
+        // paint has not been filled in yet, so every row read "host 1", "host 2"...
+        return `<tr><td><b>${esc(p.name || `host ${id}`)}</b></td>` +
+          `<td class="qmeta">${p.device_family || "—"}</td>` +
+          `<td class="qmeta">${p.address || p.alias || ""}</td>` +
+          `<td>${set ? `<span class="okpill">ready</span>`
+                     : `<span class="warnpill">needs setup</span>`}</td></tr>`;
+      }).join("") + `</tbody></table>`
+    : "";
+
+  // What to do next depends only on the counts, so there is exactly one instruction on screen
+  // rather than a menu of everything the lab can do.
+  let next;
+  if (!ids.length) {
+    next = `<h3>No devices registered yet</h3>
+      <p>Add the machine you want to measure: <b>⚙ Settings</b> (top right) →
+         <b>Add New Host Device</b>. You will need its IP address, and passwordless SSH to it
+         from this laptop.</p>
+      <p class="qmeta">Pick its device family if you know it, or choose <b>Other</b> and the
+         dashboard will ask the machine what it is.</p>`;
+  } else if (pending) {
+    next = `<h3>Set Up New Host Device</h3>
+      <p>Use AI agents — skills are provided.<br>
+         Example prompt: <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code><br>
+         For more agent prompt examples, refer to README.md.</p>`;
+  } else {
+    next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>
+      <p>Go to <b>Hosts</b> to configure a run and press Start, or <b>Experiments</b> to queue
+         A/B comparisons and let the driver work through them.</p>`;
+  }
+
+  // No count line above the table: it said "4 devices · 3 ready · 1 needs setup" directly above a
+  // table with four rows and a ready/needs-setup pill on each. And no "what this measures"
+  // explainer -- that is the README's job, and this page is read every day by people who already
+  // know.
+  el.innerHTML =
+    `<div class="homecard"><h3>All Host Devices</h3>${list}</div>
+     <div class="homecard">${next}</div>`;
+}
+
+function render(msg) {
+  renderHome(msg.hosts);
+  renderExperiments(msg.hosts);
+  updatePendingDot(msg.hosts);
+  for (const [hid, h] of Object.entries(msg.hosts)) {
+    const hostId = +hid;
+    if (!panes[hostId]) { mkPane(hostId); mkTab(hostId); }
+    if (activeHost === null) setActive(hostId);
+    const p = panes[hostId];
+    // Keep showing what the user asked for until the probe confirms it (or we time out and let
+    // the truth back in, so a failed gdm stop/start is not hidden forever).
+    const gp = gfxPending[hostId];
+    if (gp) {
+      if (h.graphics_enabled === gp.want || Date.now() > gp.until) delete gfxPending[hostId];
+      else h.graphics_enabled = gp.want;
+    }
+    last[hostId] = h;
+    // Refresh the tab label now that the profile is in hand. Cheap, and it is also how a rename
+    // from Settings shows up -- the next payload carries the new name and the tab follows.
+    const tn = document.getElementById(`tab-name-${hostId}`);
+    if (tn && tn.textContent !== hostName(hostId)) tn.textContent = hostName(hostId);
+    if (!ui[hostId]) {
+      // first sight: seed the desired config from whatever's actually running. `desired` is what
+      // the buttons show (sticky); `applied` is what the running pipeline was last (re)started
+      // with. Buttons never restart on click — they only mutate `desired`; the Start/Restart
+      // button is what actually applies `desired`. dirty = desired != applied (see isDirty).
+      const seed = {
+        load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
+        distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_path_distributed)
+        mps: !!h.mps,                     // CUDA MPS (host daemon; restart-gated)
+        rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
+        pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
+        greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
+        ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
+        ai_model: h.ai_model || "DA3-BASE", // which Depth Anything model the antagonist runs
+        igpu: false,                      // route graphics to the iGPU (placeholder)
+        kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
+        // K3 split. Kernel-dependent, because the measured floor is: see defaultSms.
+        critical_sms: defaultSms(hostId, h.kernel || "roi"),
+        bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
+      };
+      ui[hostId] = {
+        desired: { ...seed }, applied: { ...seed },
+        // Which control sections the user has expanded. Kept here (not in the DOM) so it
+        // survives the innerHTML rebuild that any config change triggers.
+        sections: {cfg: false, knobs: false},
+        pendingStart: false, pendingSince: 0, runIdAtClick: null,
+        pendingStop: false, stopSince: 0,
+      };
+    }
+
+    // tags + controls render from the desired state (see refresh)
+    refresh(hostId);
+
+    // operator flow diagram reflects the DESIRED config so it previews what Start will run;
+    // once live, desired == running so it also mirrors reality. Source/GPU come from server.
+    const u = ui[hostId], d = u.desired;
+    const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
+                  + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.ai_model}|${d.distributed}`;
+    if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
+
+    // Every tick, not on the flow key: the drift estimate keeps moving while the diagram does not.
+    updateDrift(hostId, h);
+
+    // Measurement rows, one shown at a time via the tab strip. Availability is computed in one
+    // place so the tab, the row and the explanation never disagree.
+    const avail = measureAvailability(h);
+    renderMeasureTabs(hostId, avail);
+
+    const showRow = (key, stats, chart, plot, hist, colour, lock) => {
+      const row = p.el.querySelector(`#mrow-${key}-${hostId}`);
+      const why = avail[key] || measureEmptyReason(h, key);
+      if (why) {
+        row.classList.add("no-data");
+        document.getElementById(`unavail-${key}-${hostId}`).textContent = why;
+      } else {
+        row.classList.remove("no-data");
+        fillRow(hostId, key, stats, chart, plot, hist, colour, lock);
+      }
+    };
+
+    showRow("c", h.stats_compute || h.stats || {}, h.chart_compute || [], p.plotC, p.histC,
+            "#58a6ff", lockY);
+    showRow("p", h.stats_prep || {}, h.chart_prep || [], p.plotP, p.histP, "#3fb950", false);
+    // transport auto-scales (~180 ms dwarfs the rest)
+    showRow("t", h.stats_transport || {}, h.chart_transport || [], p.plotT, p.histT,
+            "#d29922", false);
+    showRow("a", h.stats_ai || {}, h.chart_ai || [], p.plotA, p.histA, "#f85149", false);
+  }
+}
+
+// stat cells shared by both rows (values are milliseconds).
+function statCells(s) {
+  const cells = [
+    ["p50", "P50", s.p50, "ms"], ["mean", "MEAN", s.mean, "ms"], ["p99", "P99", s.p99, "ms"],
+    ["max", "MAX ⟨run⟩", s.max, "ms"], ["std", "STD", s.std, "ms"], ["n", "SAMPLES", s.n, ""],
+  ];
+  return cells.map(([cls, name, v, unit]) =>
+    `<div class="stat ${cls}"><div class="v">${v ?? "–"}</div>` +
+    `<div class="k">${name}${unit ? ` <span class="unit">${unit}</span>` : ""}</div></div>`).join("");
+}
+
+function fillRow(hostId, key, s, chart, plot, hist, color, lockScale) {
+  document.getElementById(`stats-${key}-${hostId}`).innerHTML = statCells(s);
+  const xs = chart.map((_, i) => i);
+  plot.setData([xs, chart]);
+  if (lockScale) plot.setScale("y", {min: 0, max: 15});  // ms, shared scale for comparison
+  drawHist(hist, chart, s.p99 || 0, color);
+}
+
+function fnode(x, y, w, h, cls, label, sub) {
+  const dim = cls === "n-load-off";
+  return `<rect class="node ${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/>` +
+    `<text class="label${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
+    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
+}
+
+function drawFlow(hostId, h, u) {
+  const loadOn = u.load;
+  const camOn = u.cam;
+  const depthOn = u.depth;
+  const lc = loadOn ? "n-load-on" : "n-load-off";
+  const le = loadOn ? "edge-load-on" : "edge-load-off";
+  const camCls = camOn ? "n-cam-on" : "n-load-off";
+  const depthCls = depthOn ? "n-depth-on" : "n-load-off";  // grey when the depth view is off
+  const src = (h.source || "?").toUpperCase();
+  const gpu = (h.gpu || "?").toUpperCase();
+  const CAM_MODE = {0: "IMX274 · 4K@60fps", 1: "IMX274 · 1080p@60fps", 2: "IMX274 · 4K@60fps"};
+  const cam = CAM_MODE[h.camera_mode] || "IMX274 · 4K@60fps";
+  // The three leading nodes differ by source: HSB (IMX274->receiver->CSI/Bayer) vs USB webcam
+  // (C615->V4L2 capture->FormatConverter). The critical + AI tail is identical either way.
+  const isUsb = (h.source || "").toLowerCase() === "usb";
+  const isSim = (h.source || "").toLowerCase() === "sim";
+  // The synthetic front-end has no camera node to draw, so the first box names what it IS: a
+  // generator, with the payload it produces. Drawing a camera there would be the one label on this
+  // page that is not true of the machine in front of you.
+  const simCfg = (h.profile && h.profile.sim) || {};
+  const simMb = simCfg.bytes ? (simCfg.bytes / (1024 * 1024)).toFixed(1) + " MB" : "";
+  const camLabel = isSim ? ["Frame Generator", `${simCfg.width || "?"}×${simCfg.height || "?"} · ${simMb}`]
+                 : isUsb ? ["USB Webcam", "C615 · 1080p@30"]
+                 :         ["HSB Camera", cam];
+  // Name the front-end the app REPORTS, not an assumed one. This was a two-way usb/HSB split that
+  // labelled every HSB host "ROCE receiver", which is false on the Mini: it has no RDMA NIC and
+  // takes the same HSB stream through LinuxReceiverOp over UDP sockets.
+  const srcKey = (h.source || "").toLowerCase();
+  const SRC_LABEL = {
+    usb:   {rx: "V4L2 capture",   how: "USB"},
+    linux: {rx: "Linux receiver", how: "UDP sockets"},
+    coe:   {rx: "CoE receiver",   how: "CoE"},
+    roce:  {rx: "RoCE receiver",  how: "RoCE"},
+  };
+  // The synthetic path's receiver box names the TRANSPORT under test, because that is the whole
+  // reason the source exists as more than a stand-in -- "memory" and "udp" are different
+  // measurements on the same machine and the graph has to say which one you are looking at.
+  const sl = isSim
+    ? {rx: "Sim receiver", how: SIM_HOW[simCfg.transport] || simCfg.transport || "memory"}
+    : (SRC_LABEL[srcKey] || {rx: src + " receiver", how: src});
+  const rxLabel = [sl.rx, sl.how + " → " + gpu];
+  // This node is the whole frame-preparation stage, i.e. everything between the arrival stamp
+  // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.
+  const prepLabel = (isUsb || isSim) ? ["Frame Prep", "→ RGBA"]
+                                     : ["Frame Prep", "unpack + demosaic"];
+  const aiSize = u.ai_size || 714;
+  // Name the model actually selected. This said "V3 BASE" unconditionally, which was wrong the
+  // moment the antagonist became switchable -- and the graph is the thing people screenshot.
+  const aiModelLabel = ((u.ai_model || "DA3-BASE").replace("DA3-", "V3 ")) + " · dynamic TRT";
+  const preLabel = ["Resize + convert", `→ ${aiSize}² fp32`];
+  const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
+  const depthEdge = depthOn ? "edge-depth-on" : le;
+  // The critical node reflects the selected critical kernel (and its dial, for N-body).
+  const kernelNode = u.kernel === "nbody" ? ["N-Body", `${fmtK(u.bodies)} bodies`]
+                   : u.kernel === "off"   ? ["(no compute)", "pipeline only"]
+                   :                        ["ROI reduce", "128² mean"];
+  const dist = !!u.distributed;
+  const svg = `<svg viewBox="0 0 940 ${loadOn ? 212 : 168}" preserveAspectRatio="xMidYMid meet">
+    <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
+      orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+    <text class="band" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
+    <text class="band" x="288" y="57" fill="#3fb950">frame preparation</text>
+    <text class="band" x="436" y="12" fill="#58a6ff">critical compute</text>
+    <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
+    <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
+    ${dist ? `
+    <!-- STEPPED, not a rectangle. Process 1 straddles two rows: the sensor row (y=66..108,
+         x<=386) and the critical-compute row (y=19..61, x>=436). No rectangle holds both without
+         hitting something -- deep enough for the sensor row (y=114) and it clips the AI nodes that
+         start at y=111; shallow enough to clear them (y=84) and it slices through the sensor
+         boxes, which is what it used to do. So it steps: deep on the left where nothing sits
+         below, shallow on the right where the AI branch passes underneath on its way out.
+         The right leg stops at y=70, not y=86, to clear the camera-viz edge running along y=87 --
+         at 86 the dashed line and that solid edge would be 1px apart and read as one doubled line.
+         The step is at x=410 rather than 386 so the prep->kernel curve, which bulges to y~80
+         around x=400, stays inside instead of briefly popping out and back in.
+         Corners are r=9 to match the rx=9 on the other three envelopes; the one at (410,70) is
+         concave, hence sweep=0 there and sweep=1 everywhere else. -->
+    <path class="proc proc-crit" d="M11,4 H693 A9,9 0 0 1 702,13 V61 A9,9 0 0 1 693,70
+      H419 A9,9 0 0 0 410,79 V105 A9,9 0 0 1 401,114 H11 A9,9 0 0 1 2,105 V13 A9,9 0 0 1 11,4 Z"/>
+    <text class="proclabel proc-crit" x="10" y="17" fill="var(--crit)" stroke="none">process 1</text>
+    <rect class="proc proc-ai" x="424" y="92" width="310" height="${loadOn ? 120 : 66}" rx="9"/>
+    <text class="proclabel proc-ai" x="432" y="${loadOn ? 205 : 151}" fill="var(--load)"
+      stroke="none">process 2</text>
+    ${camOn ? `
+    <rect class="proc proc-cam" x="706" y="10" width="160" height="68" rx="9"/>
+    <!-- The envelope is 8px taller than the node it wraps so the label has somewhere to live.
+         The viewer node fills y=19..61; at 8px the glyphs sit ~6px above the baseline, so a
+         baseline of 66 still clipped it. 74 clears the node and stays inside the box (10..78). -->
+    <text class="proclabel proc-cam" x="714" y="74" fill="#39c5cf" stroke="none">process 3</text>` : ""}
+    ${depthOn ? `
+    <rect class="proc proc-depth" x="740" y="102" width="152" height="68" rx="9"/>
+    <!-- Same treatment: the depth viewer fills y=111..153, so the baseline goes to 166 inside a
+         box extended to 102..170. -->
+    <text class="proclabel proc-depth" x="748" y="166" fill="#a371f7" stroke="none">process 4</text>` : ""}
+` : ""}
+    <path class="edge" d="M136,87 L152,87"/>
+    <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->
+    <path class="edge edge-prep" d="M272,87 L282,87"/>
+    <path class="edge edge-crit" d="M386,87 C408,87 414,40 436,40"/>
+    <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M386,87 C408,87 414,132 436,132"/>
+    <path class="edge ${camEdge}${dist ? " ucxx-edge" : ""}" d="M386,87 L786,87 L786,61"/>
+    <path class="edge edge-crit" d="M532,40 L560,40"/>
+    <path class="edge ${le}" d="M556,132 L584,132"/>
+    <path class="edge ${depthEdge}${dist ? " ucxx-edge" : ""}" d="M722,132 L746,132"/>
+    ${fnode(8, 66, 128, 42, "n-shared", camLabel[0], camLabel[1])}
+    ${fnode(152, 66, 120, 42, "n-shared", rxLabel[0], rxLabel[1])}
+    ${fnode(282, 66, 104, 42, "n-prep", prepLabel[0], prepLabel[1])}
+    ${fnode(436, 19, 96, 42, u.kernel === "off" ? "n-load-off" : "n-critical",
+            kernelNode[0], kernelNode[1])}
+    ${fnode(560, 19, 132, 42, "n-critical", "Benchmark", "record latency")}
+    ${fnode(712, 19, 148, 42, camCls, "Holoviz", "camera feed")}
+    ${fnode(436, 111, 120, 42, lc, preLabel[0], preLabel[1])}
+    ${fnode(584, 111, 138, 42, lc, "Depth Anything", aiModelLabel)}
+    ${fnode(746, 111, 138, 42, depthCls, "Holoviz", "depth map")}
+    ${loadOn ? `
+    <path class="edge ${le}" d="M653,153 L653,166"/>
+    ${fnode(584, 166, 138, 38, lc, "AI Benchmark", "record AI latency")}` : ""}
+  </svg>`;
+  document.getElementById(`flow-${hostId}`).innerHTML = svg;
+
+  // Row 2 (critical compute): source-aware "what's measured" caption.
+  const kname = u.kernel === "nbody" ? `N-Body (${fmtK(u.bodies)})`
+              : u.kernel === "off"   ? "no compute"
+              :                        "ROI reduce";
+  // These MUST list exactly the blue nodes in the diagram: the arrival stamp (t1) happens at the
+  // capture node, so the capture op itself is NOT critical compute — everything after it is.
+  const pipe = isUsb ? `${kname} → Benchmark`
+                     : `${kname} → Benchmark`;
+  const titleC = document.getElementById(`rowtitle-c-${hostId}`);
+  if (titleC) {
+    titleC.dataset.tip =
+      `What's measured: from the frame being READY TO USE to the critical-path result being ` +
+      `ready — i.e. it starts exactly where Frame Preparation ends.\n` +
+      `${pipe}.\n` +
+      `This is the APPLICATION's own compute, and nothing else. Ingestion work (unpack, ` +
+      `demosaic) used to be counted here, which made the number look like application cost ` +
+      `when most of it was not; it now has its own row.\n` +
+      `This is the deterministic stage the knobs act on — the one that must hold its deadline ` +
+      `every frame.`;
+  }
+
+  // Frame preparation: ingestion work between arrival and the application kernel.
+  const titleP = document.getElementById(`rowtitle-p-${hostId}`);
+  if (titleP) {
+    titleP.dataset.tip =
+      `What's measured: from the frame LANDING IN MEMORY to it being READY TO USE.\n` +
+      (isUsb ? `FormatConverter → RGBA.\n`
+             : `CSI→Bayer unpack → optical-black correction → demosaic.\n`) +
+      `This is ISP/ingestion work: every camera application pays it and none of them choose it, ` +
+      `so it is not application compute. It sits on the critical path and the knobs act on it, ` +
+      `which is why it gets its own row rather than being folded into the transport figure.\n` +
+      `Caveat: demosaic is asynchronous, so the boundary is stamped when preparation is handed ` +
+      `on, not when the GPU finishes it — a slow demosaic surfaces in Critical Compute.`;
+  }
+
+  // AI workload: the soft-real-time branch, measured against its own deadline.
+  const titleA = document.getElementById(`rowtitle-a-${hostId}`);
+  if (titleA) {
+    titleA.dataset.tip =
+      `What's measured: the AI branch end to end — frame entering the branch to the Depth ` +
+      `Anything output being ready on the GPU.\n` +
+      `Deliberately SOFT real-time: it is frame-paced at 60 fps, so it should keep up, but a ` +
+      `miss degrades only its own output. The critical path is the HARD real-time one.\n` +
+      `The 16.7 ms line is one frame period. Raise the input resolution until this row crosses ` +
+      `it while Critical Compute holds — that contrast is the demo.`;
+  }
+
+  // Photon -> arrival: the yellow nodes. Absolute latency needs the FPGA's PTP stamp, which only
+  // the HSB path has; the USB webcam gives no hardware timestamp at all.
+  const titleT = document.getElementById(`rowtitle-t-${hostId}`);
+  if (titleT) {
+    titleT.dataset.tip = isUsb
+      ? `What's measured: sensor-to-memory latency — NOT available on the USB path.\n` +
+        `The webcam provides no hardware timestamp, so there is no sensor-side reference clock ` +
+        `to measure against.\n` +
+        `USB webcam → V4L2 capture.`
+      : isSim
+      ? `What's measured: from the SCHEDULED frame instant to the frame resident in GPU memory, ` +
+        `over ${sl.how}.\n` +
+        `Uniquely on this path, every stamp comes from ONE clock — so this number is a real ` +
+        `elapsed time, with no drift term in it. On the sensor-bridge path t0 is the FPGA's and ` +
+        `t1 is the host's, and the gap between two free-running crystals rides along inside the ` +
+        `span (0.36–2.6 ppm here = 30–220 ms per DAY).\n` +
+        `t0 is the instant the frame was DUE, not the moment the generator woke up, so scheduling ` +
+        `delay lands in this span rather than disappearing into it.\n` +
+        `This is not sensor latency. There is no lens, no exposure and no readout — it is what ` +
+        `this machine costs to move ${simMb || "a frame"} into GPU memory over ${sl.how}.`
+      : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
+        `(frame-readout start) to the frame RESIDENT IN MEMORY on this machine.\n` +
+        `HSB camera → ${sl.rx}: sensor readout (~1 frame) + transport/buffering.\n` +
+        `Measured on this bench: ~15.8 ms readout + a LARGE, VARYING buffer inside the HSB FPGA ` +
+        `egress (~68 ms when first characterised, ~160 ms now). It grows under host backpressure ` +
+        `and is not cleared by a software reset. Under investigation with the sensor-bridge team ` +
+        `— treat the absolute value as the FPGA's, not this machine's.`;
+  }
+
+  // Row subtitles are source-specific too (the USB path has no HSB in it at all, and the HSB
+  // hosts do not all use RoCE -- the Mini carries the same stream over UDP sockets).
+  // Only the part of the subtitle that depends on the SOURCE is written here — the clock-drift
+  // pill and its consequence line are updated every tick by updateDrift(), because ppm moves while
+  // the flow diagram does not, and this function only runs when the diagram's key changes.
+  const subT = document.getElementById(`rowsub-t-${hostId}`);
+  if (subT) {
+    subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
+                     : isSim ? `generated → ${sl.how} (single clock, no drift term)`
+                             : `sensor readout + HSB→${sl.how} transport`;
+  }
+}

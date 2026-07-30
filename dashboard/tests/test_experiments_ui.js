@@ -4,9 +4,14 @@
 const fs = require("fs"), vm = require("vm"), assert = require("assert");
 
 const path = require("path");
+const WEB = path.dirname(process.argv[2] || path.join(__dirname, "..", "web", "index.html"));
 const html = fs.readFileSync(
   process.argv[2] || path.join(__dirname, "..", "web", "index.html"), "utf8");
-const src = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join("\n");
+// The page's scripts, IN TAG ORDER. index.html no longer inlines them, and the order is load-
+// bearing: the files were split by line range out of one script, so top-level execution order is
+// what it always was. Concatenating them here reproduces exactly what the browser runs.
+const src = [...html.matchAll(/<script src="((?!http)[^"]+)"><\/script>/g)]
+  .map(m => fs.readFileSync(path.join(WEB, m[1]), "utf8")).join("\n");
 
 const els = {};
 function mkEl(id) {

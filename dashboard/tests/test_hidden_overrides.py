@@ -20,8 +20,12 @@ import pathlib
 import re
 import sys
 
-HTML = pathlib.Path(__file__).resolve().parents[1] / "web" / "index.html"
-s = HTML.read_text()
+WEB = pathlib.Path(__file__).resolve().parents[1] / "web"
+# Markup and CSS now live in different files, so both are read: the `hidden` attribute is in
+# index.html and the `display:` rule that can defeat it is in css/. Checking one without the other
+# would be checking nothing.
+s = (WEB / "index.html").read_text() + "\n" + "\n".join(
+    f.read_text() for f in sorted(WEB.glob("css/*.css")))
 
 # Ids that the markup declares as initially hidden.
 hidden_ids = set(re.findall(r'<[^>]*\bid="([\w-]+)"[^>]*\bhidden\b[^>]*>', s))

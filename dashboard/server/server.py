@@ -356,7 +356,36 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_stream()
         if self.path.startswith("/benchmark/export"):
             return self._serve_export()
+        if self.path.startswith("/js/") or self.path.startswith("/css/"):
+            return self._serve_static(self.path)
         self.send_error(404)
+
+    def _serve_static(self, path):
+        """The page's own JS and CSS. Two directories, two extensions, nothing else.
+
+        `index.html` was 3200 lines because everything lived in it. Splitting it needed no build
+        step -- classic <script> tags share one global scope, so it is a pure move -- but it does
+        need the server to hand over more than one file.
+
+        The path is resolved and then checked to be INSIDE web/, so a request for
+        /js/../../../etc/passwd resolves out of the tree and is refused. This server binds to
+        127.0.0.1, but "only I can reach it" is not a reason to serve arbitrary files.
+        """
+        rel = path.lstrip("/").split("?", 1)[0]
+        target = (WEB_DIR / rel).resolve()
+        if not str(target).startswith(str(WEB_DIR.resolve()) + "/") or not target.is_file():
+            self.send_error(404)
+            return
+        ctype = "application/javascript" if target.suffix == ".js" else "text/css"
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        # Same no-cache rule as the page: these change constantly during development and a browser
+        # executing yesterday's copy of one file while the rest are current is the worst of both.
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _serve_export(self):
         from urllib.parse import parse_qs, urlparse

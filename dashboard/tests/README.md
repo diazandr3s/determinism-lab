@@ -36,7 +36,7 @@ Each check exists because something was actually wrong:
 | `test_no_duplicate_defs.py` | a scripted edit that duplicated a whole panel block — JS keeps the LAST declaration, so the stale copy was live while every test passed; plus two CSS rules whose later copy silently killed the earlier |
 | `test_sim_host_config.py` | a front-end string reaching `run_app.sh` unvalidated, which falls through to the sensor-bridge branch on a machine with no bridge |
 
-The UI test loads `web/index.html`'s scripts into a `vm` context. That means it also fails on a
+The UI test reads the `<script src>` tags out of `web/index.html` and loads those files into a `vm` context IN TAG ORDER — the front-end is split by line range, so order is load-bearing. That means it also fails on a
 plain syntax error or an undefined top-level reference anywhere in the page — which is worth more
 than the assertions on some days, because the page has no build step and a typo is otherwise found
 by opening the browser.

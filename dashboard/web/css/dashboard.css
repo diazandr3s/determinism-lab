@@ -228,7 +228,12 @@
   .runbtn { min-width: 100px; justify-content: center; text-align: center; }
   /* Wide enough for "Register Experiment" on ONE line: it was wrapping to two, which made it
      twice the height of everything beside it. */
-  .benchgroup .btn { min-width: 170px; }
+  /* Blue, not the default grey: it is the one thing on this row that CREATES something, and it
+     needs to be distinguishable at a glance from Start/Stop beside it, which act on the device. */
+  .benchgroup .btn { min-width: 170px; background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .benchgroup .btn:hover:not([disabled]) { background: #388bfd; }
+  /* ...except while confirming a registration, where green is the confirmation. */
+  .benchgroup .btn.ok { background: #238636; border-color: #2ea043; }
   .runbar .expcount { padding: 5px 10px; }
   .runbar .txt { padding: 5px 9px; font-size: 12px; }
   /* Reserved whether or not there is anything to say -- see the note in mkPane. min-height keeps

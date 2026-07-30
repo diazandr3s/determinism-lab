@@ -96,6 +96,18 @@
   .homecard p { margin: 6px 0; line-height: 1.55; max-width: 78ch; }
   .homecard pre { max-width: 78ch; }
   /* The example agent prompt: inline, monospaced, selectable in one go. */
+  /* The label and the prompt are ONE line. The <code> alone was already nowrap, but it is an
+     unbreakable inline-block -- so when "Example prompt: " plus the prompt exceeded the
+     paragraph's width, the whole block wrapped onto a second line as a unit. A flex row that
+     never wraps keeps them together and lets the prompt itself scroll instead.
+     `min-width: 0` on the code is what allows that: a flex item will not shrink below its
+     content without it. */
+  .promptline { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+                margin: 4px 0 6px; }
+  .promptline > code.prompt { min-width: 0; flex: 0 1 auto; }
+  /* ...and the prompt line is exempt from the paragraph's reading-width cap, which exists for
+     prose and would just force the scroll to start sooner. */
+  .homecard p:has(> .promptline) { max-width: none; }
   code.prompt { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
                 font-size: 12px; background: #0d1117; border: 1px solid var(--edge);
                 border-radius: 6px; padding: 4px 8px; margin: 3px 0; color: var(--text);

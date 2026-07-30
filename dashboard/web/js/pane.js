@@ -121,7 +121,8 @@ function renderHome(hosts) {
   } else if (pending) {
     next = `<h3>Set Up New Host Device</h3>
       <p>Use AI agents — skills are provided.<br>
-         Example prompt: <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code><br>
+         <span class="promptline">Example prompt:
+           <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code></span>
          For more agent prompt examples, refer to README.md.</p>`;
   } else {
     next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>

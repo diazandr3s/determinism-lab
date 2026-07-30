@@ -101,7 +101,10 @@
   code.prompt { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
                 font-size: 12px; background: #0d1117; border: 1px solid var(--edge);
                 border-radius: 6px; padding: 4px 8px; margin: 3px 0; color: var(--text);
-                white-space: pre-wrap; }
+                /* One line, always. A wrapped prompt reads as two prompts, and this one is meant
+                   to be selected whole and pasted. It scrolls rather than wraps on a narrow
+                   window. */
+                white-space: nowrap; overflow-x: auto; max-width: 100%; vertical-align: middle; }
   .homelist { border-collapse: collapse; width: 100%; }
   .homelist td { padding: 5px 12px 5px 0; border-top: 1px solid var(--edge); font-size: 13px; }
   .okpill { color: #3fb950; font-size: 12px; font-weight: 600; }
@@ -1622,8 +1625,7 @@ function renderHome(hosts) {
   } else if (pending) {
     next = `<h3>Set Up New Host Device</h3>
       <p>Use AI agents — skills are provided.<br>
-         Example prompt: <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device
-at &lt;IP address&gt;</code><br>
+         Example prompt: <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code><br>
          For more agent prompt examples, refer to README.md.</p>`;
   } else {
     next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>

@@ -385,6 +385,20 @@
   .expcount { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
               color: var(--crit); border: 1px solid var(--edge); background: #0d1117;
               border-radius: 999px; padding: 4px 10px; white-space: nowrap; }
+  /* The label box is a short name, not a paragraph -- it has no business spanning the pane. */
+  .benchlabel { flex: 0 1 220px; min-width: 120px; }
+  /* Registering had no feedback at all, and a button that appears to do nothing gets pressed
+     twice -- which here silently queues bench minutes. The button confirms and the count pill
+     flashes, so the eye is pulled to the number that actually changed. */
+  .btn.ok { background: #238636; border-color: #2ea043; color: #fff; }
+  @keyframes countbump {
+    0%   { transform: scale(1);    background: #0d1117; }
+    30%  { transform: scale(1.18); background: #1c3b24; border-color: #2ea043; color: #3fb950; }
+    100% { transform: scale(1);    background: #0d1117; }
+  }
+  .expcount.bump { animation: countbump .55s ease-out; }
+  /* Registration time. Fixed-width digits so the column scans as a column. */
+  .regwhen { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 11px; }
   .expmeasure { display: flex; align-items: center; gap: 4px; margin-left: auto;
                 font-size: 11px; color: var(--muted); }
   .mbtn { font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
@@ -1049,7 +1063,11 @@ function registeredTable(hosts, run) {
 
   return `<div class="expcard">${head}` +
     `<div class="rwrap"><table class="res regtable"><thead><tr>` +
-      `<th>Device</th><th>Label</th><th title="How many times to run this point">Repeats</th>` +
+      `<th>Device</th><th>Label</th>` +
+      `<th title="When this point was registered. The queue survives a dashboard restart, so a ` +
+      `point can sit here for days -- and whether you registered it before or after you changed ` +
+      `something is not answerable from its label.">Registered</th>` +
+      `<th title="How many times to run this point">Repeats</th>` +
       `<th title="Samples captured per run, after the settle window">Samples</th>` +
       `<th>Configuration</th><th></th>` +
     `</tr></thead><tbody>` +
@@ -1057,6 +1075,9 @@ function registeredTable(hosts, run) {
       `<tr><td class="lbl">${esc(hostName(hid))}</td>` +
       `<td><input class="txt regedit" value="${esc(e.label)}" ${active ? "disabled" : ""} ` +
         `onchange="editExp(${hid},${e.id},'label',this.value)"></td>` +
+      // Points registered before this column existed have no stamp. "—" says so rather than
+      // inventing one from the id, which is monotonic but carries no wall-clock meaning.
+      `<td class="na regwhen">${esc(e.registered_at || "—")}</td>` +
       `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
         `${active ? "disabled" : ""} onchange="editExp(${hid},${e.id},'repeats',this.value)"></td>` +
       `<td><input class="txt num regedit" type="number" min="100" step="100" ` +
@@ -1066,7 +1087,7 @@ function registeredTable(hosts, run) {
       `<td class="lbl qmeta" title="${esc(JSON.stringify(e.config || {}))}">` +
         `${esc(describeCfg(e.config || {}))}</td>` +
       `<td>${active ? `` : `<button class="qdel" title="remove" ` +
-        `onclick="benchPost(${hid},{action:'unregister',id:${e.id}})">✕</button>`}</td></tr>`
+        `onclick="removeExp(${hid},${e.id},${JSON.stringify(esc(e.label))})">✕</button>`}</td></tr>`
     ).join("") +
     `</tbody></table></div></div>`;
 }
@@ -1090,6 +1111,15 @@ function describeCfg(c) {
 // Editing a registered point. Only the three fields that do not change WHAT is measured; the
 // server refuses while a run is active, because the driver expanded the queue into points when it
 // started and an edit now would show in the table without changing what is being measured.
+// Removing a registered point asks first. It is one click, it is next to two editable fields you
+// might have been aiming for, and what it destroys took a deliberate act to create -- a
+// configuration staged in the controls and captured. Undo would be better; a question is cheap.
+function removeExp(hostId, expId, label) {
+  if (!confirm(`Remove "${label}" from ${hostName(hostId)}'s queue?\n\n` +
+               `Any measurements already taken for it are kept.`)) return;
+  benchPost(hostId, {action: "unregister", id: expId});
+}
+
 function editExp(hostId, expId, field, value) {
   const body = {action: "update_exp", id: expId};
   body[field] = field === "label" ? value : (parseInt(value, 10) || 0);
@@ -2625,8 +2655,41 @@ function registerExperiment(hostId) {
   // from the registry. Storing it would freeze the name as it was on the day you registered, so a
   // rename in Settings would leave a table half-labelled with the old one, and every point queued
   // before this feature existed would stay anonymous forever.
-  benchPost(hostId, {action: "register", config, label: f.label,
-                     repeats: f.repeats || 1, samples: f.samples || 0});
+  // Repeats and samples take their defaults (1, and the server's 2000). Both are editable on the
+  // Experiments page, which is where you are when you actually want to change them.
+  benchPost(hostId, {action: "register", config, label: f.label, repeats: 1, samples: 0});
+
+  /*
+   * SAY SOMETHING HAPPENED.
+   *
+   * Registering had no feedback at all: the queue moved to the Experiments page, so the only
+   * visible change was a counter incrementing on the next stream tick -- up to 70 ms later, in a
+   * pill most people were not looking at. A button that appears to do nothing gets pressed twice,
+   * and this one silently queues bench minutes each time.
+   *
+   * Three signals, none of them a dialog: the button confirms, the count pill flashes so the eye
+   * is pulled to the number that changed, and the label box empties. The button reverts on its
+   * own -- unlike Save in the config panels, pressing this again IS meaningful.
+   */
+  const btn = document.getElementById(`regbtn-${hostId}`);
+  if (btn) {
+    btn.classList.add("ok");
+    btn.textContent = "Registered ✓";
+    clearTimeout(btn._t);
+    btn._t = setTimeout(() => {
+      btn.classList.remove("ok");
+      btn.textContent = "Register Experiment";
+    }, 1200);
+  }
+  const pill = document.getElementById(`regcount-${hostId}`);
+  if (pill) {
+    // Re-trigger the animation on a rapid second press: without the reflow the class is already
+    // there and nothing replays, so registering twice quickly would flash once.
+    pill.classList.remove("bump");
+    void pill.offsetWidth;
+    pill.classList.add("bump");
+  }
+
   f.label = "";
   const el = document.getElementById(`blabel-${hostId}`);
   if (el) el.value = "";
@@ -2649,42 +2712,30 @@ function refreshBench(hostId) {
 
   const dflt = b.default_samples ?? 2000;
 
-  // ONE row. The queue itself lives on the Experiments page now: this host tab is where you dial
-  // a configuration in, and listing the queue in four places was four places for it to disagree.
-  // What stays here is the act of registering, because what gets registered is the configuration
-  // STAGED IN THE CONTROLS ABOVE -- that sentence only parses next to those controls.
+  // ONE row, and only the parts that are a CHOICE. Repeats and samples default to 1 and 2000 and
+  // are almost never changed at registration time -- when they do need changing it is after
+  // seeing the queue, which is where they are now editable. Two boxes carrying their own defaults
+  // on every host tab was three-quarters of this row for a quarter of its use.
+  //
+  // Register comes FIRST: it is the verb, and the two things after it describe what it will
+  // capture. What gets registered is the configuration STAGED IN THE CONTROLS ABOVE, which is why
+  // this row is here at all and not on the Experiments page with the rest of the queue.
   document.getElementById(`bench-${hostId}`).innerHTML =
     `<div class="cfgrow benchrow">` +
-      `<span class="rowlabel">Experiments</span>` +
-      `<span class="expcount tip" data-tip="` +
-        `How many points are registered for THIS device. They are listed, editable and runnable ` +
-        `on the Experiments page.">${n} registered</span>` +
-      `<input class="txt" id="blabel-${hostId}" placeholder="label (optional)" ` +
-        `style="flex:1;min-width:120px" value="${esc(f.label)}" ` +
-        `oninput="setBench(${hostId},'label',this.value)">` +
-      `<span class="slider tip" data-tip="` +
-        `How many times to run this point. Repeats are the only honest way to tell a real ` +
-        `difference from session drift — these machines move with thermal state and with whatever ` +
-        `else is running, so two runs of the SAME config bound how much of a gap between two ` +
-        `different configs you are entitled to believe.&#10;` +
-        `Default 1 because most points get compared against a re-measured baseline instead.">` +
-        `repeats <input class="txt num" type="number" min="1" max="20" value="${f.repeats || 1}" ` +
-        `oninput="setBench(${hostId},'repeats',this.value)"></span>` +
-      `<span class="slider tip" data-tip="` +
-        `Samples per point. Blank uses the default of ${dflt}.&#10;` +
-        `A percentile needs roughly n ≥ 10/(1−p) before it stops being decided by which particular ` +
-        `frames happened to be slow: 1000 for p99, 10000 for p99.9. ${dflt} is twice the p99 ` +
-        `requirement and costs about ${Math.round(dflt / 60)} s per point at 60 fps.&#10;` +
-        `Deliberately NOT enough for p99.9, which is why nothing here reports one.">` +
-        `samples <input class="txt num" type="number" min="100" step="100" ` +
-        `placeholder="${dflt}" value="${f.samples || ""}" ` +
-        `oninput="setBench(${hostId},'samples',this.value)"></span>` +
-      `<button class="btn tip" ${active ? "disabled" : ""} onclick="registerExperiment(${hostId})" ` +
+      `<button class="btn tip" id="regbtn-${hostId}" ${active ? "disabled" : ""} ` +
+        `onclick="registerExperiment(${hostId})" ` +
         `data-tip="Adds the configuration currently staged in the controls above — not what is ` +
         `running. Dial in a configuration, register it, change one thing, register again: the ` +
         `queue becomes your matrix.&#10;` +
-        `Registering never disturbs a run in progress. Edit or remove points on the Experiments ` +
-        `page.">Register</button>` +
+        `Runs ${dflt} samples once by default; change either on the Experiments page.&#10;` +
+        `Registering never disturbs a run in progress.">Register Experiment</button>` +
+      `<span class="expcount tip" id="regcount-${hostId}" data-tip="` +
+        `How many points are registered for THIS device. They are listed, editable and runnable ` +
+        `on the Experiments page.">${n} registered</span>` +
+      `<input class="txt benchlabel" id="blabel-${hostId}" placeholder="label (optional)" ` +
+        `value="${esc(f.label)}" oninput="setBench(${hostId},'label',this.value)" ` +
+        `title="Names this point in the Registered Experiments table. Left blank, one is ` +
+        `generated from the configuration.">` +
     `</div>`;
 }
 

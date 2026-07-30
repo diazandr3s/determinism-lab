@@ -247,6 +247,11 @@ class Bench:
             "repeats": max(1, min(20, int(repeats or 1))),
             "samples": max(100, min(50000, int(samples or DEFAULT_SAMPLES))),
             "config": config,
+            # WHEN it was registered. The queue survives an aggregator restart, so a point can sit
+            # in it for days -- and "did I register this before or after I changed the cabling"
+            # is not answerable from a label. Stamped here rather than derived from the id,
+            # because ids are monotonic but say nothing about wall-clock time.
+            "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         with self._lock:
             self._next_id += 1

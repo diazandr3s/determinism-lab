@@ -71,7 +71,18 @@ assert((h.match(/<input class="txt regedit"/g) || []).length === 2,
 assert(/nbody 32k · K1,K2/.test(h) || /nbody 32k/.test(h), "the configuration is summarised");
 assert(/Start Experiment/.test(h), "Start belongs to the registered section");
 assert(/2 points · 3 runs/.test(h), "count points AND runs -- repeats are what costs bench time");
+assert(/<th[^>]*>Registered<\/th>/.test(h), "a registration timestamp column: " + h.slice(0, 700));
+assert(/removeExp\(/.test(h), "delete must go through the confirm, not straight to unregister");
 console.log("ok  registered points list above; results stay empty");
+
+// A point registered before the timestamp existed shows an em dash rather than an invented time.
+R({1: {bench: {queue: [{id: 5, label: "old", repeats: 1, samples: 2000, config: {}}],
+               results: [], run: null}}});
+assert(/regwhen">—</.test(body.innerHTML), "a missing stamp must read as unknown, not be faked");
+R({1: {bench: {queue: [{id: 6, label: "new", repeats: 1, samples: 2000, config: {},
+                        registered_at: "2026-07-30 11:22:33"}], results: [], run: null}}});
+assert(/2026-07-30 11:22:33/.test(body.innerHTML), "the stamp must be shown as recorded");
+console.log("ok  the registration time is shown, and absence is not faked");
 
 // --- 3. one point measured, one running ---------------------------------------------------------
 const res = {

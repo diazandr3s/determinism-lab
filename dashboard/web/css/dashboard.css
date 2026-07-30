@@ -225,8 +225,9 @@
   /* A quiet divider so "run this device" and "capture this configuration" read as two groups
      without needing distance between them. */
   .benchslot { border-left: 1px solid var(--edge); padding-left: 12px; }
-  /* FIXED width, and the same for both. "Start" becomes "Restart" once a run is up, and a button
-     that changes size under the pointer is a button you mis-click. */
+  /* Same width for both, so the pair reads as one control. The label no longer changes -- it is
+     always "Run" -- which removes the original reason for pinning it, but a Run/Stop pair of
+     different widths still looks accidental. */
   /* Every control on this row shares one height, so it reads as one row rather than three
      stacked things. The buttons were noticeably taller than the count pill beside them. */
   .runbar .btn { padding: 5px 12px; font-size: 12px; line-height: 1.5; white-space: nowrap; }
@@ -371,7 +372,9 @@
   .srcstate.warn { color: var(--tran); border-color: #5a4a1e; background: #241d0f; }
   .srcstate.bad  { color: #f85149; border-color: #5c2626; background: #24120f; }
   .srcstate.busy { color: var(--muted); }
-  .gearbtn { font-size: 12px; line-height: 1; padding: 5px 8px; border-radius: 6px; cursor: pointer;
+  /* Big enough to aim at. At 12px this was smaller than the text beside it, which is the wrong
+     way round for the only control on the row that opens something. */
+  .gearbtn { font-size: 16px; line-height: 1; padding: 5px 9px; border-radius: 6px; cursor: pointer;
              border: 1px solid var(--edge); background: #21262d; color: var(--muted); }
   .gearbtn:hover { color: var(--text); border-color: #58a6ff; }
   /* The override panel. Modal because it is a detour: you came here to measure, not to configure

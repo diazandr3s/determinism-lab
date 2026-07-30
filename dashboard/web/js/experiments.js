@@ -73,7 +73,11 @@ function refresh(hostId) {
   if (!distOk) d.distributed = false;  // no critical_path_distributed build on this machine
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
-  const primaryLabel = running ? "Restart" : "Start";
+  // ONE label, always "Run". It was "Start" then "Restart", which made the same button look like
+  // two different actions and made the fixed width necessary in the first place -- and "Restart"
+  // is misleading anyway: what it does is run the pipeline with whatever is currently staged,
+  // whether or not something is already running.
+  const primaryLabel = "Run";
   const primaryEnabled = running ? dirty : true;
   const primaryCls = running ? (dirty ? "btn restart pending" : "btn restart") : "btn start";
   // Graphics state comes from the server (it is a host-level fact, not a staged config), and
@@ -385,7 +389,8 @@ function refresh(hostId) {
   if (pend && (pend.dataset.on === "1") !== wantPend) {
     pend.dataset.on = wantPend ? "1" : "0";
     pend.innerHTML = wantPend
-      ? `<span class="pendmsg">pending changes — click Restart to apply</span>` : ``;
+      ? `<span class="pendmsg">pending changes — click Run again to run with changes applied` +
+        `</span>` : ``;
   }
 }
 

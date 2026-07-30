@@ -421,9 +421,27 @@ function openSimCfg(hostId) {
           `${w}×${hh} — ${(w * hh * 4 / 1048576).toFixed(1)} MB</option>`).join("") +
         `</select></div>` +
       `<div class="srcbtns"><span class="spacer"></span>` +
+        `<button class="pagebtn go tip" onclick="simSave(${hostId})" id="cfg-save" ` +
+          `data-tip="Makes these this device's DEFAULTS, so it starts here next time.&#10;` +
+          `The dials themselves already apply on the next Run — Save is about what this host ` +
+          `reverts to, not about whether your change takes effect.">Save as default</button>` +
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
+}
+
+// Sim has no cabling to store, so Save means "these are this host's defaults". The staged dials
+// drive the next Run either way; this is what the host comes back to.
+async function simSave(hostId) {
+  const d = (ui[hostId] || {}).desired || {};
+  const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
+                              sim_width: d.sim_width, sim_height: d.sim_height});
+  const btn = document.getElementById("cfg-save");
+  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
+  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  refresh(hostId);
 }
 
 

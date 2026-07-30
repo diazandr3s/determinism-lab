@@ -149,6 +149,34 @@ assert(!/H · RENAMED LATER/.test(h), "renaming must not rewrite an already-meas
 assert(/RENAMED LATER/.test(h), "...while the registered table shows the new name");
 console.log("ok  renaming affects future runs only, not measured rows");
 
+// ...and it cannot be renamed at all once measured, so the two tables can never disagree.
+h = body.innerHTML;
+assert(/reglocked/.test(h), "a measured point's row must be marked frozen");
+const lockedRow = h.slice(h.indexOf("reglocked"), h.indexOf("</tr>", h.indexOf("reglocked")));
+assert((lockedRow.match(/disabled/g) || []).length >= 3,
+       "label, repeats and samples must all be locked: " + lockedRow);
+assert(/measured</.test(lockedRow), "and say why");
+console.log("ok  a measured point is frozen, so the tables cannot diverge");
+
+// An unmeasured point stays editable.
+R({1: {bench: {queue: [{id: 12, label: "fresh", repeats: 1, samples: 2000, config: {}}],
+               results: [], run: null}}});
+h = body.innerHTML;
+assert(!/reglocked/.test(h), "an unmeasured point must stay editable");
+console.log("ok  an unmeasured point stays editable");
+
+// The Experiments dot means NOT YET MEASURED, not merely registered -- otherwise it flashes
+// forever on a bench whose whole matrix has already been run.
+const dot = els["pending-dot"] || mkEl("pending-dot");
+const U2 = ctx.updatePendingDot;
+U2({1: {bench: {queue: [{id: 1, repeats: 1}], results: [], run: null}}});
+assert(dot.hidden === false, "a registered, unrun point must light the dot");
+U2({1: {bench: {queue: [{id: 1, repeats: 1}], results: [{experiment_id: 1}], run: null}}});
+assert(dot.hidden === true, "a fully measured queue must NOT keep flashing");
+U2({1: {bench: {queue: [{id: 1, repeats: 3}], results: [{experiment_id: 1}], run: null}}});
+assert(dot.hidden === false, "1 of 3 repeats done is still outstanding");
+console.log("ok  the Experiments dot tracks unmeasured points, not the queue length");
+
 // --- 5. the device name is prepended from the registry, at render time -------------------------
 // On RESULTS rows: the registered table has a Device column of its own, so it needs no prefix.
 const setName = (id, name) =>

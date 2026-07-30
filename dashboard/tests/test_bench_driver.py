@@ -61,10 +61,18 @@ assert b.run["phase"] == "done", b.run
 per_host = {}
 for hid, action in launches:
     per_host.setdefault(hid, []).append(action)
-assert per_host[1][0] == "start" and set(per_host[1][1:]) == {"restart"}, per_host[1]
-assert per_host[2][0] == "start" and set(per_host[2][1:]) == {"restart"}, per_host[2]
+# start (the discarded cold priming), then a warm restart per point, then the closing stop.
+assert per_host[1][0] == "start" and set(per_host[1][1:-1]) == {"restart"}, per_host[1]
+assert per_host[2][0] == "start" and set(per_host[2][1:-1]) == {"restart"}, per_host[2]
 assert per_host[1].count("start") == 1 and per_host[2].count("start") == 1, per_host
 print("ok  one cold priming per host, everything else warm")
+
+# EVERY machine the run touched is stopped when it finishes. It used to leave the last
+# configuration running -- which is usually the AI antagonist at full tilt, so an unattended run
+# left a device loading its GPU indefinitely after the numbers were already collected.
+assert per_host[1][-1] == "stop" and per_host[2][-1] == "stop", per_host
+assert "stopped" in b.run["message"], b.run["message"]
+print("ok  every device is stopped when the run finishes")
 
 # Three rows: two repeats on host 1, one on host 2.
 assert len(b.results) == 3, [r["label"] for r in b.results]
@@ -154,5 +162,15 @@ assert not ok and "running" in err, (ok, err)
 assert [x for x in b.queue[1] if x["id"] == eid][0]["label"] == "renamed", "and must not apply"
 b.run = None
 print("ok  editing is refused while a run is active")
+
+# ...and refused once it has been MEASURED, which is the rule that keeps the registered table and
+# the results table from ever disagreeing about what one experiment is called.
+b.register(1, {"kernel": "roi"}, "measured-already", repeats=1, samples=100)
+mid = b.queue[1][-1]["id"]
+b.results.append({"host_id": 1, "experiment_id": mid, "label": "measured-already", "repeat": 1})
+ok, err = b.update(1, mid, label="rename me")
+assert not ok and "already been measured" in err, (ok, err)
+assert [x for x in b.queue[1] if x["id"] == mid][0]["label"] == "measured-already"
+print("ok  a measured experiment cannot be relabelled or re-dialled")
 
 print("\nall bench driver checks passed")

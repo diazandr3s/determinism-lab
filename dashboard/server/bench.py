@@ -269,10 +269,20 @@ class Bench:
 
         Refuses while a run is active: the driver expanded the queue into points when it started,
         so an edit now would show in the table without changing what is being measured.
+
+        Refuses once the point HAS RESULTS, which is the more important rule. A measured row is a
+        record -- it carries a timestamp, a clock-lock state and a configuration, and it has very
+        likely been exported. Renaming the queue entry afterwards leaves the two tables disagreeing
+        about what the same experiment is called, and changing its sample count leaves repeats of
+        "one experiment" that are not comparable with each other. If you want different settings,
+        register another point; that is what the queue is for.
         """
         with self._lock:
             if self.run and self.run.get("active"):
                 return False, "a benchmark is running"
+            if any(r.get("experiment_id") == exp_id and r.get("host_id") == host_id
+                   for r in self.results):
+                return False, "this experiment has already been measured"
             for e in self.queue.get(host_id, []):
                 if e["id"] != exp_id:
                     continue
@@ -438,8 +448,19 @@ class Bench:
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
 
+        # STOP every machine this run touched. It used to leave the last configuration running,
+        # on the theory that you would want to watch its charts -- but the last configuration is
+        # usually the AI antagonist at full tilt, so the practical effect was a device left loading
+        # its GPU indefinitely after an unattended run finished. Whoever wants it running can press
+        # Start; nobody wants it running by accident.
+        for host_id in sorted(primed):
+            try:
+                self._launch(host_id, "stop", {})
+            except Exception:  # noqa: BLE001 - a failed stop must not lose the results
+                import traceback
+                traceback.print_exc()
         self._set(active=False, phase="done", index=len(points),
-                  message="finished; the last configuration is left running")
+                  message=f"finished; {len(primed)} device(s) stopped")
 
     def _running(self, host_id):
         return (self._host_state(host_id) or {}).get("status") == "live"

@@ -106,19 +106,34 @@ Full detail and the open questions for the sensor-bridge team:
 ### Simulated frames, for a machine with nothing attached
 
 `--source sim` manufactures the frames, so a bare devkit can run the whole lab — which is the
-state most machines are in when someone is evaluating one. Two dials, because they are the two
+state most machines are in when someone is evaluating one. Two settings, because they are the two
 things that decide what ingest costs:
 
-- **resolution** — the payload is width × height × 4, so this is the size dial. (`--sim-bytes`
+- **resolution** — the payload is width × height × 4, so this is the size control. (`--sim-bytes`
   survives as a CLI convenience for scripting a sweep; it holds the width and derives the height.)
 - **transport** — `memory` (fill straight into device memory: the floor), `pcie` (pinned host →
   H2D: the staging copy every non-RDMA front-end pays), `udp` and `tcp` (loopback, so the kernel
   network stack is in the span)
 
-Both are **staged config**, set in the Source row's ⚙ and captured when you register an
-experiment — so a transport or payload sweep is a column of rows rather than a setting you keep
-changing by hand. The same is true of the sensor bridge's transport (`auto` / `roce` / `sockets` /
-`coe`) and the webcam's capture mode.
+Note what `udp` and `tcp` are and are not. They run over **loopback** — one machine, no NIC, no
+wire — so they measure the *host-side* protocol cost (syscalls, copies, kernel socket buffers,
+softirq scheduling), which is the dominant jitter term on a short link but is not a network
+measurement and should never be presented as one. The frame is deliberately cut into 8 KB
+datagrams rather than sent whole, because loopback would accept the whole 8 MB frame in a single
+call and then "the transport" would be one syscall; 8 KB puts the packet count in the same order
+as a 1500-byte-MTU Ethernet path, so the jitter has the same shape.
+
+For the same reason, read `memory` → `pcie` carefully: `memory` fills on the GPU while `pcie`
+fills on the CPU, so the gap between them is mostly that CPU fill rather than PCIe. **`pcie` vs
+`udp` vs `tcp` is the clean comparison** — all three pay the identical fill, so what separates
+them is purely the transport.
+
+Both settings are **stored per host** (so a machine comes back the way you left it) *and*
+**captured when you register an experiment** — those are different things, and the second is what
+makes a sweep a column of rows rather than a setting you keep changing by hand. The launcher reads
+the captured value first, the stored one second. The same holds for the sensor bridge's transport
+(`auto` / `roce` / `sockets` / `coe`), the webcam's capture mode, and the **source** itself: a
+point registered as synthetic replays as synthetic even if that host has since been re-cabled.
 
 It earns its place beyond "no hardware here". **Every stamp comes from one clock**, so on this
 path photon→memory is a real elapsed time with no drift term — which is true of no other

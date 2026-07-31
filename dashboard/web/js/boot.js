@@ -23,9 +23,17 @@ function registerExperiment(hostId) {
                   kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                   critical_sms: d.critical_sms, ai_size: d.ai_size || 714,
                   ai_model: d.ai_model || "DA3-BASE",
-                  // INGEST DIALS, captured so two points can differ by transport or capture
-                  // resolution alone -- which is the entire reason they are staged rather than
-                  // stored per host.
+                  // INGEST SETTINGS, captured so two points can differ by transport or capture
+                  // resolution alone. Each host still STORES its own default -- capturing them
+                  // here is what lets a point replay as recorded rather than as the host happens
+                  // to be set today.
+                  //
+                  // `source` included, and it is the one that mattered most. It used to be read
+                  // from the registry at launch time, so registering a synthetic point and later
+                  // switching the host to the sensor bridge meant that point measured the BRIDGE
+                  // while its label, its config column and its exported row all said synthetic.
+                  // Silently wrong, which is the worst kind.
+                  source: d.source,
                   transport: d.transport, sim_transport: d.sim_transport,
                   sim_width: d.sim_width, sim_height: d.sim_height,
                   video_format: d.video_format, video_width: d.video_width,
@@ -320,7 +328,7 @@ function gpuChip(label, g, fullName, isMeasured) {
 // dirty = the buttons show a config that isn't what the running pipeline was last started with.
 //
 // EVERY key that ctl() sends has to appear here, which is why this is a list rather than a
-// hand-written chain of comparisons. The chain had drifted: the ingest dials and the source were
+// hand-written chain of comparisons. The chain had drifted: the ingest settings and the source were
 // staged, and changing either mid-run left the pane insisting nothing had changed -- so the one
 // warning that tells you a restart is needed stayed silent for the two settings most likely to
 // need one. A list next to the payload is checkable at a glance; a chain is not.
@@ -510,13 +518,14 @@ function ctl(hostId, action, d) {
                           critical_sms: d.critical_sms,
                           ai_size: d.ai_size || 714,
                           ai_model: d.ai_model || "DA3-BASE",
-                          // INGEST DIALS. These were staged but never sent: pressing Run applied
+                          // INGEST SETTINGS. These were staged but never sent: pressing Run applied
                           // the REGISTRY's transport and capture resolution while the panel
                           // showed the staged ones, so a dial could be changed, Run pressed, and
                           // the run would quietly ignore it. Registering an experiment always
                           // carried them (see registerExperiment), which is why the benchmark
                           // path was right and the manual one was not. Same keys, same server
                           // validation -- control.py's dial() reads body first, registry second.
+                          source: d.source,
                           transport: d.transport, sim_transport: d.sim_transport,
                           sim_width: d.sim_width, sim_height: d.sim_height,
                           video_format: d.video_format, video_width: d.video_width,

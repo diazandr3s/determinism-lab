@@ -153,6 +153,22 @@ function registeredTable(hosts, run) {
 // full config is one hover away.
 function describeCfg(c) {
   const bits = [];
+  // INGEST FIRST, and only the part belonging to the captured source. This column could not say
+  // anything about ingest until `source` was captured: a synthetic host's config also carries
+  // video_* (staged defaults it will never use), so with no source to select on, printing them
+  // would have been guessing. Now the row can state which path it measured, which is the whole
+  // reason transport is sweepable.
+  if (c.source === "sim") {
+    bits.push(`sim ${c.sim_transport || "memory"}` +
+              (c.sim_width ? ` ${c.sim_width}×${c.sim_height}` : ``));
+  } else if (c.source === "v4l2") {
+    bits.push(`usb ${c.video_format || "MJPG"}` +
+              (c.video_width ? ` ${c.video_width}×${c.video_height}@${c.video_fps}` : ``));
+  } else if (c.source === "roce") {
+    // `auto` is the default and says nothing, so it is left out -- a column that prints the
+    // default on every row is a column nobody reads.
+    bits.push("hsb" + (c.transport && c.transport !== "auto" ? ` ${c.transport}` : ``));
+  }
   bits.push(c.kernel === "nbody" ? `nbody ${fmtK(c.bodies || 0)}`
           : c.kernel === "off" ? "no kernel" : "roi");
   if (c.load) bits.push(`${(c.ai_model || "AI").replace("DA3-", "")}@${c.ai_size}`);

@@ -229,9 +229,20 @@ class HostEntry:
     video_height: int = 1080
     video_format: str = "MJPG"
     video_fps: int = 30
-    # Synthetic front-end dials, used only when source == "sim". Two axes: how much data, and what
-    # carries it. Stored per host rather than per run because they describe how this machine is
-    # being STOOD IN FOR -- the same role hsb_ip/expander play for a machine with a real bridge.
+    # Sensor-bridge ingest, used only when source == "roce".
+    #   auto     resolve on the device to the fastest it can actually do now. The default, and why
+    #            cabling an RDMA NIC needs no rebuild.
+    #   roce     RDMA straight into GPU memory
+    #   sockets  the same frames over ordinary UDP sockets
+    #   coe      Camera-over-Ethernet. Selectable but never automatic: on this bench the bridge
+    #            has never emitted a CoE frame.
+    # Stored here so a machine comes back to the ingest it was left on. It used to reset to `auto`
+    # on every page load, which meant a deliberate choice of `sockets` survived exactly as long as
+    # the browser tab did.
+    hsb_transport: str = "auto"
+    # Synthetic front-end settings, used only when source == "sim". Two axes: how much data, and
+    # what carries it. Stored per host rather than per run because they describe how this machine
+    # is being STOOD IN FOR -- the same role hsb_ip/expander play for a machine with a real bridge.
     #   sim_transport  memory | pcie | udp | tcp
     #   sim_bytes      payload size; overrides sim_height when non-zero
     sim_transport: str = "memory"
@@ -314,7 +325,8 @@ class PlatformProfile:
     video_height: int
     video_format: str
     video_fps: int
-    # Synthetic front-end dials; meaningful only when source == "sim".
+    hsb_transport: str          # sensor-bridge ingest; meaningful only when source == "roce"
+    # Synthetic front-end settings; meaningful only when source == "sim".
     sim_transport: str
     sim_width: int
     sim_height: int
@@ -360,6 +372,10 @@ class PlatformProfile:
             # a re-cabling operator will not look.
             "hsb_ip": self.hsb_ip,
             "expander": self.expander,
+            # The bridge's ingest, stored per host like the two above. It used to have no home at
+            # all: the browser seeded it to "auto" on every load, so choosing `sockets` lasted
+            # exactly as long as the tab did and the next Run silently went back to auto.
+            "hsb_transport": self.hsb_transport,
             "video": {"device": self.video_device, "width": self.video_width,
                       "height": self.video_height, "format": self.video_format,
                       "fps": self.video_fps},
@@ -405,6 +421,7 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         video_device=entry.video_device, video_width=entry.video_width,
         video_height=entry.video_height, video_format=entry.video_format,
         video_fps=entry.video_fps,
+        hsb_transport=entry.hsb_transport,
         sim_transport=entry.sim_transport, sim_width=entry.sim_width,
         sim_height=entry.sim_height, sim_bytes=entry.sim_bytes, sim_fps=entry.sim_fps,
     )

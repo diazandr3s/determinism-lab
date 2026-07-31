@@ -235,13 +235,14 @@ class Handler(BaseHTTPRequestHandler):
             if "sim_transport" in body and str(body["sim_transport"]) in (
                     "memory", "pcie", "udp", "tcp"):
                 e.sim_transport = str(body["sim_transport"])
+            # The bridge's ingest, saved like the synthetic one beside it. Same validation shape:
+            # an unrecognised value is IGNORED rather than stored, because this reaches run_app.sh
+            # as TRANSPORT=<value> and a typo there is a failed launch.
+            if "hsb_transport" in body and str(body["hsb_transport"]) in (
+                    "auto", "roce", "sockets", "coe"):
+                e.hsb_transport = str(body["hsb_transport"])
             for k, lo, hi in (("sim_width", 64, 16384), ("sim_height", 64, 16384),
                               ("sim_bytes", 0, 268435456), ("sim_fps", 1, 1000)):
-                if k in body:
-                    try:
-                        setattr(e, k, max(lo, min(hi, int(body[k]))))
-                    except (TypeError, ValueError):
-                        pass
                 if k in body:
                     try:
                         setattr(e, k, max(lo, min(hi, int(body[k]))))

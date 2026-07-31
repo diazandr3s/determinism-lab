@@ -404,16 +404,18 @@ def launch(host_id, action, body, hosts, state, lock):
     engines = profile.engines if profile else {}
     if engines:
         engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
-    source = profile.source if profile else "roce"
-    # Webcam capture mode, from the registry rather than run_app.sh's built-in defaults. The
-    # difference is not cosmetic: MJPG and YUYV both do 1920x1080 on the C615, at 30 fps and 5.
-    # Coerced to literals -- this is interpolated into an ssh command line.
-    # INGEST DIALS come from the staged config (`body`), falling back to the registry. That order
-    # is the whole point: a registry value is one per host and cannot be swept, while `body` is
-    # what a registered experiment captured -- so two points differing only by transport or
-    # capture mode replay correctly. Cabling (device node, bridge address) still comes from the
-    # registry, because one truth per host is right for it.
-    def dial(key, fallback, allowed=None, lo=None, hi=None):
+    # INGEST SETTINGS come from the request (`body`) first, falling back to the registry.
+    #
+    # Both halves of that order matter. The registry holds each host's DEFAULT -- what it is
+    # cabled to and the ingest it was left on -- so a machine comes back the way you left it and
+    # a page reload changes nothing. The request holds what a registered experiment CAPTURED, so
+    # a point recorded three days ago replays as recorded even if the host has been changed
+    # since. Storage and sweepability are not in tension; they are these two lines.
+    #
+    # Truly per-machine cabling (device node, bridge address, I2C expander) is deliberately NOT
+    # overridable here. Those describe the physical wiring, and letting a stale saved experiment
+    # dictate them would mean replaying a run against hardware that has since moved.
+    def setting(key, fallback, allowed=None, lo=None, hi=None):
         v = body.get(key, None)
         if v is None or v == "":
             return fallback
@@ -427,20 +429,34 @@ def launch(host_id, action, body, hosts, state, lock):
             return fallback
         return max(lo, min(hi, v))
 
+    # WHICH FRONT-END. Captured by an experiment like every other ingest setting, and this is the
+    # one where getting it wrong is silent rather than loud.
+    #
+    # It used to come from the registry only. So: register a point with Source = Simulated, later
+    # switch that host to the sensor bridge, press Start Experiment -- and the point measured the
+    # BRIDGE while its label, its config column and its exported row all said synthetic. Every
+    # other setting was captured, which is precisely why this one was easy to miss: the machinery
+    # to do it right was already there and source was the single value not going through it.
+    #
+    # A wrong value here is a failed launch rather than a wrong number, so an unrecognised source
+    # falls back to the registry instead of being interpolated into the command line.
+    source = setting("source", profile.source if profile else "roce",
+                     allowed=("roce", "v4l2", "sim"))
+
     video_env = ""
     if source == "v4l2" and profile:
         dev = str(profile.video_device or "/dev/video0")
         if not re.fullmatch(r"/dev/video\d+", dev):
             dev = "/dev/video0"
-        fmt = str(dial("video_format", profile.video_format or "MJPG"))
+        fmt = str(setting("video_format", profile.video_format or "MJPG"))
         if not re.fullmatch(r"[A-Za-z0-9]{1,4}", fmt):
             fmt = "MJPG"
         video_env = (
             f" VIDEO_DEVICE={dev}"
-            f" VIDEO_WIDTH={dial('video_width', profile.video_width, lo=32, hi=7680)}"
-            f" VIDEO_HEIGHT={dial('video_height', profile.video_height, lo=32, hi=4320)}"
+            f" VIDEO_WIDTH={setting('video_width', profile.video_width, lo=32, hi=7680)}"
+            f" VIDEO_HEIGHT={setting('video_height', profile.video_height, lo=32, hi=4320)}"
             f" VIDEO_FORMAT={fmt}"
-            f" VIDEO_FPS={dial('video_fps', profile.video_fps, lo=1, hi=480)}")
+            f" VIDEO_FPS={setting('video_fps', profile.video_fps, lo=1, hi=480)}")
     # Synthetic front-end: the UI may override the transport and the payload size per run, because
     # those are the two things anyone using this source actually wants to sweep. Everything else
     # comes from the registry. Both are coerced to literals -- this string is interpolated into an
@@ -450,13 +466,17 @@ def launch(host_id, action, body, hosts, state, lock):
     # selectable but never automatic: on this bench the bridge has never emitted a CoE frame.
     hsb_transport_env = ""
     if source == "roce":
-        t = dial("transport", "auto", allowed=("auto", "roce", "sockets", "coe"))
+        # Falls back to the STORED value, not to a hardcoded "auto". It used to be the literal,
+        # which meant the host's saved choice was unreachable from here: whatever you had saved,
+        # a Run that did not name a transport got auto.
+        t = setting("transport", (profile.hsb_transport if profile else "auto"),
+                    allowed=("auto", "roce", "sockets", "coe"))
         if t != "auto":
             hsb_transport_env = f" TRANSPORT={t}"
 
     sim_env = ""
     if source == "sim":
-        sim_transport = dial("sim_transport", profile.sim_transport,
+        sim_transport = setting("sim_transport", profile.sim_transport,
                              allowed=("memory", "pcie", "udp", "tcp"))
         try:
             sim_bytes = int(body.get("sim_bytes") or profile.sim_bytes)
@@ -467,8 +487,8 @@ def launch(host_id, action, body, hosts, state, lock):
         # would be an out-of-memory kill on the device rather than a rejected request.
         sim_bytes = max(0, min(268435456, sim_bytes))
         sim_env = (f" SIM_TRANSPORT={sim_transport}"
-                   f" SIM_WIDTH={dial('sim_width', profile.sim_width, lo=64, hi=16384)}"
-                   f" SIM_HEIGHT={dial('sim_height', profile.sim_height, lo=64, hi=16384)}"
+                   f" SIM_WIDTH={setting('sim_width', profile.sim_width, lo=64, hi=16384)}"
+                   f" SIM_HEIGHT={setting('sim_height', profile.sim_height, lo=64, hi=16384)}"
                    f" SIM_FPS={int(profile.sim_fps)}")
         if sim_bytes:
             sim_env += f" SIM_BYTES={sim_bytes}"

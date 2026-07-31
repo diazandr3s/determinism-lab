@@ -2,7 +2,7 @@
 
 Three things have to line up and none of them raises when they do not:
 
-  1. /hosts op=update must ACCEPT the front-end and the two sim dials, and REJECT nonsense --
+  1. /hosts op=update must ACCEPT the front-end and the two sim settings, and REJECT nonsense --
      a bad value reaching run_app.sh as SOURCE=<garbage> falls through to the sensor-bridge
      branch, i.e. the host tries to bring up a bridge that is not attached
   2. control.launch must put SIM_* on the ssh command line, and only for a sim host

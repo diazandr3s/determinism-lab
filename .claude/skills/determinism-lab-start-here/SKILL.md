@@ -84,7 +84,7 @@ seen by someone already thinking about cabling.
 
 **Simulated** is the third entry, for a machine with nothing plugged into it at all. It has no
 detection glyph — there is no hardware to ask — so it shows what it WILL generate instead
-(size, rate, transport), with a gear for the two dials that decide it. Uniquely, every timestamp on
+(size, rate, transport), with a gear for the two settings that decide it. Uniquely, every timestamp on
 that path comes from one clock, so photon→memory there is a real elapsed time with no drift term.
 It is never selected automatically.
 
@@ -96,8 +96,21 @@ pipeline that exists to measure the GPU. `!` there means the configured mode is 
 
 The ⚙ beside it is the manual override — bridge address and camera, or capture device and mode —
 for hardware that cannot be reached or a value you know better than detection does. The mode is a
-dropdown of what the camera actually reported, not a free-text box. These are saved immediately rather than staged,
-because they are cabling: the launcher and the smoke test read them from the registry, not a run.
+dropdown of what the camera actually reported, not a free-text box.
+
+The panel holds **two kinds of thing**, and the difference decides when each takes effect:
+
+- **Cabling** — bridge address, I2C expander, `/dev/videoN`. Describes the physical wiring. Saved
+  to the registry and read from there by the launcher and the smoke test; never overridable by a
+  saved experiment, because replaying a run must not dictate what hardware is plugged in.
+- **Ingest settings** — transport, capture mode, synthetic resolution. Saved to the registry *as
+  this host's default* (so a reload changes nothing) **and** captured when you register an
+  experiment (so a point replays as recorded). The launcher reads the captured value first and
+  the stored one second.
+
+**Save** commits the default in both cases. An ingest setting also applies to the next Run whether
+or not you press it — that is the difference between "for this run" and "how this machine is set
+up from now on".
 
 **Register Experiment** lives here rather than on the Experiments page because what you register is
 the configuration *staged in the controls above it* — put that button anywhere else and it is no
@@ -235,9 +248,17 @@ re-convergence, which saves a lot of time but assumes the bridge is already up. 
 Run, after power-cycling a bridge.
 
 Everything about the pipeline is **staged**: kernel, body count, AI resolution, viewers, knobs,
-topology, and the ingest dials in the Source row's ⚙ (transport, capture resolution). Nothing
-happens until you press Run, and what is staged is exactly what **Register Experiment** captures —
-which is why the dials are staged rather than stored per host: a registry value cannot be swept.
+topology, and the ingest settings in the Source row's ⚙ (transport, capture resolution). Nothing
+happens until you press Run, and what is staged is exactly what **Register Experiment** captures.
+
+Staged does **not** mean unsaved — those are two separate things and merging them causes real
+confusion. Every ingest setting is *also* stored per host: a machine remembers the front-end it is
+on, the transport it was left on, and its capture resolution, so a page reload changes nothing and
+Save in the ⚙ is what commits a new default. What makes a setting sweepable is not where it is
+kept, it is that **registering an experiment captures it** — the launcher then reads the captured
+value first and the stored one second. Stored value = this host's default; captured value = what
+that point replays with, **source included**. A synthetic point measures synthetic frames even if
+the host has since been re-cabled to a sensor bridge.
 
 The exceptions apply immediately, because they are **host** state rather than pipeline
 configuration: the Graphics toggle, and the cabling in the ⚙ (bridge address, camera port,

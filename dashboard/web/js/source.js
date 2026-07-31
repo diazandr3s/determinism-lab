@@ -234,9 +234,9 @@ function openSourceCfg(hostId) {
         `coe — Camera-over-Ethernet. On THIS bench the bridge has never emitted a single CoE ` +
         `frame (host stack verified end to end, -110 ETIMEDOUT, hw_write_idx=0), which is why ` +
         `auto never picks it. Selecting it is how you retest that, not how you get frames.&#10;` +
-        `A DIAL, not cabling: it is captured when you register an experiment, so two points can ` +
+        `A SETTING, not cabling: it is captured when you register an experiment, so two points can ` +
         `differ by transport alone.">Transport</i>` +
-        `<select class="sel" onchange="setDial(${hostId},'transport',this.value)">` +
+        `<select class="sel" onchange="setIngest(${hostId},'transport',this.value)">` +
         [["auto", "auto — best available"], ["roce", "RoCE (RDMA)"],
          ["sockets", "UDP sockets"], ["coe", "CoE — never seen a frame here"]].map(([v, t]) =>
           `<option value="${v}"${v === d.transport ? " selected" : ""}>${t}</option>`).join("") +
@@ -331,7 +331,7 @@ function openCamCfg(hostId) {
         `Pixel format, resolution and frame rate.&#10;` +
         `Only modes this camera reports are offered — an unsupported combination does not fail, ` +
         `it silently falls back, and on the C615 that is 30 fps versus 5.">Mode</i>` +
-        `<select class="sel" onchange="setDial(${hostId},'vmode',this.value)">` +
+        `<select class="sel" onchange="setIngest(${hostId},'vmode',this.value)">` +
           (opts || `<option selected>${esc(v.format)} ${v.width}×${v.height} @${v.fps}` +
                    ` (not enumerated)</option>`) +
         `</select></div>` +
@@ -344,15 +344,22 @@ function openCamCfg(hostId) {
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
-  // Only the DEVICE arms Save now -- it is cabling. The mode is a staged dial and applies on the
-  // next start, like every other dial.
+  // Only the DEVICE arms Save now -- it is cabling. The mode is a staged setting and applies on the
+  // next start, like every other ingest setting.
   const dev = document.getElementById("cfg-dev");
   if (dev) dev.onchange = srcDirty;
 }
 
 async function camSave(hostId) {
   const dev = document.getElementById("cfg-dev").value;
-  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev});
+  const d = (ui[hostId] || {}).desired || {};
+  // The capture MODE is saved here too, not just the device node. It has always had a home in the
+  // registry -- nothing in the UI ever wrote to it, so picking MJPG 1080p30 held until the next
+  // reload and then quietly reverted to whatever was stored. On the C615 that is the difference
+  // between 30 fps and 5, i.e. the webcam silently becoming the slowest stage measured.
+  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
+                              video_format: d.video_format, video_width: d.video_width,
+                              video_height: d.video_height, video_fps: d.video_fps});
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
@@ -400,7 +407,7 @@ function openSimCfg(hostId) {
         `udp / tcp — loopback, so the kernel network stack is inside the measured span&#10;` +
         `These four are directly comparable with each other on one machine. They are NOT ` +
         `comparable with a sensor bridge: there is no lens, exposure or readout here.">Transport` +
-      `</i><select class="sel" onchange="setDial(${hostId},'sim_transport',this.value)">` +
+      `</i><select class="sel" onchange="setIngest(${hostId},'sim_transport',this.value)">` +
         ["memory", "pcie", "udp", "tcp"].map(v =>
           `<option value="${v}"${v === d.sim_transport ? " selected" : ""}>${v} — ` +
           `${esc(SIM_HOW[v])}</option>`).join("") +
@@ -413,9 +420,9 @@ function openSimCfg(hostId) {
       // 1920x1080". (--sim-bytes survives as a CLI convenience for scripting a sweep.)
       `<div class="srcrow"><i class="tip" data-tip="` +
         `Frame geometry. The payload is width × height × 4 (RGBA), shown beside it.&#10;` +
-        `A DIAL, not cabling: captured when you register an experiment, so a payload sweep is a ` +
+        `A SETTING, not cabling: captured when you register an experiment, so a payload sweep is a ` +
         `column of rows rather than a setting you keep changing by hand.">Resolution</i>` +
-        `<select class="sel" onchange="setDial(${hostId},'simres',this.value)">` +
+        `<select class="sel" onchange="setIngest(${hostId},'simres',this.value)">` +
         SIM_RES.map(([w, hh]) =>
           `<option value="${w}x${hh}"${w === d.sim_width && hh === d.sim_height ? " selected" : ""}>` +
           `${w}×${hh} — ${(w * hh * 4 / 1048576).toFixed(1)} MB</option>`).join("") +
@@ -430,7 +437,7 @@ function openSimCfg(hostId) {
   el.hidden = false;
 }
 
-// Sim has no cabling to store, so Save means "these are this host's defaults". The staged dials
+// Sim has no cabling to store, so Save means "these are this host's defaults". The staged settings
 // drive the next Run either way; this is what the host comes back to.
 async function simSave(hostId) {
   const d = (ui[hostId] || {}).desired || {};
@@ -446,7 +453,7 @@ async function simSave(hostId) {
 
 
 /*
- * Set a staged ingest dial and mark the pane dirty.
+ * Set a staged ingest setting and mark the pane dirty.
  *
  * These do NOT go to /hosts like the cabling beside them. A registry value cannot be swept --
  * there is one per host, and registering an experiment captures this staged config, not the
@@ -454,7 +461,7 @@ async function simSave(hostId) {
  * means the Restart button lights up, the change lands on the next start, and the value travels
  * into any experiment registered afterwards.
  */
-function setDial(hostId, which, value) {
+function setIngest(hostId, which, value) {
   const d = ui[hostId].desired;
   if (which === "vmode") {
     const [f, w, h, fps] = String(value).split("|");
@@ -465,6 +472,11 @@ function setDial(hostId, which, value) {
   } else {
     d[which] = value;
   }
+  // Arms Save. Changing one of these takes effect on the next Run either way -- that is what
+  // staging means -- but every one of them now also has a home in the registry, so Save is what
+  // decides whether the change is "for this run" or "how this machine is set up from now on".
+  // Leaving the button greyed out made the second option look unavailable.
+  srcDirty();
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
 }
@@ -493,6 +505,9 @@ async function srcSave(hostId) {
   const body = {op: "update", host_id: hostId};
   if (ip) body.hsb_ip = ip.value.trim();
   if (exp) body.expander = +exp.value;
+  // The bridge's transport, saved as this host's default. Until it had a registry field there was
+  // nowhere to put it, so the selector reset to `auto` on every page load.
+  body.hsb_transport = ((ui[hostId] || {}).desired || {}).transport || "auto";
   const res = await hostsApi(body);
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }

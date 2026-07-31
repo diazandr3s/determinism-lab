@@ -392,7 +392,7 @@ assert(!/hsrc|hsimtr/.test(drawer),
        "cabling is NOT edited here -- it lives on the Hosts page beside the detection");
 console.log("ok  the Settings drawer lists registered devices");
 
-// --- 8. the staged ingest dials must reach BOTH the launcher and the dirty check ---------------
+// --- 8. the staged ingest settings must reach BOTH the launcher and the dirty check ---------------
 //
 // Two bugs, one root: the dials were staged into `desired` but ctl() never put them in the
 // /control body, and isDirty() never compared them. So changing a transport and pressing Run
@@ -402,6 +402,7 @@ console.log("ok  the Settings drawer lists registered devices");
 //
 // Registering, launching and dirty-checking have to agree on this key set, so pin all three.
 const DIALS = {
+  source: "sim",
   transport: "sockets", sim_transport: "udp", sim_width: 1280, sim_height: 720,
   video_format: "YUYV", video_width: 640, video_height: 480, video_fps: 5,
 };
@@ -416,13 +417,13 @@ for (const [k, v] of Object.entries(DIALS)) {
   assert.strictEqual(sent[k], v, `ctl() must send the staged '${k}' -- the launcher reads body ` +
     `first and registry second, so an absent key silently means "use the registry"`);
 }
-console.log("ok  pressing Run carries the staged ingest dials, not the registry's");
+console.log("ok  pressing Run carries the staged ingest settings, not the registry's");
 
 // Evaluated inside the context rather than read off it: a top-level `const` lives in the script's
 // lexical scope, not on globalThis, so ctx.DIRTY_KEYS is undefined even though isDirty sees it.
 const D = vm.runInContext("DIRTY_KEYS", ctx);
 assert(Array.isArray(D), "DIRTY_KEYS not defined");
-for (const k of [...Object.keys(DIALS), "source"]) {
+for (const k of Object.keys(DIALS)) {
   assert(D.includes(k), `'${k}' is staged and launchable but not in DIRTY_KEYS: changing it ` +
     `mid-run would leave the pane claiming nothing needs restarting`);
   const base = {load: false, source: "sim", ...DIALS};
@@ -431,6 +432,26 @@ for (const k of [...Object.keys(DIALS), "source"]) {
 }
 assert(!ctx.isDirty({desired: {load: false, ...DIALS}, applied: {load: false, ...DIALS}}),
        "an unchanged config must not read as dirty");
-console.log("ok  source and every ingest dial mark the pane as having pending changes");
+console.log("ok  source and every ingest setting mark the pane as having pending changes");
+
+// The Configuration column names the ingest path, and names ONLY the captured source's own
+// settings. A synthetic host's config also carries video_* (staged defaults it will never use),
+// so a row that printed everything present would describe a webcam that was not involved.
+const D2 = ctx.describeCfg;
+assert(/sim udp 1280×720/.test(D2({source: "sim", sim_transport: "udp", sim_width: 1280,
+                                   sim_height: 720, video_format: "YUYV", kernel: "roi"})),
+       "a synthetic row must name its transport and geometry: " + D2({source: "sim"}));
+assert(!/YUYV/.test(D2({source: "sim", sim_transport: "udp", video_format: "YUYV",
+                        kernel: "roi"})), "and must not name the webcam settings it ignores");
+assert(/hsb sockets/.test(D2({source: "roce", transport: "sockets", kernel: "roi"})),
+       "a bridge row must name a non-default transport");
+assert(!/auto/.test(D2({source: "roce", transport: "auto", kernel: "roi"})),
+       "but not the default -- a column printing `auto` on every row is one nobody reads");
+assert(/usb YUYV 640×480@5/.test(D2({source: "v4l2", video_format: "YUYV", video_width: 640,
+                                     video_height: 480, video_fps: 5, kernel: "roi"})),
+       "a webcam row must name its capture mode");
+assert(/nbody 32k/.test(D2({kernel: "nbody", bodies: 32768})),
+       "a point registered before source was captured must still summarise");
+console.log("ok  the Configuration column names the ingest path it will actually measure");
 
 console.log("\nall renderExperiments checks passed");

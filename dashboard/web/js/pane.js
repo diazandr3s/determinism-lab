@@ -180,7 +180,7 @@ function render(msg) {
         // K3 split. Kernel-dependent, because the measured floor is: see defaultSms.
         critical_sms: defaultSms(hostId, h.kernel || "roi"),
         bodies: h.bodies || 65536,                // nbody dial (work scales as N^2)
-        // INGEST DIALS. Staged like everything else here, NOT stored in the registry -- a
+        // INGEST SETTINGS. Staged like everything else here, NOT stored in the registry -- a
         // registry value cannot be swept, because there is one per host and registering an
         // experiment captures this staged config rather than the registry. Transport and capture
         // resolution are exactly the things you want two experiments to differ by, so they have
@@ -193,8 +193,19 @@ function render(msg) {
         // so it is not staged -- it is mirrored here every tick, purely so `applied` can remember
         // which source the running pipeline was started with. Without that the pane could not
         // tell you that switching HSB -> Simulated needs a restart to take effect.
-        source: h.source,
-        transport: "auto",                        // HSB: auto|roce|sockets|coe
+        //
+        // From the PROFILE, not from `h.source`. Those are two different vocabularies and only
+        // one of them is the setting: the profile says what this host is configured for
+        // (roce | v4l2 | sim), while h.source is what the RUNNING app reports receiving
+        // (linux | usb | sim | roce) -- a receiver name, observed from the records. Seeding from
+        // the latter would put "usb" in a field whose allowed values are "v4l2", so the launcher
+        // would reject it and quietly fall back to the registry, and switching the dropdown would
+        // not register as a change until the app had already restarted.
+        source: prof.source || "roce",
+        // HSB: auto|roce|sockets|coe. Seeded from the REGISTRY like the two below it. It used to
+        // be the literal "auto", so a deliberate choice of `sockets` survived exactly as long as
+        // the browser tab did and every reload silently went back to auto.
+        transport: (prof.hsb_transport || "auto"),
         sim_transport: (prof.sim || {}).transport || "memory",
         sim_width: (prof.sim || {}).width || 1920,
         sim_height: (prof.sim || {}).height || 1080,
@@ -216,7 +227,8 @@ function render(msg) {
     // The registry owns `source`, so mirror it into `desired` on every tick rather than only at
     // seed time. Changing the dropdown writes the registry and the change arrives in the next
     // payload; picking it up here is what makes it show as a pending change while running.
-    ui[hostId].desired.source = h.source;
+    // The PROFILE's value, for the reason given at the seed above -- h.source is a receiver name.
+    ui[hostId].desired.source = (profileOf(hostId) || {}).source || "roce";
 
     // tags + controls render from the desired state (see refresh)
     refresh(hostId);

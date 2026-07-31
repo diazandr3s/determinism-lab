@@ -2,8 +2,8 @@
 
 A registry value cannot be swept: there is one per host, and registering an experiment captures
 the staged config, not the registry. So two experiments differing only by transport would be
-impossible if transport lived beside the bridge address. These three -- HSB transport, synthetic
-transport and resolution, USB capture mode -- are dials; the cabling next to them in the same panel
+impossible if transport lived beside the bridge address. These -- HSB transport, synthetic
+transport and resolution, USB capture mode -- are settings; the cabling next to them in the same panel
 (bridge address, camera port, /dev/videoN) stays in the registry, where one truth per host is right.
 
 The launcher therefore reads them from `body` first and the registry second, and that order is
@@ -92,7 +92,7 @@ print("ok  USB capture mode stages; the device node stays cabling")
 # --- synthetic transport and resolution --------------------------------------------------------
 e = go(3, {"sim_transport": "udp", "sim_width": 1280, "sim_height": 720})
 check((e.get("SIM_TRANSPORT"), e.get("SIM_WIDTH"), e.get("SIM_HEIGHT")) == ("udp", "1280", "720"),
-      f"staged sim dials not passed: {e}")
+      f"staged sim settings not passed: {e}")
 e = go(3, {"sim_transport": "carrier-pigeon"})
 check(e.get("SIM_TRANSPORT") == "memory", "an unknown sim transport must fall back")
 e = go(3, {"sim_width": 10 ** 9})
@@ -107,5 +107,40 @@ check("TRANSPORT" not in e and not any(k.startswith("VIDEO_") for k in e),
       f"sim host carried foreign env: {e}")
 print("ok  each front-end carries only its own dials")
 
-print("\nall ingest-dial checks passed" if not bad else "\ningest-dial checks FAILED")
+# --- source is captured, not read from the registry at launch time -----------------------------
+#
+# The hazard this closes: register a point with Source = Simulated, later switch that host to the
+# sensor bridge, press Start Experiment -- and the point measured the BRIDGE while its label, its
+# config column and its exported row all said synthetic. Silently wrong.
+e = go(1, {"source": "sim", "sim_transport": "udp"})
+check(e.get("SOURCE") == "sim", f"a captured source must win over the registry: {e.get('SOURCE')}")
+check(e.get("SIM_TRANSPORT") == "udp", "and it must select that source's own settings")
+check("TRANSPORT" not in e, "a sim point must not carry the bridge's transport")
+e = go(3, {"source": "roce", "transport": "sockets"})
+check(e.get("SOURCE") == "roce" and e.get("TRANSPORT") == "sockets",
+      f"the reverse direction too: {e}")
+check(not any(k.startswith("SIM_") for k in e), "and none of the sim env")
+e = go(1, {})
+check(e.get("SOURCE") == "roce", "with nothing captured, the registry still decides")
+e = go(1, {"source": "; rm -rf /"})
+check(e.get("SOURCE") == "roce", "an unknown source falls back rather than interpolating")
+print("ok  an experiment replays the source it captured, whatever the host is set to now")
+
+# --- the stored default is reachable from launch -------------------------------------------------
+# `transport` used to fall back to the literal "auto", so a host's saved choice was unreachable:
+# whatever you had saved, a Run that did not name a transport got auto.
+pp.save_registry([
+    pp.HostEntry(1, "Bridge", "fx-a", "igx-thor-t7000", "roce", "203.0.113.2", 0,
+                 hsb_transport="sockets", setup_complete=True),
+    pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True),
+    pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True),
+])   # PROFILES is a live view over the registry, so this is visible immediately
+e = go(1, {})
+check(e.get("TRANSPORT") == "sockets",
+      f"the host's SAVED transport must be used when none is captured: {e}")
+e = go(1, {"transport": "roce"})
+check(e.get("TRANSPORT") == "roce", "and a captured one still overrides it")
+print("ok  a saved bridge transport survives, and a captured one still wins")
+
+print("\nall ingest-setting checks passed" if not bad else "\ningest-setting checks FAILED")
 sys.exit(bad)

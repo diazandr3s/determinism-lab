@@ -586,3 +586,27 @@
              padding: 18px 14px; text-align: center; }
   .mrow.no-data .mbody { display: none; }
   .mrow.no-data .unavail { display: block; }
+
+  /* ---- toasts -------------------------------------------------------------------------------
+     Bottom-RIGHT, not centred: centred would sit over the charts, and the charts are what
+     someone is reading while they queue up the next point. Newest at the bottom, so a burst of
+     registrations reads top-to-bottom in the order they were made.
+     `pointer-events: none` on the stack, restored on the toast itself -- otherwise an invisible
+     full-height column would swallow clicks on the controls behind it. */
+  #toasts { position: fixed; right: 16px; bottom: 16px; z-index: 60;
+            display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
+            pointer-events: none; }
+  .toast { pointer-events: auto; background: #10202c; border: 1px solid #2c7a5c;
+           border-left: 3px solid #3fb950; border-radius: 7px; padding: 9px 12px;
+           max-width: 380px; box-shadow: 0 6px 20px rgba(0,0,0,.45);
+           animation: toastin .18s ease-out; }
+  .toast.out { opacity: 0; transform: translateY(4px); transition: opacity .25s, transform .25s; }
+  .toast .ttl { font-size: 12.5px; font-weight: 700; color: #7ee2a8; }
+  /* The configuration summary can be long and is the part worth reading in full, so it wraps
+     rather than being clipped to one line. */
+  .toast .det { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+  .toast .tact { margin-top: 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+                 background: transparent; color: #7ee2a8; border: 1px solid #2c7a5c;
+                 border-radius: 5px; padding: 3px 8px; }
+  .toast .tact:hover { background: #172f26; }
+  @keyframes toastin { from { opacity: 0; transform: translateY(8px); } }

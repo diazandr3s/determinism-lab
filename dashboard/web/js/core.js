@@ -54,6 +54,43 @@ document.addEventListener("click", (e) => {
 });
 window.addEventListener("hashchange", () => showPage(location.hash.slice(1) || "home"));
 
+/*
+ * A transient confirmation, bottom-right, for an action whose RESULT IS SOMEWHERE ELSE.
+ *
+ * Registering an experiment was the case that forced this. Everything we tried first was
+ * in-place -- the button relabelled itself, the counter beside it flashed -- and in-place is
+ * precisely where the eye is not: you have just finished setting a control further up the pane,
+ * and the thing that changed is a table on the Experiments page. A signal that arrives where you
+ * were not looking, about a change you cannot see, reads as nothing happening. That is how a
+ * button gets pressed twice, and this one queues bench minutes each time.
+ *
+ * So a toast, and specifically one that says WHAT was captured and offers to take you there.
+ * Naming the configuration is not decoration either: the one real mistake this action invites is
+ * registering the config you had staged a minute ago rather than the one you just changed, and
+ * the only way to catch that is to be shown what was actually recorded.
+ *
+ * Not a dialog. This must not interrupt -- registering three points in a row should stay three
+ * clicks, so the toasts stack and expire on their own.
+ */
+function toast(title, detail, action) {
+  const wrap = document.getElementById("toasts");
+  if (!wrap) return;
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.innerHTML =
+    `<div class="ttl">${esc(title)}</div>` +
+    (detail ? `<div class="det">${esc(detail)}</div>` : ``) +
+    (action ? `<button class="tact">${esc(action.label)}</button>` : ``);
+  if (action) el.querySelector(".tact").onclick = () => { action.run(); el.remove(); };
+  wrap.appendChild(el);
+  // Long enough to read a configuration summary and decide whether to follow the link; short
+  // enough that a burst of registrations does not build a wall.
+  setTimeout(() => {
+    el.classList.add("out");
+    setTimeout(() => el.remove(), 250);
+  }, 5000);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Settings drawer: rename a machine, change what kind we think it is, remove it, or add one.
 //

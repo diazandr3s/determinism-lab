@@ -39,20 +39,36 @@ function registerExperiment(hostId) {
   // before this feature existed would stay anonymous forever.
   // Repeats and samples take their defaults (1, and the server's 2000). Both are editable on the
   // Experiments page, which is where you are when you actually want to change them.
-  benchPost(hostId, {action: "register", config, label: f.label, repeats: 1, samples: 0});
-
   /*
-   * SAY SOMETHING HAPPENED.
+   * SAY SOMETHING HAPPENED -- and say WHAT.
    *
-   * Registering had no feedback at all: the queue moved to the Experiments page, so the only
-   * visible change was a counter incrementing on the next stream tick -- up to 70 ms later, in a
-   * pill most people were not looking at. A button that appears to do nothing gets pressed twice,
-   * and this one silently queues bench minutes each time.
+   * Registering used to have no feedback at all: the queue moved to the Experiments page, so the
+   * only visible change was a counter incrementing on the next stream tick, in a pill nobody was
+   * looking at. A button that appears to do nothing gets pressed twice, and this one silently
+   * queues bench minutes each time.
    *
-   * Three signals, none of them a dialog: the button confirms, the count pill flashes so the eye
-   * is pulled to the number that changed, and the label box empties. The button reverts on its
-   * own -- unlike Save in the config panels, pressing this again IS meaningful.
+   * The in-place signals below (button label, counter flash, label box emptying) were the first
+   * attempt and were still missed, for a reason worth naming: they all appear where the pointer
+   * already is, describing a change you cannot see, on a page you are not on. So the toast is the
+   * one that carries the message -- it is fixed to the viewport, it NAMES the configuration that
+   * was captured, and it offers to take you to the table it landed in.
+   *
+   * Naming the configuration also catches this action's one real mistake: registering the config
+   * you staged a minute ago instead of the one you just changed. Nothing else in the UI can tell
+   * you that happened.
+   *
+   * The label comes back from the SERVER, not from `f.label` -- left blank the server generates
+   * one from the config, and echoing the empty string would confirm a name that is not the row's.
    */
+  benchPost(hostId, {action: "register", config, label: f.label, repeats: 1, samples: 0})
+    .then(r => (r && r.json ? r.json() : null))
+    .then(res => {
+      const name = (res && res.experiment && res.experiment.label) || f.label || "experiment";
+      toast(`Registered on ${hostName(hostId)}`, name + " · " + describeCfg(config),
+            {label: "View in Experiments", run: () => showPage("experiments")});
+    })
+    .catch(() => {});
+
   const btn = document.getElementById(`regbtn-${hostId}`);
   if (btn) {
     btn.classList.add("ok");
@@ -302,14 +318,25 @@ function gpuChip(label, g, fullName, isMeasured) {
 }
 
 // dirty = the buttons show a config that isn't what the running pipeline was last started with.
+//
+// EVERY key that ctl() sends has to appear here, which is why this is a list rather than a
+// hand-written chain of comparisons. The chain had drifted: the ingest dials and the source were
+// staged, and changing either mid-run left the pane insisting nothing had changed -- so the one
+// warning that tells you a restart is needed stayed silent for the two settings most likely to
+// need one. A list next to the payload is checkable at a glance; a chain is not.
+const DIRTY_KEYS = [
+  "load", "cam", "depth", "distributed", "mps",
+  "rtos", "pin", "greenctx", "critical_sms",
+  "kernel", "bodies", "ai_size", "ai_model",
+  // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
+  // pane's per-tick sync) -- it is compared here because what MATTERS is whether the running
+  // pipeline was started with it, and that is exactly what `applied` remembers.
+  "source", "transport", "sim_transport", "sim_width", "sim_height",
+  "video_format", "video_width", "video_height", "video_fps",
+];
+
 function isDirty(u) {
-  const d = u.desired, a = u.applied;
-  return d.load !== a.load || d.cam !== a.cam || d.depth !== a.depth
-      || d.distributed !== a.distributed || d.mps !== a.mps
-      || d.rtos !== a.rtos || d.pin !== a.pin
-      || d.greenctx !== a.greenctx || d.critical_sms !== a.critical_sms
-      || d.kernel !== a.kernel || d.bodies !== a.bodies || d.ai_size !== a.ai_size
-      || d.ai_model !== a.ai_model;
+  return DIRTY_KEYS.some(k => u.desired[k] !== u.applied[k]);
 }
 
 // Remember which control sections are expanded. Deliberately does NOT call refresh(): the
@@ -482,7 +509,18 @@ function ctl(hostId, action, d) {
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           critical_sms: d.critical_sms,
                           ai_size: d.ai_size || 714,
-                          ai_model: d.ai_model || "DA3-BASE"}),
+                          ai_model: d.ai_model || "DA3-BASE",
+                          // INGEST DIALS. These were staged but never sent: pressing Run applied
+                          // the REGISTRY's transport and capture resolution while the panel
+                          // showed the staged ones, so a dial could be changed, Run pressed, and
+                          // the run would quietly ignore it. Registering an experiment always
+                          // carried them (see registerExperiment), which is why the benchmark
+                          // path was right and the manual one was not. Same keys, same server
+                          // validation -- control.py's dial() reads body first, registry second.
+                          transport: d.transport, sim_transport: d.sim_transport,
+                          sim_width: d.sim_width, sim_height: d.sim_height,
+                          video_format: d.video_format, video_width: d.video_width,
+                          video_height: d.video_height, video_fps: d.video_fps}),
   }).catch(() => {});
 }
 

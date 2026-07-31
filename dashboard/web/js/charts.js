@@ -69,6 +69,17 @@ function registeredTable(hosts, run) {
       rows.push({hid, e, done, locked: done > 0});
     }
   }
+  // CHRONOLOGICAL, across every device -- the order you registered them in.
+  //
+  // This used to group by host: all of host 1's points, then all of host 2's. That reads as an
+  // arbitrary reordering, because a matrix is usually built by alternating machines -- register
+  // T7000/baseline, Mini/baseline, T7000/K1, Mini/K1 -- and grouping tears those four apart into
+  // two columns that no longer say what was done when.
+  //
+  // Sorted by `id`, not by `registered_at`: the id counter is global to the store (see
+  // BenchStore._next_id) and strictly increasing, while the stamp has one-second resolution and
+  // is absent on points registered before that column existed. The id is exact and always there.
+  rows.sort((a, b) => a.e.id - b.e.id);
   const active = !!(run && run.active);
   const head =
     `<div class="exphead">` +

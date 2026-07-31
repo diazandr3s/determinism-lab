@@ -188,6 +188,12 @@ function render(msg) {
         // where one truth per host is right.
         //
         // Seeded from the profile so a host that has always run one way keeps running that way.
+        //
+        // `source` is the exception: it IS registry-owned (it says what is physically attached),
+        // so it is not staged -- it is mirrored here every tick, purely so `applied` can remember
+        // which source the running pipeline was started with. Without that the pane could not
+        // tell you that switching HSB -> Simulated needs a restart to take effect.
+        source: h.source,
         transport: "auto",                        // HSB: auto|roce|sockets|coe
         sim_transport: (prof.sim || {}).transport || "memory",
         sim_width: (prof.sim || {}).width || 1920,
@@ -206,6 +212,11 @@ function render(msg) {
         pendingStop: false, stopSince: 0,
       };
     }
+
+    // The registry owns `source`, so mirror it into `desired` on every tick rather than only at
+    // seed time. Changing the dropdown writes the registry and the change arrives in the next
+    // payload; picking it up here is what makes it show as a pending change while running.
+    ui[hostId].desired.source = h.source;
 
     // tags + controls render from the desired state (see refresh)
     refresh(hostId);

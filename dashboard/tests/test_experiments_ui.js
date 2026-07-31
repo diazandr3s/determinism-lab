@@ -99,6 +99,20 @@ R({1: {bench: {queue: [{id: 6, label: "new", repeats: 1, samples: 2000, config: 
 assert(/2026-07-30 11:22:33/.test(body.innerHTML), "the stamp must be shown as recorded");
 console.log("ok  the registration time is shown, and absence is not faked");
 
+// Rows come out in REGISTRATION order across every device, not grouped by device. A matrix is
+// built by alternating machines -- T7000/baseline, Mini/baseline, T7000/K1, Mini/K1 -- and
+// grouping tears those apart into two columns that no longer say what was done when. The id
+// counter is global to the store and strictly increasing, which is why it is the sort key: the
+// timestamp has one-second resolution and is missing on older points.
+R({
+  1: {bench: {queue: [q(1, "zulu", 1), q(4, "alpha", 1)], results: [], run: null}},
+  2: {bench: {queue: [q(2, "yankee", 1), q(3, "bravo", 1)], results: [], run: null}},
+});
+const order = [...body.innerHTML.matchAll(/editExp\((\d+),(\d+),'label'/g)].map(m => +m[2]);
+assert.deepStrictEqual(order, [1, 2, 3, 4],
+  "registered points must be in registration order across hosts, got " + JSON.stringify(order));
+console.log("ok  registered points are chronological across devices, not grouped or alphabetical");
+
 // --- 3. one point measured, one running ---------------------------------------------------------
 const res = {
   host_id: 1, experiment_id: 11, label: "baseline", repeat: 1, repeats: 2,
@@ -377,5 +391,46 @@ assert(/hsave/.test(drawer) && /hdel/.test(drawer), "Rename and Remove must be t
 assert(!/hsrc|hsimtr/.test(drawer),
        "cabling is NOT edited here -- it lives on the Hosts page beside the detection");
 console.log("ok  the Settings drawer lists registered devices");
+
+// --- 8. the staged ingest dials must reach BOTH the launcher and the dirty check ---------------
+//
+// Two bugs, one root: the dials were staged into `desired` but ctl() never put them in the
+// /control body, and isDirty() never compared them. So changing a transport and pressing Run
+// launched the REGISTRY's transport while the panel showed the staged one, and changing it
+// mid-run produced no "pending changes" warning. The benchmark path was correct throughout --
+// registerExperiment captured them -- which is exactly why nothing caught it.
+//
+// Registering, launching and dirty-checking have to agree on this key set, so pin all three.
+const DIALS = {
+  transport: "sockets", sim_transport: "udp", sim_width: 1280, sim_height: 720,
+  video_format: "YUYV", video_width: 640, video_height: 480, video_fps: 5,
+};
+let sent = null;
+ctx.fetch = (url, opt) => {
+  if (url === "/control") sent = JSON.parse(opt.body);
+  return Promise.resolve({json: () => Promise.resolve({})});
+};
+ctx.ctl(1, "start", Object.assign({load: false, kernel: "roi"}, DIALS));
+assert(sent, "ctl did not POST to /control");
+for (const [k, v] of Object.entries(DIALS)) {
+  assert.strictEqual(sent[k], v, `ctl() must send the staged '${k}' -- the launcher reads body ` +
+    `first and registry second, so an absent key silently means "use the registry"`);
+}
+console.log("ok  pressing Run carries the staged ingest dials, not the registry's");
+
+// Evaluated inside the context rather than read off it: a top-level `const` lives in the script's
+// lexical scope, not on globalThis, so ctx.DIRTY_KEYS is undefined even though isDirty sees it.
+const D = vm.runInContext("DIRTY_KEYS", ctx);
+assert(Array.isArray(D), "DIRTY_KEYS not defined");
+for (const k of [...Object.keys(DIALS), "source"]) {
+  assert(D.includes(k), `'${k}' is staged and launchable but not in DIRTY_KEYS: changing it ` +
+    `mid-run would leave the pane claiming nothing needs restarting`);
+  const base = {load: false, source: "sim", ...DIALS};
+  assert(ctx.isDirty({desired: {...base, [k]: "CHANGED"}, applied: base}),
+         `isDirty missed a change to '${k}'`);
+}
+assert(!ctx.isDirty({desired: {load: false, ...DIALS}, applied: {load: false, ...DIALS}}),
+       "an unchanged config must not read as dirty");
+console.log("ok  source and every ingest dial mark the pane as having pending changes");
 
 console.log("\nall renderExperiments checks passed");

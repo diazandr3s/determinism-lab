@@ -69,6 +69,12 @@
   <div id="host-rows"></div>
 </aside>
 
+<!-- Toasts. Fixed to the viewport, so a confirmation is visible wherever you had scrolled to --
+     which is the whole reason this exists: registering an experiment changes a table on ANOTHER
+     page, and every in-place signal we tried (the button's own label, a flashing counter) was
+     easy to miss while looking at the control you had just set. -->
+<div id="toasts"></div>
+
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
   <script src="js/core.js"></script>
   <script src="js/charts.js"></script>

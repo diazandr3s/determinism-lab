@@ -116,6 +116,11 @@ struct CaptureConfig {
     int64_t sim_bytes = 0;
     double sim_fps = 60.0;
     int sim_port = 55200;
+    //   sim_chunk       payload per datagram/write on udp|tcp. 0 (or >= the frame) sends the
+    //                   whole frame in one piece, which is the floor for a socket path; 1472 is
+    //                   one Ethernet MTU's worth. See operators/synthetic_capture for why this
+    //                   is an axis rather than a constant.
+    int64_t sim_chunk = 8192;
 
     // HSB / IMX274 front-ends.
     CUcontext cuda_context = nullptr;

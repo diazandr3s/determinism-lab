@@ -209,6 +209,9 @@ function render(msg) {
         sim_transport: (prof.sim || {}).transport || "memory",
         sim_width: (prof.sim || {}).width || 1920,
         sim_height: (prof.sim || {}).height || 1080,
+        // `??`, not `||`: 0 is a REAL value here (send the whole frame in one piece), and an `||`
+        // would silently turn that choice back into the 8192 default every time the pane seeded.
+        sim_chunk: (prof.sim || {}).chunk ?? 8192,
         video_format: (prof.video || {}).format || "MJPG",
         video_width: (prof.video || {}).width || 1920,
         video_height: (prof.video || {}).height || 1080,

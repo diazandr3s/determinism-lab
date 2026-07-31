@@ -104,13 +104,17 @@ function registeredTable(hosts, run) {
 
   return `<div class="expcard">${head}` +
     `<div class="rwrap"><table class="res regtable"><thead><tr>` +
-      `<th>Device</th><th>Label</th>` +
+      // CONFIGURATION SECOND, right after the device. It is what the row IS -- the label is a
+      // name someone chose for it, and a name can be blank, stale or say "test3". Reading the
+      // table as "which machine, running what" puts the two facts that identify a point side by
+      // side, and pushes the bookkeeping columns to the right where they are scanned, not read.
+      `<th>Device</th><th class="cfgcol">Configuration</th><th>Label</th>` +
       `<th title="When this point was registered. The queue survives a dashboard restart, so a ` +
       `point can sit here for days -- and whether you registered it before or after you changed ` +
       `something is not answerable from its label.">Registered</th>` +
       `<th title="How many times to run this point">Repeats</th>` +
       `<th title="Samples captured per run, after the settle window">Samples</th>` +
-      `<th>Configuration</th><th></th>` +
+      `<th></th>` +
     `</tr></thead><tbody>` +
     rows.map(({hid, e, done, locked}) => {
       const off = (active || locked) ? "disabled" : "";
@@ -123,6 +127,9 @@ function registeredTable(hosts, run) {
         : "";
       return `<tr${locked ? ` class="reglocked"` : ``}>` +
       `<td class="lbl">${esc(hostName(hid))}</td>` +
+      // The configuration is shown, not offered: it is what makes the row reproducible.
+      `<td class="lbl qmeta cfgcol" title="${esc(JSON.stringify(e.config || {}))}">` +
+        `${esc(describeCfg(e.config || {}))}</td>` +
       `<td><input class="txt regedit" value="${esc(e.label)}" ${off} title="${esc(why)}" ` +
         `onchange="editExp(${hid},${e.id},'label',this.value)"></td>` +
       // Points registered before this column existed have no stamp. "—" says so rather than
@@ -133,9 +140,6 @@ function registeredTable(hosts, run) {
       `<td><input class="txt num regedit" type="number" min="100" step="100" ` +
         `value="${e.samples}" ${off} title="${esc(why)}" ` +
         `onchange="editExp(${hid},${e.id},'samples',this.value)"></td>` +
-      // The configuration is shown, not offered: it is what makes the row reproducible.
-      `<td class="lbl qmeta" title="${esc(JSON.stringify(e.config || {}))}">` +
-        `${esc(describeCfg(e.config || {}))}</td>` +
       `<td>${done ? `<span class="okpill" title="This point has been measured ${done} time(s). ` +
         `Its rows are in the results below.">measured</span>` : ``}` +
         `${active ? `` : `<button class="qdel" title="remove" ` +
@@ -165,9 +169,13 @@ function describeCfg(c) {
     bits.push(`usb ${c.video_format || "MJPG"}` +
               (c.video_width ? ` ${c.video_width}×${c.video_height}@${c.video_fps}` : ``));
   } else if (c.source === "roce") {
-    // `auto` is the default and says nothing, so it is left out -- a column that prints the
-    // default on every row is a column nobody reads.
-    bits.push("hsb" + (c.transport && c.transport !== "auto" ? ` ${c.transport}` : ``));
+    // `auto` IS printed, unlike most defaults. Transport is the axis this column exists to make
+    // visible, and "hsb" alone leaves you unable to tell a row that chose auto from a row
+    // registered before the setting existed -- which is exactly the comparison the column is for.
+    // It also is not really a value: auto resolves on the device to roce or sockets depending on
+    // whether an RDMA device is present, so two `auto` rows on different machines can be two
+    // different transports. Saying so is the honest version.
+    bits.push(`hsb ${c.transport || "auto"}`);
   }
   bits.push(c.kernel === "nbody" ? `nbody ${fmtK(c.bodies || 0)}`
           : c.kernel === "off" ? "no kernel" : "roi");

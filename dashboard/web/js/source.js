@@ -427,6 +427,35 @@ function openSimCfg(hostId) {
           `<option value="${w}x${hh}"${w === d.sim_width && hh === d.sim_height ? " selected" : ""}>` +
           `${w}×${hh} — ${(w * hh * 4 / 1048576).toFixed(1)} MB</option>`).join("") +
         `</select></div>` +
+      // THIRD axis, and only meaningful on the socket transports -- so it is shown only there
+      // rather than greyed out on memory/pcie, where it would invite the question "what does a
+      // datagram size mean with no datagrams".
+      //
+      // It exists because 8 KB was a magic number with no claim behind it. What this actually
+      // decides is how many syscalls a frame costs, which is what separates per-CALL overhead
+      // from per-BYTE cost -- and "the whole frame in one piece" is a legitimate measurement, not
+      // a degenerate one: it is the floor a socket path can reach, and the gap between it and a
+      // small chunk IS the cost of packetisation.
+      (d.sim_transport === "udp" || d.sim_transport === "tcp"
+        ? `<div class="srcrow"><i class="tip" data-tip="` +
+            `How much payload goes in ONE datagram (udp) or one write (tcp).&#10;` +
+            `This decides how many syscalls a frame costs, so it separates per-call overhead ` +
+            `from per-byte cost.&#10;` +
+            `whole frame — one send. The floor for a socket path; unreachable on udp, whose ` +
+            `datagrams cannot exceed 64 KB.&#10;` +
+            `1472 B — the largest that fits a 1500-byte Ethernet MTU without IP fragmentation: ` +
+            `the closest this gets to a real NIC.&#10;` +
+            `8 KB — the old default. On loopback (MTU 65536) this is still ONE datagram, so it ` +
+            `reproduces a similar NUMBER of sends per frame and nothing about fragmentation. A ` +
+            `middle point, not a realistic one.">Chunk</i>` +
+          `<select class="sel" onchange="setIngest(${hostId},'sim_chunk',+this.value)">` +
+          [[0, "whole frame — one send"], [1472, "1472 B — one Ethernet MTU"],
+           [8192, "8 KB — middle point"], [16384, "16 KB"], [65507, "64 KB — max datagram"]]
+            .map(([v, t]) =>
+              `<option value="${v}"${v === (d.sim_chunk ?? 8192) ? " selected" : ""}>${t}` +
+              `</option>`).join("") +
+          `</select></div>`
+        : ``) +
       `<div class="srcbtns"><span class="spacer"></span>` +
         `<button class="pagebtn go tip" onclick="simSave(${hostId})" id="cfg-save" ` +
           `data-tip="Makes these this device's DEFAULTS, so it starts here next time.&#10;` +
@@ -442,7 +471,8 @@ function openSimCfg(hostId) {
 async function simSave(hostId) {
   const d = (ui[hostId] || {}).desired || {};
   const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
-                              sim_width: d.sim_width, sim_height: d.sim_height});
+                              sim_width: d.sim_width, sim_height: d.sim_height,
+                              sim_chunk: d.sim_chunk});
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;

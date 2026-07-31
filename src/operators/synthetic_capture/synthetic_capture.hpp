@@ -102,6 +102,28 @@ private:
     // another machine would make the two clocks disagree and silently reintroduce exactly the drift
     // this source exists to be free of.
     holoscan::Parameter<int32_t> port_;
+    // How much payload goes in ONE datagram / write, for the socket transports.
+    //
+    // This is a real axis, not a tuning constant, which is why it is a parameter rather than the
+    // 8192 it started as. It decides how many syscalls a frame costs, and therefore whether the
+    // span you measure is dominated by per-CALL overhead or by per-BYTE cost:
+    //
+    //   0 (or >= frame)  the whole frame in ONE send. The floor for a socket path -- one
+    //                    syscall, one copy. Worth measuring precisely BECAUSE it is unrealistic
+    //                    on a wire: it separates "what sockets cost" from "what many packets
+    //                    cost", and the gap between this and a small chunk IS the packetisation
+    //                    cost.
+    //   1472             the largest UDP payload that fits a standard 1500-byte Ethernet MTU
+    //                    without IP fragmentation. The closest this can get to a real NIC path.
+    //   8192             the old default. A compromise, and worth being honest about: on
+    //                    loopback (MTU 65536) it is still ONE datagram, so it does not reproduce
+    //                    fragmentation -- it only reproduces a similar ORDER of send() calls per
+    //                    frame. It is not "more realistic" than the others, just middling.
+    //   65507            the largest a single UDP datagram can carry at all.
+    //
+    // TCP is a stream, so this is a write size rather than a message boundary; the receiver
+    // reassembles by length either way.
+    holoscan::Parameter<int64_t> chunk_bytes_;
     // Optional (K3): binds the fill kernel to a green-context SM partition, like every other
     // operator on the critical branch. Without it the source would be the one part of the measured
     // path K3 did not reach.
@@ -111,6 +133,11 @@ private:
     SimTransport transport_ = SimTransport::kMemory;
     int64_t frame_bytes_ = 0;
     int64_t period_ns_ = 0;
+    // chunk_bytes_ clamped against the frame: 0 means "one piece", and a value larger than the
+    // frame is the same thing. Resolved ONCE so the sender and the receiver cannot disagree about
+    // the chunk size -- they use it to compute the same offsets, and a mismatch would reassemble
+    // frames from the wrong offsets rather than fail.
+    int64_t wire_chunk_ = 0;
 
     // Allocated ONCE, on the first tick, not per compute(). The pools this lab creates hold 24
     // streams; asking for one every frame would exhaust that in 24 frames and fall back to GXF's

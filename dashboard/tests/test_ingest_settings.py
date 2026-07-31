@@ -99,6 +99,20 @@ e = go(3, {"sim_width": 10 ** 9})
 check(int(e["SIM_WIDTH"]) <= 16384, "a browser-supplied geometry must be clamped")
 print("ok  synthetic transport and resolution stage, and are clamped")
 
+# --- the datagram size is an axis, and 0 is one of its values ----------------------------------
+# 0 means "the whole frame in one send" -- the floor for a socket path, and the cleanest way to
+# separate per-syscall overhead from per-byte cost. Every layer between the dropdown and the
+# operator is somewhere a falsy-check would silently turn it back into the 8192 default.
+e = go(3, {"sim_chunk": 1472})
+check(e.get("SIM_CHUNK") == "1472", f"a staged chunk must be passed: {e.get('SIM_CHUNK')}")
+e = go(3, {"sim_chunk": 0})
+check(e.get("SIM_CHUNK") == "0", f"0 must survive as 0, not fall back: {e.get('SIM_CHUNK')}")
+e = go(3, {})
+check(e.get("SIM_CHUNK") == "8192", "with nothing staged, the registry default is used")
+e = go(3, {"sim_chunk": 10 ** 9})
+check(int(e["SIM_CHUNK"]) <= 65507, "clamped to what a single UDP datagram can carry")
+print("ok  the datagram size stages, clamps, and treats 0 as a real value")
+
 # --- and a host on one front-end carries none of the others' env -------------------------------
 e = go(1, {})
 check(not any(k.startswith(("VIDEO_", "SIM_")) for k in e), f"HSB host carried foreign env: {e}")

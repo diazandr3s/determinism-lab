@@ -250,6 +250,10 @@ class HostEntry:
     sim_height: int = 1080
     sim_bytes: int = 0
     sim_fps: int = 60
+    # Bytes per datagram/write on the udp|tcp transports. 0 = the whole frame in one piece.
+    # A third axis alongside size and transport, and the one that decides whether the span is
+    # dominated by per-syscall overhead or per-byte cost.
+    sim_chunk: int = 8192
 
     # What the board called ITSELF when it was probed (DMI product_name, or the device-tree
     # model). Recorded because it is the best display name we have for a platform we do NOT
@@ -332,6 +336,7 @@ class PlatformProfile:
     sim_height: int
     sim_bytes: int
     sim_fps: int
+    sim_chunk: int
 
     def sim_geometry(self) -> tuple:
         """(width, height, bytes) the synthetic source will ACTUALLY produce.
@@ -385,7 +390,7 @@ class PlatformProfile:
             # K3 a silent no-op on the Mini.
             "sim": {"transport": self.sim_transport, "fps": self.sim_fps,
                     "width": self.sim_geometry()[0], "height": self.sim_geometry()[1],
-                    "bytes": self.sim_geometry()[2]},
+                    "bytes": self.sim_geometry()[2], "chunk": self.sim_chunk},
             "nbody_critical_sms": self.nbody_critical_sms,
             "models": sorted(self.engines.keys()),
             "greenctx": asdict(self.greenctx) if self.greenctx else None,
@@ -424,6 +429,7 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         hsb_transport=entry.hsb_transport,
         sim_transport=entry.sim_transport, sim_width=entry.sim_width,
         sim_height=entry.sim_height, sim_bytes=entry.sim_bytes, sim_fps=entry.sim_fps,
+        sim_chunk=entry.sim_chunk,
     )
 
 

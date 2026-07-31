@@ -693,6 +693,7 @@ int main(int argc, char** argv)
         capture_cfg.sim_bytes = o.sim_bytes;
         capture_cfg.sim_fps = o.sim_fps;
         capture_cfg.sim_port = o.sim_port;
+        capture_cfg.sim_chunk = o.sim_chunk;
 
         // Does this run need the sensor bridge brought up? Asked once, here. The webcam path needs
         // no CUDA DRIVER context (the Holoscan ops use the runtime API), no PTP and no FPGA -- and

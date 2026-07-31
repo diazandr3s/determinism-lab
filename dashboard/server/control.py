@@ -489,7 +489,10 @@ def launch(host_id, action, body, hosts, state, lock):
         sim_env = (f" SIM_TRANSPORT={sim_transport}"
                    f" SIM_WIDTH={setting('sim_width', profile.sim_width, lo=64, hi=16384)}"
                    f" SIM_HEIGHT={setting('sim_height', profile.sim_height, lo=64, hi=16384)}"
-                   f" SIM_FPS={int(profile.sim_fps)}")
+                   f" SIM_FPS={int(profile.sim_fps)}"
+                   # 0 is meaningful here (send the whole frame in one piece), so the floor is 0
+                   # rather than 1. The ceiling is the largest a single UDP datagram can carry.
+                   f" SIM_CHUNK={setting('sim_chunk', profile.sim_chunk, lo=0, hi=65507)}")
         if sim_bytes:
             sim_env += f" SIM_BYTES={sim_bytes}"
     env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "

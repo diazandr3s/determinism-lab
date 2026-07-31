@@ -241,8 +241,11 @@ class Handler(BaseHTTPRequestHandler):
             if "hsb_transport" in body and str(body["hsb_transport"]) in (
                     "auto", "roce", "sockets", "coe"):
                 e.hsb_transport = str(body["hsb_transport"])
+            # sim_chunk's floor is 0, not 1: zero means "the whole frame in one piece", which is a
+            # real choice rather than an unset value. The ceiling is the UDP datagram limit.
             for k, lo, hi in (("sim_width", 64, 16384), ("sim_height", 64, 16384),
-                              ("sim_bytes", 0, 268435456), ("sim_fps", 1, 1000)):
+                              ("sim_bytes", 0, 268435456), ("sim_fps", 1, 1000),
+                              ("sim_chunk", 0, 65507)):
                 if k in body:
                     try:
                         setattr(e, k, max(lo, min(hi, int(body[k]))))

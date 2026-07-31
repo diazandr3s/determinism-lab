@@ -36,6 +36,7 @@ function registerExperiment(hostId) {
                   source: d.source,
                   transport: d.transport, sim_transport: d.sim_transport,
                   sim_width: d.sim_width, sim_height: d.sim_height,
+                  sim_chunk: d.sim_chunk,
                   video_format: d.video_format, video_width: d.video_width,
                   video_height: d.video_height, video_fps: d.video_fps,
                   // Carried for the label and the exported table, not for the launcher.
@@ -339,7 +340,7 @@ const DIRTY_KEYS = [
   // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
   // pane's per-tick sync) -- it is compared here because what MATTERS is whether the running
   // pipeline was started with it, and that is exactly what `applied` remembers.
-  "source", "transport", "sim_transport", "sim_width", "sim_height",
+  "source", "transport", "sim_transport", "sim_width", "sim_height", "sim_chunk",
   "video_format", "video_width", "video_height", "video_fps",
 ];
 
@@ -528,6 +529,7 @@ function ctl(hostId, action, d) {
                           source: d.source,
                           transport: d.transport, sim_transport: d.sim_transport,
                           sim_width: d.sim_width, sim_height: d.sim_height,
+                          sim_chunk: d.sim_chunk,
                           video_format: d.video_format, video_width: d.video_width,
                           video_height: d.video_height, video_fps: d.video_fps}),
   }).catch(() => {});

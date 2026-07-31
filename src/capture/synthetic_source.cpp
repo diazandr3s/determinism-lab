@@ -58,7 +58,8 @@ CaptureGraph SyntheticSource::compose(holoscan::Application& app)
         // the converter is what puts the name on. tee_tensor_name() still reports "frame",
         // because that is what consumers downstream of the CONVERTER actually see.
         Arg("tensor_name", std::string("")),
-        Arg("port", static_cast<int32_t>(cfg_.sim_port)), cfg_.stream);
+        Arg("port", static_cast<int32_t>(cfg_.sim_port)),
+        Arg("chunk_bytes", static_cast<int64_t>(cfg_.sim_chunk)), cfg_.stream);
 
     // The same RGBA8888 passthrough the webcam path uses, for the same two reasons: the critical
     // kernels need a NAMED tensor to get a TensorMap at all, and frame preparation has to be a

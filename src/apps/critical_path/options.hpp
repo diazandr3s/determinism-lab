@@ -104,6 +104,14 @@ struct Options {
     int64_t sim_bytes = 0; // > 0 overrides sim_height
     double sim_fps = 60.0;
     int32_t sim_port = 55200; // loopback port for the udp/tcp transports
+    // Payload per datagram/write on udp|tcp, and a real axis rather than a tuning constant: it
+    // decides how many syscalls a frame costs, so it separates per-CALL overhead from per-BYTE
+    // cost. 0 (or >= the frame) sends the whole frame in ONE piece -- the floor for a socket
+    // path. 1472 is the largest that fits a 1500-byte Ethernet MTU without IP fragmentation, so
+    // it is the closest this gets to a real NIC. 8192, the default, is neither: on loopback
+    // (MTU 65536) it is still one datagram, so it reproduces a similar NUMBER of send() calls per
+    // frame and nothing else. It is a middle point, not a realistic one.
+    int64_t sim_chunk = 8192;
 
     // ---- what to run -------------------------------------------------------------------------
     int64_t frame_limit = 600;

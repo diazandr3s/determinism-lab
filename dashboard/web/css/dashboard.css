@@ -423,6 +423,10 @@
              background: var(--panel); padding: 16px 18px; }
   /* With the whole window to play with, let a long label be a long label rather than ellipsis. */
   .expcard table.res td.lbl { max-width: none; }
+  /* The Configuration column reads as prose, so it aligns left like the device name beside it.
+     Everything else in this table is a number and stays right-aligned. `table.res th/td` sets
+     right for all but :first-child, so this needs to be said explicitly for both. */
+  table.res th.cfgcol, table.res td.cfgcol { text-align: left; }
   .expcard table.res th, .expcard table.res td { padding: 6px 12px; }
   .expcard table.res { font-size: 12.5px; }
   /* Start/Stop, the statistic selector and the exports live on one line above the table, because

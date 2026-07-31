@@ -20,11 +20,10 @@ namespace {
 
 constexpr int64_t kNsPerSecond = 1000000000LL;
 
-// UDP payload per datagram. Deliberately not 64 KB: loopback would happily take one datagram per
-// frame, and then the transport under test would be "one syscall", which is not what a NIC does.
-// 8 KB is ~5 MTU-sized packets' worth of work per datagram and keeps the packet count in the same
-// order as a real 1500-MTU path, so the measured jitter has the same shape.
-constexpr int64_t kUdpChunkBytes = 8192;
+// The largest payload a single UDP datagram can carry: 65535 minus the 8-byte UDP header and the
+// 20-byte IPv4 header. A hard protocol ceiling, not a choice -- so a whole-frame UDP send is
+// impossible for any frame worth measuring, and the chunk size is clamped against it at start().
+constexpr int64_t kMaxUdpPayload = 65507;
 
 // Marks a datagram as ours, so a stray packet on the port is dropped rather than parsed as a
 // frame header full of nonsense timestamps.
@@ -173,6 +172,10 @@ void SyntheticCaptureOp::setup(holoscan::OperatorSpec& spec)
         "Name of the emitted tensor; the critical kernels need a named one to get a TensorMap",
         std::string("frame"));
     spec.param(port_, "port", "Port", "Loopback port for the udp/tcp transports", 55200);
+    spec.param(chunk_bytes_, "chunk_bytes", "Chunk bytes",
+        "Payload per datagram/write for udp/tcp. 0 or >= frame size sends the whole frame in one "
+        "piece; 1472 is the largest that fits a 1500-byte Ethernet MTU unfragmented.",
+        static_cast<int64_t>(8192));
     // Optional (K3): the fill kernel is on the critical branch, so it must be bindable to the
     // green-context SM partition like every other operator there. Default null => a stream from
     // the default pool, exactly as before.
@@ -196,6 +199,28 @@ void SyntheticCaptureOp::start()
 
     frame_bytes_ = static_cast<int64_t>(width_.get()) * height_.get() * 4; // RGBA8888
     period_ns_ = static_cast<int64_t>(kNsPerSecond / static_cast<double>(fps_.get()));
+
+    // ONE PIECE is the natural meaning of both 0 and "bigger than the frame", so both resolve to
+    // the frame size and the loop below then runs exactly once. Making that explicit here rather
+    // than special-casing it downstream keeps the sender and receiver on one arithmetic.
+    //
+    // The UDP ceiling is real and not ours: a single datagram cannot carry more than 65507 bytes
+    // of payload, so a whole-frame UDP send is impossible for any frame worth measuring. Silently
+    // clamping would leave the operator claiming a chunk size it did not use, so this reports
+    // what it is doing instead.
+    {
+        const int64_t want = chunk_bytes_.get();
+        wire_chunk_ = (want <= 0 || want > frame_bytes_) ? frame_bytes_ : want;
+        if (transport_ == SimTransport::kUdp) {
+            const int64_t max_dgram = kMaxUdpPayload - static_cast<int64_t>(sizeof(SimPacketHeader));
+            if (wire_chunk_ > max_dgram) {
+                HOLOSCAN_LOG_INFO(
+                    "synthetic capture: udp chunk {} exceeds the {}-byte datagram limit; using {}",
+                    wire_chunk_, kMaxUdpPayload, max_dgram);
+                wire_chunk_ = max_dgram;
+            }
+        }
+    }
 
     for (int i = 0; i < kRingSize; ++i) {
         cuda_check(cudaMalloc(&device_ring_[i], static_cast<size_t>(frame_bytes_)),
@@ -344,7 +369,10 @@ void SyntheticCaptureOp::close_sockets()
 void SyntheticCaptureOp::sender_loop()
 {
     send_buffer_.resize(static_cast<size_t>(frame_bytes_));
-    const int64_t chunk = (transport_ == SimTransport::kUdp) ? kUdpChunkBytes : frame_bytes_;
+    // ONE arithmetic for both transports now. TCP used to send the whole frame unconditionally
+    // while UDP chunked; the chunk size is an axis for both, so both honour it and TCP simply
+    // treats it as a write size rather than a message boundary.
+    const int64_t chunk = wire_chunk_;
     const uint32_t chunk_count = static_cast<uint32_t>((frame_bytes_ + chunk - 1) / chunk);
     std::vector<uint8_t> packet(sizeof(SimPacketHeader) + static_cast<size_t>(chunk));
 
@@ -400,7 +428,7 @@ void SyntheticCaptureOp::sender_loop()
 
 bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t& frame_index)
 {
-    std::vector<uint8_t> packet(sizeof(SimPacketHeader) + static_cast<size_t>(kUdpChunkBytes));
+    std::vector<uint8_t> packet(sizeof(SimPacketHeader) + static_cast<size_t>(wire_chunk_));
 
     if (transport_ == SimTransport::kTcp) {
         SimPacketHeader h {};
@@ -452,7 +480,7 @@ bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t&
             tm_ns = h.tm_ns;
             frame_index = h.frame_index;
         }
-        const int64_t offset = static_cast<int64_t>(h.chunk_index) * kUdpChunkBytes;
+        const int64_t offset = static_cast<int64_t>(h.chunk_index) * wire_chunk_;
         if (offset + h.payload_bytes <= frame_bytes_) {
             std::memcpy(host_staging_ + offset, packet.data() + sizeof(h), h.payload_bytes);
             ++have;

@@ -444,14 +444,35 @@ assert(/sim udp 1280×720/.test(D2({source: "sim", sim_transport: "udp", sim_wid
 assert(!/YUYV/.test(D2({source: "sim", sim_transport: "udp", video_format: "YUYV",
                         kernel: "roi"})), "and must not name the webcam settings it ignores");
 assert(/hsb sockets/.test(D2({source: "roce", transport: "sockets", kernel: "roi"})),
-       "a bridge row must name a non-default transport");
-assert(!/auto/.test(D2({source: "roce", transport: "auto", kernel: "roi"})),
-       "but not the default -- a column printing `auto` on every row is one nobody reads");
+       "a bridge row must name its transport");
+// `auto` is printed too, unlike most defaults. Transport is the axis this column exists to show,
+// and it is not really a value: it resolves on the DEVICE to roce or sockets depending on whether
+// an RDMA device is present, so two `auto` rows on different machines can be two different
+// transports. Hiding it also made a row that chose auto indistinguishable from one registered
+// before the setting existed.
+assert(/hsb auto/.test(D2({source: "roce", transport: "auto", kernel: "roi"})),
+       "auto must be named, not hidden -- it is a resolution rule, not a stable value");
 assert(/usb YUYV 640×480@5/.test(D2({source: "v4l2", video_format: "YUYV", video_width: 640,
                                      video_height: 480, video_fps: 5, kernel: "roi"})),
        "a webcam row must name its capture mode");
 assert(/nbody 32k/.test(D2({kernel: "nbody", bodies: 32768})),
        "a point registered before source was captured must still summarise");
 console.log("ok  the Configuration column names the ingest path it will actually measure");
+
+// Configuration is the SECOND column, right after the device: it is what the row IS, while the
+// label is a name someone chose and can be blank or stale.
+R({1: {bench: {queue: [q(1, "x", 1)], results: [], run: null}}});
+// Scoped to the REGISTERED table. The page draws a results table too, and matching every <th> on
+// it would make this assert about whichever happened to render first.
+const regHead = body.innerHTML.split(`class="res regtable"`)[1].split("</thead>")[0];
+// `<th(?:\s...)?>` and not `<th[^>]*>`: the loose version also matches `<thead>` (as "<th" +
+// "ead" + ">"), which quietly prepended an empty column to every result.
+const heads = [...regHead.matchAll(/<th(?:\s[^>]*)?>([^<]*)</g)].map(m => m[1].trim());
+assert.deepStrictEqual(heads.slice(0, 3), ["Device", "Configuration", "Label"],
+  "column order changed: " + JSON.stringify(heads));
+assert(/th class="cfgcol"/.test(body.innerHTML) && /td class="[^"]*cfgcol/.test(body.innerHTML),
+  "both the header and the cell need cfgcol -- table.res right-aligns all but :first-child, so " +
+  "left alignment has to be said for each");
+console.log("ok  Configuration sits second and is tagged for left alignment");
 
 console.log("\nall renderExperiments checks passed");

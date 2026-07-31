@@ -59,6 +59,12 @@ SIM_HEIGHT="${SIM_HEIGHT:-1080}"
 SIM_BYTES="${SIM_BYTES:-}"
 SIM_FPS="${SIM_FPS:-60}"
 SIM_PORT="${SIM_PORT:-55200}"
+# Bytes per datagram/write on udp|tcp. 0 sends the whole frame in ONE piece -- the floor for a
+# socket path, and the cleanest way to separate per-CALL overhead from per-BYTE cost. 1472 is the
+# largest that fits a 1500-byte Ethernet MTU without IP fragmentation. The 8192 default is neither
+# of those: on loopback (MTU 65536) it is still one datagram, so it reproduces a similar NUMBER of
+# send() calls per frame and nothing about fragmentation. A middle point, not a realistic one.
+SIM_CHUNK="${SIM_CHUNK:-8192}"
 VIDEO_DEVICE="${VIDEO_DEVICE:-/dev/video0}"
 # 1080p@30 needs MJPG (uncompressed YUYV caps ~5fps at 1080p over USB). The Holoscan
 # V4L2 op decodes MJPG->RGBA internally. Closest the C615 gets to the HSB 4K@60 path.
@@ -144,6 +150,14 @@ case "$ACTION" in
       # Only when set: it OVERRIDES --sim-height, so passing it unconditionally would make the
       # height flag above a lie for anyone reading the command line in the logs.
       [ -n "$SIM_BYTES" ] && APP_FLAGS+=(--sim-bytes "$SIM_BYTES")
+      # Only when it differs from the built-in default, for the same reason as SIM_BYTES above and
+      # one more: this script is deployed by rsync while the BINARY is rebuilt separately, so for a
+      # window after a sync the app on the device does not know a newly added flag. Passing it
+      # unconditionally would turn "I have not rebuilt yet" into a launch that fails to parse its
+      # own command line. Sending it only when someone deliberately changed it means the default
+      # path keeps working against an older binary, and the one case that needs a rebuild is the
+      # one where you were already changing something.
+      [ "$SIM_CHUNK" != "8192" ] && APP_FLAGS+=(--sim-chunk "$SIM_CHUNK")
     elif [ "$SOURCE" = "v4l2" ]; then
       # Depth Anything engine is GPU-arch-specific; this host needs its own, not the T7000 dGPU
       # default baked into the app. DA3 now, same model family as every other platform -- the

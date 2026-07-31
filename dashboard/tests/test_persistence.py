@@ -55,6 +55,9 @@ SETTINGS = {
     "sim_height": 720,
     "sim_bytes": 4096,
     "sim_fps": 24,
+    # 0 is a real choice here (whole frame in one send), which is exactly why a non-zero
+    # non-default is used above and the zero case is checked separately below.
+    "sim_chunk": 1472,
     "name": "renamed",
     "family": "dgx-spark",
 }
@@ -84,6 +87,18 @@ check(ui.get("video", {}).get("format") == "YUYV", f"the saved capture mode must
 check(ui.get("sim", {}).get("transport") == "udp", f"the saved sim transport must be served: {ui}")
 check("203.0.113.9" in flat, "the bridge address must reach the panel that edits it")
 print("ok  every saved setting is served back to the browser")
+
+# ZERO must survive as zero. sim_chunk = 0 means "send the whole frame in one piece", and every
+# layer between the dropdown and the operator is a place where a falsy-check (`or`, `||`) would
+# turn that choice back into the 8192 default without anything looking wrong.
+zero = pp.HostEntry(2, "Sim", "fx-b", "dgx-spark", "sim", sim_chunk=0)
+pp.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "zero.json"
+pp.save_registry([zero])
+z = {e.host_id: e for e in pp.load_registry()}[2]
+check(z.sim_chunk == 0, f"sim_chunk=0 must survive as 0, got {z.sim_chunk!r}")
+check(pp.PROFILES[2].ui_dict()["sim"]["chunk"] == 0,
+      "and must reach the browser as 0, not be replaced by the default")
+print("ok  a zero chunk survives every layer (it means 'one piece', not 'unset')")
 
 # A registry written before any of these fields existed must still load. The file on the bench is
 # older than most of them, and a KeyError here is a dashboard that will not start.

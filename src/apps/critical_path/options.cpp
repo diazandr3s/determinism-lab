@@ -32,7 +32,10 @@ namespace {
             << "  --sim-bytes=N               synthetic payload size in bytes; overrides"
             << " --sim-height" << std::endl
             << "  --sim-fps=F                 synthetic frame rate (default 60)" << std::endl
-            << "  --sim-port=N                loopback port for --sim-transport udp|tcp"
+            << "  --sim-port=N                loopback port for --sim-transport udp|tcp\n"
+            << "  --sim-chunk=N               bytes per datagram/write on udp|tcp.\n"
+            << "                              0 = the whole frame in one piece (the floor for a\n"
+            << "                              socket path); 1472 = one Ethernet MTU unfragmented"
             << " (default 55200)" << std::endl
             << "  --video-device=PATH         V4L2 device for --source v4l2 (default /dev/video0)"
             << std::endl
@@ -176,6 +179,7 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
         { "sim-bytes", required_argument, nullptr, 0 },
         { "sim-fps", required_argument, nullptr, 0 },
         { "sim-port", required_argument, nullptr, 0 },
+        { "sim-chunk", required_argument, nullptr, 0 },
         { "video-device", required_argument, nullptr, 0 },
         { "video-width", required_argument, nullptr, 0 },
         { "video-height", required_argument, nullptr, 0 },
@@ -232,6 +236,8 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
                 o.sim_fps = std::stod(argument);
             } else if (name == "sim-port") {
                 o.sim_port = std::stoi(argument);
+            } else if (name == "sim-chunk") {
+                o.sim_chunk = std::stoll(argument);
             } else if (name == "ptp-monitor") {
                 o.ptp_monitor = true;
             } else if (name == "latency-probe") {

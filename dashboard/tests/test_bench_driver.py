@@ -173,4 +173,60 @@ assert not ok and "already been measured" in err, (ok, err)
 assert [x for x in b.queue[1] if x["id"] == mid][0]["label"] == "measured-already"
 print("ok  a measured experiment cannot be relabelled or re-dialled")
 
+# --- auto labels are a NUMBER plus a name resolved later ---------------------------------------
+#
+# The default label used to be generated from the config ("nbody 32k · DA3-BASE @504 · no knobs"),
+# which made it a word-for-word duplicate of the Configuration column beside it and no use as a
+# handle. It is now "<device>-<n>" -- but the DEVICE PART IS NOT STORED. A name baked in at
+# registration goes stale the moment someone renames the machine, and after a rename there is no
+# string left to match against; that is exactly what LABEL_VERSION = 2 had to migrate out of.
+names = {1: "T7000", 2: "Mini"}
+b4 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "auto"),
+             host_name=lambda hid: names[hid])
+e1 = b4.register(1, {"kernel": "roi"})
+e2 = b4.register(1, {"kernel": "nbody", "bodies": 32768})
+e3 = b4.register(2, {"kernel": "roi"})
+assert e1["label"] == "" and e1["seq"] == 1, e1
+assert e2["seq"] == 2, e2
+assert e3["seq"] == 1, "numbering is PER DEVICE, so each machine starts at 1: %r" % (e3,)
+assert b4.display_label(1, e1) == "T7000-1", b4.display_label(1, e1)
+assert b4.display_label(1, e2) == "T7000-2"
+assert b4.display_label(2, e3) == "Mini-1"
+# No config text anywhere in a stored auto label -- that duplication is the thing being removed.
+assert "nbody" not in e2["label"], e2
+
+# A rename reaches every auto label, including already-measured rows, because nothing stored the
+# old name. This is the property that baking "T7000-1" into the label would have destroyed.
+names[1] = "Renamed Box"
+assert b4.display_label(1, e1) == "Renamed Box-1", b4.display_label(1, e1)
+
+# A typed label wins and is stored verbatim.
+e4 = b4.register(1, {"kernel": "roi"}, "my baseline")
+assert e4["label"] == "my baseline"
+assert b4.display_label(1, e4) == "my baseline"
+
+# Deleting the last point frees its number rather than leaving a permanent gap.
+b4.unregister(1, e4["id"])
+assert b4.register(1, {"kernel": "roi"})["seq"] == e4["seq"], "the freed number should be reused"
+print("ok  auto labels number per device and resolve the name at display time")
+
+# Clearing a label hands the point back to the default -- and a point registered before `seq`
+# existed gets a number then, rather than every such row resolving to "<device>-1" and several
+# rows sharing a name.
+b4.queue[1].append({"id": 9001, "label": "old style · nbody 32k", "repeats": 1, "samples": 100,
+                    "config": {}})           # no "seq": pre-dates the field
+assert b4.update(1, 9001, label="")[0]
+old_pt = [x for x in b4.queue[1] if x["id"] == 9001][0]
+assert old_pt.get("seq"), "clearing a label on a legacy point must assign it a number"
+assert len({b4.display_label(1, x) for x in b4.queue[1]}) == len(b4.queue[1]), \
+    "auto labels must be unique per device: %r" % ([b4.display_label(1, x) for x in b4.queue[1]],)
+print("ok  clearing a label restores the default without colliding")
+
+# The CSV has no render step, so it must NAME an auto-labelled row rather than export a blank.
+b4.results.append({"host_id": 1, "experiment_id": e1["id"], "label": "", "seq": 1,
+                   "repeat": 1, "repeats": 1, "config": {"kernel": "roi"}, "spans": {}})
+csv_text = b4.csv()
+assert "Renamed Box-1" in csv_text, "an auto label must be resolved into the CSV:\n" + csv_text
+print("ok  the CSV resolves auto labels instead of exporting an empty cell")
+
 print("\nall bench driver checks passed")

@@ -423,9 +423,14 @@
              background: var(--panel); padding: 16px 18px; }
   /* With the whole window to play with, let a long label be a long label rather than ellipsis. */
   .expcard table.res td.lbl { max-width: none; }
-  /* The Configuration column reads as prose, so it aligns left like the device name beside it.
-     Everything else in this table is a number and stays right-aligned. `table.res th/td` sets
-     right for all but :first-child, so this needs to be said explicitly for both. */
+  /* THE REGISTERED TABLE IS LEFT-ALIGNED THROUGHOUT.
+     `table.res` right-aligns everything but :first-child, which is right for the results table --
+     those columns are numbers, and numbers compare down a column when their digits line up. The
+     registered table has no numbers to compare: its "Repeats" and "Samples" are input boxes, and
+     right-aligned headers over left-aligned boxes read as belonging to the column beside them.
+     Said for th and td separately because the :first-child rule already overrides one of them. */
+  table.regtable th, table.regtable td { text-align: left; }
+  /* Kept for the results table, whose Label column is still prose among numbers. */
   table.res th.cfgcol, table.res td.cfgcol { text-align: left; }
   .expcard table.res th, .expcard table.res td { padding: 6px 12px; }
   .expcard table.res { font-size: 12.5px; }

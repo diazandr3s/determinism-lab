@@ -196,12 +196,16 @@ U2({1: {bench: {queue: [{id: 1, repeats: 3}], results: [{experiment_id: 1}], run
 assert(dot.hidden === false, "1 of 3 repeats done is still outstanding");
 console.log("ok  the Experiments dot tracks unmeasured points, not the queue length");
 
-// --- 5. the device name is prepended from the registry, at render time -------------------------
-// On RESULTS rows: the registered table has a Device column of its own, so it needs no prefix.
+// --- 5. labels: a stored one wins, otherwise "<device>-<n>" resolved at render time ------------
+//
+// The device name is NOT stored with the point. Both tables have a device column of their own, and
+// a name baked in at registration goes stale the moment someone renames the machine -- after which
+// there is no string left to match on, which is the mess LABEL_VERSION = 2 had to migrate out of
+// once already. Only the sequence number is stored.
 const setName = (id, name) =>
   vm.runInContext(`last[${id}] = {profile: {name: ${JSON.stringify(name)}}}`, ctx);
-const resFor = (hid, id, label) => ({
-  host_id: hid, experiment_id: id, label, repeat: 1, repeats: 1, at: "2026-07-30 09:00:00",
+const resFor = (hid, id, label, seq) => ({
+  host_id: hid, experiment_id: id, label, seq, repeat: 1, repeats: 1, at: "2026-07-30 09:00:00",
   samples_target: 2000, short: false, aborted: null, clocks: {locked: true}, gaps: 0,
   deadline_miss_pct: 0, budget_ms: 16.67, config: {kernel: "roi"},
   spans: {compute: {n: 2000, p50: 1.0, p99: 2.0, std: 0.1, max: 3.0}},
@@ -211,29 +215,33 @@ setName(2, "Mini");
 R({1: {bench: {queue: [], results: [resFor(1, 11, "baseline")], run: null}},
    2: {bench: {queue: [], results: [resFor(2, 21, "baseline")], run: null}}});
 h = body.innerHTML;
-assert(/Bench T7000 · baseline/.test(h) && /Mini · baseline/.test(h),
-       "device names not prepended on result rows: " + h.slice(-500));
-console.log("ok  each result row is labelled with the device that produced it");
-
-// Renaming the device relabels its rows rather than splitting them across two names.
-setName(1, "Renamed Box");
-R({1: {bench: {queue: [], results: [resFor(1, 31, "nbody 32k")], run: null}}});
-assert(/Renamed Box · nbody 32k/.test(body.innerHTML), "rename did not repaint the table");
-console.log("ok  renaming a device relabels its rows");
-
-// An empty label falls back to just the device name rather than a leading separator.
-R({1: {bench: {queue: [], results: [resFor(1, 41, "")], run: null}}});
-assert(/Renamed Box<\/td>/.test(body.innerHTML), "empty label should be just the device name");
-console.log("ok  an empty label is just the device name");
-
-// The registered table names the device in its own column, so it must NOT double up.
-setName(1, "Bench T7000");
-R({1: {bench: {queue: [q(11, "baseline", 1)], results: [], run: null}}});
-h = body.innerHTML;
-assert(/Bench T7000/.test(h), "the registered table must name the device");
+assert(/>baseline</.test(h), "a stored label is used as-is: " + h.slice(-400));
 assert(!/Bench T7000 · baseline/.test(h),
-       "...in its own column, not prefixed onto the editable label: " + h.slice(0, 600));
-console.log("ok  the registered table has a Device column instead of a prefix");
+       "and NOT prefixed with the device -- that is its own column now");
+assert(/Bench T7000/.test(h) && /Mini/.test(h), "each result row still names its device");
+console.log("ok  a stored label stands alone, with the device in its own column");
+
+// Auto-labelled points: numbered per device, named at render time.
+R({1: {bench: {queue: [], results: [resFor(1, 11, "", 1), resFor(1, 12, "", 2)], run: null}},
+   2: {bench: {queue: [], results: [resFor(2, 21, "", 1)], run: null}}});
+h = body.innerHTML;
+assert(/>Bench T7000-1</.test(h) && />Bench T7000-2</.test(h),
+       "auto labels are <device>-<n>: " + h.slice(-500));
+assert(/>Mini-1</.test(h), "numbering is per device, so each machine starts at 1");
+console.log("ok  auto labels are <device>-<n>, numbered per device");
+
+// Renaming the device follows through to the auto label, which is the whole point of not
+// storing the name.
+setName(1, "Renamed Box");
+R({1: {bench: {queue: [], results: [resFor(1, 31, "", 7)], run: null}}});
+assert(/>Renamed Box-7</.test(body.innerHTML),
+       "a rename must reach the auto label: " + body.innerHTML.slice(-400));
+console.log("ok  renaming a device renames its auto-labelled rows");
+
+// A result carrying no seq at all (registered before this existed) still names itself.
+R({1: {bench: {queue: [], results: [resFor(1, 41, "")], run: null}}});
+assert(/>Renamed Box-1</.test(body.innerHTML), "a missing seq must fall back, not print blank");
+console.log("ok  a point predating the sequence number still gets a name");
 
 // --- 6. the clock-drift pill, in the Photon->Memory row header ---------------------------------
 const pill = mkEl("driftpill-1"), dnote = mkEl("driftnote-1");
@@ -468,11 +476,37 @@ const regHead = body.innerHTML.split(`class="res regtable"`)[1].split("</thead>"
 // `<th(?:\s...)?>` and not `<th[^>]*>`: the loose version also matches `<thead>` (as "<th" +
 // "ead" + ">"), which quietly prepended an empty column to every result.
 const heads = [...regHead.matchAll(/<th(?:\s[^>]*)?>([^<]*)</g)].map(m => m[1].trim());
-assert.deepStrictEqual(heads.slice(0, 3), ["Device", "Configuration", "Label"],
+assert.deepStrictEqual(heads.slice(0, 6),
+  ["Label", "Registered", "Device Name", "Configuration", "Repeats", "Samples"],
   "column order changed: " + JSON.stringify(heads));
+// A stray "<" or ">" inside a title attribute truncates it in the browser and is why this
+// assertion once read a header as "-": the tooltip said "<device>-<n>" and the markup ended early.
+assert(!/<th title="[^"]*[<>]/.test(regHead), "no raw angle brackets inside a title attribute");
 assert(/th class="cfgcol"/.test(body.innerHTML) && /td class="[^"]*cfgcol/.test(body.innerHTML),
   "both the header and the cell need cfgcol -- table.res right-aligns all but :first-child, so " +
   "left alignment has to be said for each");
 console.log("ok  Configuration sits second and is tagged for left alignment");
+
+// The Configuration column is now the ONLY description of a point, so it has to carry every
+// setting -- and the knobs by the names printed on the buttons that set them, not "K1,K2". Those
+// strings get read aloud and pasted into reports, where "K1+K2" means nothing without our spec.
+const full = D2({
+  source: "roce", transport: "sockets", kernel: "nbody", bodies: 32768, load: true,
+  ai_model: "DA3-BASE", ai_size: 504, rtos: true, pin: true, greenctx: true, critical_sms: 47,
+  distributed: true, mps: true, show_camera: true, show_depth: true,
+});
+for (const want of ["hsb sockets", "nbody 32k", "BASE@504", "RT Scheduler", "Pinned Cores",
+                    "Green Context 47 SM", "distributed", "MPS", "camera + depth view"]) {
+  assert(full.includes(want), `Configuration is missing "${want}": ${full}`);
+}
+assert(!/\bK1\b|\bK2\b|\bK3\b/.test(full), "knobs must be spelled out, never K1/K2/K3: " + full);
+// Both halves of the AI comparison are stated. A blank where "no AI" belongs reads as unknown,
+// and off-vs-on is the comparison this lab exists to make.
+assert(/no AI/.test(D2({kernel: "roi"})), "AI off must be named, not left blank");
+assert(/no knobs/.test(D2({kernel: "roi"})), "knobs off must be named too");
+// Topology and viewers are named only when ON -- they are off in nearly every row, and trailing
+// "· single process · no MPS · no viewers" on all of them buries what actually differs.
+assert(!/distributed|MPS|view/.test(D2({kernel: "roi"})), "off-by-default extras stay quiet");
+console.log("ok  Configuration carries every setting, with knobs spelled out");
 
 console.log("\nall renderExperiments checks passed");

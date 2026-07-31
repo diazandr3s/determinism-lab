@@ -240,10 +240,47 @@ class Bench:
 
     # -- registry ------------------------------------------------------------------------------
 
+    def _next_seq(self, host_id):
+        """The next auto-label number for this device.
+
+        Derived from the highest seq currently in that host's queue rather than kept in a counter,
+        so it survives a restart without another persisted field, and so deleting the last point
+        frees its number instead of leaving a gap. Numbers are per DEVICE -- "T7000-1" and
+        "Mini-1" are both first points, which is what someone reading the table expects.
+        """
+        used = [e.get("seq") or 0 for e in self.queue.get(host_id, [])]
+        return max(used, default=0) + 1
+
+    def display_label(self, host_id, exp):
+        """What this point is CALLED, resolved now rather than stored.
+
+        One place, because three consumers need the same answer and they must not drift: the live
+        progress line (`run.point`, which the UI matches rows against), the CSV export (which has
+        no render step, so the name has to become a column value), and the UI itself.
+        """
+        lbl = (exp or {}).get("label") or ""
+        if lbl:
+            return lbl
+        return f"{self._host_name(host_id)}-{(exp or {}).get('seq') or 1}"
+
     def register(self, host_id, config, label="", repeats=1, samples=DEFAULT_SAMPLES):
         exp = {
             "id": self._next_id,
-            "label": label or describe(config),
+            # AUTO-LABELLED POINTS STORE NO NAME, ONLY A NUMBER.
+            #
+            # The default label is "<device>-<n>", but the device part is NOT baked in here. It is
+            # resolved wherever the label is displayed, from the registry, for the same reason
+            # expLabel() has always done it: a name stored on the day you registered goes stale the
+            # moment someone renames the machine in Settings, and after a rename there is no string
+            # left to match against -- which is exactly the mess LABEL_VERSION = 2 had to migrate
+            # out of once already. A sequence number cannot go stale.
+            #
+            # It also stops being a duplicate of the Configuration column. The label used to be
+            # generated FROM the config ("nbody 32k · DA3-BASE @504 · no knobs"), so the table
+            # printed the same sentence twice and neither column was a short handle you could
+            # refer to out loud.
+            "label": label or "",
+            "seq": self._next_seq(host_id),
             "repeats": max(1, min(20, int(repeats or 1))),
             "samples": max(100, min(50000, int(samples or DEFAULT_SAMPLES))),
             "config": config,
@@ -288,6 +325,13 @@ class Bench:
                     continue
                 if label is not None:
                     e["label"] = str(label)[:120]
+                    # Clearing the box hands the point back to the auto default, so it needs a
+                    # number. Points registered before `seq` existed have none, and every one of
+                    # them would otherwise resolve to "<device>-1" -- several rows sharing a name
+                    # is worse than the config-derived label they came from. Assigned lazily, and
+                    # only when there is genuinely no number to keep.
+                    if not e["label"] and not e.get("seq"):
+                        e["seq"] = self._next_seq(host_id)
                 if repeats is not None:
                     e["repeats"] = max(1, min(20, int(repeats)))
                 if samples is not None:
@@ -388,7 +432,10 @@ class Bench:
             if self._stop.is_set():
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
-            self._set(host_id=host_id, index=i, point=exp["label"], repeat=repeat,
+            # RESOLVED, not the stored label: the UI matches its live row against this
+            # string, and an auto-labelled point stores "".
+            self._set(host_id=host_id, index=i, point=self.display_label(host_id, exp),
+                      repeat=repeat,
                       phase="launching", captured=0, target=exp["samples"], message="")
 
             # Every measured point is a WARM restart, including the first. A cold start does an
@@ -484,6 +531,9 @@ class Bench:
         st = self._host_state(host_id) or {}
         row = {
             "host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
+            # Carried so an auto-labelled row can be named at RENDER time, and so it
+            # follows a later rename exactly as the queue entry does.
+            "seq": exp.get("seq"),
             "repeat": repeat, "repeats": exp["repeats"], "run_id": run_id,
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "config": exp["config"],
@@ -504,6 +554,9 @@ class Bench:
     def _record_failure(self, host_id, exp, repeat, why):
         with self._lock:
             row = {"host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
+            # Carried so an auto-labelled row can be named at RENDER time, and so it
+            # follows a later rename exactly as the queue entry does.
+            "seq": exp.get("seq"),
                    "repeat": repeat, "repeats": exp["repeats"], "run_id": None,
                    "at": time.strftime("%Y-%m-%d %H:%M:%S"), "config": exp["config"],
                    "spans": {}, "gaps": 0, "deadline_miss_pct": None, "seconds": 0.0,
@@ -544,6 +597,10 @@ class Bench:
         for r in rows:
             flat = {c: r.get(c) for c in cols}
             flat["host"] = self._host_name(r["host_id"])
+            # A CSV has no render step, so an auto-labelled row has to be NAMED here or it exports
+            # as an empty cell. Resolved through the same helper the UI and the progress line use,
+            # so a spreadsheet and the dashboard cannot disagree about what a point is called.
+            flat["label"] = self.display_label(r["host_id"], r)
             flat["clocks_locked"] = (r.get("clocks") or {}).get("locked")
             flat["clocks_sm_mhz"] = (r.get("clocks") or {}).get("sm_mhz")
             for k in cfg_keys:

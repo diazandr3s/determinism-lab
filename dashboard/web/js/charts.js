@@ -33,9 +33,20 @@
 // build that DID bake the name in are migrated once, server-side, by Bench._strip_baked_host_names
 // -- see the reasoning there. A render-time guess cannot be made correct: after a rename the old
 // name is gone, so there is nothing left to match against.
-function expLabel(hid, label) {
-  const nm = hostName(hid);
-  return label ? `${nm} · ${label}` : nm;
+/*
+ * What a point is CALLED.
+ *
+ * A stored label wins. Otherwise it is "<device>-<n>", assembled here rather than at registration
+ * so the device part follows a rename -- the server deliberately stores only the number (see
+ * BenchStore.display_label, which is the same rule for the progress line and the CSV export).
+ *
+ * This used to prepend the device name to EVERY label, including the config-derived default, so
+ * the table read "T7000 · nbody 32k · DA3-BASE @504 · no knobs" in a column sitting next to one
+ * that said the same thing again. The device now has its own column and the label is a short
+ * handle you can say out loud.
+ */
+function expLabel(hid, label, seq) {
+  return label || `${hostName(hid)}-${seq || 1}`;
 }
 
 /*
@@ -108,10 +119,17 @@ function registeredTable(hosts, run) {
       // name someone chose for it, and a name can be blank, stale or say "test3". Reading the
       // table as "which machine, running what" puts the two facts that identify a point side by
       // side, and pushes the bookkeeping columns to the right where they are scanned, not read.
-      `<th>Device</th><th class="cfgcol">Configuration</th><th>Label</th>` +
+      // No angle brackets in the tooltip: this is an HTML attribute, and "&lt;device&gt;-&lt;n&gt;"
+      // would be the only way to write the obvious phrasing safely. Naming the example instead is
+      // clearer anyway.
+      `<th title="A short handle for this point — T7000-1, T7000-2, and so on. Type over it to ` +
+      `name it something meaningful; clear it to go back to the default. The device part is ` +
+      `resolved when the table is drawn, so renaming a machine in Settings relabels its points.` +
+      `">Label</th>` +
       `<th title="When this point was registered. The queue survives a dashboard restart, so a ` +
       `point can sit here for days -- and whether you registered it before or after you changed ` +
       `something is not answerable from its label.">Registered</th>` +
+      `<th>Device Name</th><th class="cfgcol">Configuration</th>` +
       `<th title="How many times to run this point">Repeats</th>` +
       `<th title="Samples captured per run, after the settle window">Samples</th>` +
       `<th></th>` +
@@ -126,15 +144,18 @@ function registeredTable(hosts, run) {
           + `repeats incomparable. Register another point instead.`
         : "";
       return `<tr${locked ? ` class="reglocked"` : ``}>` +
+      // The box shows the RESOLVED name but holds the STORED one on change: typing turns an
+      // auto-labelled point into a named one, and clearing the box hands it back to the default
+      // rather than leaving a row with no name at all.
+      `<td><input class="txt regedit" value="${esc(expLabel(hid, e.label, e.seq))}" ${off} ` +
+        `title="${esc(why)}" onchange="editExp(${hid},${e.id},'label',this.value)"></td>` +
+      // Points registered before this column existed have no stamp. "—" says so rather than
+      // inventing one from the id, which is monotonic but carries no wall-clock meaning.
+      `<td class="na regwhen">${esc(e.registered_at || "—")}</td>` +
       `<td class="lbl">${esc(hostName(hid))}</td>` +
       // The configuration is shown, not offered: it is what makes the row reproducible.
       `<td class="lbl qmeta cfgcol" title="${esc(JSON.stringify(e.config || {}))}">` +
         `${esc(describeCfg(e.config || {}))}</td>` +
-      `<td><input class="txt regedit" value="${esc(e.label)}" ${off} title="${esc(why)}" ` +
-        `onchange="editExp(${hid},${e.id},'label',this.value)"></td>` +
-      // Points registered before this column existed have no stamp. "—" says so rather than
-      // inventing one from the id, which is monotonic but carries no wall-clock meaning.
-      `<td class="na regwhen">${esc(e.registered_at || "—")}</td>` +
       `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
         `${off} title="${esc(why)}" onchange="editExp(${hid},${e.id},'repeats',this.value)"></td>` +
       `<td><input class="txt num regedit" type="number" min="100" step="100" ` +
@@ -179,12 +200,35 @@ function describeCfg(c) {
   }
   bits.push(c.kernel === "nbody" ? `nbody ${fmtK(c.bodies || 0)}`
           : c.kernel === "off" ? "no kernel" : "roi");
-  if (c.load) bits.push(`${(c.ai_model || "AI").replace("DA3-", "")}@${c.ai_size}`);
-  const knobs = String(c.knobs || "").split(",").filter(Boolean);
-  if (knobs.length) bits.push(knobs.join("+").toUpperCase());
+  // The AI antagonist, stated either way. "no AI" is not a default worth hiding -- it is half of
+  // the comparison this lab exists to make, and a blank where it should be reads as "unknown".
+  bits.push(c.load ? `${(c.ai_model || "AI").replace("DA3-", "")}@${c.ai_size}` : "no AI");
+
+  // KNOBS SPELLED OUT, never "K1+K2".
+  //
+  // This column is now the only description of a point, and it is what gets read aloud, pasted
+  // into a report and compared against a row someone else produced. "K1,K2" means nothing without
+  // our spec, and these are the same words printed on the buttons that set them -- so a row can be
+  // traced back to the control that produced it without a decoder ring. Matches describe() in
+  // bench.py, deliberately: the two must not drift.
+  //
+  // Read from the BOOLEANS, not from the `knobs` string. Both are captured, but the string is the
+  // launcher's wire format ("k1,k2") while the booleans are what the buttons set -- and a config
+  // registered before the string existed still has the booleans.
+  const knobs = [];
+  if (c.rtos) knobs.push("RT Scheduler");
+  if (c.pin) knobs.push("Pinned Cores");
+  if (c.greenctx) knobs.push(c.critical_sms ? `Green Context ${c.critical_sms} SM` : "Green Context");
+  bits.push(knobs.length ? knobs.join(" + ") : "no knobs");
+
+  // Topology and the two viewers. Named only when ON: these are genuinely off in almost every
+  // row, and a column that ends "· single process · no MPS · no viewers" every time buries the
+  // three or four bits that actually differ between two points.
   if (c.distributed) bits.push("distributed");
   if (c.mps) bits.push("MPS");
-  if (c.show_camera || c.show_depth) bits.push("viewers");
+  if (c.show_camera && c.show_depth) bits.push("camera + depth view");
+  else if (c.show_camera) bits.push("camera view");
+  else if (c.show_depth) bits.push("depth view");
   return bits.join(" · ");
 }
 
@@ -232,7 +276,9 @@ function renderExperiments(hosts) {
       // is the truth about what happened.
       const exp = (b.queue || []).find(e => e.id === r.experiment_id);
       rows.push({hid, res: r, rep: r.repeat,
-                 exp: {id: r.experiment_id, label: r.label, repeats: r.repeats,
+                 // `seq` comes from the RESULT, not from the queue entry: an auto-labelled point
+                 // whose queue entry has since been deleted must still be able to name itself.
+                 exp: {id: r.experiment_id, label: r.label, seq: r.seq, repeats: r.repeats,
                        samples: r.samples_target, config: r.config},
                  orphan: !exp});
     }
@@ -259,7 +305,7 @@ function renderExperiments(hosts) {
                               // and then not appear until something else moved.
                               ids.map(h => [hostName(h),
                                 ((hosts[h].bench || {}).queue || [])
-                                  .map(e => [e.id, e.label, e.repeats, e.samples])]),
+                                  .map(e => [e.id, e.label, e.seq, e.repeats, e.samples])]),
                               run && [run.phase, run.index, run.repeat, run.captured, run.message],
                               expStat]);
   if (el.dataset.key === key) return;
@@ -329,13 +375,19 @@ function renderExperiments(hosts) {
     `<div class="expcard">
       <div class="exphead">
         <b class="secttl">Results</b>
+        <!-- EXPORT AND CLEAR SIT WITH THE TITLE, not beside the statistic selector.
+             They used to be adjacent to the p50/p99/std/max buttons, which are pressed
+             constantly while reading the table -- so the two destinations one pixel away were a
+             download you did not want and, worse, Clear results. Putting them at the other end
+             separates "change what I am looking at" from "act on the whole result set". -->
+        <a class="rtab" href="/benchmark/export?fmt=csv" download>Export CSV</a>
+        <a class="rtab" href="/benchmark/export?fmt=json" download>Export JSON</a>
+        ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
+        <span class="spacer"></span>
         <span class="expmeasure">show
           ${["p50", "p99", "std", "max"].map(m =>
             `<button class="mbtn${m === M ? " on" : ""}" onclick="setExpStat('${m}')">${m}</button>`).join("")}
         </span>
-        <a class="rtab" href="/benchmark/export?fmt=csv" download>Export CSV</a>
-        <a class="rtab" href="/benchmark/export?fmt=json" download>Export JSON</a>
-        ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
       </div>
       ${run ? `<div class="bprog"><span class="phase">${run.phase}</span>
           <span>${run.point ? esc(run.point) : ""}</span>
@@ -343,7 +395,8 @@ function renderExperiments(hosts) {
           <span class="bbar"><i style="width:${(doneFrac * 100).toFixed(1)}%"></i></span>
           ${run.message ? `<span class="qmeta">${esc(run.message)}</span>` : ""}</div>` : ""}
       <div class="rwrap"><table class="res"><thead><tr>
-        <th>Experiment</th><th>Rep</th>
+        <th title="Hover a row's label for the full configuration it ran with.">Label</th>
+        <th>Device</th><th>Rep</th>
         <th title="sensor readout + transport; unavailable on webcam hosts">Photon→Memory<br><span class="unit">${M} ms</span></th>
         <th title="CSI unpack + demosaic">Frame Prep<br><span class="unit">${M} ms</span></th>
         <th title="the application kernel">Critical Compute<br><span class="unit">${M} ms</span></th>
@@ -352,8 +405,17 @@ function renderExperiments(hosts) {
       </tr></thead><tbody>` +
       rows.map(r =>
         `<tr${running(r) ? ` class="rrun"` : ``}>` +
-        `<td class="lbl" title="${esc(JSON.stringify((r.res || r.exp).config || {}))}">` +
-        `${esc(expLabel(r.hid, r.exp.label))}</td>` +
+        // JUST THE LABEL, with the configuration on hover. It used to print the full config
+        // inline, which on a row carrying ingest, kernel, AI, knobs and topology ran wider than
+        // the four span columns put together and pushed the numbers -- the thing you came to
+        // compare -- off the right of the table.
+        //
+        // The tooltip is the READABLE summary, the same sentence the Registered table shows, not
+        // the raw JSON that used to be here. A row whose experiment has been unregistered still
+        // gets one, because the config travels with the result.
+        `<td class="lbl" title="${esc(describeCfg((r.res || r.exp).config || {}))}">` +
+        `${esc(expLabel(r.hid, r.exp.label, r.exp.seq))}</td>` +
+        `<td class="lbl">${esc(hostName(r.hid))}</td>` +
         `<td class="na">${r.rep}/${r.exp.repeats}</td>` +
         cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
         `<td>${statusOf(r)}</td>` +

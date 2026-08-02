@@ -50,6 +50,101 @@ function expLabel(hid, label, seq) {
 }
 
 /*
+ * WHICH POINTS ARE TICKED, for Start Selected.
+ *
+ * Browser-only and deliberately not persisted: a selection is what you are about to do, not a
+ * property of the experiment. Keyed "<host>:<expId>" because experiment ids are unique across the
+ * whole store but the host is needed to act on them and reading it back out of a key is worse than
+ * carrying it.
+ *
+ * Entries for points that no longer exist are pruned on every render rather than on delete, so
+ * unregistering something cannot leave a ghost in the count or send a stale id to the driver.
+ */
+const selectedExps = new Set();
+
+/*
+ * HOVER ONE ROW, LIGHT UP ITS COUNTERPARTS IN THE OTHER TABLE.
+ *
+ * The two tables are the same list seen twice -- what you asked for above, what came back below --
+ * and the join between them is an experiment id that appears in neither. So relating a result to
+ * the configuration that produced it meant reading a label in one table and hunting for it in the
+ * other, which is exactly the kind of lookup a highlight removes.
+ *
+ * It is many-to-many in one direction: one registered point with repeats: 3 has three result rows,
+ * and all three light up together, which also makes "these are repeats of one thing" visible
+ * without reading the Rep column.
+ *
+ * ONE delegated listener on the container, not a handler per row. The tables are rebuilt from
+ * innerHTML whenever anything moves, and per-row handlers would be re-attached on every repaint --
+ * or, worse, silently lost on the repaint that happened between mouseover and mouseout.
+ */
+function linkHover() {
+  const el = document.getElementById("experiments-body");
+  if (!el || el._linked) return;
+  el._linked = true;
+  const paint = (key, on) => {
+    el.querySelectorAll(`tr.explink[data-exp="${key}"]`)
+      .forEach(tr => tr.classList.toggle("linkhi", on));
+  };
+  el.addEventListener("mouseover", (e) => {
+    const tr = e.target.closest("tr.explink");
+    if (tr && tr.dataset.exp) paint(tr.dataset.exp, true);
+  });
+  el.addEventListener("mouseout", (e) => {
+    const tr = e.target.closest("tr.explink");
+    if (tr && tr.dataset.exp) paint(tr.dataset.exp, false);
+  });
+}
+
+function selKey(hid, expId) { return `${hid}:${expId}`; }
+
+function toggleExpSel(hid, expId) {
+  const k = selKey(hid, expId);
+  if (!selectedExps.delete(k)) selectedExps.add(k);
+  repaintExperiments();
+}
+
+function toggleSelectAll() {
+  // Reads what is CURRENTLY on screen rather than a remembered flag, so the button always means
+  // the opposite of what you can see -- including after points were added or removed underneath it.
+  const all = currentExpKeys();
+  const every = all.length && all.every(k => selectedExps.has(k));
+  selectedExps.clear();
+  if (!every) all.forEach(k => selectedExps.add(k));
+  repaintExperiments();
+}
+
+// Every registered point in the lab, as selection keys.
+function currentExpKeys() {
+  const out = [];
+  for (const [hid, h] of Object.entries(last)) {
+    for (const e of ((h.bench || {}).queue || [])) out.push(selKey(+hid, e.id));
+  }
+  return out;
+}
+
+function benchRunSelected() {
+  const live = new Set(currentExpKeys());
+  const ids = [...selectedExps].filter(k => live.has(k)).map(k => +k.split(":")[1]);
+  if (!ids.length) return;
+  fetch("/benchmark", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "run_all", exp_ids: ids}),
+  }).then(r => r.json()).then(res => {
+    if (res && res.ok === false) alert(res.error || "could not start");
+  }).catch(() => {});
+}
+
+// Force the next renderExperiments() to redraw. The repaint key exists to stop a 15 Hz stream
+// rebuilding inputs under the pointer, but a click on a select dot changes nothing the key
+// watches, so without this the dot would not turn green until some other fact moved.
+function repaintExperiments() {
+  const el = document.getElementById("experiments-body");
+  if (el) el.dataset.key = "";
+  if (Object.keys(last).length) renderExperiments(last);
+}
+
+/*
  * REGISTERED EXPERIMENTS: the queue for the whole lab, in one editable table.
  *
  * It used to live on each host tab, four lists in four places for one matrix -- so comparing what
@@ -101,10 +196,14 @@ function registeredTable(hosts, run) {
       `<span class="spacer"></span>` +
       (active
         ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
-        : `<button class="btn start" ${rows.length ? "" : "disabled"} ` +
+        : `<button class="btn start" ${selectedExps.size ? "" : "disabled"} ` +
+          `onclick="benchRunSelected()" title="Runs only the ticked points, in registration ` +
+          `order. Use the dots in the first column, or Select All in its header.">` +
+          `Start Selected Experiments</button>` +
+          `<button class="btn start" ${rows.length ? "" : "disabled"} ` +
           `onclick="benchRunAll('run_all')" title="Runs every point below, on every device, in ` +
           `order, repeats included. Each is launched, allowed to settle, then sampled to its ` +
-          `target.">Start Experiment</button>`) +
+          `target.">Start All Experiments</button>`) +
     `</div>`;
 
   if (!rows.length) {
@@ -119,6 +218,14 @@ function registeredTable(hosts, run) {
       // name someone chose for it, and a name can be blank, stale or say "test3". Reading the
       // table as "which machine, running what" puts the two facts that identify a point side by
       // side, and pushes the bookkeeping columns to the right where they are scanned, not read.
+      // Selection. The HEADER IS THE BUTTON, because "Select All" is the only thing anyone wants
+      // to do to a whole column of tick marks and a separate control for it would be a second
+      // thing to find. It toggles: pressing it again clears, which is what you reach for after
+      // selecting all and changing your mind.
+      `<th class="selcol"><button class="selall" onclick="toggleSelectAll()" ` +
+      `title="Select or clear every point below.">` +
+      `${rows.length && rows.every(r => selectedExps.has(selKey(r.hid, r.e.id)))
+          ? "Clear All" : "Select All"}</button></th>` +
       // No angle brackets in the tooltip: this is an HTML attribute, and "&lt;device&gt;-&lt;n&gt;"
       // would be the only way to write the obvious phrasing safely. Naming the example instead is
       // clearer anyway.
@@ -143,7 +250,14 @@ function registeredTable(hosts, run) {
           + `table and the results disagreeing, and changing its sample count would make its own `
           + `repeats incomparable. Register another point instead.`
         : "";
-      return `<tr${locked ? ` class="reglocked"` : ``}>` +
+      const sel = selectedExps.has(selKey(hid, e.id));
+      // data-exp links this row to its result rows for the hover highlight -- see linkHover().
+      return `<tr class="explink${locked ? " reglocked" : ""}" ` +
+      `data-exp="${selKey(hid, e.id)}">` +
+      `<td class="selcol"><span class="seldot${sel ? " on" : ""}" ` +
+        `onclick="toggleExpSel(${hid},${e.id})" ` +
+        `title="${sel ? "Selected — click to deselect" : "Click to select for Start Selected"}">` +
+        `</span></td>` +
       // The box shows the RESOLVED name but holds the STORED one on change: typing turns an
       // auto-labelled point into a named one, and clearing the box hands it back to the default
       // rather than leaving a row with no name at all.
@@ -154,8 +268,10 @@ function registeredTable(hosts, run) {
       `<td class="na regwhen">${esc(e.registered_at || "—")}</td>` +
       `<td class="lbl">${esc(hostName(hid))}</td>` +
       // The configuration is shown, not offered: it is what makes the row reproducible.
-      `<td class="lbl qmeta cfgcol" title="${esc(JSON.stringify(e.config || {}))}">` +
-        `${esc(describeCfg(e.config || {}))}</td>` +
+      // No tooltip. It used to carry the raw JSON, which is the same information in a form nobody
+      // reads -- the cell already says it in words, and a hover that repeats the visible text as
+      // machine syntax is noise. The full config is one export away.
+      `<td class="lbl qmeta cfgcol">${esc(describeCfg(e.config || {}))}</td>` +
       `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
         `${off} title="${esc(why)}" onchange="editExp(${hid},${e.id},'repeats',this.value)"></td>` +
       `<td><input class="txt num regedit" type="number" min="100" step="100" ` +
@@ -283,17 +399,28 @@ function renderExperiments(hosts) {
                  orphan: !exp});
     }
   }
-  // The point being measured right now has no result row yet, so it would vanish from the page
-  // between starting and finishing. Show it, once, at the end.
-  if (run && run.active && run.point) {
-    const already = rows.some(r => r.hid === run.host_id && r.exp.label === run.point
-                                   && r.rep === run.repeat);
-    if (!already) {
-      rows.push({hid: run.host_id, res: null, rep: run.repeat || 1, live: true,
-                 exp: {id: -1, label: run.point, repeats: run.repeat || 1, samples: run.target,
-                       config: {}}});
+  // EVERY REGISTERED REPEAT THAT HAS NOT RUN YET gets a row too, so the table exists from the
+  // moment something is registered rather than appearing only once a number arrives.
+  //
+  // That matters more than it sounds. The two tables are the same list seen twice -- what you
+  // asked for, and what came back -- and a results table that is simply absent until the first
+  // point finishes gives you nothing to look at during the minutes when you most want to know
+  // whether anything is happening. A row per outstanding repeat, reading n/a, also makes the
+  // SHAPE of the run visible before it starts: how many rows are coming, on which machines.
+  for (const hid of ids) {
+    const b = hosts[hid].bench || {queue: [], results: []};
+    for (const e of (b.queue || [])) {
+      const done = (b.results || []).filter(x => x.experiment_id === e.id).length;
+      for (let rep = done + 1; rep <= (e.repeats || 1); rep++) {
+        rows.push({hid, res: null, rep,
+                   exp: {id: e.id, label: e.label, seq: e.seq, repeats: e.repeats,
+                         samples: e.samples, config: e.config}});
+      }
     }
   }
+  // Registration order, then repeat: the same order the driver will take them, and the same order
+  // the registered table above is in -- so the two read down the page together.
+  rows.sort((a, b) => (a.exp.id - b.exp.id) || (a.rep - b.rep));
 
   const el = document.getElementById("experiments-body");
   // Names are in the key because they are resolved at render time: renaming a device in Settings
@@ -307,32 +434,61 @@ function renderExperiments(hosts) {
                                 ((hosts[h].bench || {}).queue || [])
                                   .map(e => [e.id, e.label, e.seq, e.repeats, e.samples])]),
                               run && [run.phase, run.index, run.repeat, run.captured, run.message],
+                              // Selection is drawn, so it has to be in the key -- otherwise a tick
+                              // arriving right after a click would repaint from unchanged data and
+                              // wipe the dot the user just turned green.
+                              [...selectedExps].sort(),
                               expStat]);
   if (el.dataset.key === key) return;
   el.dataset.key = key;
 
   if (!rows.length) {
-    // Registered-but-not-yet-run is NOT a row here any more -- it is the section above. So this
-    // says the one thing left to say: nothing has been measured.
+    // Only when the WHOLE LAB is empty -- nothing registered and nothing ever measured. Once a
+    // point exists the table is drawn, with its cells reading n/a, because "what is coming" is
+    // as much of an answer as "what arrived".
     el.innerHTML = registeredTable(hosts, run) +
       `<div class="expcard"><div class="exphead"><b class="secttl">Results</b></div>` +
-      `<p class="hint">No measurements yet. Press <b>Start Experiment</b> to start capture.</p>` +
+      `<p class="hint">Nothing registered yet. Go to <b>Hosts</b>, dial in a configuration and ` +
+      `press <b>Register Experiment</b>.</p>` +
       `</div>`;
     return;
   }
 
-  const M = expStat;   // p50 | p99 | std | max, chosen by the selector above the table
-  const cell = (r, span) => {
-    if (!r.res) return `<td class="na">—</td>`;
-    const s = (r.res.spans || {})[span];
-    // "n/a" and "—" are different facts and the table must not blur them: n/a means this machine
-    // cannot produce that span at all (no hardware timestamp on the webcam path), — means it has
-    // simply not been measured yet.
-    if (!s) return `<td class="na">n/a</td>`;
-    return `<td>${s[M] != null ? s[M].toFixed(2) : "—"}</td>`;
-  };
-  const running = (r) => run && run.host_id === r.hid && run.point === r.exp.label
+  const M = expStat;   // p50 | p99 | std | max | jitter, from the selector above the table
+  const running = (r) => run && run.active && run.host_id === r.hid
+                         && run.point === expLabel(r.hid, r.exp.label, r.exp.seq)
                          && run.repeat === r.rep;
+
+  /*
+   * ABSOLUTE JITTER = max - min. The full observed spread of a run.
+   *
+   * Derived rather than stored: `summarize()` already records both ends, and adding a field for
+   * their difference would be a second place for the same fact to be computed -- including in the
+   * CSV, where min and max are already columns and a reader can subtract them.
+   *
+   * It answers a different question from std. std says how wide the distribution usually is;
+   * abs jitter says how bad it EVER got, which is the number a control engineer budgets against.
+   * A run can have a tiny std and a terrible abs jitter -- one 40 ms stall in 2000 frames barely
+   * moves the standard deviation and is exactly the event that breaks a control loop.
+   */
+  const statOf = (s) => (M === "jitter"
+    ? (s.max != null && s.min != null ? s.max - s.min : null)
+    : s[M]);
+
+  const cell = (r, span) => {
+    // THREE DISTINCT STATES, and the table must not blur them:
+    //   capturing   this cell is being filled right now
+    //   n/a         no number, and none is coming -- either not run yet, or this machine cannot
+    //               produce this span at all (the webcam path has no hardware timestamp)
+    //   a number    measured
+    if (!r.res) {
+      return running(r) ? `<td class="capturing">capturing…</td>` : `<td class="na">n/a</td>`;
+    }
+    const s = (r.res.spans || {})[span];
+    if (!s) return `<td class="na">n/a</td>`;
+    const v = statOf(s);
+    return `<td>${v != null ? v.toFixed(2) : "n/a"}</td>`;
+  };
   const statusOf = (r) => {
     // A row that aborted, fell short of its sample target, or was taken on an unlocked GPU is not
     // comparable with its neighbours, and that has to be visible where the numbers are rather than
@@ -385,8 +541,13 @@ function renderExperiments(hosts) {
         ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
         <span class="spacer"></span>
         <span class="expmeasure">show
-          ${["p50", "p99", "std", "max"].map(m =>
-            `<button class="mbtn${m === M ? " on" : ""}" onclick="setExpStat('${m}')">${m}</button>`).join("")}
+          ${[["p50", "median"], ["p99", "99th percentile"], ["std", "standard deviation"],
+             ["max", "worst single frame"],
+             ["jitter", "absolute jitter — max minus min, the full observed spread. std says how " +
+                        "wide the distribution usually is; this says how bad it ever got, which " +
+                        "is what a control loop has to budget for."]].map(([m, tip]) =>
+            `<button class="mbtn${m === M ? " on" : ""}" title="${esc(tip)}" ` +
+            `onclick="setExpStat('${m}')">${m === "jitter" ? "abs jitter" : m}</button>`).join("")}
         </span>
       </div>
       ${run ? `<div class="bprog"><span class="phase">${run.phase}</span>
@@ -395,8 +556,8 @@ function renderExperiments(hosts) {
           <span class="bbar"><i style="width:${(doneFrac * 100).toFixed(1)}%"></i></span>
           ${run.message ? `<span class="qmeta">${esc(run.message)}</span>` : ""}</div>` : ""}
       <div class="rwrap"><table class="res"><thead><tr>
-        <th title="Hover a row's label for the full configuration it ran with.">Label</th>
-        <th>Device</th><th>Rep</th>
+        <th title="Hover a row's label for the configuration it ran with.">Label</th>
+        <th>Rep</th>
         <th title="sensor readout + transport; unavailable on webcam hosts">Photon→Memory<br><span class="unit">${M} ms</span></th>
         <th title="CSI unpack + demosaic">Frame Prep<br><span class="unit">${M} ms</span></th>
         <th title="the application kernel">Critical Compute<br><span class="unit">${M} ms</span></th>
@@ -404,24 +565,33 @@ function renderExperiments(hosts) {
         <th>Status</th>
       </tr></thead><tbody>` +
       rows.map(r =>
-        `<tr${running(r) ? ` class="rrun"` : ``}>` +
-        // JUST THE LABEL, with the configuration on hover. It used to print the full config
-        // inline, which on a row carrying ingest, kernel, AI, knobs and topology ran wider than
-        // the four span columns put together and pushed the numbers -- the thing you came to
-        // compare -- off the right of the table.
+        `<tr class="explink${running(r) ? " rrun" : ""}" ` +
+        `data-exp="${selKey(r.hid, r.exp.id)}">` +
+        // JUST THE LABEL, with the configuration on hover -- the SAME sentence the Registered
+        // table prints, from the same function, so the two can never describe one point
+        // differently. Not JSON: this is here to remind you what a row was, and machine syntax
+        // makes that a decoding exercise.
         //
-        // The tooltip is the READABLE summary, the same sentence the Registered table shows, not
-        // the raw JSON that used to be here. A row whose experiment has been unregistered still
-        // gets one, because the config travels with the result.
-        `<td class="lbl" title="${esc(describeCfg((r.res || r.exp).config || {}))}">` +
+        // Printing the config inline instead ran wider than the four span columns put together
+        // and pushed the numbers -- the thing you came to compare -- off the right of the table.
+        // The device is gone from its own column for the same reason: it is in the label already
+        // (T7000-1) and in this tooltip, so a third copy earned nothing.
+        //
+        // A row whose experiment has since been unregistered still gets a tooltip, because the
+        // config travels with the result rather than being looked up in the queue.
+        `<td class="lbl" title="${esc(hostName(r.hid))} — ` +
+        `${esc(describeCfg((r.res || r.exp).config || {}))}">` +
         `${esc(expLabel(r.hid, r.exp.label, r.exp.seq))}</td>` +
-        `<td class="lbl">${esc(hostName(r.hid))}</td>` +
         `<td class="na">${r.rep}/${r.exp.repeats}</td>` +
         cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
         `<td>${statusOf(r)}</td>` +
         `</tr>`).join("") +
       `</tbody></table></div>
     </div>`;
+
+  // After the tables exist. Attaches once and survives every later repaint, because it listens on
+  // the container rather than on the rows innerHTML keeps replacing.
+  linkHover();
 }
 
 // Start every device's queue, or stop whatever is running. The driver runs one host at a time --

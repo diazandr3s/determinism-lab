@@ -317,7 +317,11 @@ class Handler(BaseHTTPRequestHandler):
         # page drives every device at once, so it has no host_id to send -- rejecting these on the
         # host check below would 400 the only button on that page.
         if action == "run_all":
-            ok, err = BENCH.start(sorted(HOSTS))
+            # `exp_ids` present -> Start Selected. Absent -> Start All. Deliberately one route
+            # rather than two: the driver, the refusals and the progress state are identical, and
+            # the only difference is which points get expanded.
+            ids = body.get("exp_ids")
+            ok, err = BENCH.start(sorted(HOSTS), ids if isinstance(ids, list) else None)
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "stop":
             BENCH.stop()

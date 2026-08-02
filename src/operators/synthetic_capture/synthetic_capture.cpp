@@ -431,17 +431,41 @@ bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t&
     std::vector<uint8_t> packet(sizeof(SimPacketHeader) + static_cast<size_t>(wire_chunk_));
 
     if (transport_ == SimTransport::kTcp) {
-        SimPacketHeader h {};
-        if (!read_exactly(recv_fd_, &h, sizeof(h)) || h.magic != kSimPacketMagic) {
-            return false;
-        }
-        if (static_cast<int64_t>(h.payload_bytes) != frame_bytes_
-            || !read_exactly(recv_fd_, host_staging_, h.payload_bytes)) {
-            return false;
-        }
-        t0_ns = h.t0_ns;
-        tm_ns = h.tm_ns;
-        frame_index = h.frame_index;
+        // REASSEMBLES, like the UDP path below. It used to require one header carrying the whole
+        // frame -- correct while TCP always sent frames whole, and instantly wrong the moment the
+        // chunk size became an axis for both transports: the sender started writing 1013 pieces of
+        // 8192 bytes, every payload_bytes != frame_bytes_ check failed, and the operator returned
+        // false on every call. That does not look like an error from outside. The frame-limit
+        // condition still counted each no-op call, so the app "ran" 3000 frames in 37 ms and
+        // exited reporting zero -- a clean-looking run with no data in it.
+        //
+        // Simpler than UDP because TCP is reliable and ordered: the chunks cannot arrive out of
+        // order or go missing, so there is nothing to detect and no partial frame to abandon. Read
+        // them in sequence until the last one lands.
+        uint32_t have = 0;
+        uint32_t want = 0;
+        do {
+            SimPacketHeader h {};
+            if (!read_exactly(recv_fd_, &h, sizeof(h)) || h.magic != kSimPacketMagic) {
+                return false;
+            }
+            const int64_t offset = static_cast<int64_t>(h.chunk_index) * wire_chunk_;
+            // Bounds-checked against the buffer we are about to write into, not against what the
+            // sender claims. This length arrives over a socket, and host_staging_ is a fixed
+            // frame-sized allocation.
+            if (offset < 0 || h.payload_bytes > wire_chunk_
+                || offset + static_cast<int64_t>(h.payload_bytes) > frame_bytes_) {
+                return false;
+            }
+            if (!read_exactly(recv_fd_, host_staging_ + offset, h.payload_bytes)) {
+                return false;
+            }
+            t0_ns = h.t0_ns;
+            tm_ns = h.tm_ns;
+            frame_index = h.frame_index;
+            want = h.chunk_count;
+            ++have;
+        } while (have < want);
         return true;
     }
 

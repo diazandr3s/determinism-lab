@@ -14,8 +14,8 @@ class FakeBench:
     def __init__(self):
         self.calls = []
 
-    def start(self, host_ids):
-        self.calls.append(("start", list(host_ids)))
+    def start(self, host_ids, exp_ids=None):
+        self.calls.append(("start", list(host_ids), exp_ids))
         return True, ""
 
     def stop(self):
@@ -42,8 +42,19 @@ call = lambda hid, body: server.Handler._benchmark(fs, hid, body)
 # The page posts no host_id at all; do_POST defaults it to 1, but even a bogus one must work.
 code, out = call(0, {"action": "run_all"})
 assert code == 200 and out["ok"], out
-assert server.BENCH.calls[-1] == ("start", [1, 2]), server.BENCH.calls[-1]
+assert server.BENCH.calls[-1] == ("start", [1, 2], None), server.BENCH.calls[-1]
 print("ok  run_all drives every registered host, in id order")
+
+# Start Selected rides the SAME route with exp_ids attached, because the driver, the refusals and
+# the progress state are identical and only the expansion differs. `None` vs a list is the whole
+# distinction, so a malformed exp_ids must degrade to "run everything" rather than to an empty run.
+code, out = call(0, {"action": "run_all", "exp_ids": [3, 7]})
+assert code == 200 and out["ok"], out
+assert server.BENCH.calls[-1] == ("start", [1, 2], [3, 7]), server.BENCH.calls[-1]
+code, out = call(0, {"action": "run_all", "exp_ids": "3,7"})
+assert server.BENCH.calls[-1] == ("start", [1, 2], None), \
+    "a non-list exp_ids must fall back to running everything: %r" % (server.BENCH.calls[-1],)
+print("ok  run_all carries a selection when given one, and ignores a malformed one")
 
 code, out = call(0, {"action": "stop"})
 assert code == 200 and out["ok"], out
@@ -62,7 +73,7 @@ print("ok  per-host actions still validate the host")
 
 # The legacy single-host run now passes a list.
 code, out = call(2, {"action": "run"})
-assert code == 200 and server.BENCH.calls[-1] == ("start", [2]), server.BENCH.calls[-1]
+assert code == 200 and server.BENCH.calls[-1] == ("start", [2], None), server.BENCH.calls[-1]
 print("ok  legacy per-host run still works")
 
 code, out = call(1, {"action": "nonsense"})

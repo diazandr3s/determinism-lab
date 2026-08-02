@@ -54,9 +54,28 @@ assert(typeof R === "function", "renderExperiments not defined");
 R({1: {bench: {queue: [], results: [], run: null}}});
 assert(/Registered Experiments/.test(body.innerHTML), "the registered section is always present");
 assert(/No experiments registered yet/.test(body.innerHTML), "empty registered state missing");
-assert(/No measurements yet/.test(body.innerHTML), "empty results state missing");
+assert(/Nothing registered yet/.test(body.innerHTML), "empty results state missing");
 assert(!/<table/.test(body.innerHTML), "neither empty state should draw a table");
 console.log("ok  both empty states");
+
+// --- 1b. registered but not measured: the RESULTS table exists anyway ---------------------------
+// It used to appear only once a number arrived, so during the minutes you most want to know
+// whether anything is happening there was nothing to look at. A row per outstanding repeat, all
+// cells n/a, also shows the SHAPE of the run before it starts.
+R({1: {bench: {queue: [{id: 5, label: "", seq: 1, repeats: 3, samples: 2000,
+                        config: {kernel: "roi"}}], results: [], run: null}}});
+const h0 = body.innerHTML;
+// TWO tables on the page: the registered one (class="res regtable") and the results one
+// (class="res"). Counting them is sturdier than splitting on the word "Results", which also
+// appears in button labels and tooltips.
+assert((h0.match(/<table class="res/g) || []).length === 2,
+       "both tables must be drawn once a point is registered: " + h0.slice(-500));
+assert((h0.match(/class="na">n\/a/g) || []).length >= 12,
+       "3 repeats x 4 span columns of n/a: " + h0.slice(-600));
+assert(/>1\/3</.test(h0) && />2\/3</.test(h0) && />3\/3</.test(h0),
+       "one row per outstanding repeat: " + h0.slice(-600));
+assert(/data-exp="1:5"/.test(h0), "result rows carry the link key for the hover highlight");
+console.log("ok  the results table is drawn from registration, not from the first measurement");
 
 // --- 2. registered but not yet run --------------------------------------------------------------
 // The queue is the section ABOVE; the results table stays empty. Showing queued rows in both would
@@ -70,11 +89,10 @@ const snap2 = {
 R(snap2);
 let h = body.innerHTML;
 assert(/regtable/.test(h), "the registered table is missing: " + h.slice(0, 300));
-assert(/No measurements yet/.test(h), "results must stay empty until something is measured");
 assert((h.match(/<input class="txt regedit"/g) || []).length === 2,
        "one editable label per registered point");
 assert(/nbody 32k · K1,K2/.test(h) || /nbody 32k/.test(h), "the configuration is summarised");
-assert(/Start Experiment/.test(h), "Start belongs to the registered section");
+assert(/Start All Experiments/.test(h), "Start belongs to the registered section");
 assert(/2 points · 3 runs/.test(h), "count points AND runs -- repeats are what costs bench time");
 assert(/<th[^>]*>Registered<\/th>/.test(h), "a registration timestamp column: " + h.slice(0, 700));
 assert(/removeExp\(/.test(h), "delete must go through the confirm, not straight to unregister");
@@ -88,7 +106,7 @@ assert(del, "the remove handler must survive a label with quotes in it");
 assert(!/removeExp\([^"]*[^;&]"[a-z]/i.test(body.innerHTML),
        "a raw quote inside the onclick attribute: " + del[0]);
 console.log("ok  a label with quotes does not break the remove handler");
-console.log("ok  registered points list above; results stay empty");
+console.log("ok  registered points list above");
 
 // A point registered before the timestamp existed shows an em dash rather than an invented time.
 R({1: {bench: {queue: [{id: 5, label: "old", repeats: 1, samples: 2000, config: {}}],
@@ -133,7 +151,11 @@ R(snap3);
 h = body.innerHTML;
 assert(/1\.23/.test(h), "p50 of compute not shown by default");
 assert(/n\/a/.test(h), "transport should render n/a when the span is absent");
-assert(/class="rrun"/.test(h), "the point being measured must still appear before it finishes");
+assert(/class="explink rrun"/.test(h),
+       "the point being measured must still appear before it finishes");
+// ...and its cells say so, in the state between "queued" and a number.
+assert(/class="capturing">capturing…/.test(h),
+       "a row being captured must show it in every span cell: " + h.slice(-700));
 assert(/capturing…/.test(h), "running row should show the phase");
 assert(/Stop</.test(h) && !/Start Experiment/.test(h), "Stop replaces Start during a run");
 assert(/dropped: 3 frames/.test(h), "provenance tooltip missing");
@@ -476,7 +498,10 @@ const regHead = body.innerHTML.split(`class="res regtable"`)[1].split("</thead>"
 // `<th(?:\s...)?>` and not `<th[^>]*>`: the loose version also matches `<thead>` (as "<th" +
 // "ead" + ">"), which quietly prepended an empty column to every result.
 const heads = [...regHead.matchAll(/<th(?:\s[^>]*)?>([^<]*)</g)].map(m => m[1].trim());
-assert.deepStrictEqual(heads.slice(0, 6),
+// heads[0] is the selection column, whose header is the Select All BUTTON rather than a word.
+assert(/<th class="selcol"><button class="selall"/.test(regHead),
+  "the selection column's header is the Select All button: " + regHead.slice(0, 200));
+assert.deepStrictEqual(heads.slice(1, 7),
   ["Label", "Registered", "Device Name", "Configuration", "Repeats", "Samples"],
   "column order changed: " + JSON.stringify(heads));
 // A stray "<" or ">" inside a title attribute truncates it in the browser and is why this

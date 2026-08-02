@@ -374,8 +374,11 @@ class Bench:
 
     # -- driver --------------------------------------------------------------------------------
 
-    def start(self, host_ids):
+    def start(self, host_ids, exp_ids=None):
         """Run the queues of `host_ids`, in the order given, as ONE run.
+
+        `exp_ids` restricts it to a chosen subset (the Start Selected button); None means the whole
+        queue of every host listed.
 
         One run rather than one per host, even when several machines are selected. They do not
         contend for anything physical, so parallel would be faster -- but a measurement you are not
@@ -383,16 +386,20 @@ class Bench:
         failed launch on machine B goes unnoticed while you read machine A. Sequential also keeps
         the operator's own laptop out of the picture: one ssh tail under load at a time.
         """
+        wanted = None if exp_ids is None else {int(x) for x in exp_ids}
         with self._lock:
             if self.run and self.run.get("active"):
                 return False, "a benchmark is already running"
             points = []
             for host_id in host_ids:
                 for exp in self.queue.get(host_id, []):
+                    if wanted is not None and exp["id"] not in wanted:
+                        continue
                     for r in range(exp["repeats"]):
                         points.append((host_id, exp, r + 1))
             if not points:
-                return False, "no experiments registered"
+                return False, ("none of the selected experiments are still registered"
+                               if wanted is not None else "no experiments registered")
             self.run = {"active": True, "host_id": points[0][0], "total": len(points), "index": 0,
                         "point": None, "repeat": 0, "phase": "starting", "captured": 0,
                         "target": 0, "started_at": time.time(), "message": "", "batch": []}

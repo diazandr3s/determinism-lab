@@ -32,11 +32,12 @@ namespace {
             << "  --sim-bytes=N               synthetic payload size in bytes; overrides"
             << " --sim-height" << std::endl
             << "  --sim-fps=F                 synthetic frame rate (default 60)" << std::endl
-            << "  --sim-port=N                loopback port for --sim-transport udp|tcp\n"
+            << "  --sim-port=N                loopback port for --sim-transport udp|tcp"
+            << " (default 55200)" << std::endl
             << "  --sim-chunk=N               bytes per datagram/write on udp|tcp.\n"
             << "                              0 = the whole frame in one piece (the floor for a\n"
             << "                              socket path); 1472 = one Ethernet MTU unfragmented"
-            << " (default 55200)" << std::endl
+            << " (default 8192)" << std::endl
             << "  --video-device=PATH         V4L2 device for --source v4l2 (default /dev/video0)"
             << std::endl
             << "  --video-width=N             V4L2 width (default 640; 0 = device default)"

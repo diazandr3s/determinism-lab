@@ -430,6 +430,34 @@
      right-aligned headers over left-aligned boxes read as belonging to the column beside them.
      Said for th and td separately because the :first-child rule already overrides one of them. */
   table.regtable th, table.regtable td { text-align: left; }
+
+  /* ---- selection ----------------------------------------------------------------------------
+     A dot rather than a checkbox: a native checkbox drags in the browser's own colours and sizing
+     and would be the only control on the page that does not match the rest. */
+  table.res th.selcol, table.res td.selcol { width: 1%; padding-right: 2px; }
+  .seldot { display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+            border: 1.5px solid #4b5563; cursor: pointer; vertical-align: middle;
+            transition: background .12s, border-color .12s, box-shadow .12s; }
+  .seldot:hover { border-color: #7ee2a8; }
+  .seldot.on { background: #3fb950; border-color: #3fb950; box-shadow: 0 0 0 2px #12291b; }
+  .selall { background: transparent; border: 1px solid var(--edge); border-radius: 5px;
+            color: var(--muted); font-size: 9.5px; font-weight: 600; cursor: pointer;
+            padding: 2px 5px; letter-spacing: .02em; white-space: nowrap; }
+  .selall:hover { color: var(--text); border-color: #7ee2a8; }
+
+  /* ---- the link between the two tables ------------------------------------------------------
+     Hovering a row lights its counterparts in the other table. A left bar rather than a
+     background, so it is visible without changing the contrast of the numbers you are reading --
+     and it survives on the .rrun row, whose own background is already doing a job. */
+  tr.explink { transition: background .1s; }
+  tr.linkhi > td { background: #17222e !important; }
+  tr.linkhi > td:first-child { box-shadow: inset 3px 0 0 #58a6ff; }
+
+  /* ---- a cell being filled right now --------------------------------------------------------
+     Yellow, and BREATHING. A static "capturing…" is indistinguishable from a stuck one, and the
+     question this answers is precisely "is anything still happening". */
+  td.capturing { color: #d9a441; font-style: italic; animation: cappulse 1.4s ease-in-out infinite; }
+  @keyframes cappulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   /* Kept for the results table, whose Label column is still prose among numbers. */
   table.res th.cfgcol, table.res td.cfgcol { text-align: left; }
   .expcard table.res th, .expcard table.res td { padding: 6px 12px; }

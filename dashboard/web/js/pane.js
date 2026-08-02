@@ -239,8 +239,13 @@ function render(msg) {
     // operator flow diagram reflects the DESIRED config so it previews what Start will run;
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.
     const u = ui[hostId], d = u.desired;
+    // The staged ingest settings are in the key because the diagram now PREVIEWS them: changing
+    // the source, the transport or the capture resolution has to redraw the front-end boxes
+    // immediately, not on the next restart.
     const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
-                  + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.ai_model}|${d.distributed}`;
+                  + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.ai_model}|${d.distributed}`
+                  + `|${d.source}|${d.transport}|${d.sim_transport}|${d.sim_width}|${d.sim_height}`
+                  + `|${d.video_format}|${d.video_width}|${d.video_height}|${d.video_fps}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
     // Every tick, not on the flow key: the drift estimate keeps moving while the diagram does not.
@@ -313,15 +318,33 @@ function drawFlow(hostId, h, u) {
   const cam = CAM_MODE[h.camera_mode] || "IMX274 · 4K@60fps";
   // The three leading nodes differ by source: HSB (IMX274->receiver->CSI/Bayer) vs USB webcam
   // (C615->V4L2 capture->FormatConverter). The critical + AI tail is identical either way.
-  const isUsb = (h.source || "").toLowerCase() === "usb";
-  const isSim = (h.source || "").toLowerCase() === "sim";
+  //
+  // WHICH FRONT-END comes from the CONFIGURED source, not from `h.source`.
+  //
+  // Those are two different facts and only one of them exists when you need it: `h.source` is the
+  // receiver the RUNNING app reports (usb | linux | coe | roce | sim), so on an offline host it is
+  // stale or absent, and switching the Source dropdown left the diagram drawing the old front-end
+  // until something was actually launched. The configured source (roce | v4l2 | sim) is known
+  // immediately, which is what lets this diagram do its job -- previewing what Run will start.
+  const cfgSrc = (u.source || "").toLowerCase();
+  const isUsb = cfgSrc ? cfgSrc === "v4l2" : (h.source || "").toLowerCase() === "usb";
+  const isSim = cfgSrc ? cfgSrc === "sim" : (h.source || "").toLowerCase() === "sim";
   // The synthetic front-end has no camera node to draw, so the first box names what it IS: a
   // generator, with the payload it produces. Drawing a camera there would be the one label on this
   // page that is not true of the machine in front of you.
-  const simCfg = (h.profile && h.profile.sim) || {};
-  const simMb = simCfg.bytes ? (simCfg.bytes / (1024 * 1024)).toFixed(1) + " MB" : "";
-  const camLabel = isSim ? ["Frame Generator", `${simCfg.width || "?"}×${simCfg.height || "?"} · ${simMb}`]
-                 : isUsb ? ["USB Webcam", "C615 · 1080p@30"]
+  //
+  // STAGED geometry, not the saved profile's: this previews the next Run, and those differ exactly
+  // when someone has just changed the resolution and not pressed Run yet -- which is the moment
+  // the preview is worth having.
+  const simW = u.sim_width || ((h.profile && h.profile.sim) || {}).width;
+  const simH = u.sim_height || ((h.profile && h.profile.sim) || {}).height;
+  const simMb = (simW && simH) ? (simW * simH * 4 / 1048576).toFixed(1) + " MB" : "";
+  // The webcam's mode is staged too, and MJPG vs YUYV is a 30-vs-5 fps difference on the C615 --
+  // the kind of thing that belongs on a diagram people screenshot.
+  const usbMode = `${u.video_format || "MJPG"} · ${u.video_width || 1920}×${u.video_height || 1080}`
+                + `@${u.video_fps || 30}`;
+  const camLabel = isSim ? ["Frame Generator", `${simW || "?"}×${simH || "?"} · ${simMb}`]
+                 : isUsb ? ["USB Webcam", usbMode]
                  :         ["HSB Camera", cam];
   // Name the front-end the app REPORTS, not an assumed one. This was a two-way usb/HSB split that
   // labelled every HSB host "ROCE receiver", which is false on the Mini: it has no RDMA NIC and
@@ -337,8 +360,18 @@ function drawFlow(hostId, h, u) {
   // reason the source exists as more than a stand-in -- "memory" and "udp" are different
   // measurements on the same machine and the graph has to say which one you are looking at.
   const sl = isSim
-    ? {rx: "Sim receiver", how: SIM_HOW[simCfg.transport] || simCfg.transport || "memory"}
-    : (SRC_LABEL[srcKey] || {rx: src + " receiver", how: src});
+    ? {rx: "Sim receiver", how: SIM_HOW[u.sim_transport] || u.sim_transport || "memory"}
+    : isUsb
+    ? SRC_LABEL.usb
+    // HSB: the RUNNING receiver when there is one, because `auto` resolves on the device and only
+    // the app can say which way it went. Offline, the staged transport is the best available
+    // answer -- and `auto` is shown as "auto" rather than guessed at, since guessing here is the
+    // exact mistake that once labelled every HSB host "RoCE receiver" including the Mini, which
+    // has no RDMA NIC and takes the same stream over UDP sockets.
+    : (SRC_LABEL[srcKey]
+       || {rx: (u.transport && u.transport !== "auto" ? u.transport.toUpperCase() : "HSB")
+                 + " receiver",
+           how: u.transport === "auto" || !u.transport ? "auto" : u.transport});
   const rxLabel = [sl.rx, sl.how + " → " + gpu];
   // This node is the whole frame-preparation stage, i.e. everything between the arrival stamp
   // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.

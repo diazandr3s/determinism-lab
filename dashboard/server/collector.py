@@ -45,6 +45,9 @@ import metrics_wire
 WINDOW = 2000
 CHART = 600
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+# Set DETERMINISM_LAB_GPU_POLL=0 to silence the 5 s host probe. For MEASURING the
+# dashboard's own footprint -- see env/dashboard_footprint_on_measured_hosts.md.
+GPU_POLL_ENABLED = os.environ.get("DETERMINISM_LAB_GPU_POLL", "1") != "0"
 
 # Every per-host fact now lives in ONE place. See platform_profile.py for what belongs there and
 # what deliberately does not (anything the machine can report about itself).
@@ -583,7 +586,16 @@ def run_poller(host_id, alias, rdir, switch):
         if newest and newest != cur:
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
-        g, gpu = host_probe(alias, PROFILES[host_id].nvsmi_index)
+        # HOST_PROBE IS THE EXPENSIVE HALF of this loop -- an ssh carrying nvidia-smi and a
+        # handful of small reads, on the machine whose latency tail is the measurement. The
+        # env switch exists to measure how much it actually costs (set it to 0 and re-run the
+        # same experiment); it is not a supported operating mode, because without it the UI
+        # loses GPU utilisation, the clock-lock state and the UNLOCKED flag that says a result
+        # is not comparable.
+        if GPU_POLL_ENABLED:
+            g, gpu = host_probe(alias, PROFILES[host_id].nvsmi_index)
+        else:
+            g, gpu = None, None
         # Cabling detection, once per host per time it comes up. NOT on a timer: a cable does not
         # move while nobody is at the bench, and this costs a container start. Doing it here rather
         # than behind a button is the point -- the warning it produces ("the bridge address

@@ -277,16 +277,20 @@ class HostEntry:
 
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
 # file exists it wins, because an operator may have renamed or re-cabled something.
-DEFAULT_HOSTS = [
-    # setup_complete on the seed: these three are built, engined and measuring. A fresh registry
-    # describing an already-working bench should not tell its operator to go set it up.
-    HostEntry(1, "T7000", "t7000", "igx-thor-t7000", "roce", "192.168.0.3", 1,
-              setup_complete=True),
-    HostEntry(2, "Mini", "mini", "igx-thor-t5000", "roce", "192.168.0.2", 0,
-              setup_complete=True),
-    HostEntry(3, "Spark", "spark", "dgx-spark", "v4l2", has_display=False,
-              setup_complete=True),
-]
+#
+# DELIBERATELY EMPTY. It used to seed three entries describing the bench this was developed on,
+# complete with their ssh aliases and setup_complete=True, and that was wrong in two ways for
+# anyone who is not us:
+#
+#   - it published our host aliases, which belong in a gitignored registry and nowhere else;
+#   - functionally worse, a fresh clone came up claiming three machines were already built and
+#     measuring. They do not exist on that person's desk, every one of them shows unreachable,
+#     and the Home page's whole onboarding path -- "nothing is registered yet, here is how to add
+#     a device" -- was unreachable because the lab was never empty.
+#
+# An empty seed is also the honest default: the dashboard genuinely knows nothing about a machine
+# until someone registers it.
+DEFAULT_HOSTS = []
 
 # Display names that used to be the family key, before slugs. A registry written by an older
 # build stores these; map them forward rather than silently demoting those hosts to "unknown"

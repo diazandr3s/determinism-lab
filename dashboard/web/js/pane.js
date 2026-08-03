@@ -221,7 +221,13 @@ function render(msg) {
         desired: { ...seed }, applied: { ...seed },
         // Which control sections the user has expanded. Kept here (not in the DOM) so it
         // survives the innerHTML rebuild that any config change triggers.
-        sections: {cfg: false, knobs: false},
+        //
+        // OPEN by default. Collapsed made the page tidy and the controls invisible: what you do on
+        // a host tab is set a configuration and press Run, and both halves of that configuration
+        // started life behind a disclosure triangle -- so the first thing anyone had to learn was
+        // that the page had more on it than it appeared to. Someone who wants the charts alone can
+        // still collapse them, and that choice sticks for the session.
+        sections: {cfg: true, knobs: true},
         pendingStart: false, pendingSince: 0, runIdAtClick: null,
         pendingStop: false, stopSince: 0,
       };

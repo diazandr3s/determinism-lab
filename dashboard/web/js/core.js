@@ -472,7 +472,7 @@ function mkPane(hostId) {
         <summary>Logs</summary>
         <div class="logbar">
           <button class="pagebtn" onclick="fetchLogs(${hostId})">Refresh</button>
-          <label class="qmeta"><input type="checkbox" id="logauto-${hostId}"
+          <label class="qmeta tip" data-tip="Re-reads the journal every 5 s.&#10;&#10;NOT FREE for the device: about 0.2 s of CPU and disk per read at 200 lines, delivered as a burst. That is the shape that puts a tail on a latency distribution, so it is refused while a benchmark is capturing and is off by default."><input type="checkbox" id="logauto-${hostId}"
                  onchange="setLogAuto(${hostId}, this.checked)"> auto-refresh (5 s)</label>
           <select class="sel" id="loglines-${hostId}" onchange="fetchLogs(${hostId})">
             <option value="200" selected>last 200 lines</option>
@@ -514,6 +514,26 @@ function mkPane(hostId) {
  */
 const logTimers = {};
 
+/*
+ * IS A BENCHMARK CAPTURING RIGHT NOW, anywhere in the lab?
+ *
+ * The measured host must run as close to nothing as possible besides the app. Reading its journal
+ * is not free: measured on an IGX Thor, `journalctl -n 200` costs ~0.06 s of CPU and ~0.18 s of
+ * wall time, and -n 2000 costs ~0.31 s / ~0.46 s -- plus an sshd fork and a sudo each time. At a
+ * 5 s cadence that is 1-6% of a core, delivered as a BURST of CPU and disk I/O. An average of 1%
+ * sounds ignorable; a 0.2 s I/O burst every 5 s is precisely the shape that puts a tail on a
+ * latency distribution, which is the one thing this lab exists to measure.
+ *
+ * So auto-refresh is refused while the benchmark driver is running. Those are the numbers that end
+ * up in a table and get shown to somebody.
+ *
+ * A run spans every device, but only the machine currently being measured carries `run` in its
+ * snapshot -- so this has to be asked of the whole lab, not of one host.
+ */
+function benchRunning() {
+  return Object.values(last).some(h => h && h.bench && h.bench.run && h.bench.run.active);
+}
+
 function onLogsToggle(hostId, open) {
   if (open) {
     fetchLogs(hostId);
@@ -528,6 +548,16 @@ function onLogsToggle(hostId, open) {
 function setLogAuto(hostId, on) {
   clearInterval(logTimers[hostId]);
   delete logTimers[hostId];
+  if (on && benchRunning()) {
+    // Untick it rather than silently ignoring: a checkbox that stays ticked and does nothing is
+    // worse than one that refuses and says why.
+    const box = document.getElementById(`logauto-${hostId}`);
+    if (box) box.checked = false;
+    toast("Auto-refresh not while measuring",
+          "Reading the journal costs the device ~0.2 s of CPU and disk each time. Press Refresh "
+          + "when you need it, or turn this on once the benchmark finishes.");
+    return;
+  }
   // 5 s, not the stream's cadence. A journal is read to watch something unfold over seconds, and
   // anything faster is an ssh per tick for text that has not changed.
   if (!on) return;
@@ -539,6 +569,10 @@ function setLogAuto(hostId, on) {
     const sec = document.getElementById(`logsec-${hostId}`);
     if (!sec || !sec.open) return;
     if (activeHost !== null && activeHost !== hostId) return;
+    // Checked every tick, not only when the box was ticked: a benchmark can START while
+    // auto-refresh is already running, and that is exactly the case that would otherwise put a
+    // periodic I/O burst into a capture nobody is watching.
+    if (benchRunning()) { setLogAuto(hostId, false); return; }
     fetchLogs(hostId);
   }, 5000);
 }

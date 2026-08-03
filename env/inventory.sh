@@ -6,8 +6,15 @@ set -u
 cd "$(dirname "$0")"
 mkdir -p inventory
 
-HOSTS=("${@:-t7000 mini spark}")
-[ $# -eq 0 ] && HOSTS=(t7000 mini spark)
+# Hosts are ARGUMENTS. They used to default to the three machines this was written on, which
+# published their ssh aliases and, on anyone else's laptop, silently probed hosts that do not
+# exist and reported them all unreachable.
+if [ $# -eq 0 ]; then
+  echo "usage: $0 <host> [host ...]        (ssh aliases or addresses)" >&2
+  echo "the same names you registered in the dashboard's Settings drawer" >&2
+  exit 1
+fi
+HOSTS=("$@")
 
 REMOTE_SCRIPT='
 echo "== identity =="; hostname; id

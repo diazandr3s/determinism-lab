@@ -74,16 +74,26 @@ domain.
 
 Each front-end exposes the choices it actually has, in the Source row's ⚙ on the Hosts page:
 
-| Source | Dials |
+| Source | Settings |
 |---|---|
 | **HSB** | transport — `auto` (fastest this machine can do now) / `roce` / `sockets` / `coe` |
-| **Simulated** | transport — `memory` (device memory: the floor) / `pcie` (pinned host → H2D) / `udp` / `tcp` (loopback, so the kernel network stack is in the span); and resolution, which sets the payload |
+| **Simulated** | transport — `memory` (device memory: the floor) / `pcie` (pinned host → H2D) / `udp` / `tcp` (loopback, so the kernel network stack is in the span); resolution, which sets the payload; and **chunk size**, the bytes per datagram on `udp`/`tcp` |
 | **USB** | capture mode — MJPG vs YUYV is a **6× frame-rate difference** at 1080p on the C615 |
 
-These are **staged config, not cabling**: they are captured when you register an experiment, so
-two points can differ by transport alone and the Registered table names which each one used. The
-cabling beside them in the same panel — bridge address, camera port, `/dev/videoN` — stays in the
-registry, because one truth per host is right for it.
+Every one of these is **stored per host** (so a machine comes back the way you left it) *and*
+**captured when you register an experiment** (so a point replays as recorded). Those are separate
+properties and it is worth not merging them: the stored value is the default, the captured value
+is what that row ran with — **including `source`**, so a synthetic point stays synthetic even if
+the host has since been re-cabled. The launcher reads the captured value first, the stored one
+second. True cabling — bridge address, camera port, `/dev/videoN` — is registry-only, because
+replaying a run must not dictate what hardware is plugged in.
+
+**Chunk size is a real axis, not a tuning constant.** It decides how many syscalls a frame costs,
+which separates per-CALL overhead from per-BYTE cost: `0` sends the whole frame in one write (the
+floor for a socket path), `1472` is one Ethernet MTU unfragmented (closest to a real NIC), `8192`
+is the default and is neither — on loopback that is still one datagram, so it reproduces a similar
+*number* of sends and nothing about fragmentation. The gap between one-piece and a small chunk IS
+the cost of packetisation.
 
 `HSB over sockets` is not hypothetical: it is what the Mini does, having no RDMA NIC. Same bridge,
 same sensor, same stream, different wire protocol — which is exactly the comparison
@@ -101,6 +111,26 @@ Two rules. The four sim transports on ONE machine are directly comparable — sa
 graph, same downstream spine. A sim number and a sensor-bridge number are **not**: there is no
 lens, no exposure and no readout on the sim path, so quoting it as sensor latency is wrong even
 though the chart is labelled the same way.
+
+**Measured on an RTX PRO 6000 host at 1920×1080 RGBA @60, 2400 samples after settle** — the shape
+to expect, and one trap:
+
+| transport | photon→memory p50 / p99 / std (ms) |
+|---|---|
+| `memory` | 0.076 / 0.134 / 0.015 |
+| `pcie` | 2.331 / 4.099 / 0.571 |
+| `tcp` | 10.520 / 12.500 / 0.773 |
+| `udp` | collapsed — 127 frames of 11232 |
+
+Read `memory` → `pcie` carefully: `memory` fills on the GPU and `pcie` on the CPU, so most of that
+gap is the fill, not PCIe. **`pcie` vs `udp` vs `tcp` is the clean comparison** — all three pay the
+identical fill.
+
+The UDP collapse is **the host's socket buffer, not the protocol**: `net.core.rmem_max` defaults to
+~208 KB and a 1080p frame is 1013 datagrams, so essentially every frame loses a piece and assembly
+restarts. The app now says so in its log, naming the sysctl. Until it is raised, compare the four
+transports at a payload where all four complete (640×480 does). A row that lost 99% of its frames
+is not a slower measurement of the same thing. See `env/synthetic_udp_capacity.md`.
 
 **Determinism knobs**
 
@@ -184,14 +214,44 @@ matrix. That row shows only a count and an optional label; repeats and samples t
 (1, and 2000 samples after a 10 s settle, ~40 s per point) and are editable later on the
 Experiments page, which is where you are when you actually want to change them.
 
-The Experiments page holds the queue and the results as two tables. **Registered Experiments** is
-the whole lab's queue in the order the driver will take it, with label, repeats and samples
-editable in place — until a point has been measured, after which it is frozen, because a result is
-a record and renaming it would leave the two tables disagreeing. **Start Experiment** sits in that
-section's header and runs every device's queue, one machine at a time; each device is stopped when
-the run finishes. **Results** below fills in as each point completes. The p50 / p99 / std / max
-selector applies to the whole table at once — deliberately, because reading p50 on one row against
-p99 on another is the mistake the page exists to prevent.
+The Experiments page holds the queue and the results as two tables, in registration order, linked:
+hovering a row in either lights its counterparts in the other.
+
+**Registered Experiments** is the whole lab's queue in the order the driver will take it. Label,
+repeats and samples are editable in place until a point has been measured, after which it is
+frozen — a result is a record, and renaming it would leave the two tables disagreeing. Labels
+default to `<device>-<n>`; the Configuration column is the full description, knobs spelled out.
+
+Two run buttons in that header:
+
+- **Start All** — every point on every device, one machine at a time. Each device is stopped when
+  the run finishes.
+- **Start Selected** — only the points ticked in the first column (its header is a *Select All*
+  button). This is also **how you re-measure**: tick a point that has already run and press it.
+
+**Re-running never overwrites.** It captures every repeat again and adds rows alongside the old
+ones, marked `·2`, `·3` for the attempt. That is deliberate — the usual reason to re-run is doubt
+about the very number an overwrite would destroy, and the spread between two identical runs is
+itself a measurement in a lab whose subject is jitter. Use *Clear results* if you want a clean
+table.
+
+**Results** exists from the moment something is registered, one row per outstanding repeat reading
+`n/a`, turning yellow `capturing…` as the driver reaches it. The statistic selector — **p50 / p99 /
+std / max / abs jitter** — applies to the whole table at once, deliberately: reading p50 on one row
+against p99 on another is the mistake the page exists to prevent.
+
+**abs jitter is max − min**, the full observed spread, and it answers a different question from
+std. std is how wide the distribution usually is; abs jitter is how bad it ever got, which is what
+a control loop has to budget for. One 40 ms stall in 2000 frames barely moves std and is exactly
+the event that breaks a real system.
+
+### Reading one run outside the driver
+
+`scripts/span_report.py <run.bin>` prints all four spans of a single finished run — n, p50, p99,
+max, std, plus dropped frames and achieved fps — discarding the same 10 s settle the driver uses.
+It is the right tool when you have launched something by hand and want to know what it cost,
+rather than re-deriving it from the raw records each time. `--skip-seconds` and `--label` adjust
+the window and the heading.
 
 Each row carries its full configuration, source, GPU and **the clock-lock state at the time it was
 taken**, and is flagged `ABORTED`, `SHORT` or `UNLOCKED` when it is not comparable with its

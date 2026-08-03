@@ -13,7 +13,7 @@
 # engine for a model that does not genuinely generalise.
 #
 # Run INSIDE the container on the target host (engines are arch-specific):
-#   ssh t7000 'docker run --rm --gpus all --runtime=nvidia -v ~/determinism-lab:/work \
+#   ssh <device> 'docker run --rm --gpus all --runtime=nvidia -v ~/determinism-lab:/work \
 #     hololink-demo:2.7.0 bash /work/scripts/build_engine_da3.sh'
 set -euo pipefail
 

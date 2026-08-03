@@ -118,25 +118,46 @@ function renderHome(hosts) {
          from this laptop.</p>
       <p class="qmeta">Pick its device family if you know it, or choose <b>Other</b> and the
          dashboard will ask the machine what it is.</p>`;
-  } else if (pending) {
-    next = `<h3>Set Up New Host Device</h3>
-      <p>Use AI agents — skills are provided.<br>
-         <span class="promptline">Example prompt:
-           <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code></span>
-         For more agent prompt examples, refer to README.md.</p>`;
   } else {
     next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>
       <p>Go to <b>Hosts</b> to configure a run and press Start, or <b>Experiments</b> to queue
          A/B comparisons and let the driver work through them.</p>`;
   }
 
+  /*
+   * SET UP A NEW HOST DEVICE — always on the page, not only while something is pending.
+   *
+   * It used to be one branch of the "what next" card, so it vanished the moment every registered
+   * machine was ready. That is exactly backwards: a lab where everything works is the state you
+   * are in when you go to ADD the next machine, and at that moment the instructions for doing so
+   * had disappeared. Adding a device is a standing action, not a phase of onboarding.
+   *
+   * The count still changes the wording -- with something pending it says which -- but the card
+   * and its example prompt are there either way.
+   */
+  const setupCard =
+    `<div class="homecard"><h3>Set Up New Host Device</h3>` +
+    (pending
+      ? `<p><b>${pending} device${pending > 1 ? "s are" : " is"} registered but not yet built.</b>
+           Run the agents below against ${pending > 1 ? "each of them" : "it"}.</p>`
+      : `<p>Adding another machine to the lab: register it in <b>⚙ Settings → Add New Host
+           Device</b>, then bring it up with the agents.</p>`) +
+    `<p>Use AI agents — skills are provided.<br>
+       <span class="promptline">Example prompt:
+         <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code></span>
+       For more agent prompt examples, refer to README.md.</p></div>`;
+
   // No count line above the table: it said "4 devices · 3 ready · 1 needs setup" directly above a
   // table with four rows and a ready/needs-setup pill on each. And no "what this measures"
   // explainer -- that is the README's job, and this page is read every day by people who already
   // know.
-  el.innerHTML =
-    `<div class="homecard"><h3>All Host Devices</h3>${list}</div>
-     <div class="homecard">${next}</div>`;
+  // The setup card comes last on a working lab (you are here to measure, not to onboard) but
+  // FIRST when there is nothing registered at all -- then it is the only thing to do.
+  el.innerHTML = ids.length
+    ? `<div class="homecard"><h3>All Host Devices</h3>${list}</div>
+       <div class="homecard">${next}</div>
+       ${setupCard}`
+    : `<div class="homecard">${next}</div>${setupCard}`;
 }
 
 function render(msg) {

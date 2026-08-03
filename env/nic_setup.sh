@@ -4,13 +4,31 @@
 # Values must match env/hosts.yaml.
 set -eu
 
-HOST="${1:-$(hostname)}"
-case "$HOST" in
-  t7000|zhijinl-igx-thor)  IFACE=enP4p3s0f1np1; HOST_IP=192.168.0.101/24; CAM_IP=192.168.0.3 ;;
-  mini|zhijinl)            IFACE=mgbe0_0;       HOST_IP=192.168.0.102/24; CAM_IP=192.168.0.2 ;;
-  spark|spark-648b)        echo "spark: no HSB link until Config 2 rewire"; exit 0 ;;
-  *) echo "unknown host: $HOST" >&2; exit 1 ;;
-esac
+# PARAMETERS, not a table of the machines this was written on.
+#
+# It used to be a case statement over three hostnames, which published them and exited 1 on anybody
+# else's devkit. This is the FIRST thing run on a new sensor-bridge host, so failing there means
+# failing before the lab has done anything at all.
+#
+# Nothing here is detectable -- the link has no address yet, which is the point of the script -- so
+# these are arguments with the hololink defaults filled in.
+#
+#   IFACE=<nic> ./nic_setup.sh                 the usual case: name the NIC facing the bridge
+#   IFACE=<nic> HOST_IP=... CAM_IP=... ./nic_setup.sh     a bridge on a different subnet
+#
+# `ip -br link` lists the candidates. The HSB-facing one is the port with the cable to the bridge
+# and no other traffic on it.
+IFACE="${IFACE:-${1:-}}"
+HOST_IP="${HOST_IP:-192.168.0.101/24}"   # this host, on the point-to-point link
+CAM_IP="${CAM_IP:-192.168.0.2}"          # the bridge's own address (hololink default)
+if [ -z "$IFACE" ]; then
+  echo "usage: IFACE=<nic facing the sensor bridge> $0" >&2
+  echo "       optionally HOST_IP=<addr/prefix> CAM_IP=<addr>  (default $HOST_IP -> $CAM_IP)" >&2
+  echo >&2
+  echo "Candidate interfaces on this machine:" >&2
+  ip -br link 2>/dev/null | awk '{print "  " $1 "  " $2}' >&2
+  exit 1
+fi
 
 CON="hololink-$IFACE"
 if ! nmcli -t -f NAME con show | grep -qx "$CON"; then

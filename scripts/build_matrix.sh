@@ -29,7 +29,12 @@
 
 set -uo pipefail
 
-HOST="${1:-${BUILD_HOST:-spark}}"
+# No default: a build host is a real machine somebody has to name. It used to default to one
+# of ours, which on another lab means an ssh failure with a confusing hostname in it.
+HOST="${1:-${BUILD_HOST:-}}"
+if [ -z "$HOST" ]; then
+  echo "usage: $0 <host>   (or BUILD_HOST=<host> $0)" >&2; exit 1
+fi
 IMAGE="${IMAGE:-hololink-demo:2.7.0}"
 JOBS="${JOBS:-6}"
 

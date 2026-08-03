@@ -619,4 +619,27 @@ assert(/2\.10/.test(body.innerHTML),
 ctx.setExpStat("p50");
 console.log("ok  abs jitter is computed from both ends of the distribution");
 
+// --- 11. Home: the setup card is ALWAYS there -------------------------------------------------
+// It used to be one branch of the "what next" card, so it disappeared the moment every registered
+// machine was ready -- which is exactly the state you are in when you go to add the next one.
+const HB = mkEl("home-body");
+const RH = ctx.renderHome;
+RH({});                                                   // empty lab
+assert(/Set Up New Host Device/.test(HB.innerHTML), "empty lab must offer setup");
+assert(/No devices registered yet/.test(HB.innerHTML), "...and say the lab is empty");
+
+HB.dataset.key = "";
+RH({1: {profile: {name: "A", setup_complete: false, device_family: "IGX Thor T7000"}}});
+assert(/Set Up New Host Device/.test(HB.innerHTML), "a pending device must offer setup");
+assert(/registered but not yet built/.test(HB.innerHTML), "...and name the pending count");
+
+HB.dataset.key = "";
+RH({1: {profile: {name: "A", setup_complete: true, device_family: "IGX Thor T7000"}}});
+assert(/Set Up New Host Device/.test(HB.innerHTML),
+       "a FULLY READY lab must still offer setup -- that is when you add the next machine: "
+       + HB.innerHTML.slice(-300));
+assert(/is set up/.test(HB.innerHTML), "...alongside the all-ready message");
+assert(/Add New Host\s+Device/.test(HB.innerHTML), "...and point at where to register it");
+console.log("ok  the Home page always offers Set Up New Host Device");
+
 console.log("\nall renderExperiments checks passed");

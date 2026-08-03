@@ -34,12 +34,27 @@
 #   ./install_ptp_service.sh          # run ON the devkit
 set -eu
 
-HOST="${1:-$(hostname)}"
-case "$HOST" in
-  t7000|zhijinl-igx-thor)  IFACE=enP4p3s0f1np1 ;;
-  mini|zhijinl)            IFACE=mgbe0_0 ;;
-  *) echo "unknown host: $HOST -- add its HSB-facing interface here" >&2; exit 1 ;;
-esac
+# WHICH INTERFACE FACES THE BRIDGE.
+#
+# Detected, not tabulated. This used to be a case statement listing the hostnames of the three
+# machines it was developed on, which meant it published those names and hard-failed on anyone
+# else's devkit with "add its HSB-facing interface here" -- an instruction to edit a script you
+# have just been told to run.
+#
+# The bridge sits on a dedicated point-to-point link and answers on 192.168.0.2 by default, so the
+# route to it names the interface. That is the same question the script was answering by hand, and
+# the kernel already knows the answer.
+#
+# IFACE=... overrides, for a bridge on a different subnet or a host with an unusual routing table.
+HSB_IP="${HSB_IP:-192.168.0.2}"
+IFACE="${IFACE:-$(ip -o route get "$HSB_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')}"
+if [ -z "${IFACE:-}" ]; then
+  echo "could not work out which interface faces the sensor bridge at $HSB_IP." >&2
+  echo "Is the cable in and the link configured? Check with:  ip -br addr" >&2
+  echo "Then re-run as:  IFACE=<interface> $0        (or HSB_IP=<addr> $0)" >&2
+  exit 1
+fi
+echo "sensor bridge at $HSB_IP is reachable via $IFACE"
 
 CONF=/etc/linuxptp/hsb-ptp.conf
 sudo mkdir -p /etc/linuxptp

@@ -4,7 +4,10 @@
 set -u
 cd "$(dirname "$0")"
 HOSTS=("${@:-}")
-[ -z "${HOSTS[0]}" ] && HOSTS=(t7000 mini)
+# No default host list: see the note in inventory.sh.
+if [ ${#HOSTS[@]} -eq 0 ] || [ -z "${HOSTS[0]}" ]; then
+  echo "usage: $0 <host> [host ...]" >&2; exit 1
+fi
 
 FAIL=0
 for h in "${HOSTS[@]}"; do

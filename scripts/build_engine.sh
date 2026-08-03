@@ -19,7 +19,7 @@
 #
 # Run INSIDE the hololink-demo:2.7.0 container on the target host (needs the GPU:
 # engines are arch-specific — build on the box that will run it).
-#   ssh t7000 'docker run --rm --gpus all --runtime=nvidia -v ~/determinism-lab:/work \
+#   ssh <device> 'docker run --rm --gpus all --runtime=nvidia -v ~/determinism-lab:/work \
 #     hololink-demo:2.7.0 bash /work/scripts/build_engine.sh --gpu-target dgpu'
 #
 # Output: /work/models/depth_anything_v2_vits_<target>.engine (+ the intermediate ONNX)

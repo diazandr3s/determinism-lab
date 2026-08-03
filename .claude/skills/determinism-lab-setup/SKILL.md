@@ -200,6 +200,23 @@ ssh <host> 'systemctl is-enabled determinism-clocks.service
 rather than near it, are what tell you the lock took. A service that is `enabled` proves only that
 it will run at boot.
 
+## 5a. Bring up the sensor-bridge NIC — sensor-bridge hosts only
+
+Before PTP, the link itself: static address, host route to the bridge, MTU 4096, 4096 rx ring.
+Nothing here is detectable, because the link has no address yet — that is what the script sets up —
+so the interface is an argument.
+
+```bash
+ssh <host> 'ip -br link'                        # find the port cabled to the bridge
+ssh <host> 'IFACE=<nic> bash -s' < determinism-lab/env/nic_setup.sh
+```
+
+Defaults are the hololink ones (`192.168.0.101/24` toward a bridge at `192.168.0.2`); override
+with `HOST_IP=` and `CAM_IP=` for a bridge on a different subnet. Run with no `IFACE` and it lists
+the candidate interfaces rather than guessing.
+
+Skip this entirely on USB and synthetic hosts — they have no bridge link.
+
 ## 5b. Install PTP as a real service — on sensor-bridge hosts
 
 The bridge stamps every frame from a clock a host supplies over PTP. If nothing disciplines that
@@ -208,6 +225,11 @@ clock, `photon→memory` becomes a slowly-growing fiction while every other numb
 ```bash
 ssh <host> 'bash ~/determinism-lab/scripts/install_ptp_service.sh'
 ```
+
+It finds the bridge-facing interface by asking the kernel for the route to `192.168.0.2`, so it
+needs no per-machine table. If your bridge is elsewhere, or the routing table is unusual:
+`HSB_IP=<addr>` or `IFACE=<nic>`. It writes `/etc/linuxptp/hsb-ptp.conf` itself — the copy in
+`env/ptp/` is a reference, not an input.
 
 This installs `hsb-ptp4l` and `hsb-phc2sys` as **real** systemd units with `Restart=always` and
 boot persistence. They were previously started with `systemd-run --collect`, which creates
@@ -223,6 +245,25 @@ ssh <host> 'sudo journalctl -u hsb-phc2sys -n 3 --no-pager -o cat'   # want "s2"
 **With two bridge hosts, run only one at a time.** They end up in one PTP domain and BMCA elects a
 single grandmaster for both, so the other host silently measures against a clock it does not
 control. See `env/ptp_two_hosts_one_bridge.md`.
+
+## What a ready machine actually has
+
+Everything below is produced by this skill or the two either side of it. If a host misbehaves,
+check the list before debugging anything subtler — a missing item here looks like a mystery.
+
+| Artifact | Made by | Needed for |
+|---|---|---|
+| Registry entry | dashboard Settings → Add New Host Device (`determinism-lab-start-here`) | anything at all; nothing else knows the machine exists |
+| Container image `hololink-demo:2.7.0` | `determinism-lab-onboard` | every run |
+| `~/determinism-lab/src` + `build/` | this skill, steps 1–3 | every run |
+| TensorRT engines under `models/` | `determinism-lab-build-engines` | only the AI workload; the bare pipeline runs without them |
+| Locked GPU clocks (`clock-lock` service) | step 5 | comparable numbers; without it results carry an UNLOCKED flag |
+| NIC on the bridge link | step 5a | sensor-bridge hosts only |
+| `hsb-ptp4l` + `hsb-phc2sys` services | step 5b | sensor-bridge hosts only — and photon→memory is fiction without them |
+| `results/` on the device | created by the app | the dashboard tails these files |
+
+USB and synthetic hosts need neither 5a nor 5b. A **synthetic** host needs nothing cabled at all,
+which is what makes it the way to prove a bare devkit works end to end.
 
 ## 6. Confirm it runs
 

@@ -48,6 +48,9 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Set DETERMINISM_LAB_GPU_POLL=0 to silence the 5 s host probe. For MEASURING the
 # dashboard's own footprint -- see env/dashboard_footprint_on_measured_hosts.md.
 GPU_POLL_ENABLED = os.environ.get("DETERMINISM_LAB_GPU_POLL", "1") != "0"
+# Quiet capture: benchmark points measure with this host's live stream down. On by
+# default; =0 restores the streamed path, for measuring what that path costs.
+QUIET_CAPTURE = os.environ.get("DETERMINISM_LAB_QUIET_CAPTURE", "1") != "0"
 
 # ---------------------------------------------------------------------------------------------
 # QUIET CAPTURE: hosts whose live stream is suspended because a benchmark point is being measured.
@@ -931,10 +934,13 @@ BENCH = bench.Bench(launch=lambda hid, act, cfg: launch(hid, act, cfg),
                     host_state=host_view,
                     # Quiet capture: the stream comes down for the length of a benchmark point and
                     # the samples are read from the run file afterwards. See _QUIET above.
-                    quiet=(quiet_begin, quiet_end),
-                    read_records=lambda hid: read_run_file(
+                    quiet=(quiet_begin, quiet_end) if QUIET_CAPTURE else None,
+                    # DETERMINISM_LAB_QUIET_CAPTURE=0 falls back to the streamed path, which is
+                    # what the A/B that justifies this feature compares against. Not a tuning
+                    # knob: the streamed path is measurably noisier on the device.
+                    read_records=(lambda hid: read_run_file(
                         HOSTS[hid][0], run_file_path(HOSTS[hid][0], HOSTS[hid][1], hid))
-                        if hid in HOSTS else [],
+                        if hid in HOSTS else []) if QUIET_CAPTURE else None,
                     # Resolved per export, not cached: the registry is the one place a device's
                     # name lives, and renaming one in Settings has to reach the CSV too.
                     host_name=lambda hid: getattr(platform_profile.profiles().get(hid), "name",

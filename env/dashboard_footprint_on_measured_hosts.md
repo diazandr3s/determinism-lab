@@ -93,6 +93,43 @@ Two things that had to be got right:
 - **The window is timed, not counted.** With nothing streaming there is no live sample count, so
   the driver waits `samples/60 × 2 + 15 s` and reports a short capture as short rather than hanging.
 
+### The A/B through the driver — it did not reproduce the benefit
+
+Run 2026-08-04 with the host verified idle (no coding session, load from kernel threads only,
+NoMachine constant across both). Same registered point, order QUIET, STREAMED, STREAMED, QUIET:
+
+| statistic | QUIET | STREAMED | delta |
+|---|---|---|---|
+| compute p50 | 0.500, 0.531 | 0.451, 0.481 | **+0.050 (quiet is worse)** |
+| compute p99 | 1.403, 1.526 | 1.355, 1.390 | **+0.092 (quiet is worse)** |
+| compute max | 1.677, 2.006 | 1.792, 1.958 | −0.034 (overlaps) |
+
+**Quiet capture measured slightly HIGHER, not lower.** There is no mechanism by which removing an
+SSH stream from the device makes its critical path slower, so the honest reading is not "quiet
+capture is harmful" — it is that **something else dominates and n=2 is far too few to see through
+it.** A 0.05 ms difference is well inside the drift this machine shows between runs.
+
+### This casts doubt on the isolation that motivated the change
+
+Condition A yesterday (0.383, 0.418) is **below everything measured today** (0.451–0.531),
+*including* today's streamed runs. A was the only condition with no dashboard attached — but it was
+also measured at a different time, on a host that had a coding session running at some point that
+day. The isolation's headline claim, that `tail -f` costs ~0.10 ms on compute p50, rests on
+comparing A against B and C, and if A's runs sat in a quieter moment than B's and C's for reasons
+unrelated to the dashboard, the attribution is an artefact of when each condition happened to run.
+
+**What is actually established:**
+
+- `journalctl` vs `tail` on a file: 0.18 s wall / 0.06 s CPU vs unmeasurable. Directly timed on the
+  device, not inferred from latency. That one stands.
+- The quiet-capture mechanism works: the stream is verifiably down during the capture window.
+- **Nothing about how much the stream costs.** That number needs the A/B/C isolation re-run now,
+  on a host confirmed idle, with more than two runs per condition and the conditions interleaved.
+
+Until then, quiet capture is a mechanism with an unproven benefit. It is cheap and it is tested,
+but it should not be described as "removes ~0.1 ms from published numbers", because that figure is
+no longer supported.
+
 ### What is NOT yet established
 
 A driven point measured this way reports compute p50 ≈ 0.538 ms — close to the *streamed*

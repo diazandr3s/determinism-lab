@@ -80,6 +80,36 @@ If `docker` needs sudo, add the user to the `docker` group. If sudo prompts, add
 rule. Do not work around these later with interactive prompts — the launcher runs detached and
 cannot answer them.
 
+## 1b. Software prerequisites — check every one, install none
+
+`discover_platform.sh` reports these in its **software prerequisites** block. Read them before
+building anything: each failure below lands far from its cause, which is what makes them worth a
+deliberate check rather than discovery-by-crash.
+
+| Requirement | Why | Symptom if missing |
+|---|---|---|
+| NVIDIA driver, recent enough for the container's CUDA | The image ships its own CUDA runtime; the driver must be **at least** as new | A CUDA error inside the app, saying nothing about the driver |
+| `nvidia-container-toolkit` registered as a Docker runtime | Everything runs `docker run --runtime=nvidia` | `could not select device driver "nvidia"` — the most common blocker on a fresh machine |
+| Docker, user in the `docker` group | The launcher runs detached and cannot answer a sudo prompt | Hangs or permission errors from a run nobody can see |
+| Passwordless `sudo` | `systemd-run` for the app unit, `pmc` for PTP checks | Same |
+| Python 3 on the device | The probes and the engine scripts | Probe returns nothing |
+| ~40 GB free | Image plus TensorRT engines | A half-built image that still lists in `docker images` |
+| `v4l-utils` — USB hosts only | Identifying which `/dev/videoN` actually captures | The camera probe cannot enumerate modes |
+
+**Report and stop; do not install, upgrade or reconfigure.** This is a bench machine, and every
+item above is somebody's decision:
+
+- A **driver upgrade** can require a reboot, can break a working container image, and on a devkit
+  can mean re-flashing. Never do it unprompted. Say which version is present, which is needed,
+  and let the user decide.
+- Installing the container toolkit, adding a `docker` group membership or writing a NOPASSWD sudo
+  rule all change the machine's security posture. Propose the exact command; let the user run it
+  or approve it.
+- The one exception is anything **inside** the container image, which is ours and rebuildable.
+
+If a prerequisite is missing, that is a finding to hand back — not a task to complete on the way
+past.
+
 ## 2. Discover the platform
 
 **Never assume from the model name.** Two machines with the same marketing name can differ in
@@ -101,14 +131,50 @@ It reports, and you should read every line:
 | `tegra_capture_coe` + `/dev/coe-chan-*` | Whether CoE is possible at all |
 | NIC that routes to the sensor bridge | The interface CoE binds to; also tells you the bridge is reachable |
 | X socket in `/tmp/.X11-unix` | Whether the Holoviz viewers can run, or the host is headless |
+| `/dev/video*` present | Whether a USB camera is attached — see the capture-path ladder below |
+| Sensor bridge announcing | Whether a bridge is actually on the cable. Needs the image, so it is `cannot tell yet` on a first pass |
 | RT kernel (`PREEMPT_RT` in `uname -v`) | Whether knob K1 does anything or degrades to plain pinning |
 
 Record the answers. They become the machine's entry in the smoke test and the dashboard.
 
-## 3. Understand the capture path you are onboarding
+## 3. Choose the capture path — by probing, not by asking
 
-Pick the front-end this machine will use. They are not interchangeable and each has a
-prerequisite:
+`discover_platform.sh` answers this directly, in its **capture sources present right now** block.
+Work down the ladder and take the first that applies:
+
+```
+sensor bridge: ANNOUNCING at <ip>   ->  roce      (the bridge is really there, on this port)
+usb camera:    nodes /dev/videoN    ->  v4l2      (a camera is really attached)
+neither                             ->  sim       (nothing is attached; measure the machine)
+```
+
+Three rules about that ladder, each of which has cost time here:
+
+- **"Announcing" is the test for a bridge, not "an RDMA NIC exists."** They are independent. A
+  machine can have a ConnectX with nothing on the other end, and a machine with no RDMA NIC at all
+  can still take the same bridge over UDP sockets. Only enumeration answers "is a bridge on this
+  cable", and it needs the image, so the honest answer before the image build is *"cannot tell
+  yet"* — re-run the probe afterwards rather than assuming.
+- **A `/dev/videoN` is not necessarily a camera you can capture from.** A UVC device exposes
+  several nodes with the same name and only one enumerates formats. Report what you found and let
+  the dashboard's own camera probe pick the node; do not hand-pick one.
+- **Recommend, never silently select.** Tell the user what you found and which front-end follows
+  from it, and let them confirm — especially when falling back to `sim`. A host that quietly
+  measured manufactured frames instead of its sensor would produce numbers that look entirely
+  real, which is why nothing in this system picks `sim` on its own.
+
+Set the choice in the dashboard: **Hosts → the device's tab → App Configuration → Source**. The ⚙
+beside it holds that front-end's own settings, and the Home page's *Set Up New Host Device* card
+has the agent prompts.
+
+Falling back to `sim` is not a consolation prize. It is the normal state of a devkit on a desk,
+and it exercises the measurement spine, the kernels, the knobs and the benchmark driver
+identically — everything except the sensor is genuinely under test. Switch later by changing one
+field.
+
+### What each front-end needs
+
+They are not interchangeable and each has a prerequisite:
 
 - **RoCE (RDMA)** — needs an RDMA NIC cabled to a sensor bridge, *and* an image built with the
   RDMA userspace. Fastest ingest.
@@ -120,8 +186,7 @@ prerequisite:
 - **V4L2 (USB webcam)** — needs nothing but a webcam. Use it to get a machine measuring on day
   one, before any sensor bridge is wired.
 - **Simulated (`sim`)** — needs *nothing at all*. The app manufactures the frames, at a size and
-  over a transport you choose (`memory`, `pcie`, `udp`, `tcp`). Set it in **Settings → the
-  device's card → Input**, or `SOURCE=sim` on the command line.
+  over a transport you choose (`memory`, `pcie`, `udp`, `tcp`). Set it in **Hosts → App Configuration → Source**, or `SOURCE=sim` on the command line.
 
 **A machine with nothing plugged into it is still worth onboarding.** That is the normal state of
 a devkit on a desk, and `sim` is the answer: the measurement spine, the kernels, the knobs and the

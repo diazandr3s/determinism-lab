@@ -475,8 +475,8 @@ function mkPane(hostId) {
           <label class="qmeta"><input type="checkbox" id="logauto-${hostId}"
                  onchange="setLogAuto(${hostId}, this.checked)"> auto-refresh (5 s)</label>
           <select class="sel" id="loglines-${hostId}" onchange="fetchLogs(${hostId})">
-            <option value="200">last 200 lines</option>
-            <option value="500" selected>last 500 lines</option>
+            <option value="200" selected>last 200 lines</option>
+            <option value="500">last 500 lines</option>
             <option value="2000">last 2000 lines</option>
           </select>
           <span class="spacer"></span>
@@ -530,7 +530,17 @@ function setLogAuto(hostId, on) {
   delete logTimers[hostId];
   // 5 s, not the stream's cadence. A journal is read to watch something unfold over seconds, and
   // anything faster is an ssh per tick for text that has not changed.
-  if (on) logTimers[hostId] = setInterval(() => fetchLogs(hostId), 5000);
+  if (!on) return;
+  logTimers[hostId] = setInterval(() => {
+    // Not while the tab is in the background, and not for a device whose pane is not on screen.
+    // An interval keeps firing in a hidden tab, and an ssh every 5 s for output nobody can see is
+    // load on the machine being measured.
+    if (document.hidden) return;
+    const sec = document.getElementById(`logsec-${hostId}`);
+    if (!sec || !sec.open) return;
+    if (activeHost !== null && activeHost !== hostId) return;
+    fetchLogs(hostId);
+  }, 5000);
 }
 
 async function fetchLogs(hostId) {
@@ -547,6 +557,13 @@ async function fetchLogs(hostId) {
     const res = await fetch(`/logs?host_id=${hostId}&lines=${lines}`);
     const j = await res.json();
     if (j && j.ok) {
+      // NOTHING NEW -> NO DOM WRITE. Between runs the journal does not move, so an auto-refresh
+      // would otherwise replace a few thousand lines of identical text every 5 s and force a full
+      // relayout of the pane for no change at all. This is the common case, not the rare one.
+      if (pre.dataset.loaded && pre.textContent === (j.text || "(empty)")) {
+        if (when) when.textContent = new Date().toLocaleTimeString() + " · unchanged";
+        return;
+      }
       // Was the view pinned to the bottom before this repaint? If so, keep it there -- that is
       // what "follow the log" means. If the user has scrolled up to read something, leave them
       // where they are; yanking them back is the thing that makes a live log unusable.

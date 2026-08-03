@@ -664,7 +664,18 @@
   .logbar label { display: flex; align-items: center; gap: 4px; }
   /* Fixed height with its own scroll, so a 2000-line journal cannot push the charts off the page
      -- the whole point of putting it below them is that they stay where they are. */
+  /* CONTAINED. Without this, a few thousand lines of text in the same pane as the charts make
+     every layout pass more expensive -- and uPlot lays out at ~13 Hz, so the cost lands on the
+     one thing this page exists to show. `contain: content` tells the browser that nothing inside
+     can affect geometry outside it, so log churn cannot invalidate the charts' layout. */
+  .logsec { contain: content; }
+  /* `pre` + horizontal scroll, NOT pre-wrap + word-break. Wrapping thousands of long lines is a
+     per-character layout computation repeated on every reflow, and it was the expensive half of
+     this view. A log wants horizontal scroll anyway: wrapping a 400-column docker command line
+     into 6 rows is not easier to read.
+     `content-visibility: auto` lets the browser skip laying out the lines scrolled out of view. */
   .logpre { max-height: 340px; overflow: auto; background: #0b0f14; border: 1px solid var(--edge);
             border-radius: 7px; padding: 10px 12px; margin: 0;
             font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
-            color: #c9d1d9; white-space: pre-wrap; word-break: break-word; }
+            color: #c9d1d9; white-space: pre; overflow-x: auto;
+            content-visibility: auto; contain-intrinsic-size: auto 340px; }

@@ -264,4 +264,86 @@ csv_text = b4.csv()
 assert "Renamed Box-1" in csv_text, "an auto label must be resolved into the CSV:\n" + csv_text
 print("ok  the CSV resolves auto labels instead of exporting an empty cell")
 
+# --- one dead device must not cost you the run, or leave the others running -------------------
+#
+# Both halves of this were observed on the bench: two points ran on the first device, the second
+# device never came up for its priming start, and the driver returned -- abandoning every
+# remaining point AND skipping the loop that stops the machines it had started. The first device
+# was left running the last configuration, which is usually the AI antagonist at full tilt.
+launches2 = []
+runs2 = {1: None, 2: None}
+started2 = {1: None, 2: None}
+seq2 = [0]
+
+def launch2(host_id, action, config):
+    launches2.append((host_id, action))
+    if host_id == 2 and action in ("start", "restart"):
+        return                      # device 2 never comes up, whatever it is asked
+    seq2[0] += 1
+    runs2[host_id] = f"r{seq2[0]}"
+    started2[host_id] = time.time()
+
+def host_state2(host_id):
+    return {"run_id": runs2[host_id], "status": "live" if runs2[host_id] else "down",
+            "run_started_at": started2[host_id], "clocks": {"locked": True},
+            "source": "sim", "gpu": "fake", "graphics_enabled": False}
+
+b6 = B.Bench(launch2, host_state2, str(pathlib.Path(tmp) / "dead"),
+             host_name=lambda hid: f"h{hid}")
+b6.register(1, {"kernel": "roi"}, "good-1", repeats=1, samples=4)
+b6.register(2, {"kernel": "roi"}, "dead-1", repeats=1, samples=4)
+b6.register(2, {"kernel": "roi"}, "dead-2", repeats=1, samples=4)
+b6.register(1, {"kernel": "roi"}, "good-2", repeats=1, samples=4)
+
+ok, err = b6.start([1, 2])
+assert ok, err
+deadline = time.time() + 40
+while b6.run["active"] and time.time() < deadline:
+    for hid in (1, 2):
+        cap = b6.capture_for(hid, runs2[hid])
+        if cap:
+            cap.feed(1, 0, 1.0, 0.5, None, None, time.time())
+    time.sleep(0.02)
+assert not b6.run["active"], "the run never finished: %r" % (b6.run,)
+
+# Device 1's points BOTH ran, even though device 2 is interleaved between them.
+got = {(r["host_id"], r["label"]): r for r in b6.results}
+for lbl in ("good-1", "good-2"):
+    r = got.get((1, lbl))
+    assert r and not r.get("aborted"), f"{lbl} should have measured cleanly: {r}"
+print("ok  a dead device does not abandon the other device's points")
+
+# Device 2's points are RECORDED as failures with a reason, not silently missing -- a row you can
+# see beats a gap you have to notice.
+for lbl in ("dead-1", "dead-2"):
+    r = got.get((2, lbl))
+    assert r is not None, f"{lbl} must appear as a failed row, not vanish"
+    assert r.get("aborted"), f"{lbl} must carry a reason: {r}"
+assert "priming" in got[(2, "dead-1")]["aborted"], got[(2, "dead-1")]["aborted"]
+assert "skipped" in got[(2, "dead-2")]["aborted"], got[(2, "dead-2")]["aborted"]
+print("ok  a dead device's points are recorded as failures, with reasons")
+
+# And EVERY machine the run started is stopped, including on this failure path.
+assert ("stop" in [a for h, a in launches2 if h == 1]), \
+    "device 1 must be stopped even though device 2 killed the run: %r" % (launches2,)
+assert b6.run["phase"] == "done", \
+    "the run finished -- one unplugged device does not make the others' results a failure: %r" % (b6.run,)
+assert "skipped" in b6.run["message"], b6.run["message"]
+print("ok  every started device is stopped, on the failure path too")
+
+# The same guarantee when the USER stops a run mid-flight.
+b7 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "userstop"), host_name=lambda hid: "h")
+b7.register(1, {"kernel": "roi"}, "x", repeats=8, samples=100000)
+launches.clear()
+b7.start([1])
+time.sleep(0.5)
+b7.stop()
+deadline = time.time() + 20
+while b7.run["active"] and time.time() < deadline:
+    time.sleep(0.05)
+assert not b7.run["active"], "stop did not end the run"
+assert ("stop" in [a for h, a in launches if h == 1]), \
+    "a user stop must also stop the device: %r" % (launches,)
+print("ok  a user stop also stops the device it started")
+
 print("\nall bench driver checks passed")

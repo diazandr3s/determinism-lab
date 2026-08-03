@@ -46,6 +46,27 @@ EXPANDER="${EXPANDER:-1}"
 # Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline);
 # "sim" = synthetic frames, for a machine with neither attached.
 SOURCE="${SOURCE:-roce}"
+# REFUSE A SOURCE THIS SCRIPT DOES NOT KNOW, rather than falling through to the bridge branch.
+#
+# The dispatch below is `if v4l2 / elif sim / else roce`, so ANY unrecognised value lands on the
+# sensor bridge. That is not hypothetical: a DGX Spark running a stale copy of this file -- one
+# predating the synthetic front-end -- was sent SOURCE=sim by the dashboard, fell through to the
+# bridge branch, and died with "Device with 192.168.0.3 not found." on a machine that has no
+# bridge and never had one. The registry said sim, the experiment had captured sim, and the only
+# thing that disagreed was a script nobody had redeployed.
+#
+# Failing here names the actual problem in one line. Falling through produces a confusing error
+# about hardware that was never involved, and on a machine that DOES have a bridge it would be
+# worse: a silent measurement of the wrong front-end.
+case "$SOURCE" in
+  roce|v4l2|sim) ;;
+  *)
+    echo "run_app.sh: unknown SOURCE='$SOURCE' (expected roce | v4l2 | sim)." >&2
+    echo "If the dashboard sent a source this script does not list, this copy is out of date --" >&2
+    echo "re-run determinism-lab-setup to sync scripts/ to this device." >&2
+    exit 2
+    ;;
+esac
 # Synthetic front-end dials. Two axes, because they are the two things that decide what ingest
 # costs: how much data, and what carries it.
 #   SIM_TRANSPORT  memory (floor) | pcie (H2D staging) | udp | tcp (kernel network stack)
@@ -78,11 +99,16 @@ mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; 
 
 # WHERE THE APP'S OUTPUT GOES, as a plain file.
 #
-# It still goes to journald as well, as any systemd unit's output does -- but READING it back from
-# journald is what costs the measured host: `journalctl -n 200` is 0.18 s wall and 0.06 s of CPU on
-# an IGX Thor, because journald decodes a binary journal and a sudo is forked to do it. `tail -n
-# 200` on this file is below the resolution of /usr/bin/time. Same text, ~60x less disturbance to
-# the machine whose latency tail is the thing being measured.
+# StandardOutput=append REPLACES journal capture, it does not duplicate it: from here on the app's
+# own output is in THIS FILE and `journalctl -u critical-path` shows only systemd's lines about
+# starting and stopping the unit. (An earlier version of this comment claimed both; it was wrong,
+# and it was wrong in the direction that sends someone to an empty journal while debugging.)
+#
+# That trade is deliberate. Reading the journal is what costs the measured host: `journalctl -n
+# 200` is 0.18 s wall and 0.06 s of CPU on an IGX Thor, because journald decodes a binary journal
+# and a sudo is forked to do it. `tail -n 200` on this file is below the resolution of
+# /usr/bin/time -- same text, ~60x less disturbance to the machine whose latency tail is the thing
+# being measured.
 #
 # Defined here, AFTER HOME_DIR: under `set -u` a forward reference is not a wrong path, it is an
 # immediate abort.

@@ -419,8 +419,11 @@ class Bench:
                 self.run.update(kw)
 
     def _drive(self, points):
+        # Which machines this run actually started. Owned here rather than inside _drive_inner so
+        # the `finally` below can stop them WHATEVER happened -- see the note on that block.
+        primed = set()
         try:
-            self._drive_inner(points)
+            self._drive_inner(points, primed)
         except Exception as exc:  # a crashed driver must not look like a finished one
             import traceback
             traceback.print_exc()
@@ -428,13 +431,27 @@ class Bench:
         finally:
             for host_id in {p[0] for p in points}:
                 self._captures.pop(host_id, None)
+            # STOP EVERY MACHINE THIS RUN STARTED, on every exit path.
+            #
+            # This used to sit at the end of _drive_inner, after the point loop -- so it ran only
+            # when the run finished normally. Every early return skipped it: a failed priming, a
+            # user pressing Stop, an exception. The observed consequence was a device left running
+            # after the driver had given up on a LATER host, which is the AI antagonist loading a
+            # GPU indefinitely with nobody watching. That is the exact failure the loop was written
+            # to prevent, defeated by where it was written.
+            for host_id in sorted(primed):
+                try:
+                    self._launch(host_id, "stop", {})
+                except Exception:  # noqa: BLE001 - a failed stop must not lose the results
+                    import traceback
+                    traceback.print_exc()
             with self._lock:
                 if self.run:
                     self.run["active"] = False
                 self._save()
 
-    def _drive_inner(self, points):
-        primed = set()
+    def _drive_inner(self, points, primed):
+        dead = set()   # hosts whose priming failed; their remaining points are skipped
         for i, (host_id, exp, repeat) in enumerate(points):
             if self._stop.is_set():
                 self._set(active=False, phase="stopped", message="stopped by user")
@@ -452,6 +469,13 @@ class Bench:
             # away, and measure only warm restarts from then on. Once per HOST, not once per run:
             # a queue spanning three machines needs three primings, and using the first machine's
             # would leave the other two with a cold row at the top of their block.
+            # A machine whose priming failed is skipped for the REST of the run, with a failure
+            # row per point so the table says why rather than silently missing them.
+            if host_id in dead:
+                self._record_failure(host_id, exp, repeat,
+                                     "skipped: this device never came up for its priming start")
+                continue
+
             if host_id not in primed:
                 primed.add(host_id)
                 if not self._running(host_id):
@@ -459,9 +483,18 @@ class Bench:
                               message="cold start (discarded) so every point is warm")
                     self._launch(host_id, "start", exp["config"])
                     if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
-                        self._set(active=False, phase="failed",
-                                  message="the app never came up for the priming start")
-                        return
+                        # SKIP THIS HOST, do not abandon the run.
+                        #
+                        # It used to `return`, which threw away every remaining point on every
+                        # OTHER machine too -- so one unplugged webcam on the third device cost
+                        # you the whole matrix, including hosts that were working perfectly. The
+                        # warm-restart failure a few lines below has always recorded and carried
+                        # on; priming simply never got the same treatment.
+                        dead.add(host_id)
+                        self._record_failure(
+                            host_id, exp, repeat,
+                            "the app never came up for the priming start")
+                        continue
                     self._set(phase="launching", message="")
             prev_run = (self._host_state(host_id) or {}).get("run_id")
             self._launch(host_id, "restart", exp["config"])
@@ -502,19 +535,15 @@ class Bench:
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
 
-        # STOP every machine this run touched. It used to leave the last configuration running,
-        # on the theory that you would want to watch its charts -- but the last configuration is
-        # usually the AI antagonist at full tilt, so the practical effect was a device left loading
-        # its GPU indefinitely after an unattended run finished. Whoever wants it running can press
-        # Start; nobody wants it running by accident.
-        for host_id in sorted(primed):
-            try:
-                self._launch(host_id, "stop", {})
-            except Exception:  # noqa: BLE001 - a failed stop must not lose the results
-                import traceback
-                traceback.print_exc()
+        # Stopping the devices is _drive's `finally`, not here: it has to happen on the paths that
+        # never reach this line either.
+        #
+        # "done" even when a host was skipped -- the run DID finish, and the failures are rows in
+        # the table with reasons on them. Calling the whole run failed because one device was
+        # unplugged would misdescribe the other devices' results, which are perfectly good.
+        note = (f"; {len(dead)} device(s) skipped — see the failed rows" if dead else "")
         self._set(active=False, phase="done", index=len(points),
-                  message=f"finished; {len(primed)} device(s) stopped")
+                  message=f"finished; {len(primed)} device(s) stopped{note}")
 
     def _running(self, host_id):
         return (self._host_state(host_id) or {}).get("status") == "live"

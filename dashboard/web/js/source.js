@@ -209,6 +209,7 @@ function bridgeIcon(hostId, b) {
  * address was being maintained by hand at all.
  */
 function openSourceCfg(hostId) {
+  srcCfgBegin(hostId, "hsb");
   const p = profileOf(hostId) || {};
   const d = (ui[hostId] || {}).desired || {};
   const b = (last[hostId] || {}).bridge || {};
@@ -299,6 +300,9 @@ function cameraIcon(hostId, c) {
 }
 
 function openCamCfg(hostId) {
+  // Not re-snapshotted when camDetect() redraws the panel: that would make the detected mode
+  // the new baseline, so Close would keep it. Detection fills the form; Save commits it.
+  if (!srcCfgUndo || srcCfgUndo.hostId !== hostId) srcCfgBegin(hostId, "usb");
   const p = profileOf(hostId) || {};
   const v = p.video || {};
   const c = (last[hostId] || {}).camera || {};
@@ -363,6 +367,7 @@ async function camSave(hostId) {
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  srcCfgCommit();
   if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
@@ -393,6 +398,7 @@ async function camDetect(hostId) {
 const SIM_RES = [[640, 480], [1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 
 function openSimCfg(hostId) {
+  srcCfgBegin(hostId, "sim");
   const p = profileOf(hostId) || {};
   const d = (ui[hostId] || {}).desired || {};
   const sim = p.sim || {};
@@ -476,6 +482,7 @@ async function simSave(hostId) {
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  srcCfgCommit();
   if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
   if (panes[hostId]) panes[hostId].lastCtlKey = null;
   refresh(hostId);
@@ -511,7 +518,52 @@ function setIngest(hostId, which, value) {
   refresh(hostId);
 }
 
-function closeSourceCfg() { document.getElementById("srccfg").hidden = true; }
+/*
+ * THE PANEL IS A FORM: Save applies, Close discards.
+ *
+ * The settings inside it stage into `desired` the instant a dropdown moves, which is what makes
+ * the Restart button light up and what a registered experiment captures. But it also meant that
+ * opening HSB Config, changing Transport, and closing WITHOUT saving left the change in force --
+ * the panel had a Save button that visibly did nothing for that control, so the obvious reading
+ * ("nothing I did counts until I press Save") was wrong in a way nothing on screen corrected.
+ *
+ * So the open call snapshots every staged key the panel can touch, and Close puts them back unless
+ * Save committed. Staging still happens live -- the diagram and the pending-changes warning update
+ * as you move a control, which is the point of previewing -- it is just undone if you back out.
+ *
+ * Keys are listed per panel rather than diffed generically: a generic diff would also revert
+ * anything the DETECTION did while the panel was open, and detection writing into the form is the
+ * one change in here that is not the user's.
+ */
+const SRCCFG_KEYS = {
+  hsb: ["transport"],
+  usb: ["video_format", "video_width", "video_height", "video_fps"],
+  sim: ["sim_transport", "sim_width", "sim_height", "sim_chunk"],
+};
+
+let srcCfgUndo = null;   // {hostId, values} while a panel is open and uncommitted
+
+function srcCfgBegin(hostId, which) {
+  const d = (ui[hostId] || {}).desired || {};
+  const values = {};
+  for (const k of (SRCCFG_KEYS[which] || [])) values[k] = d[k];
+  srcCfgUndo = {hostId, values};
+}
+
+// Called by every Save. After this, Close has nothing to put back.
+function srcCfgCommit() { srcCfgUndo = null; }
+
+function closeSourceCfg() {
+  if (srcCfgUndo) {
+    const u = ui[srcCfgUndo.hostId];
+    if (u) Object.assign(u.desired, srcCfgUndo.values);
+    const hid = srcCfgUndo.hostId;
+    srcCfgUndo = null;
+    if (panes[hid]) panes[hid].lastCtlKey = null;
+    refresh(hid);
+  }
+  document.getElementById("srccfg").hidden = true;
+}
 
 /*
  * ONE Save per panel, on the last row beside Close, and green whenever it will do something.
@@ -542,6 +594,7 @@ async function srcSave(hostId) {
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }
   if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+  srcCfgCommit();
   // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
   // again, and a button that re-arms itself after a moment invites a second pointless write.
   if (btn) { btn.textContent = "Saved"; btn.disabled = true; }

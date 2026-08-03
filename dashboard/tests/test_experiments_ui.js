@@ -92,7 +92,12 @@ assert(/regtable/.test(h), "the registered table is missing: " + h.slice(0, 300)
 assert((h.match(/<input class="txt regedit"/g) || []).length === 2,
        "one editable label per registered point");
 assert(/nbody 32k · K1,K2/.test(h) || /nbody 32k/.test(h), "the configuration is summarised");
-assert(/Start All Experiments/.test(h), "Start belongs to the registered section");
+assert(/>Start All</.test(h) && />Start Selected</.test(h),
+       "both Start buttons belong to the registered section");
+// Start All comes FIRST: it is the common case, and the selected variant is the
+// qualified one you reach for after ticking something.
+assert(h.indexOf(">Start All<") < h.indexOf(">Start Selected<"),
+       "Start All must precede Start Selected");
 assert(/2 points · 3 runs/.test(h), "count points AND runs -- repeats are what costs bench time");
 assert(/<th[^>]*>Registered<\/th>/.test(h), "a registration timestamp column: " + h.slice(0, 700));
 assert(/removeExp\(/.test(h), "delete must go through the confirm, not straight to unregister");
@@ -533,5 +538,48 @@ assert(/no knobs/.test(D2({kernel: "roi"})), "knobs off must be named too");
 // "· single process · no MPS · no viewers" on all of them buries what actually differs.
 assert(!/distributed|MPS|view/.test(D2({kernel: "roi"})), "off-by-default extras stay quiet");
 console.log("ok  Configuration carries every setting, with knobs spelled out");
+
+// --- 9. a source panel is a FORM: Save applies, Close discards ---------------------------------
+//
+// The settings inside stage into `desired` the moment a dropdown moves, which is what lights the
+// Restart button and what a registered experiment captures. But that meant opening HSB Config,
+// changing Transport and closing WITHOUT saving left the change in force -- next to a Save button
+// that visibly did nothing for that control. The obvious reading ("nothing counts until I press
+// Save") was wrong, and nothing on screen said so.
+vm.runInContext(`
+  ui[1] = {desired: {transport: "auto", sim_transport: "memory", sim_width: 1920},
+           applied: {}, sections: {}};
+  panes[1] = panes[1] || {};
+  last[1] = last[1] || {profile: {name: "T7000", source: "roce"}};
+`, ctx);
+const desired1 = () => vm.runInContext("ui[1].desired", ctx);
+
+ctx.srcCfgBegin(1, "hsb");
+desired1().transport = "sockets";           // as setIngest() would
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().transport, "auto",
+  "closing without Save must put the staged transport back");
+
+ctx.srcCfgBegin(1, "hsb");
+desired1().transport = "sockets";
+ctx.srcCfgCommit();                          // as any Save does
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().transport, "sockets",
+  "a saved change must survive Close");
+
+// Close with nothing open, or twice, must not throw or revert something else.
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().transport, "sockets", "a second Close must be a no-op");
+
+// Each panel reverts only ITS OWN keys -- backing out of the sim panel must not touch the
+// bridge's transport, which the user may have set deliberately beforehand.
+ctx.srcCfgBegin(1, "sim");
+desired1().sim_transport = "udp";
+desired1().transport = "coe";
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().sim_transport, "memory", "the sim panel reverts its own keys");
+assert.strictEqual(desired1().transport, "coe",
+  "...and leaves keys it does not own alone: " + JSON.stringify(desired1()));
+console.log("ok  a source panel discards on Close and applies on Save");
 
 console.log("\nall renderExperiments checks passed");

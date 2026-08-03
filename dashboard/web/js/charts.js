@@ -196,14 +196,19 @@ function registeredTable(hosts, run) {
       `<span class="spacer"></span>` +
       (active
         ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
-        : `<button class="btn start" ${selectedExps.size ? "" : "disabled"} ` +
-          `onclick="benchRunSelected()" title="Runs only the ticked points, in registration ` +
-          `order. Use the dots in the first column, or Select All in its header.">` +
-          `Start Selected Experiments</button>` +
-          `<button class="btn start" ${rows.length ? "" : "disabled"} ` +
+        : `<button class="btn start" ${rows.length ? "" : "disabled"} ` +
           `onclick="benchRunAll('run_all')" title="Runs every point below, on every device, in ` +
           `order, repeats included. Each is launched, allowed to settle, then sampled to its ` +
-          `target.">Start All Experiments</button>`) +
+          `target.&#10;&#10;` +
+          `A point that has already been measured runs AGAIN and adds fresh rows — it does not ` +
+          `replace the old ones. Clear results first if you want a clean table.">` +
+          `Start All</button>` +
+          `<button class="btn start" ${selectedExps.size ? "" : "disabled"} ` +
+          `onclick="benchRunSelected()" title="Runs only the ticked points, in registration ` +
+          `order. Use the dots in the first column, or Select All in its header.&#10;&#10;` +
+          `This is how you re-measure something: tick a point that has already run and press ` +
+          `this. It captures every repeat again and adds new rows alongside the old ones, so the ` +
+          `two are there to compare.">Start Selected</button>`) +
     `</div>`;
 
   if (!rows.length) {

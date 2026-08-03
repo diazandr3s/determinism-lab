@@ -222,6 +222,41 @@ assert len({b4.display_label(1, x) for x in b4.queue[1]}) == len(b4.queue[1]), \
     "auto labels must be unique per device: %r" % ([b4.display_label(1, x) for x in b4.queue[1]],)
 print("ok  clearing a label restores the default without colliding")
 
+# --- Start Selected is also the RE-MEASURE button -----------------------------------------------
+#
+# Nothing skips a point because it already has results: start() expands every repeat of every
+# selected experiment, and _record appends. So ticking a measured point and pressing Start Selected
+# captures it again and puts the new rows NEXT TO the old ones rather than replacing them, which is
+# what you want when you are checking whether a number was real. The tooltips say so, because it is
+# not guessable from the button.
+b5 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "resel"),
+             host_name=lambda hid: "T7000")
+m1 = b5.register(1, {"kernel": "roi"}, "already-run", repeats=2, samples=4)
+m2 = b5.register(1, {"kernel": "nbody"}, "untouched", repeats=1, samples=4)
+b5.results.append({"host_id": 1, "experiment_id": m1["id"], "label": "already-run", "repeat": 1,
+                   "spans": {}, "config": {}})
+b5.results.append({"host_id": 1, "experiment_id": m1["id"], "label": "already-run", "repeat": 2,
+                   "spans": {}, "config": {}})
+
+ok, err = b5.start([1], [m1["id"]])
+assert ok, err
+assert b5.run["total"] == 2, \
+    "a fully measured point must still expand to all its repeats: %r" % (b5.run["total"],)
+b5.stop()
+b5.run = None
+print("ok  Start Selected re-runs a measured point rather than skipping it")
+
+# ...and the selection genuinely restricts the run, rather than being ignored.
+ok, err = b5.start([1], [m2["id"]])
+assert ok and b5.run["total"] == 1, (ok, err, b5.run["total"])
+b5.stop()
+b5.run = None
+# A selection naming only points that have since been unregistered is refused with a reason of its
+# own, not the generic "no experiments registered" -- those are different mistakes.
+ok, err = b5.start([1], [999999])
+assert not ok and "selected" in err, (ok, err)
+print("ok  a selection restricts the run, and a stale one is refused by name")
+
 # The CSV has no render step, so it must NAME an auto-labelled row rather than export a blank.
 b4.results.append({"host_id": 1, "experiment_id": e1["id"], "label": "", "seq": 1,
                    "repeat": 1, "repeats": 1, "config": {"kernel": "roi"}, "spans": {}})

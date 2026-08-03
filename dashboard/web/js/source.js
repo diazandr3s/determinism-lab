@@ -108,8 +108,19 @@ function sourceRow(hostId) {
   // frame-rate cliff: the C615 does 1920x1080 at 30 fps in MJPG and at 5 in YUYV, so getting it
   // wrong makes the webcam the slowest stage in a pipeline that exists to measure the GPU.
   if (src === "v4l2") {
+    // The same readout the synthetic row has. A glyph alone says "detection is happy" and nothing
+    // about WHAT it settled on -- and the capture mode is the setting that matters most here,
+    // because MJPG vs YUYV at 1080p is 30 fps against 5. Staged values, not the saved ones, so
+    // this previews what the next Run will use.
+    const v = p.video || {};
+    const d = (ui[hostId] || {}).desired || {};
+    const vf = d.video_format || v.format || "MJPG";
+    const vw = d.video_width || v.width, vh = d.video_height || v.height;
+    const vfps = d.video_fps || v.fps;
     return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
       cameraIcon(hostId, h.camera) +
+      `<span class="qmeta">${esc(v.device || "/dev/video0")} · ${esc(vf)} · ` +
+        `${vw}×${vh} · ${vfps} fps</span>` +
       `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" data-tip="` +
         `Manual override: capture device and mode.&#10;` +
         `Detected automatically — change these only when detection cannot see the camera, or ` +
@@ -141,8 +152,24 @@ function sourceRow(hostId) {
   // Nothing to type and nothing to press. The bridge announces its own address, so the row is a
   // READOUT: a state icon, and a gear for the rare case where detection cannot answer or you know
   // better than it does.
+  // A readout too, for the same reason as the other two: the glyph reports detection, not
+  // configuration, and "which transport will this actually use" is the question the row is asked.
+  //
+  // `auto` is printed rather than hidden, and printed as "auto" rather than resolved: it resolves
+  // ON THE DEVICE at startup, to roce or sockets depending on whether an RDMA device is present,
+  // so any value shown here would be a guess. When the app is running, h.source names the receiver
+  // that actually won -- so the row can say `auto -> RoCE` and be telling the truth about both.
+  const b = h.bridge || {};
+  const d = (ui[hostId] || {}).desired || {};
+  const want = d.transport || p.hsb_transport || "auto";
+  const RX = {roce: "RoCE", linux: "UDP sockets", coe: "CoE"};
+  const actual = RX[(h.source || "").toLowerCase()];
+  const tport = (want === "auto" && actual) ? `auto → ${actual}`
+              : (want === "auto") ? "auto" : want;
   return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
     bridgeIcon(hostId, h.bridge) +
+    `<span class="qmeta">${esc(b.ip || p.hsb_ip || "address unknown")} · camera ` +
+      `${b.sensor_number ?? p.expander ?? "?"} · ${esc(tport)}</span>` +
     `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" data-tip="` +
       `Manual override: the bridge address and the camera.&#10;` +
       `Both are detected automatically — this is for a bridge that cannot be reached, or a ` +

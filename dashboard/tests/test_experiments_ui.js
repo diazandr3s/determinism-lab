@@ -352,6 +352,40 @@ assert(/srcstate/.test(rowHtml) && /gearbtn/.test(rowHtml), "state glyph + gear:
 assert(/>HSB</.test(rowHtml), "the HSB option is labelled simply 'HSB'");
 console.log("ok  the Source row is a readout, not a form");
 
+// ALL THREE front-ends carry a text readout, not just the synthetic one. A glyph alone reports
+// that DETECTION is happy and says nothing about what it settled on -- and what it settled on is
+// the thing the row is asked about.
+vm.runInContext(`ui[1] = {desired: {transport: "auto"}, applied: {}, sections: {}}`, ctx);
+assert(/203\.0\.113\.2/.test(rowHtml), "HSB names the bridge address: " + rowHtml);
+rowHtml = SR(1);
+assert(/camera 0/.test(rowHtml), "HSB names the camera port");
+assert(/auto/.test(rowHtml), "HSB names the transport it will use");
+// `auto` resolves ON THE DEVICE, so it must not be shown as a resolved value while offline -- but
+// once the app is running, the receiver that actually won can be named alongside it.
+vm.runInContext(`last[1].source = "linux"`, ctx);
+assert(/auto → UDP sockets/.test(SR(1)),
+       "a running host shows what auto resolved to: " + SR(1));
+vm.runInContext(`last[1].source = ""`, ctx);
+// Scoped to the READOUT: an unscoped arrow also matches "photon→memory" in the glyph's
+// tooltip, which is a different sentence entirely.
+assert(!/auto →/.test(SR(1)), "offline, auto must not claim a resolution: " + SR(1));
+
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"v4l2", ` +
+                `video:{device:"/dev/video2", format:"MJPG", width:1920, height:1080, fps:30}}; ` +
+                `ui[1].desired = {video_format:"YUYV", video_width:640, video_height:480, video_fps:5}`,
+                ctx);
+const usbRow = SR(1);
+assert(/\/dev\/video2/.test(usbRow), "USB names the capture device: " + usbRow);
+assert(/YUYV/.test(usbRow) && /640×480/.test(usbRow) && /5 fps/.test(usbRow),
+       "USB shows the STAGED mode, previewing the next Run: " + usbRow);
+assert(!/MJPG/.test(usbRow), "...not the saved one it is about to replace");
+// Put the fixture back the way the next block expects to find it. These tests share one `last`,
+// so a block that re-cables a host has to un-re-cable it -- otherwise the next assertion fails
+// somewhere unrelated and reads like a bug in the thing it was actually testing.
+vm.runInContext(`last[1].profile = {name:"Fixture", source:"roce", hsb_ip:"203.0.113.2", ` +
+                `expander:0}`, ctx);
+console.log("ok  HSB and USB carry a readout too, and it previews the staged settings");
+
 // A re-cable is announced on the row, unasked -- the whole reason detection is automatic.
 vm.runInContext(`last[1].bridge = {status:"ok", ip:"203.0.113.9", serving:true, rate:2, ` +
                 `sensor_number:1, moved:true, previous_ip:"203.0.113.2"}`, ctx);

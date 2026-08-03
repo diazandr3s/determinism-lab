@@ -467,9 +467,9 @@ function mkPane(hostId) {
            this page is for, and a journal read is an ssh round trip that must not ride the 15 Hz
            stream. Last on the page because you come to it after the numbers have disappointed
            you. -->
-      <details class="logsec" id="logsec-${hostId}"
+      <details class="ctlsec logsec" id="logsec-${hostId}"
                ontoggle="onLogsToggle(${hostId}, this.open)">
-        <summary>Logs<span class="qmeta"> — the app's journal on this device</span></summary>
+        <summary>Logs</summary>
         <div class="logbar">
           <button class="pagebtn" onclick="fetchLogs(${hostId})">Refresh</button>
           <label class="qmeta"><input type="checkbox" id="logauto-${hostId}"

@@ -654,12 +654,12 @@
   /* ---- per-device log view -------------------------------------------------------------------
      Closed by default and visually quiet: this is a debugging aid at the bottom of a page whose
      subject is four charts, and it should not compete with them for attention. */
-  .logsec { margin: 14px 0 4px; border-top: 1px solid var(--edge); padding-top: 10px; }
-  .logsec > summary { cursor: pointer; font-size: 13px; font-weight: 700; list-style: none;
-                      user-select: none; }
-  .logsec > summary::-webkit-details-marker { display: none; }
-  .logsec > summary::before { content: "\25B8 "; color: var(--muted); }
-  .logsec[open] > summary::before { content: "\25BE "; }
+  /* Carries .ctlsec too, so the triangle, its spacing, the type and the hover all come from the
+     one place App Configuration and Knobs already use -- a second copy of that styling is how the
+     two drift apart. Only the layout differs: this sits full width at the foot of the pane rather
+     than in the flex row those two share, so the border and flex behaviour are overridden. */
+  .logsec { flex: none; border-left: none; border-top: 1px solid var(--edge);
+            margin: 14px 0 4px; padding: 10px 0 0; }
   .logbar { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
   .logbar label { display: flex; align-items: center; gap: 4px; }
   /* Fixed height with its own scroll, so a 2000-line journal cannot push the charts off the page

@@ -298,8 +298,37 @@ void SyntheticCaptureOp::open_sockets()
         // wrapping and emitting. Without a large receive buffer the kernel drops the tail of every
         // frame under load, and the source would report a loss rate that is an artefact of this
         // operator rather than of the transport.
+        //
+        // ASK, THEN CHECK WHAT YOU GOT. setsockopt SUCCEEDS while silently clamping to
+        // net.core.rmem_max, so the request above is a wish, not a setting. On a stock kernel
+        // rmem_max is 208 KB and this asks for 16 MB -- 80x short, with no error anywhere.
+        //
+        // That is not a tuning detail, it decides whether this transport works at all. A 1080p
+        // RGBA frame is 1013 datagrams at the default chunk; a 208 KB buffer holds about 25 of
+        // them, so essentially every frame loses a piece, assembly restarts, and the path
+        // collapses -- measured here at 127 completed frames out of 11232 sent, i.e. 1%, over
+        // three minutes. It looks exactly like "UDP is slow" rather than like a misconfigured
+        // host, which is why this now says so in the log instead of leaving it to be rediscovered.
+        //
+        // The kernel reports back TWICE what it stored, for its own bookkeeping overhead, so the
+        // comparison halves it. hololink's LinuxReceiverOp prints the same warning for the same
+        // reason; the wording deliberately matches, including the sysctl.
         const int rcvbuf = 16 * 1024 * 1024;
         ::setsockopt(recv_fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        int got = 0;
+        socklen_t got_len = sizeof(got);
+        if (::getsockopt(recv_fd_, SOL_SOCKET, SO_RCVBUF, &got, &got_len) == 0
+            && got / 2 < rcvbuf) {
+            HOLOSCAN_LOG_WARN(
+                "synthetic capture: UDP receive buffer is {} B, not the {} B requested -- capped "
+                "by net.core.rmem_max. Frames will be lost and the measured loss rate will be an "
+                "artefact of this host, not of the transport.",
+                got / 2, rcvbuf);
+            HOLOSCAN_LOG_WARN(
+                "synthetic capture: raise it with \"echo {} | sudo tee /proc/sys/net/core/rmem_max"
+                "\", or use a larger --sim-chunk so a frame is fewer datagrams.",
+                rcvbuf);
+        }
         if (::bind(recv_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             throw std::runtime_error(std::string("SyntheticCaptureOp: bind(UDP port ")
                 + std::to_string(port) + "): " + std::strerror(errno));

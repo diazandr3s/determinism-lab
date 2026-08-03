@@ -650,3 +650,21 @@
                  border-radius: 5px; padding: 3px 8px; }
   .toast .tact:hover { background: #172f26; }
   @keyframes toastin { from { opacity: 0; transform: translateY(8px); } }
+
+  /* ---- per-device log view -------------------------------------------------------------------
+     Closed by default and visually quiet: this is a debugging aid at the bottom of a page whose
+     subject is four charts, and it should not compete with them for attention. */
+  .logsec { margin: 14px 0 4px; border-top: 1px solid var(--edge); padding-top: 10px; }
+  .logsec > summary { cursor: pointer; font-size: 13px; font-weight: 700; list-style: none;
+                      user-select: none; }
+  .logsec > summary::-webkit-details-marker { display: none; }
+  .logsec > summary::before { content: "\25B8 "; color: var(--muted); }
+  .logsec[open] > summary::before { content: "\25BE "; }
+  .logbar { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+  .logbar label { display: flex; align-items: center; gap: 4px; }
+  /* Fixed height with its own scroll, so a 2000-line journal cannot push the charts off the page
+     -- the whole point of putting it below them is that they stay where they are. */
+  .logpre { max-height: 340px; overflow: auto; background: #0b0f14; border: 1px solid var(--edge);
+            border-radius: 7px; padding: 10px 12px; margin: 0;
+            font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+            color: #c9d1d9; white-space: pre-wrap; word-break: break-word; }

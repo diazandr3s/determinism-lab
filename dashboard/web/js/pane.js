@@ -137,11 +137,12 @@ function renderHome(hosts) {
    */
   const setupCard =
     `<div class="homecard"><h3>Set Up New Host Device</h3>` +
+    // Only the pending count earns a line of its own. The all-ready case used to add a sentence
+    // restating where the Add button is, which is one nav item away and visible from here.
     (pending
       ? `<p><b>${pending} device${pending > 1 ? "s are" : " is"} registered but not yet built.</b>
            Run the agents below against ${pending > 1 ? "each of them" : "it"}.</p>`
-      : `<p>Adding another machine to the lab: register it in <b>⚙ Settings → Add New Host
-           Device</b>, then bring it up with the agents.</p>`) +
+      : ``) +
     `<p>Use AI agents — skills are provided.<br>
        <span class="promptline">Example prompt:
          <code class="prompt">Set up Determinism Lab for my IGX Thor T7000 device at &lt;IP address&gt;</code></span>

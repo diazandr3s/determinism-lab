@@ -34,6 +34,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import collector
@@ -364,6 +365,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_stream()
         if self.path.startswith("/benchmark/export"):
             return self._serve_export()
+        if self.path.startswith("/logs"):
+            return self._serve_logs()
         if self.path.startswith("/js/") or self.path.startswith("/css/"):
             return self._serve_static(self.path)
         self.send_error(404)
@@ -394,6 +397,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_logs(self):
+        """The app's journal on one device, on demand.
+
+        GET, not part of /stream, and deliberately not polled: the stream carries every host on
+        every tick, and putting a journal read in it would mean an ssh round trip per host per
+        tick -- more load on the machine than the thing being measured. The UI asks for this when
+        someone opens the Logs section or presses Refresh.
+        """
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        try:
+            host_id = int(q.get("host_id", ["0"])[0])
+            lines = int(q.get("lines", ["300"])[0])
+        except ValueError:
+            return self._json({"ok": False, "error": "bad host_id or lines"}, 400)
+        host = HOSTS.get(host_id)
+        if not host:
+            return self._json({"ok": False, "error": f"unknown host {host_id}"}, 400)
+        return self._json({"ok": True, "text": control.ssh_logs(host[0], lines)})
 
     def _serve_export(self):
         from urllib.parse import parse_qs, urlparse

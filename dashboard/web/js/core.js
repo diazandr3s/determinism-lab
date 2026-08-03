@@ -461,6 +461,29 @@ function mkPane(hostId) {
       ${mkRow(hostId, "p", "p", "Frame Preparation", "CSI unpack + demosaic")}
       ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}
       ${mkRow(hostId, "a", "a", "AI Workload", "Depth Anything, end to end")}
+      <!-- LOGS, last and closed.
+           The app's own journal from the device, so a failure can be read here instead of in a
+           second terminal. Closed by default and fetched only when opened: the charts are what
+           this page is for, and a journal read is an ssh round trip that must not ride the 15 Hz
+           stream. Last on the page because you come to it after the numbers have disappointed
+           you. -->
+      <details class="logsec" id="logsec-${hostId}"
+               ontoggle="onLogsToggle(${hostId}, this.open)">
+        <summary>Logs<span class="qmeta"> — the app's journal on this device</span></summary>
+        <div class="logbar">
+          <button class="pagebtn" onclick="fetchLogs(${hostId})">Refresh</button>
+          <label class="qmeta"><input type="checkbox" id="logauto-${hostId}"
+                 onchange="setLogAuto(${hostId}, this.checked)"> auto-refresh (5 s)</label>
+          <select class="sel" id="loglines-${hostId}" onchange="fetchLogs(${hostId})">
+            <option value="200">last 200 lines</option>
+            <option value="500" selected>last 500 lines</option>
+            <option value="2000">last 2000 lines</option>
+          </select>
+          <span class="spacer"></span>
+          <span class="qmeta" id="logwhen-${hostId}"></span>
+        </div>
+        <pre class="logpre" id="logpre-${hostId}">not loaded yet</pre>
+      </details>
     </div>`;
   document.getElementById("panes").appendChild(el);
 
@@ -475,4 +498,69 @@ function mkPane(hostId) {
     histP: document.getElementById(`hist-p-${hostId}`),
     histA: document.getElementById(`hist-a-${hostId}`),
   };
+}
+
+/*
+ * LOGS: the device's own journal, fetched on demand.
+ *
+ * Deliberately NOT on the stream. The stream carries every host at 15 Hz; a journal read is an ssh
+ * round trip, and putting one in that loop would load the measured machine harder than the thing
+ * being measured. So: fetched when the section is opened, when Refresh is pressed, and on a slow
+ * timer only while the section is actually open and auto-refresh is ticked.
+ *
+ * The timer is per host and cleared on close. Without that, opening Logs on three devices and
+ * navigating away would leave three ssh polls running for the rest of the session -- invisible,
+ * because nothing on screen would be showing their output.
+ */
+const logTimers = {};
+
+function onLogsToggle(hostId, open) {
+  if (open) {
+    fetchLogs(hostId);
+    const auto = document.getElementById(`logauto-${hostId}`);
+    if (auto && auto.checked) setLogAuto(hostId, true);
+  } else {
+    clearInterval(logTimers[hostId]);
+    delete logTimers[hostId];
+  }
+}
+
+function setLogAuto(hostId, on) {
+  clearInterval(logTimers[hostId]);
+  delete logTimers[hostId];
+  // 5 s, not the stream's cadence. A journal is read to watch something unfold over seconds, and
+  // anything faster is an ssh per tick for text that has not changed.
+  if (on) logTimers[hostId] = setInterval(() => fetchLogs(hostId), 5000);
+}
+
+async function fetchLogs(hostId) {
+  const pre = document.getElementById(`logpre-${hostId}`);
+  const when = document.getElementById(`logwhen-${hostId}`);
+  const sel = document.getElementById(`loglines-${hostId}`);
+  if (!pre) return;
+  const lines = sel ? +sel.value : 500;
+  // Only says "loading" on the FIRST fetch. On a refresh the old text stays put until the new one
+  // arrives, so an auto-refreshing pane does not blink every five seconds.
+  if (!pre.dataset.loaded) pre.textContent = "loading…";
+  if (when) when.textContent = "reading…";
+  try {
+    const res = await fetch(`/logs?host_id=${hostId}&lines=${lines}`);
+    const j = await res.json();
+    if (j && j.ok) {
+      // Was the view pinned to the bottom before this repaint? If so, keep it there -- that is
+      // what "follow the log" means. If the user has scrolled up to read something, leave them
+      // where they are; yanking them back is the thing that makes a live log unusable.
+      const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+      pre.textContent = j.text || "(empty)";
+      pre.dataset.loaded = "1";
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+      if (when) when.textContent = new Date().toLocaleTimeString();
+    } else {
+      pre.textContent = (j && j.error) || "could not read the log";
+      if (when) when.textContent = "failed";
+    }
+  } catch (e) {
+    // The dashboard itself is unreachable, which the rest of the page will also be showing.
+    if (when) when.textContent = "no answer from the dashboard";
+  }
 }

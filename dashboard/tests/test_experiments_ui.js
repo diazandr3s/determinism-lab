@@ -639,7 +639,6 @@ assert(/Set Up New Host Device/.test(HB.innerHTML),
        "a FULLY READY lab must still offer setup -- that is when you add the next machine: "
        + HB.innerHTML.slice(-300));
 assert(/is set up/.test(HB.innerHTML), "...alongside the all-ready message");
-assert(/Add New Host\s+Device/.test(HB.innerHTML), "...and point at where to register it");
 console.log("ok  the Home page always offers Set Up New Host Device");
 
 console.log("\nall renderExperiments checks passed");

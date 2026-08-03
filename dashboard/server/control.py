@@ -530,3 +530,53 @@ def launch(host_id, action, body, hosts, state, lock):
     # fire-and-forget; the dashboard will pick up the new run file automatically
     subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# The units run_app.sh can create, in the order worth reading them. `critical-path` is the
+# single-process topology; the four `dist-*` are the distributed one. Only some exist at any time,
+# and journalctl is asked for all of them at once rather than probed first -- a unit that never
+# existed simply contributes nothing, and one round trip beats five.
+LOG_UNITS = ("critical-path", "dist-critical", "dist-ai", "dist-cam", "dist-depth")
+
+
+def ssh_logs(alias, lines=300):
+    """The measurement app's own log, as the device's journal has it.
+
+    ON DEMAND, never polled. The dashboard already holds one long-lived ssh per host for tailing
+    metrics; adding a journal read to the 15 Hz render loop would mean an ssh round trip per host
+    per tick, which would cost more than the thing being measured. The UI fetches this when the
+    Logs section is opened and when Refresh is pressed.
+
+    Read-only and never raises: a machine that is off, has no such unit, or refuses sudo returns
+    what it could get and a line saying so. "No log yet" is a legitimate state -- it is what a host
+    that has never been started looks like.
+
+    `-o cat` drops journald's own prefix. The app's output is already timestamped by Holoscan and
+    the systemd metadata is three quarters of every line, which on a 300-line window is the
+    difference between readable and not.
+    """
+    units = " ".join(f"-u {u}" for u in LOG_UNITS)
+    n = max(50, min(5000, int(lines)))
+    # sudo -n: no prompt. The launcher needs passwordless sudo anyway (systemd-run), so if this
+    # fails the machine has a problem the user needs to know about rather than a log we should
+    # quietly do without.
+    # One line of noise filtered, and only one: systemd complains about the unit file every time
+    # it is asked about a --collect'ed transient unit that has already been reaped, which is the
+    # normal state between runs. Nothing else is filtered -- a log view that hides things is worse
+    # than no log view, because you cannot tell what you are not being shown.
+    #
+    # `|| true` so an empty result is empty rather than the fallback message: grep exits 1 when it
+    # matches nothing, and the caller already distinguishes empty from failed.
+    noise = "Failed to open /run/systemd/transient/"
+    cmd = (f"sudo -n journalctl {units} -n {n} --no-pager -o cat 2>&1 "
+           f"| {{ grep -v '{noise}' || true; }}")
+    try:
+        p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias, cmd],
+                           capture_output=True, text=True, timeout=25)
+    except (subprocess.SubprocessError, OSError) as e:
+        return f"({type(e).__name__} reading the journal: {e})"
+    out = (p.stdout or "").strip()
+    if not out:
+        return ("(no log yet — this host has not started the app, or its journal has been "
+                "rotated away)")
+    return out

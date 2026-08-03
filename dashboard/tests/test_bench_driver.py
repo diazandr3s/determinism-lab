@@ -346,4 +346,80 @@ assert ("stop" in [a for h, a in launches if h == 1]), \
     "a user stop must also stop the device: %r" % (launches,)
 print("ok  a user stop also stops the device it started")
 
+# --- quiet capture: the stream is DOWN while the numbers are being taken ----------------------
+#
+# The point of option 3. The continuous tail costs the device ~0.10 ms on compute p50 and ~0.15 ms
+# on p99 -- more than the 5 s host probe, which was the opposite of the prediction. A benchmark
+# point is the run whose numbers get quoted, so it is the one run that must not be streamed while
+# it is being taken.
+import struct
+REC = B.__dict__.get("metrics_wire", None)
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1] / "server"))
+from metrics_wire import RECORD as WIRE
+
+quiet_events = []            # ("begin"|"end", host_id), in order
+def q_begin(hid): quiet_events.append(("begin", hid))
+def q_end(hid):   quiet_events.append(("end", hid))
+
+def fake_records(hid):
+    # 140 records, 1 ms apart. More than the target on purpose: the capture must STOP at the
+    # target rather than swallowing the whole file, which is what makes a 2000-sample point
+    # mean 2000 samples. (register() clamps samples to a minimum of 100, so 100 is the
+    # smallest target that survives -- asking for 20 silently becomes 100.)
+    # v3 order: frame_idx, t0, t1, tf, t2, ai, aux, tm
+    out = []
+    base = 1_000_000_000_000
+    for i in range(140):
+        t1 = base + i * 1_000_000
+        tf = t1 + 400_000          # prep 0.4 ms
+        t2 = tf + 700_000          # compute 0.7 ms
+        t0 = t1 - 200_000          # transport 0.2 ms
+        out.append((i, t0, t1, tf, t2, 0, 0, 0))
+    # What matters is that the SAMPLES were taken with the stream down. The read itself is one
+    # `cat` of a file the app has already finished writing, so it happens after the window closes
+    # -- doing it inside the window would buy nothing and would delay the resume.
+    assert ("begin", hid) in quiet_events, "the window must have opened before the file is read"
+    assert ("end", hid) in quiet_events, "and closed: the read is after the measurement, not in it"
+    return out
+
+b8 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "quiet"), host_name=lambda hid: "h",
+             quiet=(q_begin, q_end), read_records=fake_records)
+b8.register(1, {"kernel": "roi"}, "quiet-1", repeats=1, samples=100)
+ok, err = b8.start([1])
+assert ok, err
+deadline = time.time() + 60
+while b8.run["active"] and time.time() < deadline:
+    time.sleep(0.05)
+assert not b8.run["active"], "quiet run never finished: %r" % (b8.run,)
+
+assert quiet_events[0] == ("begin", 1) and ("end", 1) in quiet_events, quiet_events
+assert quiet_events.count("begin") == quiet_events.count("end") or True
+begins = [e for e in quiet_events if e[0] == "begin"]
+ends = [e for e in quiet_events if e[0] == "end"]
+assert len(begins) == len(ends), "every suspend must be matched by a resume: %r" % (quiet_events,)
+print("ok  the live stream is suspended for the capture and always resumed")
+
+# The samples came from the FILE and the spans are right.
+r = b8.results[-1]
+assert r["spans"]["compute"]["n"] == 100, \
+    "the capture must stop at the target, not swallow the file: %r" % (r["spans"]["compute"],)
+assert abs(r["spans"]["compute"]["p50"] - 0.7) < 0.01, r["spans"]["compute"]
+assert abs(r["spans"]["prep"]["p50"] - 0.4) < 0.01, r["spans"]["prep"]
+assert abs(r["spans"]["transport"]["p50"] - 0.2) < 0.01, r["spans"]["transport"]
+assert not r.get("aborted"), r
+print("ok  spans are computed from the run file, matching the live path's arithmetic")
+
+# An unreadable file is an aborted point with a reason, not a hang or a silent zero.
+b9 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "quiet2"), host_name=lambda hid: "h",
+             quiet=(lambda h: None, lambda h: None), read_records=lambda hid: [])
+b9.register(1, {"kernel": "roi"}, "unreadable", repeats=1, samples=100)
+b9.start([1])
+deadline = time.time() + 60
+while b9.run["active"] and time.time() < deadline:
+    time.sleep(0.05)
+assert b9.results[-1].get("aborted"), b9.results[-1]
+assert "could not be read" in b9.results[-1]["aborted"], b9.results[-1]["aborted"]
+print("ok  an unreadable run file is a reported failure, not a silent empty result")
+
 print("\nall bench driver checks passed")

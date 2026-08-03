@@ -166,9 +166,15 @@ class Bench:
     a CSV has no render time, so the name is resolved into a column as the file is written.
     """
 
-    def __init__(self, launch, host_state, store_dir, host_name=None):
+    def __init__(self, launch, host_state, store_dir, host_name=None,
+                 quiet=None, read_records=None):
         self._launch = launch
         self._host_state = host_state
+        # (begin, end) for suspending this host's live stream, and a reader for the finished run
+        # file. None on both -> the driver behaves as it did before, streaming throughout, which
+        # is what the unit tests use unless they are specifically exercising quiet capture.
+        self._quiet = quiet
+        self._read_records = read_records
         self._host_name = host_name or (lambda hid: f"host {hid}")
         self.dir = Path(store_dir)
         self._lock = threading.Lock()
@@ -517,20 +523,78 @@ class Bench:
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
 
+            # ---- QUIET CAPTURE -------------------------------------------------------------
+            #
+            # The live stream comes DOWN for the length of this window, and the samples are read
+            # out of the run file afterwards.
+            #
+            # Measured, and the reason is not the one I expected: the continuous `tail -f` costs
+            # the device ~0.10 ms on compute p50 and ~0.15 ms on p99 -- more than the 5 s host
+            # probe, which barely touches those two. A benchmark point is precisely the run whose
+            # numbers get quoted, so it is the one run that should not be streamed while it is
+            # being taken. See env/dashboard_footprint_on_measured_hosts.md.
+            #
+            # The app is already writing every record to disk. Nothing is lost but this host's
+            # live chart, for the length of one point.
             self._set(phase="capturing")
             cap = Capture(run_id, exp["samples"])
-            self._captures[host_id] = cap
-            t_end = time.time() + CAPTURE_TIMEOUT
-            while not cap.done and time.time() < t_end and not self._stop.is_set():
+
+            if not self._read_records:
+                # LIVE CAPTURE, the original path. Kept for a Bench constructed without the quiet
+                # hooks -- the unit tests, and anything embedding this module without an ssh way
+                # to read a run file back.
+                self._captures[host_id] = cap
+                t_end = time.time() + CAPTURE_TIMEOUT
+                while not cap.done and time.time() < t_end and not self._stop.is_set():
+                    self._set(captured=len(cap.data["compute"]))
+                    time.sleep(0.2)
+                if not cap.done:
+                    cap.finish("timed out before reaching the sample target")
+                # The poll exits on `done`, set by the sample that COMPLETES the set -- without
+                # this the bar freezes one short and reads 1999/2000 forever.
                 self._set(captured=len(cap.data["compute"]))
-                time.sleep(0.2)
-            if not cap.done:
-                cap.finish("timed out before reaching the sample target")
-            # The poll above exits on `done`, which is set by the sample that COMPLETES the set --
-            # so without this the bar freezes one short and reads 1999/2000 forever.
+                self._captures.pop(host_id, None)
+                self._record(host_id, exp, repeat, run_id, cap)
+                if self._stop.is_set():
+                    self._set(active=False, phase="stopped", message="stopped by user")
+                    return
+                continue
+
+            # CLOCK STATE IS SNAPSHOTTED HERE, before the probe stands down.
+            #
+            # It is read at record time on the live path, but during a quiet window the probe is
+            # not running, so that read returned {} -- silently dropping the clock-lock state, and
+            # with it the UNLOCKED flag that says a row is not comparable with a locked one. A
+            # dropped warning is worse than a missing number. The lock is a host setting rather
+            # than a per-frame fact, so a value taken seconds earlier is the same value.
+            clocks_at_start = dict((self._host_state(host_id) or {}).get("clocks") or {})
+            self._quiet_begin(host_id)
+            try:
+                # No live count to poll any more, so the window is TIMED. Long enough for the
+                # target at the frame rate, plus generous margin: a configuration that is over
+                # budget delivers fewer frames per second than it is asked for, and the honest
+                # response to that is a short capture reported as short -- not a hang.
+                need_s = exp["samples"] / 60.0
+                t_end = time.time() + min(CAPTURE_TIMEOUT, need_s * 2.0 + 15.0)
+                while time.time() < t_end and not self._stop.is_set():
+                    # Nothing to report but elapsed: the count is unknown until the file is read.
+                    self._set(captured=0, message="measuring with the live stream down")
+                    time.sleep(0.5)
+            finally:
+                self._quiet_end(host_id)
+            self._set(message="")
+
+            # Now read what the run actually wrote, and take the same window the live path would
+            # have taken: everything after the settle, up to the target.
+            self._set(phase="reading")
+            recs = self._read_run(host_id)
+            if not recs:
+                self._record_failure(host_id, exp, repeat,
+                                     "the run file could not be read back")
+                continue
+            self._fill_from_records(cap, recs, exp["samples"])
             self._set(captured=len(cap.data["compute"]))
-            self._captures.pop(host_id, None)
-            self._record(host_id, exp, repeat, run_id, cap)
+            self._record(host_id, exp, repeat, run_id, cap, clocks=clocks_at_start)
             if self._stop.is_set():
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
@@ -544,6 +608,59 @@ class Bench:
         note = (f"; {len(dead)} device(s) skipped — see the failed rows" if dead else "")
         self._set(active=False, phase="done", index=len(points),
                   message=f"finished; {len(primed)} device(s) stopped{note}")
+
+    # -- quiet capture -------------------------------------------------------------------------
+    #
+    # Injected like `launch` and `host_state` so this module still touches no device and no ssh
+    # directly, and the driver test can drive all of it with plain functions.
+
+    def _quiet_begin(self, host_id):
+        if self._quiet:
+            self._quiet[0](host_id)
+
+    def _quiet_end(self, host_id):
+        if self._quiet:
+            self._quiet[1](host_id)
+
+    def _read_run(self, host_id):
+        return self._read_records(host_id) if self._read_records else []
+
+    @staticmethod
+    def _fill_from_records(cap, recs, target):
+        """Turn raw wire records into the same Capture the live path would have produced.
+
+        THE SAME WINDOW AS THE LIVE PATH: discard SETTLE_SECONDS from the first stamped record,
+        then take up to `target` samples. Anchored on t1, which is host-stamped on every front-end
+        and therefore present even where t0 is not (the webcam has no hardware timestamp).
+
+        Field order is v3: frame_idx, t0, t1, tf, t2, ai, aux, tm. Spans are computed here exactly
+        as the reader computes them, and a record missing a stamp contributes to no span rather
+        than to a wrong one.
+        """
+        NS = 1e6
+        stamped = [r for r in recs if r[2] > 0]
+        if not stamped:
+            return
+        t0 = min(r[2] for r in stamped)
+        cutoff = t0 + SETTLE_SECONDS * 1e9
+        last_frame = None
+        now = time.time()
+        for r in stamped:
+            if r[2] < cutoff:
+                continue
+            if cap.done:
+                break
+            frame_idx, s_t0, s_t1, s_tf, s_t2, s_ai, _aux, _tm = r
+            compute = (s_t2 - s_tf) / NS if (s_tf > 0 and s_t2 >= s_tf) else None
+            if compute is None:
+                continue
+            prep = (s_tf - s_t1) / NS if (s_t1 > 0 and s_tf >= s_t1) else None
+            transport = (s_t1 - s_t0) / NS if (s_t0 > 0 and s_t1 >= s_t0) else None
+            ai = (s_ai / NS) if s_ai > 0 else None
+            cap.feed(frame_idx, last_frame, compute, prep, transport, ai, now)
+            last_frame = frame_idx
+        if not cap.done:
+            cap.finish("the run ended before reaching the sample target")
 
     def _running(self, host_id):
         return (self._host_state(host_id) or {}).get("status") == "live"
@@ -563,7 +680,7 @@ class Bench:
             time.sleep(0.5)
         return False
 
-    def _record(self, host_id, exp, repeat, run_id, cap):
+    def _record(self, host_id, exp, repeat, run_id, cap, clocks=None):
         st = self._host_state(host_id) or {}
         row = {
             "host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
@@ -576,7 +693,9 @@ class Bench:
             # Provenance that decides whether the row can be compared with another one at all. An
             # unlocked GPU makes a result incomparable, and that fact has to travel WITH the row --
             # by the time anyone reads the table, the machine's state has moved on.
-            "clocks": st.get("clocks") or {},
+            # `clocks` is passed in on the quiet path, where the probe that fills it is
+            # deliberately suspended for the capture window.
+            "clocks": (clocks if clocks is not None else (st.get("clocks") or {})),
             "source": st.get("source"), "gpu": st.get("gpu"),
             "graphics_enabled": st.get("graphics_enabled"),
         }

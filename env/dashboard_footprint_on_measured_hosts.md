@@ -62,12 +62,51 @@ That leaves three honest options, in increasing order of work:
    A/B carry, so comparisons are unaffected. Only absolute claims are.
 2. **Pause the host probe during a capture.** Cheap to build — but the measurement above says it
    buys almost nothing on p50/p99. Do it for `max` if `max` matters to you, not for the rest.
-3. **Stop streaming during a benchmark point.** The app already writes the whole run to a file;
-   the driver could stop the tail for the duration of a point and read the file afterwards, which
-   is exactly what `scripts/span_report.py` does and what condition A above measured. This removes
-   the dominant term from published numbers. It is a real change to the driver — the live charts
-   would go quiet for the length of each point — and it is the only option that actually addresses
-   what the data says.
+3. **Stop streaming during a benchmark point.** ← **IMPLEMENTED**, see below.
+
+## Quiet capture, as built
+
+For the length of a benchmark point's capture window that host's live stream comes down entirely:
+the `tail -f` is killed, the 5 s host probe stands down, and so does `latest_run` — which is the
+same class of 5 s ssh burst and was easy to overlook because it is not the GPU query. The samples
+are then read out of the run file in one `cat`, and the spans are computed with the same
+arithmetic the live reader uses.
+
+Verified on the bench by counting real `tail` processes on the device through a driven point:
+
+```
+phase=priming     real tail -f on device: 0
+phase=launching   real tail -f on device: 1
+phase=settling    real tail -f on device: 0
+phase=capturing   real tail -f on device: 0     <- the measured window
+phase=reading     real tail -f on device: 0
+```
+
+(The first attempt at that check used `pgrep -f "tail -f -c"`, which matched its own shell and
+reported 1 everywhere. Count with `ps -eo args` and an exact match on the command, not `pgrep -f`.)
+
+Two things that had to be got right:
+
+- **The clock-lock state is snapshotted before the window opens.** It is filled by the probe, which
+  is suspended, so reading it at record time returned `{}` — silently dropping the UNLOCKED flag
+  that says a row is not comparable. A dropped warning is worse than a missing number.
+- **The window is timed, not counted.** With nothing streaming there is no live sample count, so
+  the driver waits `samples/60 × 2 + 15 s` and reports a short capture as short rather than hanging.
+
+### What is NOT yet established
+
+A driven point measured this way reports compute p50 ≈ 0.538 ms — close to the *streamed*
+conditions (0.502–0.523) rather than the quiet baseline (0.400). That is unexplained, and it is not
+a claim of success.
+
+The most likely explanation is a confound rather than a failure: **conditions A/B/C were all cold
+starts** (launched with a frame limit, run to completion), while a driven point is a **warm
+restart** — which is the entire reason the driver primes each host and throws the first run away.
+Cold and warm are different populations by design, so the two sets may simply not be comparable.
+
+The clean test is an A/B *through the driver*: the same registered point measured with quiet
+capture on and off. Until that is run, what is established is the **mechanism** (the stream is
+verifiably down during the window) and not the **benefit**.
 
 ## Everything that touches the device, and what it costs
 

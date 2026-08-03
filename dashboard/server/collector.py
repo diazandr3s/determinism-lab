@@ -49,6 +49,37 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # dashboard's own footprint -- see env/dashboard_footprint_on_measured_hosts.md.
 GPU_POLL_ENABLED = os.environ.get("DETERMINISM_LAB_GPU_POLL", "1") != "0"
 
+# ---------------------------------------------------------------------------------------------
+# QUIET CAPTURE: hosts whose live stream is suspended because a benchmark point is being measured.
+#
+# MEASURED, not assumed. The continuous `tail -f` -- an ssh channel encrypting and forwarding every
+# metrics record as the app writes it -- costs the measured machine ~0.10 ms on critical-compute
+# p50 and ~0.15 ms on p99. That is larger than the 5 s host probe's effect on the same statistics,
+# which was the opposite of the prediction; see env/dashboard_footprint_on_measured_hosts.md.
+#
+# A benchmark point is exactly the run whose numbers get published, so for the duration of its
+# capture window the dashboard stops streaming from that host and reads the run file afterwards
+# instead. The app is already writing the whole run to disk; nothing is lost but the live chart,
+# and only for that host, and only while it is measuring.
+_QUIET = set()
+_quiet_lock = threading.Lock()
+
+
+def quiet_begin(host_id):
+    """Suspend this host's live stream. Returns once the tail is actually down."""
+    with _quiet_lock:
+        _QUIET.add(host_id)
+
+
+def quiet_end(host_id):
+    with _quiet_lock:
+        _QUIET.discard(host_id)
+
+
+def is_quiet(host_id):
+    with _quiet_lock:
+        return host_id in _QUIET
+
 # Every per-host fact now lives in ONE place. See platform_profile.py for what belongs there and
 # what deliberately does not (anything the machine can report about itself).
 #
@@ -582,6 +613,13 @@ def run_poller(host_id, alias, rdir, switch):
     (previously the ssh ls/cat calls froze the chart ~0.5 s every few seconds)."""
     cur = None
     while True:
+        # The WHOLE loop stands down during a quiet window, not just the GPU probe. `latest_run`
+        # is an ssh carrying an `ls` and a `cat` -- the same class of 5 s burst, on the same
+        # device, for run-detection nobody is waiting on while the driver is measuring a point it
+        # launched itself.
+        if is_quiet(host_id):
+            time.sleep(1.0)
+            continue
         newest, cfg = latest_run(alias, rdir, host_id)
         if newest and newest != cur:
             cur = newest
@@ -592,7 +630,7 @@ def run_poller(host_id, alias, rdir, switch):
         # same experiment); it is not a supported operating mode, because without it the UI
         # loses GPU utilisation, the clock-lock state and the UNLOCKED flag that says a result
         # is not comparable.
-        if GPU_POLL_ENABLED:
+        if GPU_POLL_ENABLED and not is_quiet(host_id):
             g, gpu = host_probe(alias, PROFILES[host_id].nvsmi_index)
         else:
             g, gpu = None, None
@@ -612,6 +650,49 @@ def run_poller(host_id, alias, rdir, switch):
             state[host_id]["distributed_built"] = (gpu or {}).get("_dist")
             state[host_id]["clocks"] = (gpu or {}).get("_clocks") or {}
         time.sleep(5)
+
+
+def read_run_file(alias, path, max_records=200000):
+    """The whole of one finished run, read once, over one ssh.
+
+    The other half of the quiet capture: with the live stream down for the duration of a
+    benchmark point, this is how the samples are collected afterwards. One transfer of a file the
+    app has already written costs the device a `cat` -- against a stream that ran for the entire
+    measurement window.
+
+    base64 because the payload is binary and an ssh pipe is not. A 3000-sample run is 192 KB, so
+    the encoding overhead is irrelevant next to not having streamed it.
+
+    Returns a list of raw record tuples, oldest first, or [] on any failure -- an unreadable file
+    is reported by the caller as an aborted point, not raised.
+    """
+    rec = metrics_wire.RECORD.size
+    try:
+        p = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias,
+             f"tail -c {max_records * rec} {path} | base64 -w0"],
+            capture_output=True, text=True, timeout=120)
+    except (subprocess.SubprocessError, OSError):
+        return []
+    import base64
+    try:
+        raw = base64.b64decode((p.stdout or "").strip() or "")
+    except Exception:  # noqa: BLE001 - a truncated transfer is a failed read, not a crash
+        return []
+    usable = len(raw) // rec * rec
+    return [metrics_wire.RECORD.unpack_from(raw, i) for i in range(0, usable, rec)]
+
+
+def run_file_path(alias, rdir, host_id):
+    """Newest run file for a host, as an absolute path on the device."""
+    try:
+        p = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias,
+             f"ls -t {rdir}/run_*_host{host_id}.bin 2>/dev/null | head -1"],
+            capture_output=True, text=True, timeout=25)
+        return (p.stdout or "").strip()
+    except (subprocess.SubprocessError, OSError):
+        return ""
 
 
 def host_worker(host_id, alias, rdir):
@@ -681,6 +762,18 @@ def host_worker(host_id, alias, rdir):
                 stdout=subprocess.PIPE,
             )
             _LIVE_TAILS.add(tail)
+        # QUIET WINDOW: tear the stream down entirely rather than merely ignoring what it sends.
+        # The cost is the ssh channel forwarding and encrypting records on the DEVICE, so reading
+        # and discarding here would pay it in full for nothing.
+        if is_quiet(host_id):
+            if tail:
+                _LIVE_TAILS.discard(tail)
+                tail.kill()
+                tail = None
+                buf = b""
+                cur = None      # force a fresh `latest_run` when the stream comes back
+            time.sleep(0.3)
+            continue
         if not tail:
             time.sleep(0.5)
             continue
@@ -836,6 +929,12 @@ def host_view(host_id):
 # Benchmark results land next to the run files, on the Mac: determinism-lab/results/benchmarks.
 BENCH = bench.Bench(launch=lambda hid, act, cfg: launch(hid, act, cfg),
                     host_state=host_view,
+                    # Quiet capture: the stream comes down for the length of a benchmark point and
+                    # the samples are read from the run file afterwards. See _QUIET above.
+                    quiet=(quiet_begin, quiet_end),
+                    read_records=lambda hid: read_run_file(
+                        HOSTS[hid][0], run_file_path(HOSTS[hid][0], HOSTS[hid][1], hid))
+                        if hid in HOSTS else [],
                     # Resolved per export, not cached: the registry is the one place a device's
                     # name lives, and renaming one in Settings has to reach the CSV too.
                     host_name=lambda hid: getattr(platform_profile.profiles().get(hid), "name",

@@ -396,7 +396,17 @@ function renderExperiments(hosts) {
       // the next repeat records under the new name, so the same experiment shows two names. That
       // is the truth about what happened.
       const exp = (b.queue || []).find(e => e.id === r.experiment_id);
-      rows.push({hid, res: r, rep: r.repeat,
+      // WHICH ATTEMPT this is at the same (experiment, repeat). Re-running a measured point adds
+      // rows rather than overwriting them -- see the note on the Start buttons -- so without this
+      // the table shows what look like duplicates: two rows both saying "2/3", same label, same
+      // configuration, different numbers, and nothing on screen explaining why.
+      //
+      // Counted at render time from the rows already seen, not stored, because it is a fact about
+      // the LIST rather than about the row: delete an earlier result and the ones after it really
+      // are the first and second attempts now.
+      const attempt = rows.filter(x => x.res && x.hid === hid
+                                    && x.exp.id === r.experiment_id && x.rep === r.repeat).length + 1;
+      rows.push({hid, res: r, rep: r.repeat, attempt,
                  // `seq` comes from the RESULT, not from the queue entry: an auto-labelled point
                  // whose queue entry has since been deleted must still be able to name itself.
                  exp: {id: r.experiment_id, label: r.label, seq: r.seq, repeats: r.repeats,
@@ -587,7 +597,15 @@ function renderExperiments(hosts) {
         `<td class="lbl" title="${esc(hostName(r.hid))} — ` +
         `${esc(describeCfg((r.res || r.exp).config || {}))}">` +
         `${esc(expLabel(r.hid, r.exp.label, r.exp.seq))}</td>` +
-        `<td class="na">${r.rep}/${r.exp.repeats}</td>` +
+        // "2/3" normally; "2/3 ·2" once the same repeat has been captured more than once. The
+        // marker appears only when there IS more than one, so the common table stays quiet and the
+        // moment two rows would otherwise look identical, they stop being identical.
+        `<td class="na" title="${r.attempt > 1
+            ? `Attempt ${r.attempt} at repeat ${r.rep}. Re-running keeps the earlier one — the `
+              + `spread between two identical runs is itself a measurement.`
+            : `Repeat ${r.rep} of ${r.exp.repeats}`}">` +
+          `${r.rep}/${r.exp.repeats}` +
+          `${r.attempt > 1 ? ` <span class="attempt">·${r.attempt}</span>` : ``}</td>` +
         cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
         `<td>${statusOf(r)}</td>` +
         `</tr>`).join("") +

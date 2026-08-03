@@ -582,4 +582,41 @@ assert.strictEqual(desired1().transport, "coe",
   "...and leaves keys it does not own alone: " + JSON.stringify(desired1()));
 console.log("ok  a source panel discards on Close and applies on Save");
 
+// --- 10. re-running adds rows, and the table SAYS which attempt each one is -------------------
+//
+// Re-running never overwrites: a measured row is a record, and the usual reason to re-run is
+// doubt about the number you would be destroying. But two rows for the same repeat, same label,
+// same configuration, different numbers, and nothing explaining why is just as bad -- so the
+// second and later attempts are marked. Counted at render time from the list, not stored, because
+// deleting an earlier result really does make the next one the first attempt.
+const again = (rep, p50) => ({
+  host_id: 1, experiment_id: 77, label: "twice", repeat: rep, repeats: 2,
+  at: "2026-08-03 10:00:00", samples_target: 2000, short: false, aborted: null,
+  clocks: {locked: true}, gaps: 0, deadline_miss_pct: 0, budget_ms: 16.67,
+  config: {kernel: "roi"},
+  spans: {compute: {n: 2000, p50, p99: p50 + 1, std: 0.1, max: p50 + 2, min: p50 - 0.1}},
+});
+ctx.setExpStat("p50");   // an earlier block leaves the selector on p99
+R({1: {bench: {queue: [], results: [again(1, 1.0), again(2, 1.1)], run: null}}});
+assert(!/class="attempt"/.test(body.innerHTML),
+       "a single pass through the repeats must not be marked at all");
+R({1: {bench: {queue: [],
+               results: [again(1, 1.0), again(2, 1.1), again(1, 2.0), again(2, 2.1)],
+               run: null}}});
+const marks = body.innerHTML.match(/class="attempt">·(\d+)/g) || [];
+assert.deepStrictEqual(marks.length, 2,
+  "exactly the two SECOND attempts are marked: " + JSON.stringify(marks));
+assert(marks.every(m => m.endsWith("2")), "and they are marked as attempt 2: " + marks);
+assert(/2\.00/.test(body.innerHTML) && /1\.00/.test(body.innerHTML),
+       "both attempts' numbers survive -- re-running must not overwrite");
+console.log("ok  a re-run adds marked rows instead of overwriting the old ones");
+
+// abs jitter is max - min, derived rather than stored.
+ctx.setExpStat("jitter");
+R({1: {bench: {queue: [], results: [again(1, 5.0)], run: null}}});
+assert(/2\.10/.test(body.innerHTML),
+       "abs jitter = max - min = 7.0 - 4.9: " + body.innerHTML.slice(-400));
+ctx.setExpStat("p50");
+console.log("ok  abs jitter is computed from both ends of the distribution");
+
 console.log("\nall renderExperiments checks passed");

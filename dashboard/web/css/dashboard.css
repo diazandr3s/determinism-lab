@@ -456,6 +456,9 @@
   /* ---- a cell being filled right now --------------------------------------------------------
      Yellow, and BREATHING. A static "capturing…" is indistinguishable from a stuck one, and the
      question this answers is precisely "is anything still happening". */
+  /* The attempt marker beside a repeat count. Dim and small: it is disambiguation, not data,
+     and it must not read as a third number to compare. */
+  .attempt { color: #d9a441; font-weight: 700; font-size: 10px; }
   td.capturing { color: #d9a441; font-style: italic; animation: cappulse 1.4s ease-in-out infinite; }
   @keyframes cappulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   /* Kept for the results table, whose Label column is still prose among numbers. */

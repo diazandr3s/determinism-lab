@@ -678,33 +678,28 @@ console.log("ok  the Home page always offers Set Up New Host Device");
 
 // --- 12. nothing optional touches a device while it is being measured -------------------------
 //
-// Reading the journal costs the DEVICE ~0.2 s of CPU and disk per read (measured), delivered as a
-// burst. An average of ~1% of a core sounds ignorable; a 0.2 s I/O burst every 5 s is exactly the
-// shape that puts a tail on a latency distribution, which is the thing being measured.
-const autoBox = mkEl("logauto-1");
-const logSec = mkEl("logsec-1"); logSec.open = true;
+// There is no auto-refresh any more -- a periodic read is a periodic disturbance whether or not
+// anyone is looking. What remains is one button, and it is refused while the driver is capturing.
+// The SERVER refuses too (see _serve_logs); this is the half that explains rather than enforces.
+const logPre = mkEl("logpre-1");
+mkEl("logwhen-1");
 vm.runInContext(`last[1] = last[1] || {}; last[1].bench = {run: null}`, ctx);
 assert(ctx.benchRunning() === false, "no run -> not running");
-autoBox.checked = true;
-ctx.setLogAuto(1, true);
-assert(vm.runInContext("!!logTimers[1]", ctx), "auto-refresh is allowed when nothing is measuring");
+assert(typeof ctx.setLogAuto === "undefined",
+       "the auto-refresh timer is gone, not merely disabled");
 
-// A benchmark starting must stop it, not merely prevent it being turned on.
-ctx.setLogAuto(1, false);
 vm.runInContext(`last[1].bench = {run: {active: true, host_id: 1}}`, ctx);
 assert(ctx.benchRunning() === true, "an active run must be visible lab-wide");
-autoBox.checked = true;
-ctx.setLogAuto(1, true);
-assert(!vm.runInContext("!!logTimers[1]", ctx),
-       "auto-refresh must be refused while a benchmark is capturing");
-assert(autoBox.checked === false,
-       "...and the box must untick itself -- a ticked box that does nothing is worse than a refusal");
+logPre.textContent = "";
+ctx.fetchLogs(1);
+assert(/benchmark is capturing/.test(logPre.textContent),
+       "loading the log during a capture must refuse and say why: " + logPre.textContent);
 
-// A run on ANOTHER device counts: the driver measures one machine at a time but the run is the
-// lab's, and only the machine being measured carries `run` in its snapshot.
+// A run on ANOTHER device counts: the driver measures one machine at a time, but the run belongs
+// to the lab and only the machine being measured carries `run` in its snapshot.
 vm.runInContext(`last[1].bench = {run: null}; last[2] = {bench: {run: {active: true, host_id: 2}}}`, ctx);
 assert(ctx.benchRunning() === true, "a run on another host still counts");
 vm.runInContext(`delete last[2]`, ctx);
-console.log("ok  log auto-refresh refuses to touch a device while a benchmark is capturing");
+console.log("ok  the log is a manual pull, refused while a benchmark is capturing");
 
 console.log("\nall renderExperiments checks passed");

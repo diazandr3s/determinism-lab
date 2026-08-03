@@ -701,8 +701,32 @@ function renderMeasureTabs(hostId, avail) {
     return `<button class="mtab mt-${m.key}${on}${off}" onclick="setMeasure('${m.key}')" ` +
            `title="${off ? avail[m.key].replace(/"/g, "&quot;") : m.label}">` +
            `<span class="mdot"></span>${m.label}</button>`;
-  }).join("");
+  }).join("") +
+    // THE Y-LOCK, at the end of the tab strip rather than adrift at the bottom of the page.
+    //
+    // It belongs to the charts, so it goes with the control that chooses which chart you are
+    // looking at. It had ended up below the Logs section, which put it further from what it acts
+    // on than any other control on the page.
+    //
+    // Labelled for what it ACTUALLY does. It was "lock scale (fixed across tabs, for comparison)",
+    // which claims more than the code delivers: only the critical-compute chart is passed this
+    // flag, the other three auto-scale unconditionally (photon->memory especially, where a
+    // sensor-bridge run dwarfs everything else). It earns its place on the compute chart, which is
+    // the one you flip between devices to compare -- an axis that rescales on every switch makes
+    // two machines look alike when they are not.
+    `<label class="ylock tip" data-tip="Freezes the CRITICAL COMPUTE chart's y-axis so switching ` +
+    `between devices does not rescale it -- otherwise two machines with very different latencies ` +
+    `draw identical-looking curves.&#10;The other three charts always auto-scale.">` +
+    `<input type="checkbox" id="lockY-${hostId}" ${lockY ? "checked" : ""} ` +
+    `onchange="setLockY(this.checked)"> lock compute y-axis</label>`;
   applyMeasure(hostId);
+}
+
+// One global setting, drawn once per pane. Writing it back to every checkbox keeps the panes
+// agreeing without a re-render: they are all showing the same flag.
+function setLockY(on) {
+  lockY = on;
+  document.querySelectorAll('input[id^="lockY-"]').forEach(b => { b.checked = on; });
 }
 
 function applyMeasure(hostId) {

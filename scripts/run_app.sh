@@ -65,6 +65,7 @@ SIM_PORT="${SIM_PORT:-55200}"
 # of those: on loopback (MTU 65536) it is still one datagram, so it reproduces a similar NUMBER of
 # send() calls per frame and nothing about fragmentation. A middle point, not a realistic one.
 SIM_CHUNK="${SIM_CHUNK:-8192}"
+
 VIDEO_DEVICE="${VIDEO_DEVICE:-/dev/video0}"
 # 1080p@30 needs MJPG (uncompressed YUYV caps ~5fps at 1080p over USB). The Holoscan
 # V4L2 op decodes MJPG->RGBA internally. Closest the C615 gets to the HSB 4K@60 path.
@@ -74,6 +75,28 @@ VIDEO_FORMAT="${VIDEO_FORMAT:-MJPG}"
 VIDEO_FPS="${VIDEO_FPS:-30}"
 HOME_DIR="$HOME/determinism-lab"
 mkdir -p "$HOME_DIR/results"   # InstrumentationOp writes per-run metrics here; must exist
+
+# WHERE THE APP'S OUTPUT GOES, as a plain file.
+#
+# It still goes to journald as well, as any systemd unit's output does -- but READING it back from
+# journald is what costs the measured host: `journalctl -n 200` is 0.18 s wall and 0.06 s of CPU on
+# an IGX Thor, because journald decodes a binary journal and a sudo is forked to do it. `tail -n
+# 200` on this file is below the resolution of /usr/bin/time. Same text, ~60x less disturbance to
+# the machine whose latency tail is the thing being measured.
+#
+# Defined here, AFTER HOME_DIR: under `set -u` a forward reference is not a wrong path, it is an
+# immediate abort.
+APP_LOG="${APP_LOG:-$HOME_DIR/results/app_host${HOST_ID}.log}"
+# append:, not truncate:. The distributed topology starts four units against this one file and the
+# second to start must not wipe the first; rotation on start is what bounds it instead.
+LOG_PROPS=(-p "StandardOutput=append:$APP_LOG" -p "StandardError=append:$APP_LOG")
+
+# Rotate ONE generation, and only when starting. Rotating on `stop` would throw away the log you
+# stopped the app in order to read, which is the moment it is most wanted.
+rotate_log() {
+  [ -f "$APP_LOG" ] && mv -f "$APP_LOG" "$APP_LOG.prev"
+  : > "$APP_LOG"
+}
 
 start_mps() {
   sudo mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
@@ -130,6 +153,7 @@ case "$ACTION" in
     ;;
   start|restart)
     stop_app
+    rotate_log
     # The AI stream has a fixed name and would otherwise survive into the next run, where the
     # dashboard would replay it as if it were live. Clear it on every launch.
     rm -f "$HOME_DIR/results/ai_host${HOST_ID}.bin" 2>/dev/null || true
@@ -361,7 +385,7 @@ case "$ACTION" in
         -e UCX_TLS=all "${MPS_ARGS[@]}")
       DIST_BIN=/work/build/apps/critical_path_distributed/critical_path_distributed
       # role critical: owns the camera, writes the metrics the dashboard tails.
-      sudo systemd-run --unit="$UNIT_CRIT" --collect \
+      sudo systemd-run --unit="$UNIT_CRIT" --collect "${LOG_PROPS[@]}" \
         docker run --rm --name "$UNIT_CRIT" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
           "$DIST_BIN" --role critical --ucxx-port "$UCXX_PORT" \
           --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
@@ -407,7 +431,7 @@ case "$ACTION" in
 
       if [ -n "${WANT_LOAD:-}" ]; then
         ( wait_for_ucxx_port "$UCXX_PORT" || exit 1
-          sudo systemd-run --unit="$UNIT_AI" --collect \
+          sudo systemd-run --unit="$UNIT_AI" --collect "${LOG_PROPS[@]}" \
             docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" hololink-demo:2.7.0 \
               "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
               ${CONSUMER_SRC[@]+"${CONSUMER_SRC[@]}"} \
@@ -425,7 +449,7 @@ case "$ACTION" in
       # producers do not (they are headless), so DIST_DOCKER + X11_ARGS.
       if [ -n "${WANT_CAM:-}" ]; then
         ( wait_for_ucxx_port $((UCXX_PORT + 1)) || exit 1
-          sudo systemd-run --unit="$UNIT_CAM" --collect \
+          sudo systemd-run --unit="$UNIT_CAM" --collect "${LOG_PROPS[@]}" \
             docker run --rm --name "$UNIT_CAM" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \
               "$DIST_BIN" --role camviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
@@ -438,7 +462,7 @@ case "$ACTION" in
         # open-coded loop this replaces only `break`ed, so after giving up it went on to launch a
         # viewer that could not possibly connect.
         ( wait_for_ucxx_port $((UCXX_PORT + 2)) 240 || exit 1
-          sudo systemd-run --unit="$UNIT_DEPTH" --collect \
+          sudo systemd-run --unit="$UNIT_DEPTH" --collect "${LOG_PROPS[@]}" \
             docker run --rm --name "$UNIT_DEPTH" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
               hololink-demo:2.7.0 \
               "$DIST_BIN" --role depthviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
@@ -451,7 +475,7 @@ case "$ACTION" in
     fi
 
     # ---------------- single-process topology (default) ----------------
-    sudo systemd-run --unit="$UNIT" --collect \
+    sudo systemd-run --unit="$UNIT" --collect "${LOG_PROPS[@]}" \
       docker run --rm --name "$UNIT" --net host --gpus all --runtime=nvidia --privileged \
         --ulimit stack=33554432 \
         -v /dev:/dev -v /sys/devices:/sys/devices -v /sys/bus/pci/devices:/sys/bus/pci/devices \

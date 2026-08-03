@@ -415,7 +415,19 @@ class Handler(BaseHTTPRequestHandler):
         host = HOSTS.get(host_id)
         if not host:
             return self._json({"ok": False, "error": f"unknown host {host_id}"}, 400)
-        return self._json({"ok": True, "text": control.ssh_logs(host[0], lines)})
+        # REFUSED WHILE THE BENCHMARK DRIVER IS CAPTURING, at the server rather than only in the
+        # browser. The UI already greys the button, but the rule protects the numbers and a rule
+        # that only exists in the client is one page-reload away from not existing -- and this is
+        # reachable by anyone who types the URL.
+        #
+        # Reading the log is cheap now (a tail, not a journalctl), but "cheap" is not "free": it is
+        # still an sshd fork on a host that is supposed to be running the app and nothing else, and
+        # a benchmark point is 2000 samples whose p99 and max are the output.
+        if BENCH.run and BENCH.run.get("active"):
+            return self._json({"ok": False, "error":
+                               "a benchmark is capturing — the log is not read while measuring. "
+                               "Stop the run, or wait for it to finish."}, 409)
+        return self._json({"ok": True, "text": control.ssh_logs(host[0], lines, host_id)})
 
     def _serve_export(self):
         from urllib.parse import parse_qs, urlparse

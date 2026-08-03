@@ -601,6 +601,10 @@
   .mtab.on.mt-p { border-color: #3fb950; }
   .mtab.on.mt-t { border-color: var(--tran); }
   .mtab.on.mt-a { border-color: var(--load); }
+  /* Pushed to the far end of the tab strip: it belongs to the charts, not to the tab choice. */
+  .ylock { margin-left: auto; display: flex; align-items: center; gap: 5px;
+           font-size: 11px; color: var(--muted); cursor: pointer; }
+  .ylock:hover { color: var(--text); }
   .mtab .mdot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .55; }
   .mtab.mt-c .mdot { background: var(--crit); }
   .mtab.mt-p .mdot { background: #3fb950; }

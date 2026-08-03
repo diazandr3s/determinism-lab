@@ -532,51 +532,40 @@ def launch(host_id, action, body, hosts, state, lock):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-# The units run_app.sh can create, in the order worth reading them. `critical-path` is the
-# single-process topology; the four `dist-*` are the distributed one. Only some exist at any time,
-# and journalctl is asked for all of them at once rather than probed first -- a unit that never
-# existed simply contributes nothing, and one round trip beats five.
-LOG_UNITS = ("critical-path", "dist-critical", "dist-ai", "dist-cam", "dist-depth")
+# The app's plain-text log on the device, written by run_app.sh via the unit's StandardOutput.
+# Not journald: see ssh_logs for the measured difference and why it matters here.
+APP_LOG = "~/determinism-lab/results/app_host{host_id}.log"
 
 
-def ssh_logs(alias, lines=300):
-    """The measurement app's own log, as the device's journal has it.
+def ssh_logs(alias, lines=200, host_id=1):
+    """The measurement app's own output, read the cheap way.
 
-    ON DEMAND, never polled. The dashboard already holds one long-lived ssh per host for tailing
-    metrics; adding a journal read to the 15 Hz render loop would mean an ssh round trip per host
-    per tick, which would cost more than the thing being measured. The UI fetches this when the
-    Logs section is opened and when Refresh is pressed.
+    WHY A FILE AND NOT `journalctl`. Measured on an IGX Thor T7000:
 
-    Read-only and never raises: a machine that is off, has no such unit, or refuses sudo returns
-    what it could get and a line saying so. "No log yet" is a legitimate state -- it is what a host
-    that has never been started looks like.
+        journalctl -u critical-path -n 200    0.18 s wall, 0.06 s CPU
+        journalctl -u critical-path -n 2000   0.46 s wall, 0.31 s CPU
+        tail -n 200 on this file              below /usr/bin/time's resolution
 
-    `-o cat` drops journald's own prefix. The app's output is already timestamped by Holoscan and
-    the systemd metadata is three quarters of every line, which on a 300-line window is the
-    difference between readable and not.
+    Same text. Journald has to decode a binary journal and a sudo is forked to do it, and that cost
+    lands as a BURST of CPU and disk on the machine whose latency tail is the thing being measured
+    -- which is the shape that shows up in p99 and max while barely moving the mean. `tail` on a
+    plain file is a seek and a read, needs no sudo, and is not worth measuring.
+
+    Read-only and never raises. A missing file is a legitimate state: it means this host has not
+    been started since the launcher learned to write one.
     """
-    units = " ".join(f"-u {u}" for u in LOG_UNITS)
     n = max(50, min(5000, int(lines)))
-    # sudo -n: no prompt. The launcher needs passwordless sudo anyway (systemd-run), so if this
-    # fails the machine has a problem the user needs to know about rather than a log we should
-    # quietly do without.
-    # One line of noise filtered, and only one: systemd complains about the unit file every time
-    # it is asked about a --collect'ed transient unit that has already been reaped, which is the
-    # normal state between runs. Nothing else is filtered -- a log view that hides things is worse
-    # than no log view, because you cannot tell what you are not being shown.
-    #
-    # `|| true` so an empty result is empty rather than the fallback message: grep exits 1 when it
-    # matches nothing, and the caller already distinguishes empty from failed.
-    noise = "Failed to open /run/systemd/transient/"
-    cmd = (f"sudo -n journalctl {units} -n {n} --no-pager -o cat 2>&1 "
-           f"| {{ grep -v '{noise}' || true; }}")
+    path = APP_LOG.format(host_id=int(host_id))
+    # `.prev` too when the current file is short: a crash on startup leaves almost nothing in the
+    # new log and everything you want in the previous one, and that is exactly when someone opens
+    # this. Cheap enough to always look.
+    cmd = (f"if [ -s {path} ]; then tail -n {n} {path}; "
+           f"elif [ -f {path}.prev ]; then echo '--- previous run ---'; tail -n {n} {path}.prev; "
+           f"else echo '(no log yet: this host has not been started since the launcher began "
+           f"writing one, or its results directory was cleared)'; fi")
     try:
         p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias, cmd],
                            capture_output=True, text=True, timeout=25)
     except (subprocess.SubprocessError, OSError) as e:
-        return f"({type(e).__name__} reading the journal: {e})"
-    out = (p.stdout or "").strip()
-    if not out:
-        return ("(no log yet — this host has not started the app, or its journal has been "
-                "rotated away)")
-    return out
+        return f"({type(e).__name__} reading the log: {e})"
+    return (p.stdout or "").strip() or "(empty)"

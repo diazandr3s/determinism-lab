@@ -371,8 +371,11 @@ const ui = {};
 // host is up and its graphics switch still works. "unreachable" is the genuinely-offline case.
 const STATUS_LABEL = {live: "live", starting: "starting up", restarting: "restarting",
                       stopping: "shutting down", offline: "idle", unreachable: "unreachable"};
+// Global, but drawn per pane at the end of each measurement tab strip -- see setLockY.
+// `var`, not `let`: charts.js assigns it and loads after this file, and a `let` in one
+// script is still one binding across the shared global scope, but the assignment reads
+// better as a plain global here.
 let lockY = false;
-document.getElementById("lockY").addEventListener("change", e => lockY = e.target.checked);
 
 function mkPlot(containerId, label, color) {
   const opts = {
@@ -471,10 +474,8 @@ function mkPane(hostId) {
                ontoggle="onLogsToggle(${hostId}, this.open)">
         <summary>Logs</summary>
         <div class="logbar">
-          <button class="pagebtn" onclick="fetchLogs(${hostId})">Refresh</button>
-          <label class="qmeta tip" data-tip="Re-reads the journal every 5 s.&#10;&#10;NOT FREE for the device: about 0.2 s of CPU and disk per read at 200 lines, delivered as a burst. That is the shape that puts a tail on a latency distribution, so it is refused while a benchmark is capturing and is off by default."><input type="checkbox" id="logauto-${hostId}"
-                 onchange="setLogAuto(${hostId}, this.checked)"> auto-refresh (5 s)</label>
-          <select class="sel" id="loglines-${hostId}" onchange="fetchLogs(${hostId})">
+          <button class="pagebtn" onclick="fetchLogs(${hostId})">Load log</button>
+          <select class="sel" id="loglines-${hostId}">
             <option value="200" selected>last 200 lines</option>
             <option value="500">last 500 lines</option>
             <option value="2000">last 2000 lines</option>
@@ -512,69 +513,30 @@ function mkPane(hostId) {
  * navigating away would leave three ssh polls running for the rest of the session -- invisible,
  * because nothing on screen would be showing their output.
  */
-const logTimers = {};
-
 /*
- * IS A BENCHMARK CAPTURING RIGHT NOW, anywhere in the lab?
+ * LOGS: pulled by hand, once, when you ask for it.
  *
- * The measured host must run as close to nothing as possible besides the app. Reading its journal
- * is not free: measured on an IGX Thor, `journalctl -n 200` costs ~0.06 s of CPU and ~0.18 s of
- * wall time, and -n 2000 costs ~0.31 s / ~0.46 s -- plus an sshd fork and a sudo each time. At a
- * 5 s cadence that is 1-6% of a core, delivered as a BURST of CPU and disk I/O. An average of 1%
- * sounds ignorable; a 0.2 s I/O burst every 5 s is precisely the shape that puts a tail on a
- * latency distribution, which is the one thing this lab exists to measure.
+ * There is no timer. There was one, at 5 s, and it was the wrong shape for this lab: the host is
+ * supposed to be running the app and as close to nothing else as possible, and a periodic read is
+ * a periodic disturbance whether or not anyone is looking at the output. A log is read when
+ * something has gone wrong, which is a moment a person recognises and a timer cannot.
  *
- * So auto-refresh is refused while the benchmark driver is running. Those are the numbers that end
- * up in a table and get shown to somebody.
- *
- * A run spans every device, but only the machine currently being measured carries `run` in its
- * snapshot -- so this has to be asked of the whole lab, not of one host.
+ * What is left is cheap -- `tail` on a plain file rather than a journald decode, roughly 60x less
+ * work on the device -- but the button is still refused while the benchmark driver is capturing,
+ * and the server enforces that rather than trusting the greyed-out button.
  */
 function benchRunning() {
   return Object.values(last).some(h => h && h.bench && h.bench.run && h.bench.run.active);
 }
 
 function onLogsToggle(hostId, open) {
-  if (open) {
-    fetchLogs(hostId);
-    const auto = document.getElementById(`logauto-${hostId}`);
-    if (auto && auto.checked) setLogAuto(hostId, true);
-  } else {
-    clearInterval(logTimers[hostId]);
-    delete logTimers[hostId];
-  }
-}
-
-function setLogAuto(hostId, on) {
-  clearInterval(logTimers[hostId]);
-  delete logTimers[hostId];
-  if (on && benchRunning()) {
-    // Untick it rather than silently ignoring: a checkbox that stays ticked and does nothing is
-    // worse than one that refuses and says why.
-    const box = document.getElementById(`logauto-${hostId}`);
-    if (box) box.checked = false;
-    toast("Auto-refresh not while measuring",
-          "Reading the journal costs the device ~0.2 s of CPU and disk each time. Press Refresh "
-          + "when you need it, or turn this on once the benchmark finishes.");
-    return;
-  }
-  // 5 s, not the stream's cadence. A journal is read to watch something unfold over seconds, and
-  // anything faster is an ssh per tick for text that has not changed.
-  if (!on) return;
-  logTimers[hostId] = setInterval(() => {
-    // Not while the tab is in the background, and not for a device whose pane is not on screen.
-    // An interval keeps firing in a hidden tab, and an ssh every 5 s for output nobody can see is
-    // load on the machine being measured.
-    if (document.hidden) return;
-    const sec = document.getElementById(`logsec-${hostId}`);
-    if (!sec || !sec.open) return;
-    if (activeHost !== null && activeHost !== hostId) return;
-    // Checked every tick, not only when the box was ticked: a benchmark can START while
-    // auto-refresh is already running, and that is exactly the case that would otherwise put a
-    // periodic I/O burst into a capture nobody is watching.
-    if (benchRunning()) { setLogAuto(hostId, false); return; }
-    fetchLogs(hostId);
-  }, 5000);
+  // Opening no longer fetches either: opening a section is a glance, not a request. The one
+  // deliberate act is the button.
+  if (!open) return;
+  const when = document.getElementById(`logwhen-${hostId}`);
+  const pre = document.getElementById(`logpre-${hostId}`);
+  if (pre && !pre.dataset.loaded) pre.textContent = "press Load log to read it from the device";
+  if (when) when.textContent = "";
 }
 
 async function fetchLogs(hostId) {
@@ -582,7 +544,15 @@ async function fetchLogs(hostId) {
   const when = document.getElementById(`logwhen-${hostId}`);
   const sel = document.getElementById(`loglines-${hostId}`);
   if (!pre) return;
-  const lines = sel ? +sel.value : 500;
+  const lines = sel ? +sel.value : 200;
+  if (benchRunning()) {
+    // Says why, where the answer would have appeared. The server refuses too -- this is the
+    // courteous half, not the enforcement.
+    if (when) when.textContent = "";
+    pre.textContent = "A benchmark is capturing. The device is left alone while it measures — "
+      + "stop the run, or wait for it to finish.";
+    return;
+  }
   // Only says "loading" on the FIRST fetch. On a refresh the old text stays put until the new one
   // arrives, so an auto-refreshing pane does not blink every five seconds.
   if (!pre.dataset.loaded) pre.textContent = "loading…";

@@ -569,30 +569,61 @@ class Bench:
             # than a per-frame fact, so a value taken seconds earlier is the same value.
             clocks_at_start = dict((self._host_state(host_id) or {}).get("clocks") or {})
             self._quiet_begin(host_id)
+            recs = []
             try:
-                # No live count to poll any more, so the window is TIMED. Long enough for the
-                # target at the frame rate, plus generous margin: a configuration that is over
-                # budget delivers fewer frames per second than it is asked for, and the honest
-                # response to that is a short capture reported as short -- not a hang.
+                # WAIT FOR THE TARGET, not for a fixed duration.
+                #
+                # A first version waited `samples/60 x 2 + 15 s` and read once. That quietly
+                # truncated every configuration delivering below ~24 fps -- which is precisely the
+                # over-budget regime the lab exists to study, so the rows most worth having were
+                # the ones being cut short. The streamed path waits up to CAPTURE_TIMEOUT for its
+                # target; this now does the same.
+                #
+                # The file is re-read as it grows rather than streamed. Each read is one `cat` of
+                # ~128 KB for a 2000-sample point; a handful of those across a capture is far less
+                # work for the device than forwarding every record as it is written, which is the
+                # whole reason for this path.
                 need_s = exp["samples"] / 60.0
-                t_end = time.time() + min(CAPTURE_TIMEOUT, need_s * 2.0 + 15.0)
+                first_read_at = time.time() + need_s + 2.0
+                t_end = time.time() + CAPTURE_TIMEOUT
                 while time.time() < t_end and not self._stop.is_set():
-                    # Nothing to report but elapsed: the count is unknown until the file is read.
-                    self._set(captured=0, message="measuring with the live stream down")
-                    time.sleep(0.5)
+                    time.sleep(1.0)
+                    if time.time() < first_read_at:
+                        self._set(captured=len(cap.data["compute"]),
+                                  message="measuring with the live stream down")
+                        continue
+                    recs = self._read_run(host_id)
+                    cap = Capture(run_id, exp["samples"])
+                    if recs:
+                        self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
+                    self._set(captured=len(cap.data["compute"]),
+                              message="measuring with the live stream down")
+                    if cap.done:
+                        break
+                    # Re-read no more than every 10 s. Sooner would be a poll of its own.
+                    first_read_at = time.time() + 10.0
+                # ALWAYS READ AT LEAST ONCE before giving up. If CAPTURE_TIMEOUT is shorter than
+                # one capture's worth of frames the loop above can expire before its first read,
+                # and reporting "the run file could not be read back" would blame the file for a
+                # timeout that was simply too short. Whatever the run managed is a short capture,
+                # which is a result; nothing read at all is not.
+                if not recs:
+                    recs = self._read_run(host_id)
+                    cap = Capture(run_id, exp["samples"])
+                    if recs:
+                        self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
+                    self._set(captured=len(cap.data["compute"]))
             finally:
                 self._quiet_end(host_id)
             self._set(message="")
 
-            # Now read what the run actually wrote, and take the same window the live path would
-            # have taken: everything after the settle, up to the target.
             self._set(phase="reading")
-            recs = self._read_run(host_id)
             if not recs:
                 self._record_failure(host_id, exp, repeat,
                                      "the run file could not be read back")
                 continue
-            self._fill_from_records(cap, recs, exp["samples"])
+            if not cap.done:
+                cap.finish("timed out before reaching the sample target")
             self._set(captured=len(cap.data["compute"]))
             self._record(host_id, exp, repeat, run_id, cap, clocks=clocks_at_start)
             if self._stop.is_set():
@@ -626,7 +657,7 @@ class Bench:
         return self._read_records(host_id) if self._read_records else []
 
     @staticmethod
-    def _fill_from_records(cap, recs, target):
+    def _fill_from_records(cap, recs, target, finish_short=True):
         """Turn raw wire records into the same Capture the live path would have produced.
 
         THE SAME WINDOW AS THE LIVE PATH: discard SETTLE_SECONDS from the first stamped record,
@@ -659,7 +690,10 @@ class Bench:
             ai = (s_ai / NS) if s_ai > 0 else None
             cap.feed(frame_idx, last_frame, compute, prep, transport, ai, now)
             last_frame = frame_idx
-        if not cap.done:
+        # Only when the caller has stopped waiting. While a capture is still open this is
+        # called repeatedly against a growing file, and finishing here would freeze the first
+        # partial read as the result.
+        if finish_short and not cap.done:
             cap.finish("the run ended before reaching the sample target")
 
     def _running(self, host_id):

@@ -376,11 +376,13 @@ def fake_records(hid):
         t2 = tf + 700_000          # compute 0.7 ms
         t0 = t1 - 200_000          # transport 0.2 ms
         out.append((i, t0, t1, tf, t2, 0, 0, 0))
-    # What matters is that the SAMPLES were taken with the stream down. The read itself is one
-    # `cat` of a file the app has already finished writing, so it happens after the window closes
-    # -- doing it inside the window would buy nothing and would delay the resume.
-    assert ("begin", hid) in quiet_events, "the window must have opened before the file is read"
-    assert ("end", hid) in quiet_events, "and closed: the read is after the measurement, not in it"
+    # The read happens INSIDE the window, repeatedly, against a growing file. That is how the
+    # driver knows when the target has been reached without a live sample count -- and it is why
+    # an over-budget configuration is waited out rather than truncated at a fixed duration.
+    # Each read is one `cat`; the point is that nothing is STREAMING, not that nothing is read.
+    assert ("begin", hid) in quiet_events, "the window must be open before the file is read"
+    assert quiet_events[-1] == ("begin", hid), \
+        "the reads belong inside the window, not after it: %r" % (quiet_events,)
     return out
 
 b8 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "quiet"), host_name=lambda hid: "h",

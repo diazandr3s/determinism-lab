@@ -93,6 +93,74 @@ ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
 |---|---|---|
 | Colours wrong, "almost like the demosaic is broken", worse as more branches are enabled | The image-correction operator works **in place** and re-emits the same entity. Several of them on one fan-out correct the same buffer repeatedly and race. This also corrupts the critical path's own input | Correct once, fan out afterwards. Demosaic consumers are read-only and safe |
 | Colours wrong consistently, independent of branches | Hardcoded CFA phase or CSI pixel format that does not match the sensor | Read both from the sensor, never hardcode |
+| Image is **blurry / soft** | Four different causes, only one of which is focus | See *Camera focus and exposure* below — rule out the other three first |
+| Image is **blown out** once you add light | Almost always the **digital gain**, not the exposure. Bring-up applies `--digital-gain 4` by default — a 4× multiply on the whole frame, inherited from hololink's `imx274_player` example | `DIGITAL_GAIN=1 ./scripts/run_app.sh start` is the one-line test. Then `EXPOSURE` / `ANALOG_GAIN` if it is still wrong |
+| `Device with 192.168.0.3 not found` on a host that HAS a bridge | The launcher's default address, not this bench's. The bridge announces its own address; the registry holds it | Enumerate rather than guess, and pass `HOLOLINK_IP=` / `EXPANDER=`. Getting the expander wrong is silent: link up, PTP converged, receiver started, **zero frames** |
+
+### Camera focus and exposure
+
+**There is no software focus.** The IMX274 driver exposes exactly `set_exposure_reg`,
+`set_analog_gain_reg`, `set_digital_gain_reg`, `set_mode` and `test_pattern` — no focus, no VCM,
+no lens register anywhere in the SDK. The lens is screwed into an M12 holder and its *position on
+that thread* is the focus. Nothing stores it and nothing needs to: it is where you left it, across
+reboots and power cycles, until something physically moves it.
+
+To adjust: loosen the small set screw on the side of the holder (forcing the barrel against a
+locked screw can crack the mount), start the app with `--show-camera` pointed at something
+detailed **at the distance you will actually demo at**, turn the barrel a few degrees at a time,
+then tighten the screw. Depth of field at 4K on a fast lens is shallow — it will be sharp at one
+distance, not everywhere.
+
+**Before touching the lens, rule out three things that look identical to bad focus:**
+
+1. **The pipeline does a minimal demosaic and no ISP.** `BayerDemosaicOp` with
+   `interpolation_mode: 0`, no sharpening, no lens-shading correction, no noise reduction — every
+   ISP stage would add latency to the thing being measured. The image is *inherently softer* than
+   any phone or webcam output even when perfectly focused. This is frequently the whole answer.
+2. **Camera mode.** Mode 0 is 4K, mode 1 is 1080p. 1080p upscaled into a large window looks soft
+   for reasons unrelated to the lens.
+3. **The protective film.** New modules ship with a peel-off film over the lens. Easy to miss, and
+   it looks exactly like a focus problem.
+
+**Digital gain values are measured, not guessed** (`env/imx274_gain_and_exposure.md`):
+
+| `--digital-gain` | brightness |
+|---|---|
+| 0, 1 | ×1 — the floor |
+| 2, 3 | ×2 |
+| 4 (the default) | ×4 |
+
+Odd values do nothing: the register pairs up, so every step of **two** doubles it. **1 is already
+the minimum** — it cannot go lower, and anything darker has to come from exposure or analog gain.
+
+**Exposure and gain are settable** (`--exposure`, `--analog-gain`, `--digital-gain`; `EXPOSURE`,
+`ANALOG_GAIN`, `DIGITAL_GAIN` for the launcher). `-1` or unset leaves the sensor mode's default,
+which is the vendor's table and a better starting point than a number you invented. Digital gain
+is the exception: it defaults to **4** because bring-up has always applied that, so leaving it
+unset would silently change every image this lab has produced. Bring-up prints what it applied:
+
+```
+sensor: exposure=mode default analog_gain=mode default digital_gain=1
+```
+
+**Starting a host with a chosen gain**, which is what a prompt like *"run the camera at gain 1"*
+comes down to. There is no dashboard control for this yet, so it is a direct launcher call — and
+it needs the bridge's real address and camera port, because `run_app.sh` defaults to
+`192.168.0.3` / expander `1` and this bench's bridge is neither:
+
+```bash
+# read them from the registry (the dashboard already detected them), then:
+ssh <host> 'cd ~/determinism-lab && HOST_ID=<n> SOURCE=roce \
+    HOLOLINK_IP=<addr> EXPANDER=<n> DIGITAL_GAIN=1 FRAMES=0 \
+    ./scripts/run_app.sh start --show-camera'
+```
+
+Omitting `HOLOLINK_IP`/`EXPANDER` is the mistake to expect: the address one fails loudly with
+`Device with 192.168.0.3 not found`, the expander one fails **silently** with zero frames.
+
+These flags are only passed when set, so a device whose binary predates them is never handed one
+it does not know — that failure prints the app's usage and exits 1, which reads nothing like
+"your launcher is newer than your build".
 
 ### A control is greyed out, or a capability seems missing
 

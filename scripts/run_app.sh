@@ -41,6 +41,31 @@ PATTERN="${PATTERN:-off}"
 # Per-host HSB facts. The two cameras are NOT interchangeable: the T7000's needs
 # expander_configuration=1 and the Mini's needs 0 -- with the wrong value the link comes up, PTP
 # converges, the receiver starts, and then ZERO frames arrive with no error at all.
+# Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline);
+# "sim" = synthetic frames, for a machine with neither attached.
+SOURCE="${SOURCE:-roce}"
+# REFUSE A SOURCE THIS SCRIPT DOES NOT KNOW, rather than falling through to the bridge branch.
+#
+# The dispatch below is `if v4l2 / elif sim / else roce`, so ANY unrecognised value lands on the
+# sensor bridge. That is not hypothetical: a DGX Spark running a stale copy of this file -- one
+# predating the synthetic front-end -- was sent SOURCE=sim by the dashboard, fell through to the
+# bridge branch, and died with "Device with 192.168.0.3 not found." on a machine that has no
+# bridge and never had one. The registry said sim, the experiment had captured sim, and the only
+# thing that disagreed was a script nobody had redeployed.
+#
+# Failing here names the actual problem in one line. Falling through produces a confusing error
+# about hardware that was never involved, and on a machine that DOES have a bridge it would be
+# worse: a silent measurement of the wrong front-end.
+case "$SOURCE" in
+  roce|v4l2|sim) ;;
+  *)
+    echo "run_app.sh: unknown SOURCE='$SOURCE' (expected roce | v4l2 | sim)." >&2
+    echo "If the dashboard sent a source this script does not list, this copy is out of date --" >&2
+    echo "re-run determinism-lab-setup to sync scripts/ to this device." >&2
+    exit 2
+    ;;
+esac
+
 # THE BRIDGE ANNOUNCES ITSELF; ASK IT RATHER THAN DEFAULTING.
 #
 # These used to default to 192.168.0.3 / expander 1, which is one bench's cabling written into a
@@ -67,7 +92,10 @@ print(json.dumps(seen[0] if seen else [None, None]))
 " 2>/dev/null | tail -1
 }
 
-if [ "$SOURCE" = "roce" ] && { [ -z "${HOLOLINK_IP:-}" ] || [ -z "${EXPANDER:-}" ]; }; then
+# Not on the stop path: tearing units down needs neither the address nor the camera, and an
+# 8 s enumeration in front of every stop would be pure latency.
+if [ "$ACTION" != "stop" ] && [ "$SOURCE" = "roce" ] \
+   && { [ -z "${HOLOLINK_IP:-}" ] || [ -z "${EXPANDER:-}" ]; }; then
   _enum=$(hsb_enumerate)
   _ip=$(printf '%s' "$_enum" | sed -n 's/.*\["\([0-9.]*\)".*/\1/p')
   _sn=$(printf '%s' "$_enum" | sed -n 's/.*, *\([0-9]*\)\].*/\1/p')
@@ -83,30 +111,6 @@ fi
 # Fallbacks, used only when nothing was supplied AND nothing answered.
 HOLOLINK_IP="${HOLOLINK_IP:-192.168.0.3}"
 EXPANDER="${EXPANDER:-1}"
-# Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline);
-# "sim" = synthetic frames, for a machine with neither attached.
-SOURCE="${SOURCE:-roce}"
-# REFUSE A SOURCE THIS SCRIPT DOES NOT KNOW, rather than falling through to the bridge branch.
-#
-# The dispatch below is `if v4l2 / elif sim / else roce`, so ANY unrecognised value lands on the
-# sensor bridge. That is not hypothetical: a DGX Spark running a stale copy of this file -- one
-# predating the synthetic front-end -- was sent SOURCE=sim by the dashboard, fell through to the
-# bridge branch, and died with "Device with 192.168.0.3 not found." on a machine that has no
-# bridge and never had one. The registry said sim, the experiment had captured sim, and the only
-# thing that disagreed was a script nobody had redeployed.
-#
-# Failing here names the actual problem in one line. Falling through produces a confusing error
-# about hardware that was never involved, and on a machine that DOES have a bridge it would be
-# worse: a silent measurement of the wrong front-end.
-case "$SOURCE" in
-  roce|v4l2|sim) ;;
-  *)
-    echo "run_app.sh: unknown SOURCE='$SOURCE' (expected roce | v4l2 | sim)." >&2
-    echo "If the dashboard sent a source this script does not list, this copy is out of date --" >&2
-    echo "re-run determinism-lab-setup to sync scripts/ to this device." >&2
-    exit 2
-    ;;
-esac
 # Synthetic front-end dials. Two axes, because they are the two things that decide what ingest
 # costs: how much data, and what carries it.
 #   SIM_TRANSPORT  memory (floor) | pcie (H2D staging) | udp | tcp (kernel network stack)

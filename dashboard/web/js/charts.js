@@ -433,8 +433,38 @@ function renderExperiments(hosts) {
       }
     }
   }
+  // THE POINT BEING MEASURED RIGHT NOW, when it is not already one of the rows above.
+  //
+  // The loop above generates a row per OUTSTANDING repeat -- `done + 1 .. repeats` -- which is
+  // empty for a point that has already been measured its full number of times. So pressing Start
+  // on a finished point showed nothing at all until its new result landed, minutes later: the
+  // table looked like the button had done nothing, which is exactly when a person presses it
+  // again. Re-running is a first-class action (it is how you check whether a number was real), so
+  // it needs a row from the moment it starts.
+  if (run && run.active && run.point) {
+    const already = rows.some(r => !r.res && r.hid === run.host_id
+                                && expLabel(r.hid, r.exp.label, r.exp.seq) === run.point
+                                && r.rep === run.repeat);
+    if (!already) {
+      const b = (hosts[run.host_id] || {}).bench || {queue: [], results: []};
+      const e = (b.queue || []).find(x =>
+        expLabel(run.host_id, x.label, x.seq) === run.point);
+      if (e) {
+        // Numbered as the next attempt at this repeat, so it reads "·2" beside the row it is
+        // about to sit next to rather than looking like a duplicate of it.
+        const prior = (b.results || []).filter(x => x.experiment_id === e.id
+                                                 && x.repeat === run.repeat).length;
+        rows.push({hid: run.host_id, res: null, rep: run.repeat || 1,
+                   attempt: prior + 1,
+                   exp: {id: e.id, label: e.label, seq: e.seq, repeats: e.repeats,
+                         samples: e.samples, config: e.config}});
+      }
+    }
+  }
+
   // Registration order, then repeat: the same order the driver will take them, and the same order
-  // the registered table above is in -- so the two read down the page together.
+  // the registered table above is in -- so the two read down the page together. Array.sort is
+  // stable, so a live re-run row pushed last stays below the measured rows it shares a key with.
   rows.sort((a, b) => (a.exp.id - b.exp.id) || (a.rep - b.rep));
 
   const el = document.getElementById("experiments-body");
@@ -573,6 +603,9 @@ function renderExperiments(hosts) {
       <div class="rwrap"><table class="res"><thead><tr>
         <th title="Hover a row's label for the configuration it ran with.">Label</th>
         <th>Rep</th>
+        <th title="When this row was captured. The queue survives a dashboard restart and a point
+can be re-run days later, so 'which of these two numbers is the newer one' is not answerable from
+the rest of the row.">Measured</th>
         <th title="sensor readout + transport; unavailable on webcam hosts">Photon→Memory<br><span class="unit">${M} ms</span></th>
         <th title="CSI unpack + demosaic">Frame Prep<br><span class="unit">${M} ms</span></th>
         <th title="the application kernel">Critical Compute<br><span class="unit">${M} ms</span></th>
@@ -606,6 +639,10 @@ function renderExperiments(hosts) {
             : `Repeat ${r.rep} of ${r.exp.repeats}`}">` +
           `${r.rep}/${r.exp.repeats}` +
           `${r.attempt > 1 ? ` <span class="attempt">·${r.attempt}</span>` : ``}</td>` +
+        // The recorded stamp, not a re-derivation. A row that has not been measured says so in
+        // the same vocabulary its span cells use, so the line reads consistently across.
+        `<td class="na regwhen">${r.res ? esc(r.res.at || "—")
+                                        : (running(r) ? "capturing…" : "n/a")}</td>` +
         cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
         `<td>${statusOf(r)}</td>` +
         `</tr>`).join("") +

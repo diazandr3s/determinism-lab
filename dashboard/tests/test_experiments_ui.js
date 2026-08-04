@@ -646,6 +646,29 @@ assert(/2\.00/.test(body.innerHTML) && /1\.00/.test(body.innerHTML),
        "both attempts' numbers survive -- re-running must not overwrite");
 console.log("ok  a re-run adds marked rows instead of overwriting the old ones");
 
+// A RE-RUN GETS ITS ROW IMMEDIATELY, not when the number lands. The pending-row loop generates
+// `done + 1 .. repeats`, which is empty for a point already measured its full number of times --
+// so pressing Start on a finished point showed nothing until the result arrived minutes later.
+// The table looked like the button had done nothing, which is exactly when a person presses it
+// again.
+R({1: {bench: {queue: [{id: 77, label: "twice", seq: 1, repeats: 2, samples: 2000,
+                        config: {kernel: "roi"}}],
+               results: [again(1, 1.0), again(2, 1.1)],
+               run: {active: true, host_id: 1, total: 2, index: 0, point: "twice",
+                     repeat: 1, phase: "capturing", captured: 40, target: 2000, message: ""}}}});
+h = body.innerHTML;
+assert(/class="capturing">capturing…/.test(h),
+       "a re-run must show a capturing row at once: " + h.slice(-700));
+assert(/class="attempt">·2/.test(h),
+       "...marked as the SECOND attempt at that repeat, not a duplicate: " + h.slice(-700));
+console.log("ok  re-running a finished point shows its row immediately");
+
+// The Measured column carries the recorded stamp, and says so in the same vocabulary as the
+// span cells when there is nothing to show.
+assert(/<th[^>]*>Measured<\/th>/.test(h), "the Measured column must exist: " + h.slice(0, 900));
+assert(/2026-08-03 10:00:00/.test(h), "a measured row shows when it was captured");
+console.log("ok  the Measured column shows the recorded capture time");
+
 // abs jitter is max - min, derived rather than stored.
 ctx.setExpStat("jitter");
 R({1: {bench: {queue: [], results: [again(1, 5.0)], run: null}}});

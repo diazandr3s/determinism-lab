@@ -472,7 +472,19 @@ def launch(host_id, action, body, hosts, state, lock):
         t = setting("transport", (profile.hsb_transport if profile else "auto"),
                     allowed=("auto", "roce", "sockets", "coe"))
         if t != "auto":
-            hsb_transport_env = f" TRANSPORT={t}"
+            hsb_transport_env += f" TRANSPORT={t}"
+        # SENSOR IMAGE CONTROLS. Staged and captured like the transport beside them, so two points
+        # can differ by gain alone -- and so a registered experiment records the gain it ran at
+        # rather than inheriting whatever the room needs today.
+        dg = setting("digital_gain", profile.hsb_digital_gain, lo=0, hi=255)
+        hsb_transport_env += f" DIGITAL_GAIN={dg}"
+        for key, attr, env in (("exposure", "hsb_exposure", "EXPOSURE"),
+                               ("analog_gain", "hsb_analog_gain", "ANALOG_GAIN")):
+            v = setting(key, getattr(profile, attr), lo=-1, hi=65535)
+            # -1 means "leave the sensor mode's default", which run_app.sh expresses by not
+            # passing the flag at all -- so an empty env var, not a literal -1.
+            if int(v) >= 0:
+                hsb_transport_env += f" {env}={int(v)}"
 
     sim_env = ""
     if source == "sim":

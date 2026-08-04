@@ -143,20 +143,29 @@ unset would silently change every image this lab has produced. Bring-up prints w
 sensor: exposure=mode default analog_gain=mode default digital_gain=1
 ```
 
-**Starting a host with a chosen gain**, which is what a prompt like *"run the camera at gain 1"*
-comes down to. There is no dashboard control for this yet, so it is a direct launcher call — and
-it needs the bridge's real address and camera port, because `run_app.sh` defaults to
-`192.168.0.3` / expander `1` and this bench's bridge is neither:
+**Digital gain is a dashboard control**: Hosts → the device's tab → Source → ⚙ → Digital gain.
+It is staged like the transport, so it is captured when you register an experiment and two points
+can differ by gain alone. Save makes it that host's default.
+
+**From an agent or the command line**, the launcher now finds the bridge itself:
 
 ```bash
-# read them from the registry (the dashboard already detected them), then:
-ssh <host> 'cd ~/determinism-lab && HOST_ID=<n> SOURCE=roce \
-    HOLOLINK_IP=<addr> EXPANDER=<n> DIGITAL_GAIN=1 FRAMES=0 \
+ssh <host> 'cd ~/determinism-lab && HOST_ID=<n> SOURCE=roce DIGITAL_GAIN=0 FRAMES=0 \
     ./scripts/run_app.sh start --show-camera'
 ```
 
-Omitting `HOLOLINK_IP`/`EXPANDER` is the mistake to expect: the address one fails loudly with
-`Device with 192.168.0.3 not found`, the expander one fails **silently** with zero frames.
+No `HOLOLINK_IP` or `EXPANDER` needed. When either is unset the script enumerates the bridge — its
+own broadcast announcement — and prints what it found:
+
+```
+sensor bridge announced: 192.168.0.2 camera 0
+```
+
+That costs ~8 s and runs only when the value was not supplied, so the dashboard's restart path
+(which always passes both from the registry) is unaffected. It replaced hardcoded defaults of
+`192.168.0.3` / expander `1`, which were one bench's cabling written into a script every bench
+runs: the wrong address failed loudly, and the wrong expander failed **silently with zero
+frames** — link up, PTP converged, receiver started, no error anywhere.
 
 These flags are only passed when set, so a device whose binary predates them is never handed one
 it does not know — that failure prints the app's usage and exits 1, which reads nothing like

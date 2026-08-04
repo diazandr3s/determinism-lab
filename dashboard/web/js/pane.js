@@ -228,6 +228,8 @@ function render(msg) {
         // be the literal "auto", so a deliberate choice of `sockets` survived exactly as long as
         // the browser tab did and every reload silently went back to auto.
         transport: (prof.hsb_transport || "auto"),
+        // `??` not `||`: 0 is the sensor floor and a real choice.
+        hsb_digital_gain: ((prof.sensor || {}).digital_gain) ?? 4,
         sim_transport: (prof.sim || {}).transport || "memory",
         sim_width: (prof.sim || {}).width || 1920,
         sim_height: (prof.sim || {}).height || 1080,

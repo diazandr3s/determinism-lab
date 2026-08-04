@@ -244,6 +244,16 @@ class Handler(BaseHTTPRequestHandler):
                 e.hsb_transport = str(body["hsb_transport"])
             # sim_chunk's floor is 0, not 1: zero means "the whole frame in one piece", which is a
             # real choice rather than an unset value. The ceiling is the UDP datagram limit.
+            # Sensor image controls. digital gain has no "unset" -- 0 is the sensor floor and a
+            # legitimate choice -- while exposure and analog gain use -1 for "keep the mode
+            # default", so their floor is -1 rather than 0.
+            for k, lo, hi in (("hsb_digital_gain", 0, 255), ("hsb_exposure", -1, 65535),
+                              ("hsb_analog_gain", -1, 65535)):
+                if k in body:
+                    try:
+                        setattr(e, k, max(lo, min(hi, int(body[k]))))
+                    except (TypeError, ValueError):
+                        pass
             for k, lo, hi in (("sim_width", 64, 16384), ("sim_height", 64, 16384),
                               ("sim_bytes", 0, 268435456), ("sim_fps", 1, 1000),
                               ("sim_chunk", 0, 65507)):

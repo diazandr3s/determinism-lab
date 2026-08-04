@@ -156,5 +156,49 @@ e = go(1, {"transport": "roce"})
 check(e.get("TRANSPORT") == "roce", "and a captured one still overrides it")
 print("ok  a saved bridge transport survives, and a captured one still wins")
 
+# --- sensor image controls stage and are captured, like the transport beside them ---------------
+#
+# Measured on the bench: the IMX274 digital gain register pairs up, so brightness is
+# 2^floor(value/2) -- 0 and 1 are both unity, and the bring-up default of 4 is 4x the sensor floor.
+# That is what made a lit scene blow out, and why this needed to be a control rather than a
+# constant. See env/imx274_gain_and_exposure.md.
+e = go(1, {"digital_gain": 0})
+check(e.get("DIGITAL_GAIN") == "0",
+      f"0 is the sensor floor and a REAL choice, not 'unset': {e.get('DIGITAL_GAIN')}")
+e = go(1, {})
+check(e.get("DIGITAL_GAIN") == "4", f"with nothing staged the registry default applies: {e}")
+e = go(1, {"digital_gain": 2})
+check(e.get("DIGITAL_GAIN") == "2", "a staged gain reaches the launcher")
+
+# Exposure and analog gain use -1 for "keep the sensor mode's default", which run_app.sh expresses
+# by not passing the flag at all -- so -1 must produce NO env var rather than a literal -1.
+e = go(1, {})
+check("EXPOSURE" not in e and "ANALOG_GAIN" not in e,
+      f"-1 must mean 'say nothing', not 'pass -1': {e}")
+e = go(1, {"exposure": 200, "analog_gain": 12})
+check(e.get("EXPOSURE") == "200" and e.get("ANALOG_GAIN") == "12", f"staged values pass: {e}")
+
+# Sensor controls belong to the HSB path only.
+e = go(3, {"digital_gain": 2})
+check("DIGITAL_GAIN" not in e, f"a synthetic host carries no sensor env: {e}")
+e = go(2, {"digital_gain": 2})
+check("DIGITAL_GAIN" not in e, f"a webcam host carries no sensor env: {e}")
+print("ok  sensor gain/exposure stage, default from the registry, and stay on the HSB path")
+
+# --- the sensor's capabilities are described by the SERVER ---------------------------------------
+# "gain 4 means x4" is a measured fact and lives in the reviewed table with its reasoning, not as
+# numbers in a dropdown. The UI renders whatever this says, so a second sensor is an entry here.
+spec = pp.SENSORS["imx274"]
+opts = [v for v, _ in spec["digital_gain"]["options"]]
+check(opts == [0, 2, 4], f"only the values that DO something are offered: {opts}")
+check(all(v % 2 == 0 for v in opts),
+      "odd values are identical to the even below them and must not be offered")
+check(spec["exposure"].get("cli_only") and spec["analog_gain"].get("cli_only"),
+      "exposure and analog gain are cli_only until someone measures useful values for them")
+ui = pp.PROFILES[1].ui_dict()
+check(ui["sensor"]["spec"]["digital_gain"]["options"] == spec["digital_gain"]["options"],
+      "the options travel to the browser with the value")
+print("ok  the sensor's controls are described server-side, not hardcoded in the UI")
+
 print("\nall ingest-setting checks passed" if not bad else "\ningest-setting checks FAILED")
 sys.exit(bad)

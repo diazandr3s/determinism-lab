@@ -124,6 +124,43 @@ class PlatformFamily:
 
 
 # ---------------------------------------------------------------------------------------------
+# SENSOR CHARACTER. In git, reviewed, keyed by sensor -- not by host and not by platform.
+#
+# What image controls a sensor has, and what its register values MEAN, is a property of the
+# sensor. It does not belong in the registry (which is per host and unreviewed) and it does not
+# belong in JavaScript (where a measured fact would be a magic number in a dropdown).
+#
+# Only one entry today, because the code hardcodes NativeImx274Sensor. That is exactly why this
+# table exists in this shape: adding a second sensor should be an entry here plus a factory
+# branch, not a UI rewrite. The UI renders whatever this says.
+SENSORS = {
+    "imx274": {
+        "label": "Sony IMX274",
+        # MEASURED on the bench, not read off a datasheet -- see
+        # env/imx274_gain_and_exposure.md for the roi_mean numbers behind every row.
+        #
+        # The register pairs up: odd values are identical to the even below them, so brightness is
+        # 2^floor(value/2). Only the values that DO something are offered; listing 3 next to 2
+        # would be offering a control that changes nothing.
+        "digital_gain": {
+            "label": "Digital gain",
+            "options": [[0, "×1 — sensor floor"], [2, "×2"], [4, "×4 (default)"]],
+            "default": 4,
+            "note": "A whole-frame multiply. The first thing to turn DOWN when a lit scene is "
+                    "blown out. Measured: every step of two doubles brightness, and 0 is already "
+                    "unity -- nothing darker is available here.",
+        },
+        # NOT offered as a dropdown. These are continuous register values whose useful range
+        # depends on the mode's line time, and inventing a set of "good" values would be
+        # presenting a guess as a measurement. Left to the CLI until somebody measures them the
+        # way digital gain was measured.
+        "exposure": {"label": "Exposure", "cli_only": True},
+        "analog_gain": {"label": "Analog gain", "cli_only": True},
+    },
+}
+
+
+# ---------------------------------------------------------------------------------------------
 # PLATFORM CHARACTER. In git. Every number here has a reason, and several took hours to get.
 # ---------------------------------------------------------------------------------------------
 FAMILIES = {
@@ -240,6 +277,16 @@ class HostEntry:
     # on every page load, which meant a deliberate choice of `sockets` survived exactly as long as
     # the browser tab did.
     hsb_transport: str = "auto"
+    # Which sensor is on the bridge, as a key into SENSORS. One value today because the app
+    # hardcodes IMX274; stored per host rather than assumed so a second sensor is a registry edit
+    # and a factory branch, not a UI change.
+    sensor: str = "imx274"
+    # Sensor image controls, stored per host because they describe THIS camera in THIS room --
+    # the light on the bench is not a property of the platform. -1 = leave the sensor mode's
+    # default; digital gain defaults to 4 because that is what bring-up has always applied.
+    hsb_digital_gain: int = 4
+    hsb_exposure: int = -1
+    hsb_analog_gain: int = -1
     # Synthetic front-end settings, used only when source == "sim". Two axes: how much data, and
     # what carries it. Stored per host rather than per run because they describe how this machine
     # is being STOOD IN FOR -- the same role hsb_ip/expander play for a machine with a real bridge.
@@ -334,6 +381,10 @@ class PlatformProfile:
     video_format: str
     video_fps: int
     hsb_transport: str          # sensor-bridge ingest; meaningful only when source == "roce"
+    sensor: str
+    hsb_digital_gain: int
+    hsb_exposure: int
+    hsb_analog_gain: int
     # Synthetic front-end settings; meaningful only when source == "sim".
     sim_transport: str
     sim_width: int
@@ -385,6 +436,14 @@ class PlatformProfile:
             # all: the browser seeded it to "auto" on every load, so choosing `sockets` lasted
             # exactly as long as the tab did and the next Run silently went back to auto.
             "hsb_transport": self.hsb_transport,
+            # The sensor's own controls, plus WHAT IT SUPPORTS. The options travel with the value
+            # so the browser never has to know what an IMX274 gain register means -- swapping the
+            # sensor changes this dict and the panel follows.
+            "sensor": {"id": self.sensor,
+                       "spec": SENSORS.get(self.sensor, {}),
+                       "digital_gain": self.hsb_digital_gain,
+                       "exposure": self.hsb_exposure,
+                       "analog_gain": self.hsb_analog_gain},
             "video": {"device": self.video_device, "width": self.video_width,
                       "height": self.video_height, "format": self.video_format,
                       "fps": self.video_fps},
@@ -430,7 +489,9 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         video_device=entry.video_device, video_width=entry.video_width,
         video_height=entry.video_height, video_format=entry.video_format,
         video_fps=entry.video_fps,
-        hsb_transport=entry.hsb_transport,
+        hsb_transport=entry.hsb_transport, sensor=entry.sensor,
+        hsb_digital_gain=entry.hsb_digital_gain, hsb_exposure=entry.hsb_exposure,
+        hsb_analog_gain=entry.hsb_analog_gain,
         sim_transport=entry.sim_transport, sim_width=entry.sim_width,
         sim_height=entry.sim_height, sim_bytes=entry.sim_bytes, sim_fps=entry.sim_fps,
         sim_chunk=entry.sim_chunk,

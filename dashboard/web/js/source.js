@@ -238,6 +238,11 @@ function bridgeIcon(hostId, b) {
 function openSourceCfg(hostId) {
   srcCfgBegin(hostId, "hsb");
   const p = profileOf(hostId) || {};
+  // What this host's sensor is and what it can be asked to do. Empty on a host whose profile
+  // predates the sensor block, in which case the controls simply do not appear -- which is the
+  // right failure: an absent control is honest, a control that writes nowhere is not.
+  const sensor = p.sensor || {};
+  const sp = sensor.spec || {};
   const d = (ui[hostId] || {}).desired || {};
   const b = (last[hostId] || {}).bridge || {};
   const el = document.getElementById("srccfg");
@@ -269,6 +274,27 @@ function openSourceCfg(hostId) {
          ["sockets", "UDP sockets"], ["coe", "CoE — never seen a frame here"]].map(([v, t]) =>
           `<option value="${v}"${v === d.transport ? " selected" : ""}>${t}</option>`).join("") +
         `</select></div>` +
+      // SENSOR IMAGE CONTROLS, rendered from what the SERVER says this sensor supports.
+      //
+      // The options and their labels come from platform_profile.SENSORS, not from a list here.
+      // "gain 4 means x4" is a MEASURED fact (env/imx274_gain_and_exposure.md) and measured facts
+      // belong in the reviewed table with their reasoning, not as magic numbers in a dropdown --
+      // and a different sensor then changes one dict rather than this file.
+      //
+      // Only controls the sensor actually offers appear. Exposure and analog gain are marked
+      // cli_only for the IMX274 because nobody has measured what useful values look like, and
+      // offering a dropdown of guesses would present a guess as a measurement.
+      ((sp.digital_gain && sp.digital_gain.options)
+        ? `<div class="srcrow"><i class="tip" data-tip="` +
+            `${esc(sp.digital_gain.note || "")}&#10;&#10;` +
+            `A SETTING, not cabling: captured when you register an experiment, so two points can ` +
+            `differ by gain alone.">${esc(sp.digital_gain.label || "Digital gain")}</i>` +
+          `<select class="sel" onchange="setIngest(${hostId},'hsb_digital_gain',+this.value)">` +
+          sp.digital_gain.options.map(([v, t]) =>
+            `<option value="${v}"${v === (d.hsb_digital_gain ?? sensor.digital_gain)
+              ? " selected" : ""}>${esc(t)}</option>`).join("") +
+          `</select></div>`
+        : ``) +
       `<div class="srcrow"><i class="tip" data-tip="` +
         `Which of the bridge's camera ports is enabled (expander_configuration).&#10;` +
         `Detected as ${b.sensor_number ?? "—"} for the bridge on this link.&#10;` +
@@ -563,7 +589,7 @@ function setIngest(hostId, which, value) {
  * one change in here that is not the user's.
  */
 const SRCCFG_KEYS = {
-  hsb: ["transport"],
+  hsb: ["transport", "hsb_digital_gain"],
   usb: ["video_format", "video_width", "video_height", "video_fps"],
   sim: ["sim_transport", "sim_width", "sim_height", "sim_chunk"],
 };
@@ -617,6 +643,8 @@ async function srcSave(hostId) {
   // The bridge's transport, saved as this host's default. Until it had a registry field there was
   // nowhere to put it, so the selector reset to `auto` on every page load.
   body.hsb_transport = ((ui[hostId] || {}).desired || {}).transport || "auto";
+  const dg = ((ui[hostId] || {}).desired || {}).hsb_digital_gain;
+  if (dg !== undefined) body.hsb_digital_gain = dg;
   const res = await hostsApi(body);
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }

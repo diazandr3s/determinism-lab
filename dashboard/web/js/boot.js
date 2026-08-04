@@ -34,7 +34,8 @@ function registerExperiment(hostId) {
                   // while its label, its config column and its exported row all said synthetic.
                   // Silently wrong, which is the worst kind.
                   source: d.source,
-                  transport: d.transport, sim_transport: d.sim_transport,
+                  transport: d.transport, hsb_digital_gain: d.hsb_digital_gain,
+                  sim_transport: d.sim_transport,
                   sim_width: d.sim_width, sim_height: d.sim_height,
                   sim_chunk: d.sim_chunk,
                   video_format: d.video_format, video_width: d.video_width,
@@ -340,7 +341,8 @@ const DIRTY_KEYS = [
   // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
   // pane's per-tick sync) -- it is compared here because what MATTERS is whether the running
   // pipeline was started with it, and that is exactly what `applied` remembers.
-  "source", "transport", "sim_transport", "sim_width", "sim_height", "sim_chunk",
+  "source", "transport", "hsb_digital_gain",
+  "sim_transport", "sim_width", "sim_height", "sim_chunk",
   "video_format", "video_width", "video_height", "video_fps",
 ];
 
@@ -527,7 +529,9 @@ function ctl(hostId, action, d) {
                           // path was right and the manual one was not. Same keys, same server
                           // validation -- control.py's dial() reads body first, registry second.
                           source: d.source,
-                          transport: d.transport, sim_transport: d.sim_transport,
+                          transport: d.transport,
+                          hsb_digital_gain: d.hsb_digital_gain,
+                          sim_transport: d.sim_transport,
                           sim_width: d.sim_width, sim_height: d.sim_height,
                           sim_chunk: d.sim_chunk,
                           video_format: d.video_format, video_width: d.video_width,

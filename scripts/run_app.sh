@@ -41,6 +41,46 @@ PATTERN="${PATTERN:-off}"
 # Per-host HSB facts. The two cameras are NOT interchangeable: the T7000's needs
 # expander_configuration=1 and the Mini's needs 0 -- with the wrong value the link comes up, PTP
 # converges, the receiver starts, and then ZERO frames arrive with no error at all.
+# THE BRIDGE ANNOUNCES ITSELF; ASK IT RATHER THAN DEFAULTING.
+#
+# These used to default to 192.168.0.3 / expander 1, which is one bench's cabling written into a
+# script every bench runs. On a bridge that answers at .2 with camera 0 -- ours -- a hand-run of
+# this script died with "Device with 192.168.0.3 not found" on a machine that plainly has a
+# bridge, and a wrong expander is WORSE because it fails silently: link up, PTP converged,
+# receiver started, zero frames, no error anywhere.
+#
+# Enumeration is hololink's own broadcast protocol, so it needs the container and costs ~8 s. It
+# therefore runs ONLY when the value was not supplied. The dashboard always supplies both from the
+# registry, so its restart choreography is untouched; a hand-run gets the right answer instead of
+# a stale constant. Explicit env still wins over both.
+hsb_enumerate() {
+  timeout 30 docker run --rm --net host "${IMAGE:-hololink-demo:2.7.0}" python3 -c "
+import hololink as hl, json
+seen = []
+def cb(md):
+    d = dict(md); seen.append((d.get('peer_ip'), d.get('sensor_number'))); return False
+try:
+    hl.Enumerator('').enumerated(cb, hl.Timeout(8))
+except Exception:
+    pass
+print(json.dumps(seen[0] if seen else [None, None]))
+" 2>/dev/null | tail -1
+}
+
+if [ "$SOURCE" = "roce" ] && { [ -z "${HOLOLINK_IP:-}" ] || [ -z "${EXPANDER:-}" ]; }; then
+  _enum=$(hsb_enumerate)
+  _ip=$(printf '%s' "$_enum" | sed -n 's/.*\["\([0-9.]*\)".*/\1/p')
+  _sn=$(printf '%s' "$_enum" | sed -n 's/.*, *\([0-9]*\)\].*/\1/p')
+  if [ -n "$_ip" ]; then
+    echo "sensor bridge announced: $_ip camera $_sn" >&2
+    HOLOLINK_IP="${HOLOLINK_IP:-$_ip}"
+    EXPANDER="${EXPANDER:-$_sn}"
+  else
+    echo "no sensor bridge announced itself; falling back to the documented defaults." >&2
+    echo "If this host has a bridge, check the cable and the link before reading the error below." >&2
+  fi
+fi
+# Fallbacks, used only when nothing was supplied AND nothing answered.
 HOLOLINK_IP="${HOLOLINK_IP:-192.168.0.3}"
 EXPANDER="${EXPANDER:-1}"
 # Front-end: "roce" = HSB/IMX274 (default); "v4l2" = USB webcam (DGX Spark baseline);

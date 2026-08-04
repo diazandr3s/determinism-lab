@@ -748,6 +748,9 @@ int main(int argc, char** argv)
             bridge_opts.camera_mode = o.camera_mode_index;
             bridge_opts.skip_reset = o.skip_reset;
             bridge_opts.pattern = o.pattern_set ? o.pattern : -1;
+            bridge_opts.exposure = o.exposure;
+            bridge_opts.analog_gain = o.analog_gain;
+            bridge_opts.digital_gain = o.digital_gain;
             bridge = determinism_lab::bring_up_bridge(bridge_opts);
 
             capture_cfg.cuda_context = bridge->cuda_context();

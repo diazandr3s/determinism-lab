@@ -55,6 +55,17 @@ struct BridgeOptions {
     // Sensor test pattern, or negative for "off" (a real image).
     int pattern = -1;
 
+    // IMAGE CONTROLS. Register values applied after configure(), so they override the mode's
+    // defaults rather than being overwritten by them. -1 = leave the mode default.
+    //
+    // digital_gain defaults to 4 rather than -1 because that is what this bring-up has always
+    // applied (copied from hololink's imx274_player); leaving it unset would silently change
+    // every image this lab produces. It is a whole-frame multiply, and therefore the first thing
+    // to turn down when a lit scene is blown out.
+    int exposure = -1;
+    int analog_gain = -1;
+    int digital_gain = 4;
+
     // CUDA_VISIBLE_DEVICES already selects the target GPU, so this is 0 in practice.
     int cuda_device_ordinal = 0;
 };

@@ -87,6 +87,16 @@ SIM_PORT="${SIM_PORT:-55200}"
 # send() calls per frame and nothing about fragmentation. A middle point, not a realistic one.
 SIM_CHUNK="${SIM_CHUNK:-8192}"
 
+# IMX274 image controls, HSB path only. Empty = leave the sensor mode's default, which is what the
+# vendor's tables chose and what this lab has always used.
+#
+# DIGITAL_GAIN is the exception and defaults to 4, because that is what bring-up has always applied
+# -- it is a whole-frame multiply, so it is the first thing to turn DOWN when a lit scene is blown
+# out. `DIGITAL_GAIN=1 ./run_app.sh start` is the one-line experiment.
+EXPOSURE="${EXPOSURE:-}"
+ANALOG_GAIN="${ANALOG_GAIN:-}"
+DIGITAL_GAIN="${DIGITAL_GAIN:-}"
+
 VIDEO_DEVICE="${VIDEO_DEVICE:-/dev/video0}"
 # 1080p@30 needs MJPG (uncompressed YUYV caps ~5fps at 1080p over USB). The Holoscan
 # V4L2 op decodes MJPG->RGBA internally. Closest the C615 gets to the HSB 4K@60 path.
@@ -240,6 +250,13 @@ case "$ACTION" in
       APP_FLAGS=(--pattern "$PATTERN" --hololink "$HOLOLINK_IP"
                  --expander-configuration "$EXPANDER"
                  --engine "${ENGINE:-/work/models/da3_DA3-BASE_dgpu.engine}")
+      # IMX274 image controls. HSB branch only -- there is no sensor to configure on the webcam or
+      # synthetic paths. Passed ONLY when set, so a device that has not been rebuilt is never
+      # handed a flag its binary does not know (that failure mode cost a run: the app prints its
+      # usage and exits 1, which looks nothing like "your launcher is newer than your build").
+      [ -n "$EXPOSURE" ]     && APP_FLAGS+=(--exposure "$EXPOSURE")
+      [ -n "$ANALOG_GAIN" ]  && APP_FLAGS+=(--analog-gain "$ANALOG_GAIN")
+      [ -n "$DIGITAL_GAIN" ] && APP_FLAGS+=(--digital-gain "$DIGITAL_GAIN")
     fi
 
     # Fast restart: skip the FPGA reset + PTP re-convergence (~30-40s) on a WARM restart, where

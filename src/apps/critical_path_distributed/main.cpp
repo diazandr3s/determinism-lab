@@ -150,6 +150,10 @@ struct Config {
     int64_t sim_bytes = 0;
     double sim_fps = 60.0;
     int32_t sim_port = 55200;
+    int64_t sim_chunk = 8192;
+    int32_t exposure = -1;
+    int32_t analog_gain = -1;
+    int32_t digital_gain = 4;
     std::string hololink_ip = "192.168.0.3";
     bool skip_reset = false;
     std::string ibv_name = "roceP4p3s0f1";
@@ -679,6 +683,15 @@ int main(int argc, char** argv)
         { "sim-bytes", required_argument, nullptr, 0 },
         { "sim-fps", required_argument, nullptr, 0 },
         { "sim-port", required_argument, nullptr, 0 },
+        // "sim-chunk" was added to the single-process build and NOT here, which is precisely the
+        // omission this block's comment warns about: undeclared, glibc would try to resolve it by
+        // prefix among the options above. Caught while adding the sensor controls below.
+        { "sim-chunk", required_argument, nullptr, 0 },
+        // Sensor image controls. Only the critical role has a camera, but the launcher hands the
+        // same argv to every role, so all three must be declared here.
+        { "exposure", required_argument, nullptr, 0 },
+        { "analog-gain", required_argument, nullptr, 0 },
+        { "digital-gain", required_argument, nullptr, 0 },
         { "knobs", required_argument, nullptr, 0 },
         { "critical-core", required_argument, nullptr, 0 },
         { "load-core", required_argument, nullptr, 0 },
@@ -784,6 +797,14 @@ int main(int argc, char** argv)
             cfg.sim_fps = std::stod(arg);
         } else if (name == "sim-port") {
             cfg.sim_port = std::stoi(arg);
+        } else if (name == "sim-chunk") {
+            cfg.sim_chunk = std::stoll(arg);
+        } else if (name == "exposure") {
+            cfg.exposure = std::stoi(arg);
+        } else if (name == "analog-gain") {
+            cfg.analog_gain = std::stoi(arg);
+        } else if (name == "digital-gain") {
+            cfg.digital_gain = std::stoi(arg);
         } else if (name == "knobs") {
             cfg.knobs = arg;
         } else if (name == "critical-core") {
@@ -946,6 +967,9 @@ int main(int argc, char** argv)
             bridge_opts.expander_configuration = cfg.expander_configuration;
             bridge_opts.camera_mode = cfg.camera_mode_index;
             bridge_opts.skip_reset = cfg.skip_reset;
+            bridge_opts.exposure = cfg.exposure;
+            bridge_opts.analog_gain = cfg.analog_gain;
+            bridge_opts.digital_gain = cfg.digital_gain;
             bridge = determinism_lab::bring_up_bridge(bridge_opts);
 
             capture_cfg.cuda_context = bridge->cuda_context();

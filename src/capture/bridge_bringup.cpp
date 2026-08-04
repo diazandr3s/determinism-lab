@@ -197,7 +197,30 @@ std::unique_ptr<BridgeSession> bring_up_bridge(const BridgeOptions& opts)
     s.camera->set_mode(mode);
     s.camera->setup_clock();
     s.camera->configure(mode);
-    s.camera->set_digital_gain_reg(4);
+    // IMAGE CONTROLS, after configure() so these override the mode's defaults rather than being
+    // overwritten by them.
+    //
+    // -1 means "leave what configure() chose". Exposure and analog gain default to that because
+    // the mode tables are the vendor's and we have no better number; digital gain defaults to 4
+    // because that is what this bring-up has always applied, copied from hololink's
+    // imx274_player, and changing it silently would move every image this lab has produced.
+    //
+    // Digital gain is a whole-frame multiply, so a scene that blows out when you add light is
+    // usually this rather than exposure -- try --digital-gain=1 before anything else.
+    if (opts.exposure >= 0) {
+        s.camera->set_exposure_reg(static_cast<uint32_t>(opts.exposure));
+    }
+    if (opts.analog_gain >= 0) {
+        s.camera->set_analog_gain_reg(static_cast<uint32_t>(opts.analog_gain));
+    }
+    if (opts.digital_gain >= 0) {
+        s.camera->set_digital_gain_reg(static_cast<uint32_t>(opts.digital_gain));
+    }
+    std::cout << "sensor: exposure=" << (opts.exposure >= 0 ? std::to_string(opts.exposure)
+                                                            : std::string("mode default"))
+              << " analog_gain=" << (opts.analog_gain >= 0 ? std::to_string(opts.analog_gain)
+                                                           : std::string("mode default"))
+              << " digital_gain=" << opts.digital_gain << std::endl;
     if (opts.pattern >= 0) {
         s.camera->test_pattern(static_cast<uint8_t>(opts.pattern));
     }

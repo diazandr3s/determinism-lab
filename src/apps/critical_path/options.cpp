@@ -32,6 +32,14 @@ namespace {
             << "  --sim-bytes=N               synthetic payload size in bytes; overrides"
             << " --sim-height" << std::endl
             << "  --sim-fps=F                 synthetic frame rate (default 60)" << std::endl
+            << "  --exposure=N                IMX274 exposure register; -1 keeps the mode default"
+            << std::endl
+            << "  --analog-gain=N             IMX274 analog gain register; -1 keeps the default"
+            << std::endl
+            << "  --digital-gain=N            IMX274 digital gain register (default 4).\n"
+               "                              A whole-frame multiply: turn this DOWN first\n"
+               "                              when a lit scene is blown out"
+            << std::endl
             << "  --sim-port=N                loopback port for --sim-transport udp|tcp"
             << " (default 55200)" << std::endl
             << "  --sim-chunk=N               bytes per datagram/write on udp|tcp.\n"
@@ -179,6 +187,9 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
         { "sim-height", required_argument, nullptr, 0 },
         { "sim-bytes", required_argument, nullptr, 0 },
         { "sim-fps", required_argument, nullptr, 0 },
+        { "exposure", required_argument, nullptr, 0 },
+        { "analog-gain", required_argument, nullptr, 0 },
+        { "digital-gain", required_argument, nullptr, 0 },
         { "sim-port", required_argument, nullptr, 0 },
         { "sim-chunk", required_argument, nullptr, 0 },
         { "video-device", required_argument, nullptr, 0 },
@@ -235,6 +246,12 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
                 o.sim_bytes = std::stoll(argument);
             } else if (name == "sim-fps") {
                 o.sim_fps = std::stod(argument);
+            } else if (name == "exposure") {
+                o.exposure = std::stoi(argument);
+            } else if (name == "analog-gain") {
+                o.analog_gain = std::stoi(argument);
+            } else if (name == "digital-gain") {
+                o.digital_gain = std::stoi(argument);
             } else if (name == "sim-port") {
                 o.sim_port = std::stoi(argument);
             } else if (name == "sim-chunk") {

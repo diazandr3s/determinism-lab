@@ -79,6 +79,19 @@ struct Options {
     bool pattern_set = true;
     bool skip_reset = false;
     int camera_mode_index = 0;
+    // SENSOR IMAGE CONTROLS, for the HSB/IMX274 path. Register values, applied after the SDK's
+    // configure() has set this mode's defaults.
+    //
+    // -1 means "leave whatever configure() chose". That is the right default for exposure and
+    // analog gain: the mode tables are the vendor's and we have no better number.
+    //
+    // digital_gain defaults to 4 because that is what this bring-up has always applied -- copied
+    // from hololink's imx274_player example -- and changing it silently would move every image
+    // this lab has ever produced. It is a 4x multiply on the whole frame, so it is also the first
+    // thing to turn down when a scene is blown out.
+    int32_t exposure = -1;
+    int32_t analog_gain = -1;
+    int32_t digital_gain = 4;
 
     // ---- front-end ---------------------------------------------------------------------------
     // "roce" = HSB/IMX274 (default, needs HAVE_HOLOLINK); "v4l2" = USB webcam;

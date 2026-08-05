@@ -157,7 +157,7 @@ verifiably down during the window) and not the **benefit**.
 | ~~`journalctl -n 2000`~~ | ~~0.46 s wall, 0.31 s CPU~~ | replaced | n/a |
 | bridge probe (enumeration + `pmc`) | ~10 s, small CPU | once at bring-up, and on a down→up transition | rare |
 | camera probe (`v4l2-ctl`) | ~1 s, small CPU | same | rare |
-| gdm / desktop | **large** — see `env/igpu_graphics_separation.md` | until turned off | yes, and the UI has a toggle |
+| gdm / desktop | **large** — see [`igpu_graphics_separation.md`](igpu_graphics_separation.md) | until turned off | yes, and the UI has a toggle |
 
 ## What was changed as a result
 

@@ -95,7 +95,7 @@ add_subdirectory(apps/critical_path)
 # build because AppDriver force-disables CUDA IPC on iGPU platforms. It was kept "for reference"
 # long after the UCXX version superseded it, which meant a third copy of the ingest chain that
 # every capability change had to keep compiling and that nothing ever ran. The finding it exists
-# to record is written down in env/distributed_ucx_findings.md, where a finding belongs; the code
+# to record is written down in docs/findings/distributed_ucx_findings.md, where it belongs; the code
 # is in git history if anyone needs to see the fragments version again.
 
 # The SAME pipeline, split across processes joined by the holohub UCXX operators. Vendored under

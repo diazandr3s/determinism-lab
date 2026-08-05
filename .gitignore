@@ -3,16 +3,14 @@
 # benefit whatever.
 .DS_Store
 
-env/inventory/*.txt
-# The real bench inventory: management IPs, sensor-bridge MACs, a devkit serial. Not secret, but
-# a public repository is the wrong place for it. env/hosts.example.yaml documents the shape.
-env/hosts.yaml
 # The runtime host registry: which machines are in this lab, what they are called and how to
-# reach them. Written by the dashboard when a host is onboarded, so it holds ADDRESSES -- the
-# same reason hosts.yaml above had to go. Seeded automatically on first run; see
+# reach them. Written by the dashboard when a host is onboarded, so it holds ADDRESSES, which is
+# why a public repository is the wrong place for it. Created on first run; see
 # dashboard/server/platform_profile.py.
-env/registry.json
-env/registry.json.tmp
+dashboard/registry.json
+dashboard/registry.json.tmp
+# Anything a run produced: metrics files, benchmark exports, and scripts/inventory.sh's per-host
+# dumps, which carry management IPs and a devkit serial for the same reason as above.
 results/*
 !results/.gitkeep
 __pycache__/

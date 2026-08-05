@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Stage 0 inventory: collect hardware/software facts from each devkit over SSH.
-# Usage: ./inventory.sh [host ...]     (default: t7000 mini spark)
-# Output: env/inventory/<host>.txt — used to fill the TBD fields in hosts.yaml.
+# Usage: ./inventory.sh <host> [host ...]
+# Output: results/inventory/<host>.txt — a first look at a machine before onboarding it.
+#
+# It writes under results/ rather than beside this script because the dumps carry management IPs
+# and a devkit serial, and results/ is the gitignored place for anything a run produced.
 set -u
-cd "$(dirname "$0")"
-mkdir -p inventory
+cd "$(dirname "$0")/.."
+OUT=results/inventory
+mkdir -p "$OUT"
 
 # Hosts are ARGUMENTS. They used to default to the three machines this was written on, which
 # published their ssh aliases and, on anyone else's laptop, silently probed hosts that do not
@@ -40,9 +44,9 @@ echo "== usb cameras =="; ls /dev/video* 2>/dev/null || echo "none"
 
 for h in ${HOSTS[@]}; do
   echo "--- inventorying $h ---"
-  if ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "$REMOTE_SCRIPT" > "inventory/$h.txt" 2>&1; then
-    echo "    wrote inventory/$h.txt"
+  if ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "$REMOTE_SCRIPT" > "$OUT/$h.txt" 2>&1; then
+    echo "    wrote $OUT/$h.txt"
   else
-    echo "    FAILED (ssh key auth set up?)" | tee -a "inventory/$h.txt"
+    echo "    FAILED (ssh key auth set up?)" | tee -a "$OUT/$h.txt"
   fi
 done

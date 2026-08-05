@@ -532,7 +532,7 @@ class Bench:
             # the device ~0.10 ms on compute p50 and ~0.15 ms on p99 -- more than the 5 s host
             # probe, which barely touches those two. A benchmark point is precisely the run whose
             # numbers get quoted, so it is the one run that should not be streamed while it is
-            # being taken. See env/dashboard_footprint_on_measured_hosts.md.
+            # being taken. See docs/findings/dashboard_footprint_on_measured_hosts.md.
             #
             # The app is already writing every record to disk. Nothing is lost but this host's
             # live chart, for the length of one point.

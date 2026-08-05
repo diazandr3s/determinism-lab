@@ -171,7 +171,7 @@ ssh <host> 'bash ~/determinism-lab/scripts/lock_gpu_clocks.sh'
 ```
 
 The script detects what the machine has and applies per-device values (recorded and justified in
-`env/gpu_clock_locks.md`). It is idempotent. Two mechanisms, because they are genuinely different
+`docs/findings/gpu_clock_locks.md`). It is idempotent. Two mechanisms, because they are genuinely different
 devices:
 
 - **discrete / SBSA GPUs** — `nvidia-smi -pm 1`, `-lgc`, `-lmc`
@@ -208,7 +208,7 @@ so the interface is an argument.
 
 ```bash
 ssh <host> 'ip -br link'                        # find the port cabled to the bridge
-ssh <host> 'IFACE=<nic> bash -s' < determinism-lab/env/nic_setup.sh
+ssh <host> 'IFACE=<nic> bash -s' < scripts/nic_setup.sh
 ```
 
 Defaults are the hololink ones (`192.168.0.101/24` toward a bridge at `192.168.0.2`); override
@@ -228,8 +228,8 @@ ssh <host> 'bash ~/determinism-lab/scripts/install_ptp_service.sh'
 
 It finds the bridge-facing interface by asking the kernel for the route to `192.168.0.2`, so it
 needs no per-machine table. If your bridge is elsewhere, or the routing table is unusual:
-`HSB_IP=<addr>` or `IFACE=<nic>`. It writes `/etc/linuxptp/hsb-ptp.conf` itself — the copy in
-`env/ptp/` is a reference, not an input.
+`HSB_IP=<addr>` or `IFACE=<nic>`. It writes `/etc/linuxptp/hsb-ptp.conf` itself — the copy at
+`scripts/hsb-ptp.conf` is a reference, not an input.
 
 This installs `hsb-ptp4l` and `hsb-phc2sys` as **real** systemd units with `Restart=always` and
 boot persistence. They were previously started with `systemd-run --collect`, which creates
@@ -244,7 +244,7 @@ ssh <host> 'sudo journalctl -u hsb-phc2sys -n 3 --no-pager -o cat'   # want "s2"
 
 **With two bridge hosts, run only one at a time.** They end up in one PTP domain and BMCA elects a
 single grandmaster for both, so the other host silently measures against a clock it does not
-control. See `env/ptp_two_hosts_one_bridge.md`.
+control. See `docs/findings/ptp_two_hosts_one_bridge.md`.
 
 ## What a ready machine actually has
 

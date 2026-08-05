@@ -1,7 +1,11 @@
-# env/ — what was measured, and what turned out to be true
+# Findings — what was measured, and what turned out to be true
 
 Findings, not documentation. Each file records a measurement and what it settled; the code and
 its comments are where the current design is explained.
+
+> **These lived in `env/` until 2026-08-05**, mixed in with the provisioning scripts. Those are
+> now under `scripts/`, and this directory is only the evidence. Older commits and any external
+> link will say `env/<name>.md`; the file is the same one.
 
 > **Names changed on 2026-07-29.** Documents written before then say `critical_under_load` (now
 > `critical_path`) and `critical_ucxx` (now `critical_path_distributed`). They are left as
@@ -45,16 +49,16 @@ quantity instead of the instrument (`--latency-probe` steps the sensor gain; the
 | [`green_context_sm_sweep.md`](green_context_sm_sweep.md) | Does the right SM split depend on the workload? |
 | [`nbody_knee_sweep.md`](nbody_knee_sweep.md) | There is no knee: 47 SMs serve 16k–192k bodies; 16 SMs is a ceiling costing 2×–6.5× |
 | [`distributed_ucx_findings.md`](distributed_ucx_findings.md) | Why Holoscan *fragments* were 86× worse (AppDriver disables CUDA IPC on iGPU). The code it measures has been deleted; the finding is the point |
-| [`overnight_2026-07-27.md`](overnight_2026-07-27.md) | Long-run behaviour |
 
-## Outbound drafts
+## Data and tooling
 
-`hsb_slack_draft.md` and `nvbug_draft_holoinfer_dynamic_rank.md` are written but not yet sent.
+The CSVs beside these documents are the raw measurements behind the sweeps — `nbody_knee_sweep_data.csv`,
+`hsb_transport_soak.csv`, `probe_gain_steps.csv`, `ptp_offset_during_run.csv`. Nothing reads them; they
+are here so a number in a table can be checked rather than taken on trust.
 
-## Machine-readable
-
-`check_versions.sh`, `inventory.sh`, `nic_setup.sh`, `ptp/` (grandmaster config + bring-up), and
-the CSVs backing the sweeps above.
+The provisioning scripts these documents refer to live in **`scripts/`**: `check_versions.sh`,
+`inventory.sh`, `nic_setup.sh`, `install_ptp_service.sh`, and `hsb-ptp.conf` (a reference copy — the
+service script writes its own).
 
 **There is no `hosts.yaml` any more, and no example of one.** It carried management IPs,
 sensor-bridge MACs and a devkit serial into a public repo, and — the part that decided it —

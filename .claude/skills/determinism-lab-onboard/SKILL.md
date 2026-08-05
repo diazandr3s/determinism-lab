@@ -193,7 +193,7 @@ The HSB carries a stereo pair and exposes two SFP+ ports. We use camera 0 on one
 produced came from the *first* camera of the pair.
 
 **We do not do stereo.** If it is ever wanted, the full recipe, the bandwidth table and the
-configuration matrix are in `env/hsb_stereo_and_bandwidth.md` — it is a real piece of work (two
+configuration matrix are in `docs/findings/hsb_stereo_and_bandwidth.md` — a real piece of work (two
 channels, the bridge's `0x8` stereo enable, a second capture branch) and a design decision about
 what "the measurement" then means, not a config change.
 
@@ -346,5 +346,5 @@ that is a signal something belongs in the capture layer instead.
 That claim has been tested rather than asserted: adding the synthetic front-end touched one new
 source pair, one line in the factory, one enum value and the launcher — and **neither
 application's `compose()` changed**. If a new ingest ever needs you to edit an app's graph, the
-capture layer is missing something. See `determinism-lab/env/synthetic_source_design.md` for the
+capture layer is missing something. See `docs/findings/synthetic_source_design.md` for the
 file-by-file cost.

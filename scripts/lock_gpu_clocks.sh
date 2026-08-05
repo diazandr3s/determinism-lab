@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Re-apply the Determinism Lab GPU clock locks. These are RUNTIME-ONLY (lost on reboot),
-# so run this on each host after boot. Rationale + exact values: env/gpu_clock_locks.md.
+# so run this on each host after boot. Rationale + exact values: docs/findings/gpu_clock_locks.md.
 # Idempotent; safe to re-run. Detects which GPUs are present per host.
 set -u
 applied=0

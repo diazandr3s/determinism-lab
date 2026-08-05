@@ -29,7 +29,8 @@
 # WITH TWO HOSTS ON ONE BRIDGE, THIS IS NOT SUFFICIENT ON ITS OWN. Each host masters its own port,
 # but the bridge appears to stamp frame metadata from ONE of them for both ports. If the two hosts
 # disagree about the time, the other host's photon->memory drifts at exactly their difference. The
-# hosts must therefore also be synchronised TO EACH OTHER -- see env/two_masters_one_counter.md.
+# hosts must therefore also be synchronised TO EACH OTHER -- see
+# docs/findings/two_masters_one_counter.md.
 #
 #   ./install_ptp_service.sh          # run ON the devkit
 set -eu

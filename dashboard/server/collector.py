@@ -46,7 +46,7 @@ WINDOW = 2000
 CHART = 600
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Set DETERMINISM_LAB_GPU_POLL=0 to silence the 5 s host probe. For MEASURING the
-# dashboard's own footprint -- see env/dashboard_footprint_on_measured_hosts.md.
+# dashboard's own footprint -- see docs/findings/dashboard_footprint_on_measured_hosts.md.
 GPU_POLL_ENABLED = os.environ.get("DETERMINISM_LAB_GPU_POLL", "1") != "0"
 # Quiet capture: benchmark points measure with this host's live stream down. On by
 # default; =0 restores the streamed path, for measuring what that path costs.
@@ -58,7 +58,7 @@ QUIET_CAPTURE = os.environ.get("DETERMINISM_LAB_QUIET_CAPTURE", "1") != "0"
 # MEASURED, not assumed. The continuous `tail -f` -- an ssh channel encrypting and forwarding every
 # metrics record as the app writes it -- costs the measured machine ~0.10 ms on critical-compute
 # p50 and ~0.15 ms on p99. That is larger than the 5 s host probe's effect on the same statistics,
-# which was the opposite of the prediction; see env/dashboard_footprint_on_measured_hosts.md.
+# which was the opposite of the prediction; see docs/findings/dashboard_footprint_on_measured_hosts.md.
 #
 # A benchmark point is exactly the run whose numbers get published, so for the duration of its
 # capture window the dashboard stops streaming from that host and reads the run file afterwards

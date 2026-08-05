@@ -46,7 +46,7 @@ So before quoting it: check the **CLOCK DRIFT** pill, and prefer the **readout**
 IMX274 at 4K60. If you need true end-to-end latency, measure it from the pixels rather than the
 clocks: `--latency-probe` plus `scripts/probe_latency.py` steps the sensor gain and reports which
 frame the change lands in (~30 ms, 1.8 frames, on a healthy rig).
-See `env/ptp_two_hosts_one_bridge.md`.
+See `docs/findings/ptp_two_hosts_one_bridge.md`.
 
 **Drift corrupts the STANDARD DEVIATION, not just the median** — which matters more, because std
 is the determinism metric. A linear ramp of amplitude A across the sample window contributes
@@ -97,7 +97,7 @@ the cost of packetisation.
 
 `HSB over sockets` is not hypothetical: it is what the Mini does, having no RDMA NIC. Same bridge,
 same sensor, same stream, different wire protocol — which is exactly the comparison
-`env/capture_paths_and_hsb_findings.md` is about.
+`docs/findings/capture_paths_and_hsb_findings.md` is about.
 
 **`coe` is selectable and labelled "never seen a frame on this bench."** The bridge has never
 emitted one (`-110 ETIMEDOUT`, `hw_write_idx=0`), which is why `auto` never picks it. Choosing it
@@ -130,7 +130,7 @@ The UDP collapse is **the host's socket buffer, not the protocol**: `net.core.rm
 ~208 KB and a 1080p frame is 1013 datagrams, so essentially every frame loses a piece and assembly
 restarts. The app now says so in its log, naming the sysctl. Until it is raised, compare the four
 transports at a payload where all four complete (640×480 does). A row that lost 99% of its frames
-is not a slower measurement of the same thing. See `env/synthetic_udp_capacity.md`.
+is not a slower measurement of the same thing. See `docs/findings/synthetic_udp_capacity.md`.
 
 **Determinism knobs**
 

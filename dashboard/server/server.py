@@ -499,7 +499,7 @@ def main():
     # WHICH MACHINES: the registry, unless you say otherwise.
     #
     # This used to default to "1,2,3" -- three ids hardcoded on a command line, which meant the
-    # lab's membership lived in whatever someone last typed. Now env/registry.json is the
+    # lab's membership lived in whatever someone last typed. Now dashboard/registry.json is the
     # persistent answer to "what is in this lab", so it is also the answer here. Onboarding a
     # machine from Settings and restarting is enough; nobody has to remember to widen a flag.
     #

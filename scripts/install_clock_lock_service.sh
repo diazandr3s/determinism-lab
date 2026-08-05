@@ -2,7 +2,7 @@
 # Install a systemd unit that re-applies the Determinism Lab GPU clock locks at every boot.
 # The locks (scripts/lock_gpu_clocks.sh) are RUNTIME-ONLY and lost on reboot; this makes them
 # survive a power cycle so the demo is deterministic without a manual re-apply. See
-# env/gpu_clock_locks.md for the rationale + exact values.
+# docs/findings/gpu_clock_locks.md for the rationale + exact values.
 #
 # Run ONCE per host (idempotent):  bash scripts/install_clock_lock_service.sh
 # Uninstall:                        sudo systemctl disable --now determinism-clocks.service \
@@ -24,7 +24,7 @@ fi
 sudo tee "$UNIT" >/dev/null <<EOF
 [Unit]
 Description=Determinism Lab - lock GPU SM/mem clocks for deterministic latency
-Documentation=file://$SCRIPT_DIR/../env/gpu_clock_locks.md
+Documentation=file://$SCRIPT_DIR/../docs/findings/gpu_clock_locks.md
 After=multi-user.target
 Wants=multi-user.target
 

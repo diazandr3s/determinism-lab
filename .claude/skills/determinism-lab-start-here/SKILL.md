@@ -133,7 +133,7 @@ strays after repeated restarts.
 
 **From the UI: ⚙ Settings → Add New Host Device**, which is the first thing in the drawer. Give an
 IP (or ssh alias), a name, and pick a device family — or **Other**, which asks the machine what it
-is. It is written to `env/registry.json`, which is gitignored because it holds addresses.
+is. It is written to `dashboard/registry.json`, gitignored because it holds addresses.
 
 Below it, **Host Devices** lists what is registered: type, address, name, Rename and Remove.
 Identity only. **What is CABLED to a device is not edited here** — that lives on the Hosts page, in

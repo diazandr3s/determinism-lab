@@ -277,7 +277,7 @@ function openSourceCfg(hostId) {
       // SENSOR IMAGE CONTROLS, rendered from what the SERVER says this sensor supports.
       //
       // The options and their labels come from platform_profile.SENSORS, not from a list here.
-      // "gain 4 means x4" is a MEASURED fact (env/imx274_gain_and_exposure.md) and measured facts
+      // "gain 4 means x4" is a MEASURED fact (docs/findings/imx274_gain_and_exposure.md) and facts
       // belong in the reviewed table with their reasoning, not as magic numbers in a dropdown --
       // and a different sensor then changes one dict rather than this file.
       //

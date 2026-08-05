@@ -12,7 +12,7 @@
  * measurement; an absent stage is not.
  *
  * See operators/synthetic_capture/synthetic_capture.hpp for what the generator does and does not
- * claim to be, and env/synthetic_source_design.md for the reasoning behind the two axes.
+ * claim to be, and docs/findings/synthetic_source_design.md for the reasoning behind the two axes.
  */
 #ifndef DETERMINISM_LAB_CAPTURE_SYNTHETIC_SOURCE_HPP
 #define DETERMINISM_LAB_CAPTURE_SYNTHETIC_SOURCE_HPP

@@ -14,7 +14,7 @@ numbers look worse.** The lab is built so that the over-budget regime, the knob 
 flat, and the platform that lacks a real-time kernel are all reachable and visible, because a demo
 that can only succeed teaches nothing.
 
-`env/README.md` indexes what was measured and how each conclusion was reached — including the
+`docs/findings/README.md` indexes what was measured and how each conclusion was reached — including the
 several that turned out to be wrong.
 
 ---
@@ -37,7 +37,7 @@ several that turned out to be wrong.
 > is a one-way `rsync --checksum`. Edit on the device and the next sync silently reverts it — no
 > conflict, no warning, just a confusing hour wondering why a fix did not take.
 >
-> This is not a slogan. [`env/dashboard_footprint_on_measured_hosts.md`](env/dashboard_footprint_on_measured_hosts.md)
+> This is not a slogan. [`docs/findings/dashboard_footprint_on_measured_hosts.md`](docs/findings/dashboard_footprint_on_measured_hosts.md)
 > measures what the dashboard's own SSH connections cost the machine they are watching.
 
 ---
@@ -212,7 +212,7 @@ cmake's intent. "Runs" = frames measured end to end.
 | Spark | built, **not yet cabled** | built | not in image | **runs (default)** | built |
 
 Full detail and the open questions for the sensor-bridge team:
-[`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md).
+[`docs/findings/capture_paths_and_hsb_findings.md`](docs/findings/capture_paths_and_hsb_findings.md).
 
 ### Design choice: one link, one camera
 
@@ -223,7 +223,7 @@ doubles ingest without adding a determinism question that cannot already be aske
 It also keeps 4K available. Measured on the bench: 4K RAW10 @60 is **5.3 Gb/s**, so two streams are
 10.6 Gb/s against a 10 Gb/s link — stereo at 4K needs *both* cables, and stereo on one cable forces
 1080p. The configuration matrix, the measurements and the stereo recipe (should it ever be wanted)
-are in [`env/hsb_stereo_and_bandwidth.md`](env/hsb_stereo_and_bandwidth.md).
+are in [`docs/findings/hsb_stereo_and_bandwidth.md`](docs/findings/hsb_stereo_and_bandwidth.md).
 
 For flashing the bridge's FPGA, use NVIDIA's own `hsb-flash` skill — this repo has no
 FPGA-flashing knowledge and should not invent any. `determinism-lab-onboard` carries the full map
@@ -270,7 +270,7 @@ of its sensor would produce numbers that look entirely real.
 It is **not a sensor model**: no lens, no exposure, no rolling shutter, and "readout" is how long a
 fill kernel takes, not 15.8 ms of IMX274 scan. It answers *"what does this machine's compute path
 do when frames of size X arrive over transport Y"*, and must not be quoted as sensor latency.
-Design and reasoning: [`env/synthetic_source_design.md`](env/synthetic_source_design.md).
+Design and reasoning: [`docs/findings/synthetic_source_design.md`](docs/findings/synthetic_source_design.md).
 
 ---
 
@@ -302,9 +302,12 @@ Design and reasoning: [`env/synthetic_source_design.md`](env/synthetic_source_de
 │   ├── web/                   the UI — index.html + css/ + js/, no build step
 │   └── tests/                 10 suites, stdlib + node only, no device touched
 ├── scripts/           run_app.sh (launcher), smoke_test.py, span_report.py, engine
-│                      builds, GPU clock locking, settle_profile.py
-├── env/               provisioning + every measurement write-up (see env/README.md)
-└── results/           per-run metrics files and benchmark results (gitignored)
+│                      builds, GPU clock locking, settle_profile.py, and the one-time
+│                      host provisioning: nic_setup.sh, install_ptp_service.sh,
+│                      check_versions.sh, inventory.sh
+├── docs/findings/     every measurement write-up, including the wrong ones
+│                      (see docs/findings/README.md for the reading order)
+└── results/           per-run metrics files, benchmark results, host inventories (gitignored)
 ```
 
 Both apps are built by one cmake project and share the measurement spine — that is what makes their
@@ -344,7 +347,7 @@ ssh <user>@<device-ip> hostname    # must print the hostname with no prompt
 An alias in `~/.ssh/config` is optional but nicer — the UI accepts either an IP or an alias, and
 resolves the alias to its real address for display.
 
-On first run it writes `env/registry.json` (gitignored — it holds addresses). That file, not a
+On first run it writes `dashboard/registry.json` (gitignored — it holds addresses). That file, not a
 command-line flag, is what decides which machines the dashboard watches. It starts **empty**: the
 lab knows nothing about any machine until you register one.
 
@@ -434,7 +437,7 @@ Defaults, with the reasoning that produced them (`dashboard/server/bench.py`):
 - **Quiet capture.** For the length of a point's capture window that host's live stream comes down
   — the `tail -f`, the 5 s host probe and the run-poller all stand down, and the samples are read
   from the run file afterwards. Whether this measurably improves the numbers is **not
-  established**; [`env/dashboard_footprint_on_measured_hosts.md`](env/dashboard_footprint_on_measured_hosts.md)
+  established**; [`docs/findings/dashboard_footprint_on_measured_hosts.md`](docs/findings/dashboard_footprint_on_measured_hosts.md)
   is candid about a negative result.
 
 Statistics offered across the whole table at once: **p50 / p99 / std / max / abs jitter**. The last
@@ -458,17 +461,17 @@ did not touch.
 | Finding | Detail |
 |---|---|
 | **Graphics is the dominant spike source** | With the desktop running, compute spiked to 70 ms under AI load; stopped, max 3.15 ms and zero spikes over 5 ms. This is why the graphics switch is a first-class control, not a workaround |
-| **Green context: the split matters enormously for a heavy kernel, not at all for a light one** | ROI Mean is flat at ~0.5 ms across 16→141 SMs. N-Body needs ~47 of 188 and gains nothing above it. [`env/green_context_sm_sweep.md`](env/green_context_sm_sweep.md) |
-| **The 16-SM default was a ceiling, not a cliff** | It costs N-Body 2× even at 16k bodies and ~6× from 64k up, and halves the workload the pipeline can carry. There is no body count at which it becomes acceptable. [`env/nbody_knee_sweep.md`](env/nbody_knee_sweep.md) |
+| **Green context: the split matters enormously for a heavy kernel, not at all for a light one** | ROI Mean is flat at ~0.5 ms across 16→141 SMs. N-Body needs ~47 of 188 and gains nothing above it. [`docs/findings/green_context_sm_sweep.md`](docs/findings/green_context_sm_sweep.md) |
+| **The 16-SM default was a ceiling, not a cliff** | It costs N-Body 2× even at 16k bodies and ~6× from 64k up, and halves the workload the pipeline can carry. There is no body count at which it becomes acceptable. [`docs/findings/nbody_knee_sweep.md`](docs/findings/nbody_knee_sweep.md) |
 | **A real determinism trade, at one point** | At 16k bodies, a 16-SM partition is 2× slower at p50 but *tighter* in the tail (p99 2.55 vs 3.05) — the knob converting variance into latency, exactly as advertised |
 | **Distributed costs ~nothing** | UCXX hands the frame over by CUDA IPC (same GPU, pointer handover, no host round trip): p50 1.06 ms vs 1.05 ms single-process |
 | **An engine benchmark is a floor, not a forecast** | The AI span also covers its branch's own demosaic, conversion and resize — roughly double the engine's own number on an integrated GPU |
-| **CoE is blocked on the bridge** | Host stack verified end to end; the MAC receives nothing (`-110 ETIMEDOUT`, `hw_write_idx=0`). [`env/capture_paths_and_hsb_findings.md`](env/capture_paths_and_hsb_findings.md) |
-| **Photon→memory is the only span that crosses clock domains, and it drifts** | `t0` is stamped by the FPGA, `t1` by the host; the clocks align once at startup then free-run. At 0.36–2.6 ppm measured here that is 30–220 ms/day of latency that does not exist — which produced a convincing "330 ms bridge backlog" that was nothing of the kind. [`env/clock_drift_not_bridge_backlog.md`](env/clock_drift_not_bridge_backlog.md) |
-| **Two hosts on one bridge share one PTP domain** | BMCA elects a single grandmaster for both, so the *other* host measures its arrival times against a clock it does not control. Five diagnoses were wrong before anyone asked about the topology. [`env/ptp_two_hosts_one_bridge.md`](env/ptp_two_hosts_one_bridge.md) |
+| **CoE is blocked on the bridge** | Host stack verified end to end; the MAC receives nothing (`-110 ETIMEDOUT`, `hw_write_idx=0`). [`docs/findings/capture_paths_and_hsb_findings.md`](docs/findings/capture_paths_and_hsb_findings.md) |
+| **Photon→memory is the only span that crosses clock domains, and it drifts** | `t0` is stamped by the FPGA, `t1` by the host; the clocks align once at startup then free-run. At 0.36–2.6 ppm measured here that is 30–220 ms/day of latency that does not exist — which produced a convincing "330 ms bridge backlog" that was nothing of the kind. [`docs/findings/clock_drift_not_bridge_backlog.md`](docs/findings/clock_drift_not_bridge_backlog.md) |
+| **Two hosts on one bridge share one PTP domain** | BMCA elects a single grandmaster for both, so the *other* host measures its arrival times against a clock it does not control. Five diagnoses were wrong before anyone asked about the topology. [`docs/findings/ptp_two_hosts_one_bridge.md`](docs/findings/ptp_two_hosts_one_bridge.md) |
 | **Green context works on the Thor iGPU** | All nine even splits from 2/18 to 18/2 launch and run at 60 fps. GB10's realizable set is *not* a uniform grid — 4, 12, 16, 24 work but 8 fails |
-| **The synthetic transports separate cleanly** | 1080p @60 on a dGPU host: `memory` 0.076 ms, `pcie` 2.33 ms, `tcp` 10.5 ms p50. UDP collapses on a stock kernel — `net.core.rmem_max` caps the receive buffer at ~208 KB against a 1013-datagram frame. [`env/synthetic_udp_capacity.md`](env/synthetic_udp_capacity.md) |
-| **The sensor's digital gain register pairs up** | Brightness is `2^floor(value/2)`: 0 and 1 are both unity, 2 and 3 are ×2. The bring-up default of 4 is therefore **4× the sensor floor**, which is what made a lit scene blow out. [`env/imx274_gain_and_exposure.md`](env/imx274_gain_and_exposure.md) |
+| **The synthetic transports separate cleanly** | 1080p @60 on a dGPU host: `memory` 0.076 ms, `pcie` 2.33 ms, `tcp` 10.5 ms p50. UDP collapses on a stock kernel — `net.core.rmem_max` caps the receive buffer at ~208 KB against a 1013-datagram frame. [`docs/findings/synthetic_udp_capacity.md`](docs/findings/synthetic_udp_capacity.md) |
+| **The sensor's digital gain register pairs up** | Brightness is `2^floor(value/2)`: 0 and 1 are both unity, 2 and 3 are ×2. The bring-up default of 4 is therefore **4× the sensor floor**, which is what made a lit scene blow out. [`docs/findings/imx274_gain_and_exposure.md`](docs/findings/imx274_gain_and_exposure.md) |
 
 Representative healthy operating point — T7000 dGPU, N-Body 64k, DA3-BASE @714, clocks locked,
 graphics off, n=2000:
@@ -482,7 +485,7 @@ frame preparation  p50 1.14   p99  1.93  ms      frames dropped        0
 The critical path is at 19% of its p99 budget while the antagonist occupies 62% of the frame period
 on the same GPU, and nothing is dropped. That is the claim, in one line.
 
-**Several documents in `env/` record conclusions that were wrong**, kept deliberately and marked as
+**Several documents in `docs/findings/` record conclusions that were wrong**, kept deliberately and marked as
 such. The photon→memory investigation alone has five, four of which reached wrong conclusions and
 two of which opened by declaring themselves final. That is what the investigation actually looked
 like, and it is worth seeing before trusting a confident-sounding header — including the ones in
@@ -523,4 +526,4 @@ this file.
 | IGX OS (Thor machines) | 2.0, PREEMPT_RT kernel |
 | DGX OS (Spark) | stock, non-RT (by design) |
 
-Mismatches do not fail loudly. `env/check_versions.sh` gates them.
+Mismatches do not fail loudly. `scripts/check_versions.sh` gates them.

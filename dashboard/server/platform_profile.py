@@ -43,11 +43,17 @@ import threading
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
-# Runtime registry. Under env/ so it sits with the other bench description, and GITIGNORED because
-# it holds addresses. Overridable for tests.
+# Runtime registry. Beside the server that owns it, and GITIGNORED because it holds addresses.
+# Overridable for tests.
+#
+# It used to sit under env/, back when that directory was three things at once: bench description,
+# provisioning scripts, and measurement write-ups. Those are now scripts/ and docs/findings/, and
+# this file was none of them -- it is state the dashboard writes at runtime, so it belongs with the
+# server that writes it. Carrying an existing lab across is one
+# `mv env/registry.json dashboard/registry.json`.
 REGISTRY_PATH = pathlib.Path(
     os.environ.get("DETERMINISM_LAB_REGISTRY")
-    or pathlib.Path(__file__).resolve().parents[2] / "env" / "registry.json")
+    or pathlib.Path(__file__).resolve().parents[1] / "registry.json")
 
 _registry_lock = threading.Lock()
 
@@ -137,7 +143,7 @@ SENSORS = {
     "imx274": {
         "label": "Sony IMX274",
         # MEASURED on the bench, not read off a datasheet -- see
-        # env/imx274_gain_and_exposure.md for the roi_mean numbers behind every row.
+        # docs/findings/imx274_gain_and_exposure.md for the roi_mean numbers behind every row.
         #
         # The register pairs up: odd values are identical to the even below them, so brightness is
         # 2^floor(value/2). Only the values that DO something are offered; listing 3 next to 2
@@ -171,7 +177,7 @@ FAMILIES = {
             total=188, step=4, min=4, default_critical=16,
             note="RTX PRO 6000 dGPU. 16/47/94/141 all validated in use.",
         ),
-        # env/nbody_knee_sweep.md (188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
+        # docs/findings/nbody_knee_sweep.md (188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
         # nothing measurable above it, while 16 costs 2x even at 16k bodies and ~6x from 64k up.
         # ROI is flat across the whole range, so it keeps the 16 default -- genuinely free, and it
         # leaves the most for the antagonist.

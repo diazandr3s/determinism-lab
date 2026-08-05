@@ -9,7 +9,7 @@
 >
 > Kept because the *evidence* is good — the packet capture and the ppm figures are what finally
 > closed the question — and because a chain of five documents that each claimed to be the last
-> word is itself the finding. See `env/README.md` for the reading order.
+> word is itself the finding. See [`README.md`](README.md) for the reading order.
 
 Measured 2026-07-29 01:20. There is very likely no sensor-bridge defect here at all.
 

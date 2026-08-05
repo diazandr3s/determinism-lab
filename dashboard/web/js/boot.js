@@ -219,7 +219,7 @@ function gpuLoadHtml(h) {
 //
 // This replaced a "SENSOR BRIDGE IS BUFFERING — power cycle it" warning. The advice worked (a
 // power cycle re-syncs the clocks) but the explanation was wrong, and wrong explanations send
-// people hunting queues that do not exist. See env/clock_drift_not_bridge_backlog.md.
+// people hunting queues that do not exist. See docs/findings/clock_drift_not_bridge_backlog.md.
 function bridgeChip(h) {
   if (!h.transport_available) return "";          // webcam path has no bridge timestamp
   // The synthetic path stamps t0 and t1 from the SAME clock, so there is no rate difference to
@@ -385,7 +385,7 @@ function setAiModel(hostId, value) {
 // Where the slider starts for a given kernel. ROI Mean is flat across the whole SM range (0.45–0.52
 // ms from 16 to 141 SMs), so the host's default is genuinely free there and leaves the most for the
 // antagonist, which is what the demo is about. N-Body has a measured floor instead — see
-// env/nbody_knee_sweep.md, and platform_profile.py for which hosts have one.
+// docs/findings/nbody_knee_sweep.md, and platform_profile.py for which hosts have one.
 function defaultSms(hostId, kernel) {
   const prof = profileOf(hostId);
   const geom = geomOf(hostId);

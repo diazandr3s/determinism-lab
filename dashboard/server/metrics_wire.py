@@ -18,7 +18,7 @@ _HEADER = struct.Struct("<IBBBBIHBB")
 # WHICH CLOCK: t0 and tm are the FPGA's, t1/tf/t2 are the host's. A span within one clock is a real
 # elapsed time; a span across the two also carries however far the clocks have drifted apart, which
 # on this bench is 0.36-2.6 ppm = 30-220 ms PER DAY. So tm-t0 (readout) is trustworthy and t1-t0
-# (photon->memory) is not. See env/clock_drift_not_bridge_backlog.md.
+# (photon->memory) is not. See docs/findings/clock_drift_not_bridge_backlog.md.
 _RECORD = struct.Struct("<Qqqqqq Qq")
 HEADER_SIZE = _HEADER.size  # 16
 RECORD_SIZE = _RECORD.size  # 64 in v3 (was 56 in v2, before tm was added)

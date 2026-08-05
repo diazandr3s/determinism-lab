@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Configure the HSB-facing NIC on a devkit (run ON the devkit, or via: ssh <host> 'bash -s' < nic_setup.sh <host>)
 # Per hololink user guide: static IP, host route to camera, MTU 4096, ring-rx 4096.
-# Values must match env/hosts.yaml.
+# CAM_IP must match the bridge address registered for this host in the dashboard.
 set -eu
 
 # PARAMETERS, not a table of the machines this was written on.

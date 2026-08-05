@@ -41,7 +41,7 @@ struct KnobConfig {
     int dispatcher_core = 5;  // EBS dispatcher core (env-pinned; not a worker core)
     // Green-context SM split (dGPU 188 SMs: [16, 168]). 16 is right for the ROI kernel, which is
     // flat across the whole SM range, and WRONG for N-Body, which needs ~47 on this GPU -- 16
-    // costs it 2x even at 16k bodies and ~6x from 64k up (env/nbody_knee_sweep.md).
+    // costs it 2x even at 16k bodies and ~6x from 64k up (docs/findings/nbody_knee_sweep.md).
     //
     // Not made kernel-dependent here, because the right value is a property of the GPU as well as
     // the kernel and this default is compiled once for every platform: 47 of 188 SMs has no

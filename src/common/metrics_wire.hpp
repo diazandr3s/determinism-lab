@@ -68,7 +68,7 @@ static_assert(sizeof(MetricsHeader) == 16, "MetricsHeader must be 16 bytes");
 // one clock to the other is elapsed time PLUS however far the two clocks have drifted apart, and
 // the clocks are aligned only once at startup. Measured on this bench: 0.36–2.6 ppm, which is
 // 30–220 ms of accumulated error PER DAY. That is what made photon->memory read 330 ms with the
-// bridge behaving perfectly (env/clock_drift_not_bridge_backlog.md).
+// bridge behaving perfectly (docs/findings/clock_drift_not_bridge_backlog.md).
 //
 // So of the spans below, only t1->tf, tf->t2 and tm->t0 are drift-free. t1-t0 is not.
 struct MetricsRecord {

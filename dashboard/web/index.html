@@ -57,8 +57,11 @@
        below it is empty. Renaming or removing a device is the rarer errand. -->
   <h4>Add New Host Device</h4>
   <div class="addgrid">
-    <label>IP</label><input id="add-alias" placeholder="10.0.0.7  or  user@host">
-    <label>Name</label><input id="add-name" placeholder="what the tab will say">
+    <!-- autocomplete off on both: these are one-shot fields, not a login form, and a browser
+         helpfully re-offering the address of a machine you onboarded last week reads as the lab
+         having decided the answer for you. -->
+    <label>IP</label><input id="add-alias" autocomplete="off" placeholder="10.0.0.7  or  user@host">
+    <label>Name</label><input id="add-name" autocomplete="off" placeholder="what the tab will say">
     <label>Device Family</label><select id="add-family"></select>
     <span></span><button id="add-go" class="pagebtn">Add</button>
   </div>

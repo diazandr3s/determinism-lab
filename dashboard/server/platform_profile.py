@@ -124,8 +124,21 @@ class PlatformFamily:
     # string CONTAINS the T7000's as a prefix.
     detect_product: tuple = ()
 
-    # GPU name. Last resort: it identifies silicon, not a board, and several boards ship the same
-    # part. Useful for the Spark, whose GB10 is distinctive.
+    # GPU name. Last resort, and the rule for putting a token here is strict:
+    #
+    #     ONLY silicon that ships in EXACTLY ONE platform.
+    #
+    # A GPU identifies silicon, not a board, so a token that is merely *typical* of a platform will
+    # confidently mislabel every other machine carrying the same card. That is not hypothetical:
+    # "rtx pro 6000" used to be listed here for the T7000, and an x86 workstation with that card was
+    # registered as an IGX Thor -- inheriting its 188-SM green-context geometry, its PREEMPT_RT
+    # assumption and its engine architecture, none of which were true.
+    #
+    # GB10 qualifies: it ships in the DGX Spark and nothing else. An RTX PRO 6000 goes in
+    # workstations, servers and the T7000 alike, so it can never name a family on its own. A real
+    # IGX Thor is identified by its board SKU or product string anyway -- both are always present
+    # on it -- so nothing is lost by leaving it out, and returning None for an unknown x86 box is
+    # the correct answer rather than a degraded one.
     detect_gpu: tuple = ()
 
 
@@ -184,12 +197,12 @@ FAMILIES = {
         nbody_critical_sms=47,
         bodies=32768, ai_size=714,
         nvsmi_index=1,
-        # The dGPU is the discriminator: it is the one thing a T5000 does not have. The model
-        # string is here too, for a machine whose dGPU is absent or not yet visible.
         detect_sku=("p3740-0002",),
         detect_product=("nvidia igx thor developer kit",),
-        # The dGPU is the one thing a T5000 does not have, so it corroborates the board SKU.
-        detect_gpu=("rtx pro 6000",),
+        # NO detect_gpu. The RTX PRO 6000 used to be listed, on the reasoning that the dGPU is the
+        # one thing a T5000 does not have -- true, and beside the point: plenty of machines that are
+        # not IGX Thor at all have that card. It made every x86 workstation with one register as a
+        # T7000. See the detect_gpu comment on PlatformFamily for the rule.
     ),
     "igx-thor-t5000": PlatformFamily(
         label="IGX Thor T5000 (Mini)",

@@ -105,6 +105,14 @@ async function settingsOpen(on) {
   document.getElementById("settings").hidden = !on;
   document.getElementById("settings-scrim").hidden = !on;
   if (!on) return;
+  // START EMPTY, every time. The drawer is hidden rather than destroyed, so an address typed and
+  // abandoned yesterday was still sitting in the field today -- and a prefilled IP does not look
+  // like leftover text, it looks like the lab telling you which machine it is about to add. The
+  // cleared result line matters for the same reason: "Added as host 4" above an empty form reads
+  // as the state of the form you are looking at.
+  document.getElementById("add-alias").value = "";
+  document.getElementById("add-name").value = "";
+  document.getElementById("probe-result").textContent = "";
   renderSettings();               // paint immediately from what we already have
   await ensureFamilies();         // then fill the dropdown, which needs the server
   renderSettings();

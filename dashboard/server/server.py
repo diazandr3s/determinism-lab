@@ -205,15 +205,24 @@ class Handler(BaseHTTPRequestHandler):
             platform_profile.save_registry(entries)
             with _lock:
                 state[host_id]  # defaultdict: materialise the row so the UI can render it
-            # The controls work immediately (they resolve the address live), but nothing is
-            # TAILING the new host yet -- the per-host `ssh tail -f` workers are spawned once at
-            # startup. Say so rather than letting the operator wonder why a machine they just
-            # added shows no data.
+            # START ITS WORKERS NOW. Everything else about onboarding already works live -- the
+            # registry, PROFILES and HOSTS all resolve per call precisely so that a machine can be
+            # added without a restart -- but the worker threads were spawned once, in main(), and
+            # only for the hosts present at startup. So a newly added host had nothing tailing it
+            # and, worse, nothing PROBING it: `reachable` is derived from the graphics poll inside
+            # run_poller, so with no worker it stayed None and the device sat there reading
+            # "unreachable" no matter how reachable it was. The advice to restart the dashboard
+            # was really a workaround for this.
+            alias_, rdir_ = HOSTS[host_id]
+            threading.Thread(target=collector.host_worker, args=(host_id, alias_, rdir_),
+                             daemon=True).start()
+            # Started even under `--hosts`, which is a startup filter for watching a subset. Adding
+            # a device is an explicit act; silently not watching the machine somebody just typed in
+            # would be the surprising half of that behaviour.
             return self._json({"ok": True, "host_id": host_id,
                                "family": family or None, "probe": probe,
-                               "restart_required": True,
-                               "note": "Added. Set it up with agents, then restart the dashboard "
-                                       "to start streaming its metrics."})
+                               "restart_required": False,
+                               "note": "Added, and being watched now. Set it up with agents."})
 
         if op == "update":
             host_id = int(body.get("host_id", 0))

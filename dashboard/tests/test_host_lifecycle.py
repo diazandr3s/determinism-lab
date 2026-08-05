@@ -108,5 +108,33 @@ check(would_refuse("user@bench-b") == 2, "a user@ prefix is the same machine too
 check(would_refuse("10.0.0.9") is None, "a genuinely new machine must still be addable")
 print("ok  one machine cannot become two hosts, whichever way its address was written")
 
+# --- and a host added at runtime is actually WATCHED ---------------------------------------------
+#
+# Everything else about onboarding already resolved live -- registry, PROFILES, HOSTS -- but the
+# worker threads were spawned once, in main(), for the hosts that existed at startup. So a machine
+# added from Settings had nothing tailing it and nothing PROBING it, and since `reachable` comes
+# from the graphics poll inside run_poller, it sat there reading "unreachable" however reachable it
+# was. Restarting the dashboard was the workaround, not the design.
+import server  # noqa: E402
+
+started = []
+server.collector.host_worker = lambda hid, alias, rdir: started.append((hid, alias, rdir))
+server.HOSTS = {n: (f"h{n}", "~/r") for n in range(1, 40)}
+
+
+class FakeSelf:
+    def _json(self, obj, code=200):
+        return code, obj
+
+
+code, out = server.Handler._hosts(FakeSelf(), {"op": "add", "alias": "10.0.0.9", "name": "New",
+                                               "family": "dgx-spark"})
+check(out.get("ok"), f"the add itself must succeed: {out}")
+check([hid for hid, *_ in started] == [out["host_id"]],
+      f"adding a host must start ITS workers, and only its: {started}")
+check(out.get("restart_required") is False,
+      "and must stop telling the operator to restart, now that it does not need one")
+print("ok  a host added while the dashboard is running is watched without a restart")
+
 print("\nall host-lifecycle checks passed" if not bad else "\nhost-lifecycle checks FAILED")
 sys.exit(bad)

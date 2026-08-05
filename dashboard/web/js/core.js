@@ -240,12 +240,11 @@ document.addEventListener("click", async (e) => {
     const out = document.getElementById("probe-result");
     if (!alias) { out.textContent = "Enter an IP or ssh alias."; return; }
     const family = document.getElementById("add-family").value;
+    // Read the name BEFORE the request: the fields are cleared on success, and it is wanted after.
+    const givenName = document.getElementById("add-name").value.trim();
     // "Other" means the server probes; that takes an ssh round trip, so say something first.
     out.textContent = family === "auto" ? "Asking the device what it is…" : "Adding…";
-    const res = await hostsApi({
-      op: "add", alias, family,
-      name: document.getElementById("add-name").value.trim(),
-    });
+    const res = await hostsApi({ op: "add", alias, family, name: givenName });
     // Say what the MACHINE said about itself, not just the family we mapped it to. A family slug
     // is only checkable by someone who already knows what the box is; "NVIDIA IGX Thor Developer
     // Kit Mini" is checkable by anyone who typed an address and expected a different machine —
@@ -257,11 +256,24 @@ document.addEventListener("click", async (e) => {
       ? `Added as host ${res.host_id}` +
         (res.family ? ` — ${res.family}.` : ` — device not recognised, registered as unknown.`) +
         (said ? `\nThe device reports itself as: ${said}` : ``) +
-        `\nSet it up with agents, then restart the dashboard to start streaming its metrics.`
+        (res.restart_required
+           ? `\nSet it up with agents, then restart the dashboard to start streaming its metrics.`
+           : `\nBeing watched now — set it up with agents.`)
       : `Failed: ${res.error || "unknown error"}`;
     if (res.ok) {
       document.getElementById("add-alias").value = "";
       document.getElementById("add-name").value = "";
+      // Repaint the list below, or the machine you just added is missing from the drawer you are
+      // still looking at -- it only appeared after closing and reopening it, which reads as the
+      // Add having failed quietly. The rows are built from `last`, which the stream fills in, so
+      // seed the new host from what the server just told us rather than waiting a tick for it:
+      // at 15 Hz the wait is short, but "short" and "happened" are different things to a person
+      // deciding whether to press Add again.
+      if (!last[res.host_id]) {
+        last[res.host_id] = {profile: {host_id: res.host_id, name: givenName || alias, alias,
+                                       device_family: res.family || ""}};
+      }
+      renderSettings();
     }
     return;
   }

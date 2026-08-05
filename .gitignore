@@ -21,3 +21,10 @@ build/
 *.engine
 *.onnx
 node_modules/
+
+# Vendored clones of OTHER people's repositories, kept locally for reference and never ours to
+# commit. NVIDIA's skills repo is Apache-2.0 / CC-BY-4.0 -- redistributing it inside this public
+# repo would be republishing someone else's work under our history, and it would drift the moment
+# they release. Clone it yourself:
+#     git clone https://github.com/NVIDIA/skills.git determinism-lab/external/skills
+external/skills/

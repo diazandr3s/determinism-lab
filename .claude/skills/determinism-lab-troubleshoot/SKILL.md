@@ -97,6 +97,8 @@ ssh <host> 'F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); \
 | Image is **blown out** once you add light | Almost always the **digital gain**, not the exposure. Bring-up applies `--digital-gain 4` by default — a 4× multiply on the whole frame, inherited from hololink's `imx274_player` example | `DIGITAL_GAIN=1 ./scripts/run_app.sh start` is the one-line test. Then `EXPOSURE` / `ANALOG_GAIN` if it is still wrong |
 | `Device with 192.168.0.3 not found` on a host that HAS a bridge | The launcher's default address, not this bench's. The bridge announces its own address; the registry holds it | Enumerate rather than guess, and pass `HOLOLINK_IP=` / `EXPANDER=`. Getting the expander wrong is silent: link up, PTP converged, receiver started, **zero frames** |
 
+| Only one camera of the stereo pair produces frames | **By design.** This lab is single-link, single-camera — one `find_channel`, one `DataChannel`, one sensor, and `expander_configuration` selects which. Stereo additionally needs the bridge's `0x8` enable and a second capture branch, neither of which exists here | Nothing to fix. `env/hsb_stereo_and_bandwidth.md` explains the choice and what stereo would take. Note two 4K streams are 10.6 Gb/s against a 10 Gb/s link, so single-cable stereo forces 1080p |
+
 ### Camera focus and exposure
 
 **There is no software focus.** The IMX274 driver exposes exactly `set_exposure_reg`,

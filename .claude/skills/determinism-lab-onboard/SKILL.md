@@ -172,6 +172,51 @@ and it exercises the measurement spine, the kernels, the knobs and the benchmark
 identically — everything except the sensor is genuinely under test. Switch later by changing one
 field.
 
+### DESIGN CHOICE: one link, one camera
+
+**This lab measures a single sensor over a single 10 GbE link, and that is deliberate.** State it
+when someone asks why the second camera is idle, because the answer is "on purpose", not "broken".
+
+The HSB carries a stereo pair and exposes two SFP+ ports. We use camera 0 on one port. Why:
+
+- **The subject is one latency-critical path.** Adding a second stream doubles ingest but does not
+  add a determinism question we cannot already ask — the knobs, the contention and the tail all
+  behave the same with one camera as with two.
+- **One 4K stream fits comfortably; two do not.** Measured on the bench: 4K RAW10 @60 is
+  **5.3 Gb/s**, so two are 10.6 Gb/s against a 10 Gb/s link. Stereo at 4K therefore needs *both*
+  cables, and stereo on one cable forces 1080p. Staying single-camera keeps 4K available with
+  headroom and keeps the cabling irrelevant to the measurement.
+- **The app is single-channel by construction**: one `find_channel`, one `DataChannel`, one
+  `NativeImx274Sensor`. There is no half-built stereo path to be confused by.
+
+`expander_configuration` **is the sensor index**. This bench runs `0`, so every number this lab has
+produced came from the *first* camera of the pair.
+
+**We do not do stereo.** If it is ever wanted, the full recipe, the bandwidth table and the
+configuration matrix are in `env/hsb_stereo_and_bandwidth.md` — it is a real piece of work (two
+channels, the bridge's `0x8` stereo enable, a second capture branch) and a design decision about
+what "the measurement" then means, not a config change.
+
+### Related: NVIDIA's own HSB skills
+
+NVIDIA publishes HSB skills (in `NVIDIA/skills`, and shipped inside the hololink repo). They are
+good and they are about a **different job** — bringing up and running *NVIDIA's* demo environment.
+Know which to reach for:
+
+| Skill | Use it for | In this repo |
+|---|---|---|
+| `hsb-flash` | Flashing the bridge's FPGA — versions, manifests, per-board commands | **Yes, use theirs.** We have no FPGA-flashing knowledge and should not invent any |
+| `hsb-test` | NVIDIA's QA test plans against HSB hardware | Occasionally, for hardware validation. Our equivalent is `determinism-lab-smoke-test`, which tests *our* apps |
+| `hsb-setup` | Cloning the HSB repo, building **their** demo container, running **their** examples | **No.** It builds a different environment. We have our own image (`hololink-demo:2.7.0`) and our own apps; following it on a bench machine would give you a second container competing for the same camera |
+| `hsb-app` | Discovering and running **their** example applications | **No**, for the same reason — except as a reference for what an example does |
+| `hsb-ip-*` | Authoring FPGA IP | Not relevant |
+
+Two facts worth taking from them regardless: **192.168.0.2 is the standard bridge address** (which
+is what ours announces, and why the old `192.168.0.3` default in `run_app.sh` was the outlier), and
+their platform table maps DMI product names to `IGX Orin` / `AGX Orin` / `AGX Thor` / `DGX Spark`.
+Ours is deliberately finer — it distinguishes a T7000 from a T5000, which theirs does not, and that
+distinction decides green-context geometry and workload sizing.
+
 ### What each front-end needs
 
 They are not interchangeable and each has a prerequisite:

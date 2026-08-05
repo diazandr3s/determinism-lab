@@ -118,8 +118,9 @@ print("ok  one machine cannot become two hosts, whichever way its address was wr
 import server  # noqa: E402
 
 started = []
-server.collector.host_worker = lambda hid, alias, rdir: started.append((hid, alias, rdir))
-server.HOSTS = {n: (f"h{n}", "~/r") for n in range(1, 40)}
+collector.host_worker = lambda hid, alias, rdir: started.append(hid)
+collector.HOSTS = {n: (f"h{n}", "~/r") for n in range(1, 40)}
+server.HOSTS = collector.HOSTS
 
 
 class FakeSelf:
@@ -130,11 +131,48 @@ class FakeSelf:
 code, out = server.Handler._hosts(FakeSelf(), {"op": "add", "alias": "10.0.0.9", "name": "New",
                                                "family": "dgx-spark"})
 check(out.get("ok"), f"the add itself must succeed: {out}")
-check([hid for hid, *_ in started] == [out["host_id"]],
+check(started == [out["host_id"]],
       f"adding a host must start ITS workers, and only its: {started}")
 check(out.get("restart_required") is False,
       "and must stop telling the operator to restart, now that it does not need one")
 print("ok  a host added while the dashboard is running is watched without a restart")
+
+# --- and a host that arrived by some OTHER route is picked up too --------------------------------
+#
+# This is the failure that actually reached the operator: the dashboard was running code from
+# before the fix above, so its add route started nothing, and the machine read "unreachable" for
+# hours. Restarting was the only cure and nothing said so. Hand-editing registry.json has exactly
+# the same shape. Workers therefore follow the REGISTRY, not the code path that wrote it.
+added = out["host_id"]
+check(not collector.ensure_watched(added), "ensure_watched must be idempotent, not double-start")
+
+es = pp.load_registry()
+es.append(pp.HostEntry(31, "Written by hand", "10.0.0.31", "dgx-spark", "sim"))
+pp.save_registry(es)                       # nobody called the add route for this one
+started.clear()
+collector.reconcile_watchers()
+check(31 in started, f"a host that appeared in the registry by any route must get watched: {started}")
+
+# --hosts is a deliberate subset, not a stale view, so reconciling must respect it.
+es = pp.load_registry()
+es.append(pp.HostEntry(32, "Not in the filter", "10.0.0.32", "dgx-spark", "sim"))
+pp.save_registry(es)
+started.clear()
+collector.reconcile_watchers(only={31})
+check(started == [], f"--hosts must still exclude what it excludes: {started}")
+
+# And a removed host must be forgotten, or re-adding it would trust workers that have exited.
+pp.save_registry([e for e in pp.load_registry() if e.host_id != 31])
+collector.reconcile_watchers()
+check(31 not in collector._WATCHED, "a removed host must be forgotten by the watcher")
+es = pp.load_registry()
+es.append(pp.HostEntry(31, "Back again", "10.0.0.31", "dgx-spark", "sim"))
+pp.save_registry(es)
+started.clear()
+collector.reconcile_watchers()
+check(31 in started, f"and re-adding it must start FRESH workers: {started}")
+print("ok  the watcher follows the registry, whoever wrote it, and honours --hosts")
+
 
 print("\nall host-lifecycle checks passed" if not bad else "\nhost-lifecycle checks FAILED")
 sys.exit(bad)

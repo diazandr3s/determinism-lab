@@ -205,20 +205,15 @@ class Handler(BaseHTTPRequestHandler):
             platform_profile.save_registry(entries)
             with _lock:
                 state[host_id]  # defaultdict: materialise the row so the UI can render it
-            # START ITS WORKERS NOW. Everything else about onboarding already works live -- the
-            # registry, PROFILES and HOSTS all resolve per call precisely so that a machine can be
-            # added without a restart -- but the worker threads were spawned once, in main(), and
-            # only for the hosts present at startup. So a newly added host had nothing tailing it
-            # and, worse, nothing PROBING it: `reachable` is derived from the graphics poll inside
-            # run_poller, so with no worker it stayed None and the device sat there reading
-            # "unreachable" no matter how reachable it was. The advice to restart the dashboard
-            # was really a workaround for this.
-            alias_, rdir_ = HOSTS[host_id]
-            threading.Thread(target=collector.host_worker, args=(host_id, alias_, rdir_),
-                             daemon=True).start()
-            # Started even under `--hosts`, which is a startup filter for watching a subset. Adding
-            # a device is an explicit act; silently not watching the machine somebody just typed in
-            # would be the surprising half of that behaviour.
+            # START ITS WORKERS NOW rather than at the next reconcile, so the device is being
+            # probed by the time the drawer has finished repainting. `reachable` comes from a poll
+            # only a worker performs, so without this the machine reads "unreachable" -- however
+            # reachable it is -- until something starts watching it.
+            #
+            # collector.watch_registry would pick it up within seconds anyway; this is the same
+            # call, made immediately. Both go through ensure_watched, so a race between them
+            # cannot produce two sets of workers for one host.
+            collector.ensure_watched(host_id)
             return self._json({"ok": True, "host_id": host_id,
                                "family": family or None, "probe": probe,
                                "restart_required": False,
@@ -551,10 +546,15 @@ def main():
     if not wanted:
         print(f"[dashboard] no hosts in {platform_profile.REGISTRY_PATH}. "
               f"Start it anyway and add one from Settings, or delete that file to re-seed.")
+    # Watch whoever is in the registry, and KEEP watching whoever is in the registry. This used to
+    # be a one-shot loop over `wanted`, which made "is this machine watched?" depend on how it was
+    # registered rather than on whether it is: a host added by a dashboard running older code, or
+    # written into the registry by hand, was never picked up, and since `reachable` comes from a
+    # poll only a worker performs, it read "unreachable" indefinitely with nothing to say why.
+    only = set(wanted) if args.hosts.strip() else None
     for hid in wanted:
-        alias, rdir = HOSTS[hid]
-        threading.Thread(target=collector.host_worker, args=(hid, alias, rdir),
-                         daemon=True).start()
+        collector.ensure_watched(hid)
+    threading.Thread(target=collector.watch_registry, args=(only,), daemon=True).start()
     named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
     print(f"[dashboard] pulling {named or '(none)'} via ssh tail"
           f"{'' if args.hosts.strip() else ' (all hosts in the registry)'}")

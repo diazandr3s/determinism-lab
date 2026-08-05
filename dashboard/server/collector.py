@@ -731,6 +731,64 @@ def run_file_path(alias, rdir, host_id):
         return ""
 
 
+# Hosts whose worker threads are running. Not a list of who is IN the lab -- the registry is that,
+# and it is the one that can change under us.
+_WATCHED = set()
+_watch_lock = threading.Lock()
+
+
+def ensure_watched(host_id):
+    """Start this host's workers unless something is already watching it. Idempotent.
+
+    Returns True if this call started them, so a caller can say so.
+    """
+    with _watch_lock:
+        if host_id in _WATCHED:
+            return False
+        _WATCHED.add(host_id)
+    alias, rdir = HOSTS[host_id]
+    threading.Thread(target=host_worker, args=(host_id, alias, rdir), daemon=True).start()
+    return True
+
+
+def watch_registry(only=None, period=5.0):
+    """Keep the set of watched hosts in step with the registry, for as long as we run.
+
+    THE REGISTRY IS WHO IS IN THE LAB. Workers used to be started in exactly two places -- once at
+    startup, and later in the add route -- which quietly made "is this machine watched?" depend on
+    HOW it was registered rather than on whether it is registered:
+
+      - added by a dashboard running older code: never watched, and since `reachable` comes from a
+        poll only a worker performs, the device read "unreachable" forever while being perfectly
+        reachable. Restarting was the only cure, and nothing said so;
+      - written into registry.json by hand, or by a script, or by another process: same;
+      - removed and re-added: its first workers have exited by then, so it needs new ones.
+
+    Reconciling instead of enumerating-once makes the registry the single answer, whoever wrote it.
+    The loop is cheap -- a dict comparison against a file the process already reads constantly --
+    and `only` preserves --hosts, which is a deliberate subset and not a stale view.
+    """
+    while True:
+        reconcile_watchers(only)
+        time.sleep(period)
+
+
+def reconcile_watchers(only=None):
+    """One pass of the above. Separate so it can be called directly, and tested without a loop."""
+    for host_id in sorted(PROFILES):
+        if only is not None and host_id not in only:
+            continue
+        if ensure_watched(host_id):
+            p = PROFILES[host_id]
+            print(f"[dashboard] now watching host {host_id}:{p.name} ({p.alias})", flush=True)
+    # Forget hosts that have left, so that re-adding one starts fresh workers rather than trusting
+    # threads that have already returned.
+    with _watch_lock:
+        for host_id in list(_WATCHED):
+            if host_id not in PROFILES:
+                _WATCHED.discard(host_id)
+
+
 def host_worker(host_id, alias, rdir):
     """Reader: only reads the tail pipe (no ssh calls here), so it stays smooth."""
     switch = {"pending": None}

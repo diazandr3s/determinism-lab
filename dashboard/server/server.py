@@ -156,6 +156,27 @@ class Handler(BaseHTTPRequestHandler):
             if not alias:
                 return self._json({"ok": False, "error": "no address given"})
 
+            # ALREADY IN THE LAB? Compare RESOLVED addresses, not the strings that were typed.
+            # "mini" and "10.21.11.143" are the same machine, and the registry stores whichever
+            # one the operator happened to use first.
+            #
+            # This is not a tidiness rule. Registering one machine twice gives it two host_ids,
+            # and host_id is what run filenames and the wire record's own field are keyed on --
+            # so both entries tail the SAME run file, each believing it owns it, and the two tabs
+            # show the same numbers under different names. The failure that produced this check
+            # was quieter still: an address was mistyped as another bench machine's, the probe
+            # dutifully reported what it found there, and the new tab was labelled with the right
+            # platform for the wrong box.
+            new_addr = control.resolve_address(alias)
+            if new_addr:
+                for e in entries:
+                    if control.resolve_address(e.alias) == new_addr:
+                        return self._json({
+                            "ok": False,
+                            "error": f"{new_addr} is already host {e.host_id} "
+                                     f'("{e.name}", registered as "{e.alias}"). '
+                                     f"Rename or remove that one first."})
+
             # FAMILY IS THE OPERATOR'S CALL, and "auto" is a legitimate one meaning "you work it
             # out". Naming a family explicitly is trusted -- someone who knows the box is a T5000
             # should not be blocked because it is powered off or its ssh key is not set up yet.

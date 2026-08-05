@@ -153,19 +153,46 @@ _lock = threading.Lock()
 _LIVE_TAILS = set()
 
 
-def _supervised(fn, name):
+def host_removed(host_id):
+    """True once this host is no longer in the registry.
+
+    Worker threads are started per host at startup and OUTLIVE the host. Settings -> Remove
+    deletes the registry entry; PROFILES resolves live, by design, so that adding a machine does
+    not need a restart -- which means the very next `PROFILES[host_id]` in a worker raises
+    KeyError. Supervised, that turned into a 5-second crash-restart loop printing the same
+    traceback forever, for a device the operator had deliberately removed.
+
+    A removed host is a NORMAL end of life for these threads, not a failure, so they check this
+    and return rather than being killed by an exception that reads like a bug.
+    """
+    return host_id not in PROFILES
+
+
+def _supervised(fn, name, host_id=None):
     """Run a worker thread so that a crash is LOUD.
 
     run_poller died on a NameError and took the GPU readout, graphics state and run detection
     with it -- silently, because a dead daemon thread looks exactly like an idle one. Anything
     long-lived gets wrapped so the failure is visible and the thread restarts.
+
+    `host_id` makes the wrapper aware that a worker can legitimately be obsolete: if the host is
+    gone, stop, and say so once. Without it a removal is indistinguishable from a bug, and the
+    restart loop makes the log unreadable for every OTHER host too.
     """
     def wrapper(*args, **kwargs):
         while True:
+            if host_id is not None and host_removed(host_id):
+                print(f"[{name}] host {host_id} removed; worker stopping", flush=True)
+                return
             try:
                 fn(*args, **kwargs)
                 return
             except Exception:
+                # Losing the race is expected: the entry can disappear between the check above and
+                # a PROFILES lookup inside fn. Same outcome, so do not call it a crash.
+                if host_id is not None and host_removed(host_id):
+                    print(f"[{name}] host {host_id} removed; worker stopping", flush=True)
+                    return
                 import traceback
                 print(f"[{name}] worker crashed; restarting in 5s:", flush=True)
                 traceback.print_exc()
@@ -290,6 +317,9 @@ def ai_tail_worker(host_id, alias, rdir):
     path = f"{rdir}/ai_host{host_id}.bin"
     rec = metrics_wire.RECORD_SIZE
     while True:
+        # Removed from the lab? Stop, rather than re-opening an ssh to a device nobody is watching.
+        if host_removed(host_id):
+            return
         proc = subprocess.Popen(
             ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", alias,
              # {path} is deliberately UNQUOTED: rdir starts with '~', which only the remote
@@ -616,6 +646,9 @@ def run_poller(host_id, alias, rdir, switch):
     (previously the ssh ls/cat calls froze the chart ~0.5 s every few seconds)."""
     cur = None
     while True:
+        # Removed from the lab? Then stop, before the PROFILES lookup below would raise.
+        if host_removed(host_id):
+            return
         # The WHOLE loop stands down during a quiet window, not just the GPU probe. `latest_run`
         # is an ssh carrying an `ls` and a `cat` -- the same class of 5 s burst, on the same
         # device, for run-detection nobody is waiting on while the driver is measuring a point it
@@ -701,14 +734,23 @@ def run_file_path(alias, rdir, host_id):
 def host_worker(host_id, alias, rdir):
     """Reader: only reads the tail pipe (no ssh calls here), so it stays smooth."""
     switch = {"pending": None}
-    threading.Thread(target=_supervised(run_poller, 'run_poller'),
+    threading.Thread(target=_supervised(run_poller, 'run_poller', host_id),
                      args=(host_id, alias, rdir, switch), daemon=True).start()
-    threading.Thread(target=_supervised(ai_tail_worker, 'ai_tail'),
+    threading.Thread(target=_supervised(ai_tail_worker, 'ai_tail', host_id),
                      args=(host_id, alias, rdir), daemon=True).start()
     tail = None
     buf = b""
     rec = metrics_wire.RECORD_SIZE
     while True:
+        # Removed from the lab? Kill the tail on the way out. This is the thread that owns the
+        # `ssh ... tail -f` for this host, and an orphaned one keeps streaming from the device
+        # forever -- the exact leak _LIVE_TAILS exists to prevent at shutdown.
+        if host_removed(host_id):
+            if tail:
+                tail.kill()
+                _LIVE_TAILS.discard(tail)
+            print(f"[host_worker] host {host_id} removed; worker stopping", flush=True)
+            return
         pend = switch["pending"]
         if pend is not None:
             switch["pending"] = None

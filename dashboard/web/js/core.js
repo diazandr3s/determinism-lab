@@ -246,9 +246,17 @@ document.addEventListener("click", async (e) => {
       op: "add", alias, family,
       name: document.getElementById("add-name").value.trim(),
     });
+    // Say what the MACHINE said about itself, not just the family we mapped it to. A family slug
+    // is only checkable by someone who already knows what the box is; "NVIDIA IGX Thor Developer
+    // Kit Mini" is checkable by anyone who typed an address and expected a different machine —
+    // which is exactly the mistake this line needs to catch, since a mistyped address probes
+    // perfectly and reports the right platform for the wrong box.
+    const said = (res.probe && (res.probe.product || res.probe.model || res.probe.gpus) || "")
+                   .split("\n")[0];
     out.textContent = res.ok
       ? `Added as host ${res.host_id}` +
         (res.family ? ` — ${res.family}.` : ` — device not recognised, registered as unknown.`) +
+        (said ? `\nThe device reports itself as: ${said}` : ``) +
         `\nSet it up with agents, then restart the dashboard to start streaming its metrics.`
       : `Failed: ${res.error || "unknown error"}`;
     if (res.ok) {

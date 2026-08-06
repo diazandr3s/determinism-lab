@@ -242,7 +242,7 @@ function render(msg) {
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
         ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
         ai_model: h.ai_model || DEFAULT_AI_MODEL, // catalogued antagonist default
-        igpu: false,                      // route graphics to the iGPU (placeholder)
+        igpu: false,                      // desktop GPU isolation control (placeholder)
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
         // K3 split. Kernel-dependent, because the measured floor is: see defaultSms.
         critical_sms: defaultSms(hostId, h.kernel || "roi"),

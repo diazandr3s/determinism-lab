@@ -550,7 +550,12 @@
                  transition: transform .15s, background .15s; }
   .swi.on { background: var(--ok); border-color: var(--ok); }
   .swi.on::before { transform: translateX(22px); background: #0d1117; }
+  .swi.unknown { border-style: dashed; }
   .swi:hover { border-color: #58a6ff; }
+  .gdmstate { color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .04em;
+              text-transform: uppercase; }
+  .gdmstate.active { color: var(--ok); }
+  .gdmstate.unknown { color: var(--tran); }
   /* Instant tooltips: native title= waits ~1s, which is too slow when the point of the tooltip
      is to tell you exactly what a knob sets. These appear immediately on hover. */
   .tip { position: relative; }

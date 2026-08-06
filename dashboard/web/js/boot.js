@@ -182,9 +182,8 @@ function deviceFamilyChip(hostId) {
 }
 
 function gpuLoadHtml(h) {
-  // One readout PER GPU. The T7000 has two (Thor iGPU + RTX PRO 6000) and a single anonymous
-  // "GPU" figure hid that completely -- which matters, because the iGPU-graphics plan depends on
-  // there being a second device to move rendering onto. Hovering names the device.
+  // One inventory readout PER GPU. Presence and utilization are useful facts, but do not establish
+  // that GDM, a display server, a remote desktop, or a viewer has been routed to either device.
   const gpus = h.gpus || [];
   if (!gpus.length) {
     const g = h.gpu_load || {};
@@ -306,7 +305,9 @@ function gpuChip(label, g, fullName, isMeasured) {
     `resident. The AI workload is fed from the camera fan-out, so it runs at frame rate: raising ` +
     `its input resolution makes each inference fill more of the 16.7 ms budget, which is what ` +
     `pushes this number up.&#10;` +
-    `Power is shown against the board's cap as an independent read on real work done.`;
+    `Power is shown against the board's cap as an independent read on real work done.&#10;` +
+    `GPU inventory and utilization do not prove where GDM, X/Wayland, remote-desktop, or Holoviz ` +
+    `work runs; they are not evidence that desktop rendering is isolated from benchmark compute.`;
   return `<span class="gpuload tip${heavy ? " hot" : ""}${isMeasured === false ? " dimgpu" : ""}" ` +
     `data-tip="${esc(tip)}">` +
     `<span class="lbl">${esc(label)}</span> ${Number(g.util) || 0}%` +
@@ -443,8 +444,8 @@ function setBodies(hostId, value, commit) {
   if (commit) refresh(hostId);
 }
 
-// Graphics is a host-level state, not staged config: stopping gdm takes effect immediately and
-// frees the measurement GPU. Turning it off also drops the viewers (nothing to present to).
+// GDM service state is host-level, not staged config. Stopping it takes effect immediately and can
+// disconnect a remote desktop; it does not by itself prove that any GPU has become compute-only.
 async function toggleGraphics(hostId) {
   const h = last[hostId] || {}, u = ui[hostId];
   const enable = h.graphics_enabled === false;  // currently off -> turn back on
@@ -452,7 +453,7 @@ async function toggleGraphics(hostId) {
   try {
     await apiJson("/control", {host_id: hostId, action: "graphics", enabled: enable});
   } catch (err) {
-    toast("Graphics change failed", err.message || String(err));
+    toast("GDM desktop change failed", err.message || String(err));
     return;
   }
   // 20 s: the probe runs every 5 s and stopping/starting gdm is not instant, so give confirmation

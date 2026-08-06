@@ -377,6 +377,81 @@ const chips = ctx.gpuLoadHtml({gpus: [], clocks: {}, transport_available: true,
 assert(!/CLOCK DRIFT/.test(chips), "drift pill still in the status strip: " + chips);
 console.log("ok  the status strip no longer carries the drift pill");
 
+// --- 6b. GDM state and GPU inventory are observations, not display/isolation attestations -------
+// graphics_enabled is the result of `systemctl is-active gdm`. It is tri-state and cannot prove
+// that a display server or viewer is usable, nor which detected GPU those processes render on.
+function controlsForGdm(state, multiGpu) {
+  const stateJson = JSON.stringify(state);
+  vm.runInContext(`
+    last[90] = {
+      status: "offline", reachable: true, graphics_enabled: ${stateJson},
+      profile: {source: "sim", setup_complete: true,
+                capabilities: {separate_graphics_gpu: ${!!multiGpu}}},
+      capabilities: {graphics_separate_gpu: ${!!multiGpu}}, distributed_built: true,
+      gpus: ${multiGpu
+        ? `[{index:0,name:"Thor iGPU",util:1},{index:1,name:"RTX dGPU",util:2}]`
+        : `[{index:0,name:"RTX dGPU",util:2}]`},
+      clocks: {}, bench: {queue: [], results: [], run: null}
+    };
+    panes[90] = {};
+    ui[90] = {
+      desired: {load:false, cam:false, depth:false, application_id:"critical-path",
+        distributed:false, mps:false, rtos:false, pin:false, greenctx:false, critical_sms:0,
+        kernel:"roi", bodies:65536, ai_size:714, ai_model:"DA3-BASE", igpu:false,
+        source:"sim", sim_transport:"memory", sim_width:1920, sim_height:1080,
+        sim_bytes:0, sim_fps:60, sim_chunk:8192, transport:"auto", hsb_digital_gain:4,
+        video_format:"MJPG", video_width:1920, video_height:1080, video_fps:30},
+      applied: {load:false, cam:false, depth:false, application_id:"critical-path",
+        distributed:false, mps:false, rtos:false, pin:false, greenctx:false, critical_sms:0,
+        kernel:"roi", bodies:65536, ai_size:714, ai_model:"DA3-BASE", igpu:false,
+        source:"sim", sim_transport:"memory", sim_width:1920, sim_height:1080,
+        sim_bytes:0, sim_fps:60, sim_chunk:8192, transport:"auto", hsb_digital_gain:4,
+        video_format:"MJPG", video_width:1920, video_height:1080, video_fps:30},
+      sections: {cfg:true, knobs:true}, pendingStart:false, pendingStop:false
+    };
+  `, ctx);
+  ctx.refresh(90);
+  return els["controls-90"].innerHTML;
+}
+
+const activeGdm = controlsForGdm(true, true);
+assert(/GDM desktop/.test(activeGdm) && /gdmstate active">active</.test(activeGdm),
+       "active GDM must be named as a service state: " + activeGdm.slice(0, 1200));
+assert(/aria-label="GDM desktop active"/.test(activeGdm), "active switch lacks its exact state");
+assert(/systemctl is-active gdm/.test(activeGdm) && /does not prove/.test(activeGdm),
+       "the GDM tooltip must limit what the probe establishes");
+assert(!/70\s*(?:ms|%)|3\.15\s*ms|zero spikes/i.test(activeGdm),
+       "historical measurements must not be presented as a general GDM fact");
+assert(/Desktop GPU Isolation: N\/A/.test(activeGdm) &&
+       /Multiple GPUs are present in the detected inventory/.test(activeGdm) &&
+       /inventory alone does not prove/.test(activeGdm),
+       "multi-GPU inventory must not claim desktop isolation");
+
+const inactiveGdm = controlsForGdm(false, false);
+assert(/gdmstate inactive">inactive</.test(inactiveGdm) &&
+       /aria-label="GDM desktop inactive"/.test(inactiveGdm),
+       "inactive GDM must be explicit");
+assert(/recorded GDM desktop service state is inactive/i.test(inactiveGdm) &&
+       !/there is no display server/i.test(inactiveGdm),
+       "inactive service state must not claim universal display-server absence");
+
+const unknownGdm = controlsForGdm(null, true);
+assert(/gdmstate unknown">unknown</.test(unknownGdm) &&
+       /aria-label="GDM desktop unknown"/.test(unknownGdm),
+       "unknown GDM must remain distinct from active and inactive");
+assert(!/class="swi tip on/.test(unknownGdm), "unknown GDM must not paint the switch active");
+assert(/class="swi tip\s+unknown" disabled/.test(unknownGdm) &&
+       /disabled until a fresh host probe/.test(unknownGdm),
+       "unknown GDM must not guess which service action to take");
+
+const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
+  {index: 0, name: "Thor iGPU", util: 1}, {index: 1, name: "RTX dGPU", util: 2}
+]});
+assert(/GPU inventory and utilization do not prove/.test(inventoryTip) &&
+       /not evidence that desktop rendering is isolated/.test(inventoryTip),
+       "GPU status chips must describe inventory without asserting isolation");
+console.log("ok  GDM states and GPU inventory carry explicit scientific limits");
+
 // --- 7. the Source row -------------------------------------------------------------------------
 // It is a READOUT now: a dropdown, a detection-state glyph, and a gear. No input box and no
 // button, because the bridge announces its own address -- an input invites typing something the

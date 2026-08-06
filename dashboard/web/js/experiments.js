@@ -79,7 +79,9 @@ function refresh(hostId) {
     const fallback = APPLICATIONS.find(app => app.topology !== "distributed");
     if (fallback) { d.application_id = fallback.id; d.distributed = false; }
   }
-  if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
+  // The probe reports only the GDM systemd service. Inactive GDM makes this demo's viewer path
+  // unavailable, but neither active nor unknown is evidence that X/Wayland or a viewer is ready.
+  if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }
   const dirty = isDirty(u);
   // ONE label, always "Run". It was "Start" then "Restart", which made the same button look like
   // two different actions and made the fixed width necessary in the first place -- and "Restart"
@@ -88,9 +90,13 @@ function refresh(hostId) {
   const primaryLabel = "Run";
   const primaryEnabled = running ? dirty : true;
   const primaryCls = running ? (dirty ? "btn restart pending" : "btn restart") : "btn start";
-  // Graphics state comes from the server (it is a host-level fact, not a staged config), and
-  // toggling it takes effect immediately rather than on Restart.
-  const gfxOff = h.graphics_enabled === false;
+  // This is the server's tri-state GDM service probe, not a staged application setting and not a
+  // display/viewer readiness attestation. Toggling the service takes effect immediately.
+  const gdmState = h.graphics_enabled === true ? "active"
+    : h.graphics_enabled === false ? "inactive" : "unknown";
+  const gdmActive = gdmState === "active";
+  const gdmControllable = gdmState !== "unknown" && ds !== "unreachable";
+  const gfxOff = gdmState === "inactive";
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
@@ -99,7 +105,7 @@ function refresh(hostId) {
   // without them the row would keep showing the old bridge until something else happened to move.
   const cabling = profileOf(hostId) || {};
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
+               + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gdmState}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
                + `|${JSON.stringify(cabling.video || null)}`
                + `|${JSON.stringify(h.bridge || null)}|${JSON.stringify(h.camera || null)}`;
@@ -116,12 +122,16 @@ function refresh(hostId) {
       // "unavailable on this machine" is not something colour alone conveys.
       `${label}${opt.disabled ? ": N/A" : ""}</button>`;
     const vizTip = (what) => gfxOff
-      ? {disabled: true, tip: "Graphics are OFF on this machine, so there is no display server to " +
-                              "present to. Turn Graphics ON to use the viewers."}
+      ? {disabled: true, tip: "The recorded GDM desktop service state is inactive, so this demo " +
+                              "disables its viewers. Starting GDM is required by this viewer path, " +
+                              "but an active service alone would not prove X/Wayland or Holoviz " +
+                              "viewer readiness."}
       : {tip: `Opens a Holoviz window on the machine showing ${what}.&#10;` +
-              `Note this is itself a graphics load on the measurement GPU — useful to see, but ` +
-              `it perturbs the numbers, which is exactly what the iGPU Graphics knob is meant ` +
-              `to solve.`};
+              `Recorded GDM desktop service state: ${gdmState}. This service state does not prove ` +
+              `X/Wayland or Holoviz viewer readiness.&#10;` +
+              `A viewer can perturb benchmark results if it shares the measurement GPU. Detected ` +
+              `GPU inventory does not establish where the viewer renders; verify placement ` +
+              `separately.`};
     const row = (label, ...items) =>
       `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
 
@@ -139,21 +149,25 @@ function refresh(hostId) {
           return `<option value="${esc(app.id)}"${d.application_id === app.id ? " selected" : ""}` +
             `${disabled ? " disabled" : ""}>${esc(app.label)}</option>`;
         }).join("") + `</select>`) +
-      row("Graphics",
+      row("GDM desktop",
         // Light switch, not a staged button: this one applies immediately.
-        `<button class="swi tip ${gfxOff ? "" : "on"}" ${ds === "unreachable" ? "disabled" : ""} ` +
+        `<button class="swi tip ${gdmActive ? "on" : ""}${gdmState === "unknown" ? " unknown" : ""}" ` +
+        `${gdmControllable ? "" : "disabled"} ` +
         `onclick="toggleGraphics(${hostId})" data-tip="` +
-        (ds === "unreachable"
-          ? `Machine is unreachable over SSH, so its graphics cannot be controlled.`
-          : `Runs/stops the desktop (gdm → Xorg + gnome-shell + any NoMachine session) on this ` +
-            `machine.&#10;` +
-            `Those render on the SAME GPU we measure on: with graphics running we measured ` +
-            `compute spikes to 70 ms under AI load; with them stopped, max 3.15 ms and zero ` +
-            `spikes over 5 ms.&#10;` +
-            `Unlike the other controls this takes effect IMMEDIATELY — no Restart. Switching it ` +
-            `off disconnects any remote desktop session. It works whether or not the measurement ` +
-            `app is running (status "idle").`) +
-        `"></button>`,
+        (!gdmControllable
+          ? `The GDM desktop service state is unknown, so this control is disabled until a fresh ` +
+            `host probe reports active or inactive. This also provides no evidence that a display ` +
+            `server or viewer is ready.`
+          : `Starts or stops the GDM desktop service on this machine. The displayed state comes ` +
+            `from systemctl is-active gdm; it does not prove that X/Wayland, a remote desktop, or ` +
+            `Holoviz is ready, and it does not identify which GPU renders them.&#10;` +
+            `Desktop and viewer activity can perturb latency when it shares benchmark resources. ` +
+            `Quantify that effect with paired runs on this device rather than applying historical ` +
+            `numbers from another run.&#10;` +
+            `This takes effect immediately — no Run is required. Stopping GDM may disconnect a ` +
+            `remote desktop session.`) +
+        `" aria-label="GDM desktop ${gdmState}"></button>` +
+        `<span class="gdmstate ${gdmState}">${gdmState}</span>`,
         tog("cam", "Camera", d.cam, "cam-on", vizTip("the live camera feed")),
         tog("depth", "Depth Map", d.depth, "depth-on",
             vizTip("the Depth Anything output (requires the AI workload)"))) +
@@ -246,8 +260,8 @@ function refresh(hostId) {
           "them side by side. MPS is what turns that separation into genuine concurrency.&#10;" +
           "Composes with Green Context, which partitions SMs; MPS governs whether the " +
           "partitions can be occupied at the same time.&#10;" +
-          "Host-level, like Graphics: the daemon must be running BEFORE an app creates its CUDA " +
-          "context, so this applies on Restart rather than instantly."})) +
+          "Host-level, like the GDM desktop service: the daemon must be running BEFORE an app " +
+          "creates its CUDA context, so this applies on Restart rather than instantly."})) +
 
       row("CPU",
         tog("rtos", "RT Scheduler", d.rtos, "knob-on", cap.rt ? {tip:
@@ -273,15 +287,15 @@ function refresh(hostId) {
           "cannot delay it at the dispatch level. Default priority — no RT policy of its own."})) +
 
       row("GPU",
-        tog("igpu", "iGPU Graphics", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:
-          "Not implemented yet. Routes the desktop and the Holoviz windows to the Thor iGPU so " +
-          "the dGPU stays compute-only.&#10;" +
-          "This is the proper fix for the graphics spikes: today you must choose between seeing " +
-          "the camera/depth views and getting a clean measurement. With graphics on the iGPU you " +
-          "get both."}
+        tog("igpu", "Desktop GPU Isolation", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:
+          "Not implemented. Multiple GPUs are present in the detected inventory, but inventory " +
+          "alone does not prove that GDM, X/Wayland, a remote desktop, or Holoviz is routed away " +
+          "from benchmark compute. Explicit routing and capture-time evidence are required before " +
+          "claiming desktop GPU isolation."}
           : {disabled: true, tip:
-          "This machine has a single GPU, so there is no second GPU to move graphics onto. Only the " +
-          "T7000 (dGPU + Thor iGPU) can separate rendering from compute."}),
+          "Not implemented. The detected inventory does not currently provide a second GPU " +
+          "candidate. Even when multiple GPUs are detected, inventory alone does not prove desktop " +
+          "routing or isolation from benchmark compute."}),
         tog("greenctx", "CUDA Green Context", d.greenctx, "knob-on",
           cap.greenctx ? {tip:
           "Partitions the GPU's SMs so the AI branch physically cannot occupy the critical " +

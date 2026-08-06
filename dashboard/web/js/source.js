@@ -69,7 +69,7 @@ function displayStatus(hostId, h) {
 /*
  * SOURCE: what is cabled to this machine, and how it is configured.
  *
- * Lives in App Configuration between Graphics and Critical Workload, because it describes the
+ * Lives in App Configuration between GDM Desktop and Critical Workload, because it describes the
  * front of the same pipeline the rows below describe. The dropdown comes first and the rest of the
  * line belongs to whichever source is selected -- so adding the synthetic front-end, or USB with
  * detection, is adding an entry and its own tail rather than another row.

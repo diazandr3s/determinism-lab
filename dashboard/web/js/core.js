@@ -464,8 +464,8 @@ const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
 const last = {};    // host_id -> last server snapshot (drives status/stats/chart)
-// Optimistic graphics state, held until the SERVER agrees. graphics_enabled is refreshed by a
-// host probe every 5 s, but SSE snapshots arrive at 15 Hz -- so writing the optimistic value into
+// Optimistic GDM service state, held until the SERVER agrees. The legacy `graphics_enabled` field
+// is refreshed by a host probe every 5 s, but SSE snapshots arrive at 15 Hz -- so writing it into
 // `last` survived about 67 ms before a snapshot still carrying the OLD value overwrote it. The
 // switch visibly flipped on and straight back off, and the click looked ignored, so you had to
 // click again. One frame of optimism is useless against a 5 s confirmation; hold the intent for

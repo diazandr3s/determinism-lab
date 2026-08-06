@@ -12,7 +12,7 @@
       "roles": ["critical", "ai", "camera-viewer", "depth-viewer"],
       "source_ids": ["hsb", "v4l2", "synthetic"],
       "workload_ids": ["off", "roi", "nbody", "depth-anything-v3"],
-      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload", "frames_dropped", "deadline_misses", "invalid_records"],
+      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload"],
       "required_capabilities": ["nvidia-gpu", "holoscan-sdk"],
       "smoke_scenarios": ["synthetic-baseline", "synthetic-ai-load"]
     },
@@ -25,7 +25,7 @@
       "roles": ["critical", "ai", "camviz", "depthviz"],
       "source_ids": ["hsb", "v4l2", "synthetic"],
       "workload_ids": ["off", "roi", "nbody", "depth-anything-v3"],
-      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload", "frames_dropped", "deadline_misses", "invalid_records"],
+      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload"],
       "required_capabilities": ["nvidia-gpu", "holoscan-sdk", "ucxx"],
       "smoke_scenarios": ["synthetic-baseline", "synthetic-ai-load"]
     }
@@ -222,6 +222,13 @@
       "observation_semantics": "t2_ns - t1_ns is the full same-host-clock path from the receiver observation to the synchronized critical result.",
       "derived_from": ["frame_preparation", "critical_compute"],
       "lock_scale": true,
+      "transport_qualification": {
+        "coe": {
+          "status": "experimental",
+          "interpretation": "transport-specific-receiver-boundary",
+          "reason": "The current CoE receiver stamps t1 after fused CSI conversion, while RoCE and sockets stamp before a separate conversion operator. The complete host path therefore has a different start boundary and must not be compared across those transports until the boundary is unified."
+        }
+      },
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
       "deadline_role": "host_path",
       "ui_group": "pipeline"
@@ -302,10 +309,7 @@
       "empty_reason": "No Depth Anything samples yet — enable an AI workload or wait for the first frames.",
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
       "ui_group": "pipeline"
-    },
-    {"id": "frames_dropped", "wire_id": 5, "label": "Frames Dropped", "kind": "counter", "unit": "frames", "clock_domain": "none", "aggregations": ["sum"], "ui_group": "quality"},
-    {"id": "deadline_misses", "wire_id": 6, "label": "Deadline Misses", "kind": "counter", "unit": "frames", "clock_domain": "host", "aggregations": ["sum", "ratio"], "ui_group": "quality"},
-    {"id": "invalid_records", "wire_id": 7, "label": "Invalid Records", "kind": "counter", "unit": "records", "clock_domain": "none", "aggregations": ["sum"], "ui_group": "quality"}
+    }
   ],
   "platforms": [
     {
@@ -317,6 +321,10 @@
         "engine_target": "dgpu",
         "hololink": true,
         "cuda_arch": "120"
+      },
+      "clock_profile": {
+        "backend": "nvidia-smi", "profile": "rtx-pro-6000-v1", "nvsmi_index": 1,
+        "target_sm_mhz": 2325, "target_mem_mhz": 13365
       }
     },
     {
@@ -328,6 +336,10 @@
         "engine_target": "igpu",
         "hololink": true,
         "cuda_arch": "110"
+      },
+      "clock_profile": {
+        "backend": "devfreq", "profile": "thor-1242-v1", "nvsmi_index": 0,
+        "target_sm_mhz": 1242, "target_mem_mhz": null
       }
     },
     {
@@ -339,6 +351,10 @@
         "engine_target": "gb10",
         "hololink": false,
         "cuda_arch": "121"
+      },
+      "clock_profile": {
+        "backend": "nvidia-smi", "profile": "gb10-v1", "nvsmi_index": 0,
+        "target_sm_mhz": 2400, "target_mem_mhz": null
       }
     },
     {"id": "unknown", "label": "Other NVIDIA Holoscan Device", "qualification": "experimental"}

@@ -220,6 +220,12 @@ class CatalogContractTest(unittest.TestCase):
         host_path = metrics["critical_host_path"]
         self.assertEqual(host_path["deadline_role"], "host_path")
         self.assertEqual(host_path["derived_from"], ["frame_preparation", "critical_compute"])
+        self.assertEqual(host_path["transport_qualification"]["coe"]["status"],
+                         "experimental")
+        self.assertIn("complete host path",
+                      host_path["transport_qualification"]["coe"]["reason"])
+        self.assertIn("must not be compared",
+                      host_path["transport_qualification"]["coe"]["reason"])
         self.assertNotIn("default_qualification", host_path)
         self.assertFalse(host_path.get("diagnostic_only", False))
         for metric_id in ("frame_preparation", "critical_compute"):
@@ -245,9 +251,12 @@ class CatalogContractTest(unittest.TestCase):
         cases.append((malformed, "invalid topology_qualification keys"))
 
         malformed = copy.deepcopy(self.catalog)
-        next(m for m in malformed["metrics"] if m["id"] == "critical_host_path")[
-            "derived_from"] = ["frames_dropped"]
-        cases.append((malformed, "derives from non-span"))
+        malformed["metrics"].append({
+            "id": "unsupported_counter", "wire_id": 99, "label": "No",
+            "kind": "counter", "unit": "frames", "clock_domain": "none",
+            "aggregations": ["sum"], "ui_group": "quality",
+        })
+        cases.append((malformed, "unsupported kind"))
 
         malformed = copy.deepcopy(self.catalog)
         next(m for m in malformed["metrics"] if m["id"] == "critical_host_path").pop(

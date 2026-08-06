@@ -204,12 +204,13 @@ def main():
         us = lambda x: round(x / 1000.0, 1)
         mean = sum(s) / n
         var = sum((x - mean) ** 2 for x in s) / n
+        nearest_rank = lambda percentile: s[max(0, (n * percentile - 1) // 100)]
         return {
             "n": n,
             "min": us(s[0]),
             "mean": us(mean),
-            "p50": us(s[n // 2]),
-            "p99": us(s[int(n * 0.99)]),
+            "p50": us(nearest_rank(50)),
+            "p99": us(nearest_rank(99)),
             "max": us(s[-1]),
             "std": us(var ** 0.5),
         }

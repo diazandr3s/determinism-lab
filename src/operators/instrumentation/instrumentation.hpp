@@ -3,16 +3,17 @@
  * Lab "critical" branch.
  *
  * Timestamps (nanoseconds):
- *   t0 = timestamp_s/timestamp_ns  (PTP time at the FPGA, frame start; from app
- *        metadata set by RoceReceiverOp). NOTE: absolute FPGA-vs-host offset is
- *        bench-unreliable (bitstream skew) — the demo uses compute-path jitter.
+ *   t0/tm = source-specific timestamps described by the immutable sidecar: FPGA PTP for HSB,
+ *           projected host-monotonic producer points for synthetic, and absent for V4L2
  *   t1 = received_s/received_ns    (repository ArrivalStampOp immediately post receiver)
  *        plus received_monotonic_ns, its paired host monotonic anchor
  *   tf/t2 = CLOCK_MONOTONIC points projected as t1_realtime + monotonic_delta. Existing wire
  *           subtraction remains valid, but wall-clock steps cannot alter host-only durations.
  *
- * Hot path (compute): reads metadata, one D2H copy + stream sync, pushes a fixed
- * record into a lock-free SPSC ring. NO allocation, NO file I/O on this path.
+ * Hot path (compute): reads metadata and, in the qualified default mode, performs one D2H copy
+ * plus stream sync before pushing a fixed record into a lock-free SPSC ring. The diagnostic
+ * no-sync mode performs neither the copy nor sync and is invalid for comparison. NO allocation,
+ * NO file I/O on this path.
  * A separate writer thread (NOT on the isolated cores) drains the ring and
  * appends fixed 64-byte MetricsRecord (metrics_wire.hpp) to a per-run file on the
  * devkit. The controller dashboard PULLS that file over SSH (`tail -f`) and does all
@@ -66,9 +67,8 @@ private:
     holoscan::Parameter<int64_t> print_every_;
     holoscan::Parameter<std::string> metrics_file_;
     // When true (default): block on cudaStreamSynchronize so t2 = "ROI result resident on host".
-    // When false: skip the sync and stamp t2 right after launching the D2H copy = "critical op
-    // finished dispatching" (tighter, but the GPU result isn't guaranteed landed). A/B knob for
-    // the 0.7ms-baseline regression hunt.
+    // When false: enqueue no D2H copy, skip the sync, leave the result unavailable, and stamp t2
+    // as a downstream dispatch observation. This A/B diagnostic invalidates the entire row.
     holoscan::Parameter<bool> result_sync_;
 
     // stdout stats

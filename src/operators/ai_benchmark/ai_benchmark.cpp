@@ -1,5 +1,7 @@
 #include "ai_benchmark.hpp"
 
+#include "common/statistics.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -188,8 +190,8 @@ void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
     if (every > 0 && (frames_ % every) == 0 && !samples_.empty()) {
         std::vector<double> v = samples_;
         std::sort(v.begin(), v.end());
-        const double p50 = v[v.size() / 2];
-        const double p99 = v[(v.size() * 99) / 100];
+        const double p50 = v[nearest_rank_index(v.size(), 50)];
+        const double p99 = v[nearest_rank_index(v.size(), 99)];
         // 16.7 ms = one frame period at 60 fps. The AI branch is frame-paced and deliberately
         // SOFT real-time, so exceeding the budget degrades only its own output -- that contrast
         // against the hard-real-time critical path is the point of the demo.

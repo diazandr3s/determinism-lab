@@ -22,6 +22,7 @@ import argparse
 import base64
 import csv
 import json
+import math
 import pathlib
 import shlex
 import statistics
@@ -104,7 +105,7 @@ def read_hsb_sidecar(host, path):
 def summarize(vals):
     s = sorted(vals)
     n = len(s)
-    q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
+    q = lambda p: s[min(n - 1, max(0, math.ceil(p * n) - 1))]
     return {"n": n, "min": round(s[0], 3), "p50": round(q(0.50), 3), "p99": round(q(0.99), 3),
             "max": round(s[-1], 3), "std": round(statistics.pstdev(s), 3) if n > 1 else 0.0}
 

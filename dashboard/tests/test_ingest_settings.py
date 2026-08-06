@@ -17,12 +17,39 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
 import platform_profile as pp
 
+
+def ready(engine_target):
+    return {
+        "status": "ready",
+        "image_identity": {"image_id": "sha256:" + "c" * 64},
+        "deployment_identity": {
+            "content_manifest_sha256": "d" * 64,
+            "git_revision": "a" * 40,
+            "git_dirty": False,
+        },
+        "application_identities": {
+            "single_process": "b" * 64,
+            "distributed": "e" * 64,
+        },
+        "engine_identities": {
+            model: {
+                "path": f"/work/models/da3_{model}_{engine_target}.engine",
+                "engine_sha256": "f" * 64,
+            }
+            for model in pp.AI_MODELS
+        },
+    }
+
+
 pp.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
 pp.save_registry([
     pp.HostEntry(1, "Bridge", "fx-a", "igx-thor-t7000", "roce", "203.0.113.2", 0,
-                 setup_complete=True),
-    pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True),
-    pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True),
+                 setup_complete=True, readiness=ready("dgpu"),
+                 target_fingerprint_sha256="7" * 64),
+    pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True,
+                 readiness=ready("gb10"), target_fingerprint_sha256="8" * 64),
+    pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True,
+                 readiness=ready("gb10"), target_fingerprint_sha256="9" * 64),
 ])
 
 import control  # noqa: E402
@@ -169,9 +196,12 @@ print("ok  an experiment replays the source it captured, whatever the host is se
 # whatever you had saved, a Run that did not name a transport got auto.
 pp.save_registry([
     pp.HostEntry(1, "Bridge", "fx-a", "igx-thor-t7000", "roce", "203.0.113.2", 0,
-                 hsb_transport="sockets", setup_complete=True),
-    pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True),
-    pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True),
+                 hsb_transport="sockets", setup_complete=True, readiness=ready("dgpu"),
+                 target_fingerprint_sha256="7" * 64),
+    pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True,
+                 readiness=ready("gb10"), target_fingerprint_sha256="8" * 64),
+    pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True,
+                 readiness=ready("gb10"), target_fingerprint_sha256="9" * 64),
 ])   # PROFILES is a live view over the registry, so this is visible immediately
 e = go(1, {})
 check(e.get("TRANSPORT") == "sockets",

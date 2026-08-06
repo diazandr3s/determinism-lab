@@ -43,6 +43,10 @@ def atomic_write_json(path: pathlib.Path, value: Any) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass  # Windows may not provide meaningful POSIX permission bits.
     finally:
         try:
             tmp.unlink()
@@ -72,4 +76,3 @@ def print_payload(payload: Any, *, as_json: bool) -> None:
                 print(f"{key}: {value}")
         return
     print(payload)
-

@@ -5,6 +5,7 @@ must be answered before the per-host lookup that would otherwise 400 them.
 """
 import pathlib
 import sys
+import contextlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
 import server
@@ -40,6 +41,9 @@ class FakeSelf:
 
 server.BENCH = FakeBench()
 server.HOSTS = {1: ("a", "r"), 2: ("b", "r")}
+server._device_operation_lease = lambda host_ids: contextlib.nullcontext({
+    host_id: object() for host_id in host_ids
+})
 fs = FakeSelf()
 call = lambda hid, body: server.Handler._benchmark(fs, hid, body)
 

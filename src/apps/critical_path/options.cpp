@@ -11,6 +11,7 @@
 #include <getopt.h>
 
 #include "common/parse_number.hpp"
+#include "common/network_identity.hpp"
 #include "common/runtime_provenance.hpp"
 #include "common/synthetic_contract.hpp"
 
@@ -108,11 +109,11 @@ namespace {
             << std::endl
             << "  --video-fps=F               V4L2 frame rate (default 30; must be positive)"
             << std::endl
-            << "  --hololink=IP               IP address of the HSB (default 192.168.0.3)"
+            << "  --hololink=IP               required announced/registered HSB IPv4 address"
             << std::endl
             << "  --ibv-name=NAME             IBV device to use (default roceP4p3s0f1)" << std::endl
             << "  --ibv-port=N                IBV port (default 1)" << std::endl
-            << "  --expander-configuration=N  I2C expander configuration (default 1)" << std::endl
+            << "  --expander-configuration=N  required announced camera index 0..7" << std::endl
             << "  --pattern=N|off             IMX274 test pattern (default 11; 'off' disables)"
             << std::endl
             << "  --frame-limit=N             frames to capture, 0 = unlimited (default 600)"
@@ -322,8 +323,16 @@ namespace {
             std::cerr << "V4L2 frame exceeds the 32-bit distributed transport limit" << std::endl;
             return ParseOutcome::Failure;
         }
+        if (o.source == "roce"
+            && (!valid_ipv4_address(o.hololink_ip)
+                || o.expander_configuration < 0 || o.expander_configuration > 7)) {
+            std::cerr << "HSB source requires explicit --hololink=<IPv4> and "
+                         "--expander-configuration=0..7 from discovery/registry"
+                      << std::endl;
+            return ParseOutcome::Failure;
+        }
         if ((o.pattern_set && (o.pattern < 0 || o.pattern > 255)) || o.ibv_port == 0
-            || o.ibv_port > 255 || o.expander_configuration < 0
+            || o.ibv_port > 255
             || (o.exposure != -1 && (o.exposure < 12 || o.exposure > 65535))
             || (o.analog_gain < -1 || o.analog_gain > 65535)
             || (o.digital_gain != -1 && o.digital_gain != 0 && o.digital_gain != 1

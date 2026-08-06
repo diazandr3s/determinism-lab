@@ -256,31 +256,43 @@ function bridgeChip(h) {
 // governor with nothing else on screen to say so. Worth a permanent readout rather than
 // something you remember to check.
 function clockChip(c) {
-  if (!c || (c.sm_mhz === null && !c.locked)) return "";   // not probed yet
-  const sm = c.sm_mhz, mem = c.mem_mhz;
-  const how = c.how === "devfreq"
-    ? "devfreq reports min_freq == max_freq, so the governor has no range left to move within — " +
-      "a hardware-level answer."
-    : "No driver flag reports a clock lock on this GPU, so this reflects determinism-clocks." +
-      "service being active. The clock shown is what the GPU reports right now.";
-  const tip =
-    (c.locked
-      ? `Clocks are LOCKED — latency is not being perturbed by DVFS ramp.&#10;`
-      : `Clocks are NOT LOCKED. The governor moves them with load and temperature, so numbers ` +
-        `drift within a session and an A/B may be measuring a clock change rather than yours.&#10;`) +
-    (sm !== null && sm !== undefined ? `GPU clock locked at ${sm} MHz&#10;` : ``) +
-    (mem !== null && mem !== undefined
-      ? `Memory locked at ${mem} MHz&#10;`
-      : `Memory clock is not separately pinnable on this device.&#10;`) +
-    how + `&#10;` +
-    `Locks do not survive a reboot on their own; determinism-clocks.service re-applies them at ` +
-    `boot. If this reads unlocked, run scripts/lock_gpu_clocks.sh and check that unit.`;
+  if (!c) return "";
+  const observedSm = c.sm_mhz, observedMem = c.mem_mhz;
+  const attestation = c.attestation || {};
+  const targetSm = attestation.target_sm_mhz;
+  const targetMem = attestation.target_mem_mhz;
+  const backend = attestation.backend || c.how || "none";
+  const profile = attestation.profile || "none";
+  const evidence = c.evidence_status || "not_probed";
+  const lines = [
+    c.locked
+      ? `Clock-lock evidence is VERIFIED for the selected GPU on this boot. The reviewed profile ` +
+        `passed its backend-specific checks: devfreq requires exact min=max readback; nvidia-smi ` +
+        `attests successful commands, persistence, and GPU identity.`
+      : `Clock-lock evidence is UNVERIFIED (${evidence}). Service state alone is never accepted ` +
+        `as proof of a lock.`,
+    `Attestation backend/profile: ${backend} / ${profile}`,
+    targetSm !== null && targetSm !== undefined
+      ? `Attested target SM: ${targetSm} MHz` : `Attested target SM: unavailable`,
+    targetMem !== null && targetMem !== undefined
+      ? `Attested target memory: ${targetMem} MHz`
+      : `Memory is not separately pinned by this profile.`,
+    observedSm !== null && observedSm !== undefined
+      ? `Current observed SM: ${observedSm} MHz` : `Current observed SM: unavailable`,
+    observedMem !== null && observedMem !== undefined
+      ? `Current observed memory: ${observedMem} MHz` : null,
+    `A verified lock reduces governor variability; it does not prove the GPU avoided thermal or ` +
+      `power throttling throughout a run, and it does not pin an unavailable memory control. ` +
+      `Compare per-run telemetry and use randomized/warmed A/B ordering.`,
+  ];
+  const tip = lines.filter(Boolean).map(esc).join("&#10;");
   const body = c.locked
-    ? [sm !== null && sm !== undefined ? `SM ${sm} MHz` : null,
-       mem !== null && mem !== undefined ? `MEM ${mem} MHz` : null].filter(Boolean).join(" · ")
-    : "UNLOCKED";
+    ? [targetSm !== null && targetSm !== undefined ? `TARGET SM ${targetSm} MHz` : "VERIFIED",
+       targetMem !== null && targetMem !== undefined
+         ? `TARGET MEM ${targetMem} MHz` : null].filter(Boolean).join(" · ")
+    : "UNVERIFIED";
   return `<span class="gpuload tip${c.locked ? "" : " clkbad"}" data-tip="${tip}">` +
-    `<span class="lbl">${c.locked ? "LOCKED" : "CLOCKS"}</span> ${body}</span>`;
+    `<span class="lbl">${c.locked ? "LOCK VERIFIED" : "CLOCKS"}</span> ${body}</span>`;
 }
 
 function gpuChip(label, g, fullName, isMeasured) {

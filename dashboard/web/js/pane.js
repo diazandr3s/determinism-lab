@@ -316,7 +316,8 @@ function render(msg) {
     const flowKey = `${d.load}|${d.cam}|${d.depth}|${h.source}|${h.gpu}|${h.camera_mode}`
                   + `|${d.kernel}|${d.bodies}|${d.ai_size}|${d.ai_model}|${d.distributed}`
                   + `|${d.source}|${d.transport}|${d.sim_transport}|${d.sim_width}|${d.sim_height}`
-                  + `|${d.video_format}|${d.video_width}|${d.video_height}|${d.video_fps}`;
+                  + `|${d.video_format}|${d.video_width}|${d.video_height}|${d.video_fps}`
+                  + `|${(h.effective_config || {}).result_sync}`;
     if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
 
     // Every tick, not on the flow key: the drift estimate keeps moving while the diagram does not.
@@ -501,7 +502,7 @@ function drawFlow(hostId, h, u) {
     <text class="proclabel proc-depth" x="748" y="166" fill="#a371f7" stroke="none">process 4</text>` : ""}
 ` : ""}
     <path class="edge" d="M136,87 L152,87"/>
-    <!-- t1 is at the receiver; the full t1->t2 path is the qualified comparison/deadline span. -->
+    <!-- t1 is at the receiver; row evidence decides whether the complete t1->t2 span qualifies. -->
     <path class="edge edge-prep" d="M272,87 L282,87"/>
     <path class="edge edge-crit" d="M386,87 C408,87 414,40 436,40"/>
     <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M386,87 C408,87 414,132 436,132"/>
@@ -525,19 +526,35 @@ function drawFlow(hostId, h, u) {
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 
-  // The comparison-grade host path covers the complete same-clock receiver-to-result interval.
+  // The host path covers the complete same-clock receiver-to-result interval. Its row-level
+  // qualification still depends on synchronization, transport semantics, provenance, and setup.
   const kname = u.kernel === "nbody" ? `N-Body (${fmtK(u.bodies)})`
               : u.kernel === "off"   ? "no compute"
               :                        "ROI reduce";
-  const pipe = `${kname} → synchronized result`;
+  const effective = h.effective_config || {};
+  const resultSync = effective.result_sync === true;
+  const resultEndpoint = resultSync ? "synchronized critical-path result"
+    : (effective.result_sync === false ? "unsynchronized critical-path endpoint"
+                                      : "unverified critical-path endpoint");
+  const effectiveTransport = String(effective.transport || h.source ||
+    (cfgSrc === "roce" ? u.transport : "")).toLowerCase();
+  const coeBoundary = effectiveTransport === "coe";
+  const pipe = `${kname} → ${resultEndpoint}`;
+  const hostQualification = !resultSync
+    ? `INVALID FOR COMPARISON: result_sync must be explicitly true; false or missing evidence ` +
+      `does not establish the synchronized endpoint and invalidates the entire row.`
+    : coeBoundary
+    ? `EXPERIMENTAL FOR CoE: its t1 boundary follows fused conversion, unlike the other ` +
+      `transports. Do not compare it across transports.`
+    : `COMPARISON CANDIDATE only when the captured row passes provenance, clock, source, and ` +
+      `sample-quality gates.`;
   const titleH = document.getElementById(`rowtitle-h-${hostId}`);
   if (titleH) {
     titleH.dataset.tip =
       `What's measured: t2 − t1, from the post-receiver host observation through preparation, ` +
       `${pipe}.\n` +
-      `This is the comparison and hard-deadline metric: both endpoints use the paired host ` +
-      `monotonic clock, and the result is synchronized before t2 in qualified runs.\n` +
-      `Use this whole path for device and knob comparisons. The two tf hand-off components ` +
+      `Both endpoints use the paired host monotonic clock. ${hostQualification}\n` +
+      `When qualified, use this whole path for device and knob comparisons. The two tf hand-off components ` +
       `below are useful diagnostics, but their asynchronous boundary does not split GPU work.`;
   }
 
@@ -546,11 +563,11 @@ function drawFlow(hostId, h, u) {
   if (titleC) {
     titleC.dataset.tip =
       `What's observed: t2 − tf, from the asynchronous preparation enqueue stamp to the ` +
-      `synchronized critical-path result.\n` +
+      `${resultEndpoint}.\n` +
       `${pipe}.\n` +
       `Preparation is asynchronous, so pending unpack/demosaic or format-conversion work can ` +
       `finish inside this interval. It is therefore NOT kernel-only time.\n` +
-      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path for comparisons and deadline decisions.`;
+      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path only when its row is qualified.`;
   }
 
   // t1->tf ends at asynchronous enqueue and does not prove that preparation completed.
@@ -563,7 +580,7 @@ function drawFlow(hostId, h, u) {
              : `CSI/Bayer unpack, optical-black correction and demosaic are queued.\n`) +
       `tf is a hand-off stamp, not a CUDA completion event, so this does NOT mean the frame is ` +
       `ready on the GPU. Pending work can appear in Prep Enqueue → Result.\n` +
-      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path for comparisons and deadline decisions.`;
+      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path only when its row is qualified.`;
   }
 
   // AI timing covers accepted work inside the local role; the distributed entry point differs.

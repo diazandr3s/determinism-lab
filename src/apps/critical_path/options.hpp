@@ -8,7 +8,7 @@
  * lives in capture/bridge_bringup.hpp because BOTH apps need it, and this file holds the third.
  *
  * The separation is not only about length. This option surface is the app's CONTRACT with
- * run_app.sh, the dashboard and smoke_test.py, all three of which build these argument lists.
+ * run_app.sh, the dashboard control adapter, and native contract tests, which build these lists.
  * When it was buried mid-function, "what flags does this accept?" meant scrolling a 300-line
  * else-if chain inside a function that also retained CUDA contexts. Now it is a struct you can
  * read in one screen and a table next to it.
@@ -39,7 +39,9 @@ struct MetricsConfig {
     int64_t gpu_target = 2;   // 0=n/a 1=igpu 2=dgpu
     std::string expected_gpu_target = "auto"; // assertion only; the live CUDA probe is recorded
     int64_t knobs = 0;        // KnobBit bitmask
-    bool result_sync = true;  // block on D2H so t2=result-on-host (--no-result-sync to skip)
+    // Default: D2H+sync makes t2 a host-resident result. --no-result-sync enqueues no D2H copy,
+    // leaves the result unavailable, and makes the entire diagnostic row invalid for comparison.
+    bool result_sync = true;
 };
 
 // Which critical-path kernel runs between receive and measure, plus its tuning dial.
@@ -71,10 +73,12 @@ struct WorkloadConfig {
 
 struct Options {
     // ---- sensor bridge -----------------------------------------------------------------------
-    std::string hololink_ip = "192.168.0.3";
+    // Physical identity has no bench-specific fallback. run_app.sh supplies the enumerated pair;
+    // direct HSB invocations must pass both flags explicitly.
+    std::string hololink_ip;
     std::string ibv_name = "roceP4p3s0f1";
     uint32_t ibv_port = 1;
-    int32_t expander_configuration = 1;
+    int32_t expander_configuration = -1;
     int32_t pattern = 11;
     bool pattern_set = true;
     bool skip_reset = false;
@@ -181,7 +185,7 @@ struct Options {
  * What the caller should do next.
  *
  * Three outcomes rather than a bool, because "--help was given" and "the arguments were wrong"
- * both stop the program but must not share an exit status: the dashboard and smoke_test.py read
+ * both stop the program but must not share an exit status: dashboard and labctl evidence paths read
  * it, and a --help that exits non-zero looks like a launch failure.
  */
 enum class ParseOutcome {

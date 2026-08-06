@@ -28,6 +28,7 @@ def controller() -> list[tuple[str, list[str]]]:
         ("compile Python", [py, "-m", "compileall", "-q", "labctl", "dashboard/server", "tools", "agent"]),
         ("labctl unit tests", [py, "-m", "unittest", "discover", "-s", "labctl/tests", "-v"]),
         ("documentation links/references", [py, "tools/check_docs.py"]),
+        ("sensitive identity scan", [py, "tools/check_sensitive.py"]),
         ("agent skill adapters", [py, "agent/sync_skills.py", "--check"]),
         ("catalog snapshot", [py, "tools/catalog_codegen.py", "--check"]),
         ("wire declaration agreement", [py, "scripts/check_wire_agreement.py"]),

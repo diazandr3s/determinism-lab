@@ -174,7 +174,7 @@ function sourceRow(hostId) {
   return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
     bridgeIcon(hostId, h.bridge) +
     `<span class="qmeta">${esc(b.ip || p.hsb_ip || "address unknown")} · camera ` +
-      `${b.sensor_number ?? p.expander ?? "?"} · ${esc(tport)}</span>` +
+      `${esc(b.sensor_number ?? p.expander ?? "?")} · ${esc(tport)}</span>` +
     `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" data-tip="` +
       `Manual override: the bridge address and the camera.&#10;` +
       `Both are detected automatically — this is for a bridge that cannot be reached, or a ` +
@@ -197,7 +197,7 @@ function sourceRow(hostId) {
  */
 function bridgeIcon(hostId, b) {
   const wrap = (cls, glyph, tip) =>
-    `<span class="srcstate ${cls} tip" data-tip="${tip}">${glyph}</span>`;
+    `<span class="srcstate ${cls} tip" data-tip="${esc(tip).replace(/\n/g, "&#10;")}">${glyph}</span>`;
   if (!b || b.status === "detecting") {
     return wrap("busy", "◐",
       `Asking the bridge who it is. Takes about ten seconds — it listens for the bridge's own ` +
@@ -205,23 +205,23 @@ function bridgeIcon(hostId, b) {
   }
   if (b.status !== "ok") {
     return wrap("bad", "✕",
-      `No bridge answered on this host's link.&#10;` +
-      `Nothing announced itself on ${esc(b.iface || "any interface")} — the cable is out, the ` +
-      `bridge is powered down, or this machine is not cabled to one at all.&#10;` +
+      `No bridge answered on this host's link.\n` +
+      `Nothing announced itself on ${b.iface || "any interface"} — the cable is out, the ` +
+      `bridge is powered down, or this machine is not cabled to one at all.\n` +
       `This host cannot capture from a sensor bridge until that is fixed.`);
   }
-  const who = `${esc(b.board || "bridge")} at ${esc(b.ip)}&#10;` +
-    `MAC ${esc(b.mac || "?")}&#10;serial ${esc(b.serial || "?")}&#10;` +
-    `camera ${b.sensor_number}&#10;`;
+  const who = `${b.board || "bridge"} at ${b.ip || "?"}\n` +
+    `MAC ${b.mac || "?"}\nserial ${b.serial || "?"}\n` +
+    `camera ${b.sensor_number ?? "?"}\n`;
   if (b.serving === true) {
     return wrap("ok", "✓", who +
-      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests).&#10;` +
+      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests).\n` +
       `This is supporting clock evidence only: HSB Source Timestamp→Memory remains an ` +
       `EXPERIMENTAL cross-clock observation because t1 receiver semantics are unresolved.`);
   }
   if (b.serving === false) {
     return wrap("warn", "!", who +
-      `PTP: the bridge is NOT taking its clock from this host — zero delay requests.&#10;` +
+      `PTP: the bridge is NOT taking its clock from this host — zero delay requests.\n` +
       `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
       `clock; everyone else measures their own arrival times against it. If no host is on that ` +
       `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
@@ -231,7 +231,7 @@ function bridgeIcon(hostId, b) {
       `Fix the cabling to improve clock evidence, not to promote it to qualified latency.`);
   }
   return wrap("ok", "✓", who +
-    `PTP: could not tell — pmc did not answer (ptp4l ${esc(b.ptp4l || "?")}, or no passwordless ` +
+    `PTP: could not tell — pmc did not answer (ptp4l ${b.ptp4l || "?"}, or no passwordless ` +
     `sudo). That says nothing about the bridge.`);
 }
 
@@ -304,7 +304,7 @@ function openSourceCfg(hostId) {
         : ``) +
       `<div class="srcrow"><i class="tip" data-tip="` +
         `Which of the bridge's camera ports is enabled (expander_configuration).&#10;` +
-        `Detected as ${b.sensor_number ?? "—"} for the bridge on this link.&#10;` +
+        `Detected as ${esc(b.sensor_number ?? "—")} for the bridge on this link.&#10;` +
         `Getting it wrong is SILENT: the link comes up, PTP converges, the receiver starts, and ` +
         `no frames ever arrive.">Camera</i>` +
         `<input class="txt num" id="cfg-exp" type="number" min="0" max="7" ` +

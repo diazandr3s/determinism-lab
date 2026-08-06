@@ -15,7 +15,7 @@
     var el = document.getElementById("jserr");
     if (!el) return;
     el.style.display = "block";
-    el.textContent = "JS ERROR: " + msg + "  —  copy this to Claude";
+    el.textContent = "JS ERROR: " + msg + "  —  copy this to your setup agent or support";
   }
   window.addEventListener("error", function (e) {
     show((e.message || "?") + "  @" + (e.filename || "").split("/").pop() + ":" + e.lineno);
@@ -51,6 +51,34 @@ async function apiJson(path, payload, options = {}) {
     throw new Error((result && result.error) || `controller request failed (${response.status})`);
   }
   return result;
+}
+
+async function downloadExport(fmt, hostId = null) {
+  const headers = {"Accept": "application/octet-stream", "Content-Type": "application/json"};
+  const token = sessionToken();
+  if (token) headers["X-Determinism-Token"] = token;
+  const payload = {fmt};
+  if (hostId !== null) payload.host_id = hostId;
+  const response = await fetch("/benchmark/export", {
+    method: "POST", headers, body: JSON.stringify(payload)
+  });
+  if (!response.ok) {
+    let message = `export failed (${response.status})`;
+    try { message = (await response.json()).error || message; } catch (_) {}
+    throw new Error(message);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get("Content-Disposition") || "";
+  const match = disposition.match(/filename="([A-Za-z0-9_.-]+)"/);
+  const filename = match ? match[1] : `determinism-lab-benchmark.${fmt}`;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 // Host names come from the REGISTRY now (editable, per deployment), not from a table here. This
 // was `{1: "IGX Thor T7000", ...}` -- device families masquerading as names, which is why the tab
@@ -629,8 +657,7 @@ async function fetchLogs(hostId) {
   if (!pre.dataset.loaded) pre.textContent = "loading…";
   if (when) when.textContent = "reading…";
   try {
-    const res = await fetch(`/logs?host_id=${hostId}&lines=${lines}`);
-    const j = await res.json();
+    const j = await apiJson("/logs", {host_id: hostId, lines});
     if (j && j.ok) {
       // NOTHING NEW -> NO DOM WRITE. Between runs the journal does not move, so an auto-refresh
       // would otherwise replace a few thousand lines of identical text every 5 s and force a full
@@ -652,7 +679,7 @@ async function fetchLogs(hostId) {
       if (when) when.textContent = "failed";
     }
   } catch (e) {
-    // The dashboard itself is unreachable, which the rest of the page will also be showing.
-    if (when) when.textContent = "no answer from the dashboard";
+    pre.textContent = (e && e.message) ? e.message : "could not read the log";
+    if (when) when.textContent = "failed";
   }
 }

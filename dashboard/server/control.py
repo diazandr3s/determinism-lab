@@ -12,6 +12,7 @@ un-coerced field is a shell injection.
 """
 
 import math
+import ipaddress
 import re
 import subprocess
 import sys
@@ -123,6 +124,21 @@ def validate_remote_path(path):
     if not _REMOTE_PATH.fullmatch(value):
         raise ValueError("invalid remote results path")
     return value
+
+
+def target_fingerprint_guard(expected):
+    """Shell prefix binding one remote command to the hardware onboarding verified."""
+    value = str(expected or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("device has no valid bound target fingerprint")
+    return (
+        "machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]'); "
+        "product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]'); "
+        "actual=$(printf 'machine-id=%s\\nproduct-uuid=%s\\n' \"$machine_id\" "
+        "\"$product_uuid\" | sha256sum | cut -d' ' -f1); "
+        f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{value}\" ] || "
+        "{ echo 'target fingerprint mismatch; refusing remote operation' >&2; exit 42; }; "
+    )
 
 
 def configure_ssh(*, config_file=None, identity_file=None, port=None, proxy_jump=None):
@@ -257,7 +273,7 @@ echo "phc2sys=$(systemctl is-active hsb-phc2sys 2>/dev/null || true)"
 
 # Listen for the bridge's own announcement. Only the port THIS host is cabled to can answer, so
 # what comes back is by construction the bridge on the other end of this cable.
-docker run --rm --net host "${IMAGE:-hololink-demo:2.7.0}" python3 -c "
+docker run --rm --pull=never --net host "$IMAGE" python3 -c "
 import hololink as hl, json
 seen = []
 def cb(md):
@@ -288,7 +304,7 @@ echo "phc=$(sudo -n journalctl -u hsb-phc2sys -n 1 --no-pager -o cat 2>/dev/null
 """
 
 
-def ssh_probe_bridge(alias, stored_ip=""):
+def ssh_probe_bridge(alias, stored_ip="", image_id="", target_fingerprint_sha256=""):
     """What sensor bridge is cabled to this host, and does it take its clock from here?
 
     Read-only and never raises: a box that is off, has no linuxptp, or has no bridge returns what
@@ -311,9 +327,13 @@ def ssh_probe_bridge(alias, stored_ip=""):
         delay_req_rate requests per second, the evidence behind `serving`
     """
     import json
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(image_id or "")):
+        return 2, {"error": "bridge probe requires a verified immutable image identity"}
     try:
+        guard = target_fingerprint_guard(target_fingerprint_sha256)
         p = subprocess.run(
-            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6") + [_BRIDGE_PROBE],
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6")
+            + [guard + f"IMAGE={image_id} " + _BRIDGE_PROBE],
             capture_output=True, text=True, timeout=60)
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
@@ -326,19 +346,44 @@ def ssh_probe_bridge(alias, stored_ip=""):
     # Unpack what the bridge said about itself into the same flat shape as the rest.
     try:
         enum = json.loads(fields.pop("enum", "{}")) or {}
-    except ValueError:
+        if not isinstance(enum, dict):
+            raise ValueError("enumeration response is not an object")
+    except (ValueError, TypeError):
         enum = {}
-    fields["bridge_ip"] = enum.get("peer_ip") or ""
-    fields["bridge_mac"] = enum.get("mac_id") or ""
-    fields["serial_number"] = enum.get("serial_number") or ""
-    fields["board_description"] = enum.get("board_description") or ""
+
+    def bounded_text(value, limit):
+        if not isinstance(value, str) or len(value) > limit:
+            return ""
+        return value if all(32 <= ord(character) < 127 for character in value) else ""
+
+    try:
+        address = ipaddress.ip_address(enum.get("peer_ip"))
+        bridge_ip = str(address) if address.version == 4 else ""
+    except (ValueError, TypeError):
+        bridge_ip = ""
+    mac = bounded_text(enum.get("mac_id"), 32)
+    if mac and not re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac):
+        mac = ""
+    sensor_number = enum.get("sensor_number")
+    if (type(sensor_number) is not int or not 0 <= sensor_number <= 7):
+        sensor_number = None
+    fields["bridge_ip"] = bridge_ip
+    fields["bridge_mac"] = mac
+    fields["serial_number"] = bounded_text(enum.get("serial_number"), 120)
+    fields["board_description"] = bounded_text(enum.get("board_description"), 120)
     # The camera the bridge says this channel carries. expander_configuration selects which I2C
     # expander OUTPUT is enabled (1 -> OUTPUT_2, else OUTPUT_1), i.e. exactly "which camera port",
     # which is what sensor_number names. Evidence so far: the .2 channel enumerates sensor_number
     # 0 and expander 0 is what produces frames on it. One confirmed port, so this is offered as a
     # detected DEFAULT rather than treated as authoritative -- see the caller's write rule.
-    fields["sensor_number"] = enum.get("sensor_number")
+    fields["sensor_number"] = sensor_number
     fields["stored_ip"] = str(stored_ip or "")
+    fields["iface"] = (
+        fields.get("iface", "") if re.fullmatch(r"[A-Za-z0-9_.:@-]{0,64}",
+                                                  fields.get("iface", "")) else ""
+    )
+    if fields.get("ptp4l") not in {"active", "inactive", "failed", "activating", "deactivating"}:
+        fields["ptp4l"] = "unknown"
 
     # The sample window is 3 s in the script above; keep the two together.
     window_s = 3.0
@@ -391,15 +436,20 @@ def _parse_v4l2_modes(text):
     for line in text.splitlines():
         m = re.search(r"\[\d+\]:\s*'(\w+)'", line)
         if m:
-            fourcc, size = m.group(1), None
+            candidate = m.group(1)
+            fourcc, size = (candidate if re.fullmatch(r"[A-Za-z0-9]{1,4}", candidate)
+                            else None), None
             continue
         m = re.search(r"Size:\s*\w+\s*(\d+)x(\d+)", line)
         if m:
-            size = (int(m.group(1)), int(m.group(2)))
+            candidate = (int(m.group(1)), int(m.group(2)))
+            size = candidate if 32 <= candidate[0] <= 7680 and 32 <= candidate[1] <= 4320 else None
             continue
         m = re.search(r"\(([\d.]+)\s*fps\)", line)
         if m and fourcc and size:
             fps = float(m.group(1))
+            if not math.isfinite(fps) or not 0 < fps <= 1000:
+                continue
             for i, (f, w, h, old) in enumerate(modes):
                 if (f, w, h) == (fourcc,) + size:
                     if fps > old:
@@ -410,7 +460,8 @@ def _parse_v4l2_modes(text):
     return modes
 
 
-def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", want_fps=0):
+def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", want_fps=0,
+                     target_fingerprint_sha256=""):
     """Which video node actually captures, and does it support the configured mode?
 
     Both questions have bitten this bench in principle and one of them is invisible:
@@ -426,8 +477,10 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
     and the question could not be asked.
     """
     try:
+        guard = target_fingerprint_guard(target_fingerprint_sha256)
         p = subprocess.run(
-            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6") + [_CAMERA_PROBE],
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6")
+            + [guard + _CAMERA_PROBE],
             capture_output=True, text=True, timeout=30)
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
@@ -437,10 +490,14 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
     for line in p.stdout.splitlines():
         if line.startswith("node="):
             dev, _, name = line[5:].partition("|")
-            nodes.append({"device": dev, "name": name})
+            if re.fullmatch(r"/dev/video[0-9]+", dev) and len(name) <= 120 \
+                    and all(32 <= ord(character) < 127 for character in name):
+                nodes.append({"device": dev, "name": name})
         elif line.startswith("FMTS "):
-            cur = line[5:].strip()
-            per_node[cur] = []
+            candidate = line[5:].strip()
+            cur = candidate if re.fullmatch(r"/dev/video[0-9]+", candidate) else None
+            if cur is not None:
+                per_node[cur] = []
         elif line.startswith("ENDFMTS"):
             cur = None
         elif cur is not None:
@@ -500,6 +557,64 @@ def launch(host_id, action, body, hosts, state, lock):
     if action not in ("start", "restart", "stop"):
         return {"ok": False, "action": action, "host_id": host_id, "error": "unknown action"}
     profile = PROFILES.get(host_id)
+    if profile is None or not re.fullmatch(
+            r"[0-9a-f]{64}", str(profile.target_fingerprint_sha256 or "")):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "device has no bound target fingerprint; re-run labctl onboard"}
+    script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # validated path alphabet above
+
+    def execute_launcher(command, accepted):
+        try:
+            proc = subprocess.Popen(
+                _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [command],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if hasattr(proc, "communicate"):
+                stdout, stderr = proc.communicate(timeout=45)
+                rc = int(getattr(proc, "returncode", 0) or 0)
+                if rc:
+                    return {"ok": False, "action": action, "host_id": host_id,
+                            "returncode": rc,
+                            "error": (stderr or stdout or "remote launcher failed").strip()[-4000:]}
+                accepted()
+                return {"ok": True, "accepted": True, "action": action, "host_id": host_id,
+                        "output": (stdout or "").strip()[-2000:]}
+            accepted()  # compatibility seam for injected test doubles
+            return {"ok": True, "accepted": True, "action": action, "host_id": host_id}
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate()
+            except Exception:
+                pass
+            return {"ok": False, "action": action, "host_id": host_id,
+                    "error": "remote launcher did not return within 45 seconds"}
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            return {"ok": False, "action": action, "host_id": host_id,
+                    "error": f"{type(exc).__name__}: {exc}"}
+
+    if action == "stop":
+        # A stop never needs application configuration or readiness artifacts. Treat every nested
+        # registry value as untrusted data by never reading/interpolating it into this shell
+        # command; only validated fingerprint/path literals and a forced zero takeover approval
+        # cross the boundary.
+        command = (f"TARGET_FINGERPRINT_SHA256={profile.target_fingerprint_sha256} "
+                   f"APPROVE_UNMARKED_TAKEOVER=0 bash {script} stop")
+
+        def mark_stopped():
+            with lock:
+                state[host_id]["starting_requested_at"] = 0.0
+
+        return execute_launcher(command, mark_stopped)
+
+    readiness = dict(profile.readiness or {})
+    image_id = str((readiness.get("image_identity") or {}).get("image_id") or "")
+    if action != "stop":
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            return {"ok": False, "action": action, "host_id": host_id,
+                    "error": "device has no current immutable image identity"}
     validation_error = validate_run_request(body, profile)
     if validation_error:
         return {"ok": False, "action": action, "host_id": host_id, "error": validation_error}
@@ -510,11 +625,54 @@ def launch(host_id, action, body, hosts, state, lock):
     show_depth = bool(body.get("show_depth", False))
     if show_depth:
         load = True  # depth map comes from the Depth Anything branch
+    topology_key = "distributed" if adapter.distributed else "single_process"
+    binary_sha = str((readiness.get("application_identities") or {}).get(topology_key) or "")
+    deployment = readiness.get("deployment_identity") or {}
+    deployment_sha = str(deployment.get("content_manifest_sha256") or "")
+    git_revision = str(deployment.get("git_revision") or "")
+    git_dirty = deployment.get("git_dirty")
+    if action != "stop" and (
+            not re.fullmatch(r"[0-9a-f]{64}", binary_sha)
+            or not re.fullmatch(r"[0-9a-f]{64}", deployment_sha)
+            or not re.fullmatch(r"[0-9a-f]{40}", git_revision)
+            or not isinstance(git_dirty, bool)):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "current deployment/application identities are incomplete; re-onboard"}
     if action != "stop" and load and (profile is None or not profile.engines):
         return {"ok": False, "action": action, "host_id": host_id,
                 "error": "AI workload requested but no engine target is ready for this device"}
-    script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
-    gpu = 1 if body.get("gpu") == "igpu" else 0
+    # Every field build is compiled and engine-qualified for CUDA ordinal 0. The old hidden
+    # `gpu=igpu` request path was never represented in catalog/readiness and could select a GPU
+    # whose clock evidence was unrelated to the launch.
+    if body.get("gpu") not in (None, "", "default", "dgpu"):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "measurement GPU selection is fixed by the onboarded build profile"}
+    gpu = 0
+    clock_attestation = readiness.get("clock_lock_attestation") or {}
+    clock_env = ""
+    if readiness.get("clock_lock") == "ready":
+        backend = str(clock_attestation.get("backend") or "")
+        clock_profile = str(clock_attestation.get("profile") or "")
+        clock_uuid = str(clock_attestation.get("gpu_uuid") or "")
+        clock_index = clock_attestation.get("nvsmi_index")
+        clock_sm = clock_attestation.get("target_sm_mhz")
+        clock_mem = clock_attestation.get("target_mem_mhz")
+        if (backend not in {"nvidia-smi", "devfreq"}
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", clock_profile)
+                or not re.fullmatch(r"GPU-[A-Za-z0-9-]{8,128}", clock_uuid)
+                or type(clock_index) is not int or not 0 <= clock_index <= 31
+                or type(clock_sm) is not int or not 1 <= clock_sm <= 10000
+                or (clock_mem is not None
+                    and (type(clock_mem) is not int or not 1 <= clock_mem <= 100000))
+                or clock_index != profile.nvsmi_index):
+            return {"ok": False, "action": action, "host_id": host_id,
+                    "error": "selected clock attestation is incomplete; re-onboard"}
+        clock_env = (
+            f" EXPECTED_CLOCK_BACKEND={backend} EXPECTED_CLOCK_INDEX={clock_index}"
+            f" EXPECTED_CLOCK_UUID={clock_uuid} EXPECTED_CLOCK_PROFILE={clock_profile}"
+            f" EXPECTED_CLOCK_SM_MHZ={clock_sm}"
+            f" EXPECTED_CLOCK_MEM_MHZ={clock_mem if clock_mem is not None else '-'}"
+        )
     # A "restart" means the FPGA is already up and PTP already converged, so skip the ~30-40 s
     # reset + re-convergence. A cold "start" does the full sequence.
     skip_reset = "1" if action == "restart" else ""
@@ -563,8 +721,17 @@ def launch(host_id, action, body, hosts, state, lock):
         ai_model = DEFAULT_AI_MODEL
     engine_env = ""
     engines = profile.engines if profile else {}
-    if engines:
-        engine_env = f" ENGINE={engines.get(ai_model, engines[DEFAULT_AI_MODEL])}"
+    engine_identity = (readiness.get("engine_identities") or {}).get(ai_model) or {}
+    selected_engine = str(engines.get(ai_model, "")) if engines else ""
+    if action != "stop" and load and (
+            not str(engine_identity.get("path") or "").startswith("/work/models/")
+            or selected_engine != str(engine_identity.get("path") or "")
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", str(engine_identity.get("engine_sha256") or ""))):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "current AI engine identity is incomplete; re-onboard"}
+    if selected_engine:
+        engine_env = f" ENGINE={selected_engine}"
     # INGEST SETTINGS come from the request (`body`) first, falling back to the registry.
     #
     # Both halves of that order matter. The registry holds each host's DEFAULT -- what it is
@@ -680,10 +847,18 @@ def launch(host_id, action, body, hosts, state, lock):
             sim_env += f" SIM_BYTES={sim_bytes}"
     device_uuid = profile.device_uuid if profile else ""
     env = (f"SOURCE={source} HOST_ID={host_id} DEVICE_UUID={device_uuid} "
+           "APPROVE_UNMARKED_TAKEOVER=0 "
+           f"TARGET_FINGERPRINT_SHA256={profile.target_fingerprint_sha256} "
+           f"IMAGE={image_id or 'hololink-demo:2.7.0'} "
+           f"EXPECTED_IMAGE_ID={image_id} EXPECTED_BINARY_SHA256={binary_sha} "
+           f"EXPECTED_CONTENT_MANIFEST_SHA256={deployment_sha} "
+           f"EXPECTED_GIT_REVISION={git_revision} "
+           f"EXPECTED_GIT_DIRTY={1 if git_dirty else 0} "
+           f"EXPECTED_ENGINE_SHA256={str(engine_identity.get('engine_sha256') or '')} "
            f"APPLICATION_ID={adapter.application_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} AI_MODEL={ai_model} "
-           f"DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env \
+           f"DISTRIBUTED={distributed} MPS={mps}") + clock_env + hsb_env + engine_env \
         + video_env + sim_env + hsb_transport_env
     # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
     # per-host default. Clamped server-side too -- an unrealizable split does not fail
@@ -727,40 +902,16 @@ def launch(host_id, action, body, hosts, state, lock):
     # remote unit; application readiness is still confirmed from a new effective sidecar/record.
     # This closes the old blind spot where ssh, sudo, Docker, or argument validation failed and the
     # endpoint nevertheless returned {ok:true}.
-    try:
-        proc = subprocess.Popen(
-            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [cmd],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if hasattr(proc, "communicate"):
-            stdout, stderr = proc.communicate(timeout=45)
-            rc = int(getattr(proc, "returncode", 0) or 0)
-            if rc:
-                return {"ok": False, "action": action, "host_id": host_id, "returncode": rc,
-                        "error": (stderr or stdout or "remote launcher failed").strip()[-4000:]}
-            mark_accepted()
-            return {"ok": True, "accepted": True, "action": action, "host_id": host_id,
-                    "output": (stdout or "").strip()[-2000:]}
-        # A very small compatibility seam for injected test doubles.
-        mark_accepted()
-        return {"ok": True, "accepted": True, "action": action, "host_id": host_id}
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        return {"ok": False, "action": action, "host_id": host_id,
-                "error": "remote launcher did not return within 45 seconds"}
-    except (subprocess.SubprocessError, OSError, ValueError) as exc:
-        return {"ok": False, "action": action, "host_id": host_id,
-                "error": f"{type(exc).__name__}: {exc}"}
+    return execute_launcher(cmd, mark_accepted)
 
 
 # The app's plain-text log on the device, written by run_app.sh via the unit's StandardOutput.
 # Not journald: see ssh_logs for the measured difference and why it matters here.
 APP_LOG = "~/determinism-lab/results/app_host{host_id}.log"
+APP_LOG_MAX_BYTES = 1024 * 1024
 
 
-def ssh_logs(alias, lines=200, host_id=1):
+def ssh_logs(alias, lines=200, host_id=1, target_fingerprint_sha256=""):
     """The measurement app's own output, read the cheap way.
 
     WHY A FILE AND NOT `journalctl`. Measured on an IGX Thor T7000:
@@ -782,8 +933,20 @@ def ssh_logs(alias, lines=200, host_id=1):
     # `.prev` too when the current file is short: a crash on startup leaves almost nothing in the
     # new log and everything you want in the previous one, and that is exactly when someone opens
     # this. Cheap enough to always look.
-    cmd = (f"if [ -s {path} ]; then tail -n {n} {path}; "
-           f"elif [ -f {path}.prev ]; then echo '--- previous run ---'; tail -n {n} {path}.prev; "
+    try:
+        guard = target_fingerprint_guard(target_fingerprint_sha256)
+    except ValueError as exc:
+        return f"({exc})"
+    # Bound by bytes as well as lines.  One corrupted or adversarially long line must not make a
+    # loopback request allocate an unbounded response in the dashboard/browser.  The fixed path,
+    # integer line count, and byte cap are controller-owned constants rather than remote input.
+    tail_cmd = (f"bytes=$(tail -n {n} \"$log_file\" | wc -c); "
+                f"if [ \"$bytes\" -gt {APP_LOG_MAX_BYTES} ]; then "
+                f"echo '--- truncated to final {APP_LOG_MAX_BYTES} bytes ---'; fi; "
+                f"tail -n {n} \"$log_file\" | tail -c {APP_LOG_MAX_BYTES}")
+    cmd = (guard + f"if [ -s {path} ]; then log_file={path}; {tail_cmd}; "
+           f"elif [ -f {path}.prev ]; then echo '--- previous run ---'; "
+           f"log_file={path}.prev; {tail_cmd}; "
            f"else echo '(no log yet: this host has not been started since the launcher began "
            f"writing one, or its results directory was cleared)'; fi")
     try:
@@ -791,4 +954,13 @@ def ssh_logs(alias, lines=200, host_id=1):
                            capture_output=True, text=True, timeout=25)
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         return f"({type(e).__name__} reading the log: {e})"
-    return (p.stdout or "").strip() or "(empty)"
+    output = p.stdout or ""
+    # A second local bound defends against an SSH endpoint that does not execute the requested
+    # command faithfully.  The remote bound is what avoids ordinary large transfers; this one
+    # keeps the API/browser contract bounded even when the peer is faulty.
+    encoded = output.encode("utf-8", errors="replace")
+    if len(encoded) > APP_LOG_MAX_BYTES + 256:
+        encoded = encoded[-APP_LOG_MAX_BYTES:]
+        output = (f"--- response exceeded the local cap; final {APP_LOG_MAX_BYTES} bytes ---\n"
+                  + encoded.decode("utf-8", errors="replace"))
+    return output.strip() or "(empty)"

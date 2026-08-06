@@ -1,11 +1,15 @@
 # Field release checklist
 
+Record the completed, device-identifying attestation privately using
+[platform-release-evidence.md](platform-release-evidence.md); never commit the filled template.
+
 - [ ] Controller CI passes on Windows, macOS, and Linux for Python 3.11 through 3.14.
 - [ ] All dashboard Python/JavaScript tests run under one documented runner without import exits.
 - [ ] Skill adapter, catalog, link/reference, wire, syntax, and offline-asset checks pass.
 - [ ] Linux static contracts pass: `bash -n scripts/*.sh`,
-      `python scripts/test_native_contracts.py`, and
-      `python scripts/test_engine_contracts.py`.
+      `<python> scripts/test_native_contracts.py`, and
+      `<python> scripts/test_engine_contracts.py` (`<python>` follows the repository platform
+      convention).
 - [ ] Both C++ applications actually build in the pinned CUDA/Holoscan target image for every
       supported capability configuration; host-runnable static contracts are not build evidence.
 - [ ] Each qualified platform passes synthetic smoke in both topologies.
@@ -23,8 +27,14 @@
       capture, and one changed independent variable; reduced sample demos are labeled exploratory.
 - [ ] No standalone deploy/build/smoke command left registered readiness pointing to a stale
       downstream identity.
-- [ ] The release operator confirms no standalone `labctl` process overlaps dashboard benchmark
-      capture; shared per-device cross-process exclusion is not yet mechanical.
+- [ ] Cross-process per-device lease tests prove dashboard and standalone `labctl` operations
+      conflict across registry paths and release after owner-process exit; the release operator
+      also confirms no manual SSH or second-controller action overlaps benchmark capture.
+- [ ] Ownership-marker tests prove owned workload cleanup, foreign/unmarked refusal, and the
+      explicitly approved one-time legacy takeover path.
+- [ ] Privileged clock/PTP/NIC failure-injection tests prove transactional rollback; successful
+      changes are still reviewed and recorded as persistent device-owner changes.
 - [ ] `CHANGELOG.md`, support matrix, third-party notices, and compatibility pins match the release.
 - [ ] No registry, result, model, engine, credential, address, alias, or device serial is tracked.
-- [ ] Release owner records hardware model/UUIDs, target image digest, and test artifacts privately.
+- [ ] Release owner records the complete OS/firmware/driver/runtime baseline, hardware identity,
+      target image digest, and test artifacts privately.

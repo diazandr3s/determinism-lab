@@ -12,6 +12,10 @@ dashboard/registry.json.tmp
 # Atomic-write generations and the one known-good recovery copy. These contain the same private
 # addresses/aliases as the live registry and must never be committed.
 dashboard/registry.json.*
+# Crash-releasing advisory device-operation leases. Filenames are hashed, but the files are
+# runtime coordination state and do not belong in source control.
+.determinism-lab-operation-locks/
+dashboard/.determinism-lab-operation-locks/
 # Anything a run produced: metrics files, benchmark exports, and scripts/inventory.sh's per-host
 # dumps, which carry management IPs and a devkit serial for the same reason as above.
 results/*
@@ -24,7 +28,7 @@ build/
 node_modules/
 
 # Vendored clones of OTHER people's repositories, kept locally for reference and never ours to
-# commit. NVIDIA's skills repo is Apache-2.0 / CC-BY-4.0 -- redistributing it inside this public
+# commit. NVIDIA's skills repo is Apache-2.0 / CC-BY-4.0 -- redistributing it inside this
 # repository would be republishing someone else's work under our history, and it would drift the moment
 # they release. Clone it yourself:
 #     git clone https://github.com/NVIDIA/skills.git determinism-lab/external/skills

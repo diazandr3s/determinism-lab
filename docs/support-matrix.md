@@ -10,7 +10,9 @@
 | Linux arm64 | Supported with release smoke | Same stdlib code; manual/arm runner gate | Controller need not have a GPU |
 
 Python 3.9/3.10, Internet Explorer, PuTTY-only SSH workflows, and exposing the dashboard beyond
-loopback are unsupported.
+loopback are unsupported. Python 3.15 and later are unqualified until added to the matrix; on
+Windows select 3.11–3.14 explicitly instead of using `py -3`. Node 22 exercises the vendored
+JavaScript/DOM contract in CI, not a real-browser end-to-end or visual-layout test.
 
 ## Measured targets
 
@@ -23,7 +25,9 @@ loopback are unsupported.
 
 “Qualified” describes a reviewed profile, not the state of every physical device. Each device also
 needs current readiness for deployment, both applications, engines, clock state, source timing,
-and smoke tests.
+and smoke tests. Verify the current private release attestation using
+[platform-release-evidence.md](platform-release-evidence.md); without it, report the physical
+hardware gate as `not tested`.
 
 ## Feature matrix
 
@@ -33,18 +37,18 @@ and smoke tests.
 | Distributed UCXX topology | Yes | Yes | Yes |
 | Source timestamp → memory observation | Experimental even with PTP; receiver-event semantics unresolved | Unavailable | Comparison-grade same-anchor observation |
 | Sensor readout (`tm - t0`) | Comparison-grade same-FPGA-clock duration | Unavailable | Unavailable as physical readout |
-| Critical host path (`t2 - t1`) | Comparison-grade | Comparison-grade | Comparison-grade |
+| Critical host path (`t2 - t1`) | Comparison-grade for RoCE/sockets; CoE cross-transport experimental | Comparison-grade | Comparison-grade |
 | Async handoff component spans | Experimental diagnostics | Experimental diagnostics | Experimental diagnostics |
 | End-to-end physical sensor latency | Not currently claimed | Not currently claimed | Not applicable |
 | Mandatory clean-room smoke | Additional | Additional | Yes |
 | Automatic selection priority | 1 | 2 | 3 |
 
 Within HSB, RoCE and sockets place the host arrival stamp before the separate CSI conversion
-stage. The opt-in, wire-unproven CoE path currently stamps after conversion, so the receiver →
-prep-enqueue diagnostic must not be compared across transports until that boundary is unified.
-Sensor Readout and the complete Critical Host Path retain their independent qualifications. Both
-handoff components remain experimental for every transport because asynchronous preparation may
-complete after `tf`.
+stage. The opt-in, wire-unproven CoE path currently stamps after conversion, so both the complete
+Critical Host Path and receiver → prep-enqueue begin at a different boundary and must not be
+compared across transports until that boundary is unified. Sensor Readout and the downstream
+async component retain their independent qualifications. Both handoff components remain
+experimental for every transport because asynchronous preparation may complete after `tf`.
 
 AI timing is accepted-work latency inside each topology. In distributed mode its entry boundary
 is after UCXX receive and upstream sender/network drops are not observed, so it is experimental

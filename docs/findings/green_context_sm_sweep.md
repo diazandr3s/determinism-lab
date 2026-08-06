@@ -56,24 +56,26 @@ Reference: N-body @128k with no green context at all is **13.01 ms**.
   budget — DA3 @714 looks fairly insensitive too (7.94 ms on 47 SMs vs 8.16 ms on 172), but the
   resolution dial has not been swept.
 
-## Proposed change (not yet implemented)
+## Implemented policy (current reviewed T7000 profile)
 
-Replace the constant with a floor driven by the critical kernel's demand:
+The reviewed T7000 platform profile now selects a floor driven by the critical kernel's demand:
 
 - `off` / `roi` → keep a small critical partition (16). It is genuinely free, and it maximises the
   AI's share, which is what the demo is about.
-- `nbody` → **at least 47 SMs**, scaled with body count. At 128k, less is catastrophic.
+- `nbody` → **47 SMs**, independent of body count in the reviewed range. At 128k, less is
+  catastrophic.
 - DA3 takes the remainder; the data so far says it tolerates that well.
 
-I would implement this as an explicit table keyed on `(kernel, bodies)` carrying these measured
-numbers, rather than inventing a continuous formula from four points.
+This is explicit reviewed platform character, not a portable formula. Other GPUs retain their own
+profile defaults or remain experimental until swept; 47 of 188 SMs has no automatic analogue on a
+different device.
 
 ## Still to measure
 
 - ~~Body count at fixed 47 SMs, to place the knee (is 47 the floor for 128k specifically, or for
   N-body generally?).~~ **Done 2026-07-28 — see `nbody_knee_sweep.md`.** There is no knee: 47 SMs
   is free from 16k to 192k, and 16 SMs is a fixed ceiling that costs 2× even at 16k. Two things
-  above need amending in light of it: the proposed default does **not** need to scale with body
+  above need amending in light of it: the implemented default does **not** need to scale with body
   count (47 flat is enough, so the rule is one constant per kernel), and the "≥47 is enough, more
   does not clearly help" conclusion now rests on 2000 samples per point rather than 30.
 - DA3 resolution against load SMs, inside budget, to confirm the AI side really is insensitive.

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import ipaddress
 import json
 import os
 import pathlib
+import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -18,6 +21,8 @@ from .util import atomic_write_json, load_json, validate_ssh_target, validate_sl
 
 
 _LOCK = threading.RLock()
+_ADVISORY_HELD: dict[pathlib.Path, tuple[Any, int, Any]] = {}
+_ADVISORY_CHANGED = threading.Condition(_LOCK)
 _SOURCE_TO_RUNTIME = {
     "auto": "sim",          # safe placeholder until a capability probe chooses a real source
     "hsb": "roce",
@@ -34,71 +39,195 @@ _LEGACY_FAMILY_KEYS = {
 }
 
 
-class RegistryFileLock:
-    """Small cross-platform lock shared by labctl and the dashboard process.
+def device_operation_keys(host: dict[str, Any]) -> list[str]:
+    """Return transition-safe logical and physical lock identities for one target."""
+    device_uuid = str(host.get("device_uuid") or "")
+    if not device_uuid:
+        raise ValidationError("registered target has no immutable device UUID")
+    keys = ["device-uuid:" + device_uuid]
+    fingerprint = str(host.get("target_fingerprint_sha256") or "")
+    if re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        keys.append("target-fingerprint:" + fingerprint)
+    return keys
 
-    A stale-looking lock is never stolen automatically: PID reuse and network filesystems make
-    age-based deletion capable of corrupting a live registry. The operator gets a bounded error
-    and must verify the recorded PID before removing a genuinely abandoned lock.
-    """
+
+class RegistryFileLock:
+    """Crash-releasing advisory lock shared by labctl and the dashboard process."""
 
     def __init__(self, registry_path: pathlib.Path, *, timeout: float = 10.0,
                  poll_interval: float = 0.05):
         self.path = registry_path.with_name(registry_path.name + ".lock")
         self.timeout = timeout
         self.poll_interval = poll_interval
-        self.token = str(uuid.uuid4())
-        self._identity: tuple[int, int] | None = None
+        self._stream: Any = None
 
     def __enter__(self) -> "RegistryFileLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        stream = self.path.open("a+b")
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b"\0")
+            stream.flush()
         deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    owner = "unknown"
-                    try:
-                        value = json.loads(self.path.read_text(encoding="utf-8"))
-                        owner = str(value.get("pid", "unknown"))
-                    except (OSError, json.JSONDecodeError, AttributeError):
-                        pass
-                    raise ValidationError(
-                        f"timed out waiting for registry lock {self.path} (recorded PID {owner}); "
-                        "verify that PID is not a live dashboard/labctl writer before removing "
-                        "the lock file"
-                    )
-                time.sleep(self.poll_interval)
-                continue
-            try:
-                stat = os.fstat(fd)
-                self._identity = (stat.st_dev, stat.st_ino)
-                payload = (json.dumps({
-                    "pid": os.getpid(),
-                    "created_at": time.time(),
-                    "token": self.token,
-                }, sort_keys=True) + "\n").encode()
-                os.write(fd, payload)
-                os.fsync(fd)
-            except Exception:
-                os.close(fd)
-                with contextlib.suppress(OSError):
-                    self.path.unlink()
-                raise
-            os.close(fd)
-            return self
+        while not DeviceOperationLease._try_lock(stream):
+            if time.monotonic() >= deadline:
+                stream.close()
+                raise ValidationError(f"timed out waiting for registry lock {self.path}")
+            time.sleep(self.poll_interval)
+        stream.seek(0)
+        stream.truncate()
+        stream.write((json.dumps({"pid": os.getpid(), "acquired_at": time.time()}, sort_keys=True)
+                      + "\n").encode("utf-8"))
+        stream.flush()
+        self._stream = stream
+        return self
 
     def __exit__(self, *_exc: object) -> None:
-        # Do not unlink a replacement lock created after somebody manually removed ours. Both the
-        # filesystem identity and the unpredictable token must still belong to this acquisition.
+        if self._stream is not None:
+            with contextlib.suppress(OSError):
+                DeviceOperationLease._unlock(self._stream)
+            self._stream.close()
+            self._stream = None
+
+
+class DeviceOperationLease:
+    """Cross-process lease preventing target maintenance during a benchmark capture.
+
+    Keys are stable logical device UUIDs. The filenames are hashes so the private registry's
+    labels/addresses never leak through directory listings. OS advisory locks release on normal
+    exit and process death, avoiding a manual stale-lock recovery step after a killed dashboard.
+    """
+
+    def __init__(self, registry_path: pathlib.Path, device_keys: list[str] | tuple[str, ...],
+                 *, timeout: float = 0.25, owner_token: Any = None):
+        keys = sorted({str(key) for key in device_keys if str(key)})
+        if not keys:
+            raise ValidationError("target operation lease requires a registered device identity")
+        # Coordinate every checkout/custom registry owned by this controller user. A registry-
+        # adjacent lock cannot stop two dashboards using different registry files from touching
+        # the same fingerprint-bound target. The system temp directory is user-scoped on macOS
+        # and Windows; the numeric uid scopes the shared /tmp case on Linux.
+        owner_scope = (str(os.getuid()) if hasattr(os, "getuid") else
+                       hashlib.sha256(str(pathlib.Path.home()).encode("utf-8")).hexdigest()[:16])
+        root = pathlib.Path(tempfile.gettempdir()) / (
+            "determinism-lab-operation-locks-v1-" + owner_scope
+        )
+        root.mkdir(parents=True, exist_ok=True)
+        if root.is_symlink() or not root.is_dir():
+            raise ValidationError(f"operation lease root is not a private directory: {root}")
+        if hasattr(os, "getuid") and root.stat().st_uid != os.getuid():
+            raise ValidationError(f"operation lease root is owned by another user: {root}")
         try:
-            stat = self.path.stat()
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-            if self._identity == (stat.st_dev, stat.st_ino) and value.get("token") == self.token:
-                self.path.unlink()
-        except (OSError, json.JSONDecodeError, AttributeError):
+            root.chmod(0o700)
+        except OSError:
             pass
+        self._paths = [root / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock")
+                       for key in keys]
+        self._timeout = timeout
+        self._owner_token = (owner_token if owner_token is not None
+                             else (os.getpid(), threading.get_ident()))
+        self._held: list[pathlib.Path] = []
+
+    @staticmethod
+    def _try_lock(stream: Any) -> bool:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+        import fcntl
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _unlock(stream: Any) -> None:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+    def __enter__(self) -> "DeviceOperationLease":
+        try:
+            with _ADVISORY_CHANGED:
+                for path in self._paths:
+                    deadline = time.monotonic() + self._timeout
+                    while True:
+                        current = _ADVISORY_HELD.get(path)
+                        if current is not None:
+                            stream, count, owner = current
+                            if owner == self._owner_token:
+                                _ADVISORY_HELD[path] = (stream, count + 1, owner)
+                                self._held.append(path)
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError(str(path))
+                            _ADVISORY_CHANGED.wait(min(remaining, 0.05))
+                            continue
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        stream = path.open("a+b")
+                        try:
+                            path.chmod(0o600)
+                        except OSError:
+                            pass
+                        # Windows byte-range locking requires the byte to exist.
+                        stream.seek(0, os.SEEK_END)
+                        if stream.tell() == 0:
+                            stream.write(b"\0")
+                            stream.flush()
+                        if not self._try_lock(stream):
+                            stream.close()
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError(str(path))
+                            _ADVISORY_CHANGED.wait(min(remaining, 0.05))
+                            continue
+                        stream.seek(0)
+                        stream.truncate()
+                        stream.write((json.dumps({
+                            "pid": os.getpid(), "acquired_at": time.time()
+                        }) + "\n").encode("utf-8"))
+                        stream.flush()
+                        _ADVISORY_HELD[path] = (stream, 1, self._owner_token)
+                        self._held.append(path)
+                        break
+        except Exception:
+            self.__exit__(None, None, None)
+            raise ValidationError(
+                "device is reserved by another dashboard or labctl operation; wait for the "
+                "benchmark/maintenance command to finish"
+            )
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        with _ADVISORY_CHANGED:
+            for path in reversed(self._held):
+                current = _ADVISORY_HELD.get(path)
+                if current is None:
+                    continue
+                stream, count, owner = current
+                if count > 1:
+                    _ADVISORY_HELD[path] = (stream, count - 1, owner)
+                else:
+                    with contextlib.suppress(OSError):
+                        self._unlock(stream)
+                    stream.close()
+                    _ADVISORY_HELD.pop(path, None)
+            self._held.clear()
+            _ADVISORY_CHANGED.notify_all()
 
 
 class HostRegistry:
@@ -116,13 +245,17 @@ class HostRegistry:
         )
 
     def _read_normalized(self) -> tuple[list[dict[str, Any]], bool]:
-        data = load_json(self.path, [])
+        return self._normalize_hosts(load_json(self.path, []))
+
+    def _normalize_hosts(self, data: Any) -> tuple[list[dict[str, Any]], bool]:
+        """Validate a complete candidate registry generation before it can be committed."""
         if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
             raise ValidationError(f"{self.path} must contain a JSON array of host objects")
         hosts: list[dict[str, Any]] = []
         migrated = False
         host_ids: set[int] = set()
         device_uuids: set[str] = set()
+        target_fingerprints: set[str] = set()
         aliases: set[str] = set()
         for index, raw in enumerate(data):
             host = dict(raw)
@@ -177,6 +310,21 @@ class HostRegistry:
                 raise ValidationError(f"registry contains duplicate device_uuid {device_uuid}")
             device_uuids.add(device_uuid)
 
+            fingerprint = host.get("target_fingerprint_sha256")
+            if fingerprint not in (None, "") and not re.fullmatch(
+                    r"[0-9a-f]{64}", str(fingerprint)):
+                raise ValidationError(
+                    f"registry row {index} target_fingerprint_sha256 must be 64 lowercase hex"
+                )
+            if fingerprint not in (None, ""):
+                fingerprint = str(fingerprint)
+                if fingerprint in target_fingerprints:
+                    raise ValidationError(
+                        "registry contains duplicate target_fingerprint_sha256; one physical "
+                        "device cannot have multiple logical host identities"
+                    )
+                target_fingerprints.add(fingerprint)
+
             source = host.get("source", "roce")
             if source not in _SOURCE_TO_RUNTIME:
                 raise ValidationError(
@@ -218,10 +366,22 @@ class HostRegistry:
     def _save(self, hosts: list[dict[str, Any]]) -> None:
         # Match the dashboard's recovery convention. Atomic replace prevents a partial current
         # generation; the backup preserves the last readable generation for manual recovery.
+        normalized, _migrated = self._normalize_hosts([dict(host) for host in hosts])
+        # Validation may canonicalize a legacy synonym. Commit that reviewed representation, not
+        # the pre-validation object supplied by a callback.
+        hosts[:] = normalized
         if self.path.is_file():
             backup = self.path.with_name(self.path.name + ".bak")
             shutil.copy2(self.path, backup)
+            try:
+                backup.chmod(0o600)
+            except OSError:
+                pass
         atomic_write_json(self.path, hosts)
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
 
     def _mutate(self, callback: Any) -> Any:
         with _LOCK, self._file_lock():
@@ -241,20 +401,9 @@ class HostRegistry:
         source: str = "auto",
         resolve_address: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
-        alias = validate_ssh_target(alias)
-        name = name.strip()
-        if not name or len(name) > 60:
-            raise ValidationError("host name must be between 1 and 60 characters")
-        try:
-            name.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise ValidationError("host name must be valid UTF-8 text") from exc
-        if any(ord(character) < 32 or ord(character) == 127 for character in name):
-            raise ValidationError("host name must not contain control characters")
-        if family and family not in {"auto", "unknown"}:
-            validate_slug(family, label="family")
-        if source not in _SOURCE_TO_RUNTIME:
-            raise ValidationError("source must be auto, hsb, usb, or synthetic")
+        alias, name, family, source = self._validated_new_fields(
+            alias=alias, name=name, family=family, source=source)
+
         def mutate(hosts: list[dict[str, Any]]) -> dict[str, Any]:
             if any(str(host.get("alias", "")).casefold() == alias.casefold() for host in hosts):
                 raise ValidationError(f"SSH target {alias!r} is already registered")
@@ -286,15 +435,57 @@ class HostRegistry:
             }
             hosts.append(entry)
             return entry
-        return self._mutate(mutate)
+        with DeviceOperationLease(
+                self.path, ["unregistered-target:" + alias.casefold()], timeout=0.25):
+            return self._mutate(mutate)
+
+    @staticmethod
+    def _validated_new_fields(*, alias: str, name: str, family: str,
+                              source: str) -> tuple[str, str, str, str]:
+        alias = validate_ssh_target(alias)
+        if not isinstance(name, str):
+            raise ValidationError("host name must be a string")
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise ValidationError("host name must be between 1 and 60 characters")
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValidationError("host name must be valid UTF-8 text") from exc
+        if any(ord(character) < 32 or ord(character) == 127 for character in name):
+            raise ValidationError("host name must not contain control characters")
+        if family and family not in {"auto", "unknown"}:
+            validate_slug(family, label="family")
+        if source not in _SOURCE_TO_RUNTIME:
+            raise ValidationError("source must be auto, hsb, usb, or synthetic")
+        return alias, name, family, source
+
+    def preview_add(self, *, alias: str, name: str, family: str = "",
+                    source: str = "auto") -> dict[str, Any]:
+        alias, name, family, source = self._validated_new_fields(
+            alias=alias, name=name, family=family, source=source)
+        hosts = self.list()
+        if any(str(host.get("alias", "")).casefold() == alias.casefold() for host in hosts):
+            raise ValidationError(f"SSH target {alias!r} is already registered")
+        return {
+            "status": "dry_run", "alias": alias, "name": name,
+            "family": "" if family in {"auto", "unknown"} else family,
+            "source": _SOURCE_TO_RUNTIME[source], "applied": False,
+        }
 
     def remove(self, identifier: str) -> dict[str, Any]:
+        current = self.resolve(identifier)
+        expected_uuid = str(current["device_uuid"])
+
         def mutate(hosts: list[dict[str, Any]]) -> dict[str, Any]:
-            match = self.resolve(identifier, hosts=hosts)
+            # Resolve the immutable identity captured before the lease. A recycled host_id/name
+            # must never make this operation remove a replacement row it did not lock.
+            match = self.resolve(expected_uuid, hosts=hosts)
             remaining = [host for host in hosts if host is not match]
             hosts[:] = remaining
             return match
-        return self._mutate(mutate)
+        with DeviceOperationLease(self.path, device_operation_keys(current), timeout=0.25):
+            return self._mutate(mutate)
 
     def resolve(
         self, identifier: str, *, hosts: list[dict[str, Any]] | None = None
@@ -317,11 +508,15 @@ class HostRegistry:
         return matches[0]
 
     def update(self, identifier: str, **fields: Any) -> dict[str, Any]:
+        current = self.resolve(identifier)
+        expected_uuid = str(current["device_uuid"])
+
         def mutate(hosts: list[dict[str, Any]]) -> dict[str, Any]:
-            host = self.resolve(identifier, hosts=hosts)
+            host = self.resolve(expected_uuid, hosts=hosts)
             host.update(fields)
             return host
-        return self._mutate(mutate)
+        with DeviceOperationLease(self.path, device_operation_keys(current), timeout=0.25):
+            return self._mutate(mutate)
 
     def mutate_readiness(
         self,
@@ -333,24 +528,57 @@ class HostRegistry:
         The callback runs while the cross-process registry lock is held.  Returning ``True`` or
         ``False`` updates ``setup_complete`` in the same write; returning ``None`` preserves it.
         """
+        current = self.resolve(identifier)
+        expected_uuid = str(current["device_uuid"])
+
         def mutate(hosts: list[dict[str, Any]]) -> dict[str, Any]:
-            host = self.resolve(identifier, hosts=hosts)
+            host = self.resolve(expected_uuid, hosts=hosts)
             readiness = dict(host.get("readiness") or {})
             setup_complete = callback(readiness)
             host["readiness"] = readiness
             if setup_complete is not None:
                 host["setup_complete"] = setup_complete
             return host
-        return self._mutate(mutate)
+        with DeviceOperationLease(self.path, device_operation_keys(current), timeout=0.25):
+            return self._mutate(mutate)
 
     def set_probe(self, identifier: str, probe: dict[str, Any]) -> dict[str, Any]:
         selected = probe.get("selected_source")
         if selected not in _SOURCE_TO_RUNTIME:
             raise ValidationError(f"probe selected an unsupported source {selected!r}")
+        hsb = dict(probe.get("hsb") or {})
+        usb = dict(probe.get("usb") or {})
+        hsb_status = str(hsb.get("status") or "probe_failed")
+        usb_status = str(usb.get("status") or "probe_failed")
+        if hsb_status not in {"detected", "not_detected"}:
+            raise ValidationError(
+                f"HSB capability probe is {hsb_status}; refusing an unproven fallback"
+            )
+        if hsb_status != "detected" and usb_status not in {
+            "detected", "not_detected", "probe_unavailable",
+        }:
+            raise ValidationError(
+                f"USB capability probe is {usb_status}; refusing an unproven fallback"
+            )
+        expected_selected = (
+            "hsb" if hsb_status == "detected"
+            else "v4l2" if usb_status == "detected" else "synthetic"
+        )
+        if selected != expected_selected:
+            raise ValidationError(
+                f"probe selected {selected!r}, but validated evidence requires "
+                f"{expected_selected!r}"
+            )
+        video_device = usb.get("device")
+        if usb_status == "detected" and not re.fullmatch(
+                r"/dev/video[0-9]+", str(video_device or "")):
+            raise ValidationError("detected USB source has no canonical /dev/videoN device")
         source = _SOURCE_TO_RUNTIME[selected]
         capabilities = dict(probe.get("capabilities") or {})
-        hsb_ip = probe.get("hsb", {}).get("ip")
-        sensor_number = probe.get("hsb", {}).get("sensor_number")
+        hsb_ip = hsb.get("ip")
+        sensor_number = hsb.get("sensor_number")
+        if hsb_status == "detected" and hsb_ip is None:
+            raise ValidationError("detected HSB source has no IPv4 identity")
         if hsb_ip is not None:
             try:
                 address = ipaddress.ip_address(str(hsb_ip))
@@ -364,13 +592,32 @@ class HostRegistry:
             or not 0 <= sensor_number <= 7
         ):
             raise ValidationError("probe sensor_number must be an integer from 0 through 7")
+        current = self.resolve(identifier)
+        expected_uuid = str(current["device_uuid"])
+
         def mutate(hosts: list[dict[str, Any]]) -> dict[str, Any]:
-            current = self.resolve(identifier, hosts=hosts)
+            current = self.resolve(expected_uuid, hosts=hosts)
             readiness = dict(current.get("readiness") or {})
             readiness.update({
                 "connectivity": "ready",
-                "source_probe": "ready",
+                "source_probe": "completed",
                 "selected_source": probe["selected_source"],
+                "source_evidence": {
+                    "selected": probe["selected_source"],
+                    "hsb": {
+                        "detection_status": hsb_status,
+                        "smoke_status": (
+                            "not_tested" if hsb_status == "detected" else "unavailable"
+                        ),
+                    },
+                    "v4l2": {
+                        "detection_status": usb_status,
+                        "smoke_status": (
+                            "not_tested" if usb_status == "detected" else "unavailable"
+                        ),
+                    },
+                    "synthetic": {"smoke_status": "not_tested"},
+                },
                 "rt_kernel": bool(capabilities.get("rt_kernel")),
             })
             current.update({
@@ -383,7 +630,8 @@ class HostRegistry:
                 current["hsb_ip"] = hsb_ip
             if sensor_number is not None:
                 current["expander"] = sensor_number
-            if probe.get("usb", {}).get("device"):
-                current["video_device"] = probe["usb"]["device"]
+            if video_device:
+                current["video_device"] = video_device
             return current
-        return self._mutate(mutate)
+        with DeviceOperationLease(self.path, device_operation_keys(current), timeout=0.25):
+            return self._mutate(mutate)

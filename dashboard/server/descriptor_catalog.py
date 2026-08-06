@@ -60,17 +60,16 @@ SOURCE_ADAPTER_CONTRACTS = {
 }
 SUPPORTED_RUNNER_ADAPTERS = set(RUNNER_CONTRACTS)
 SUPPORTED_TOPOLOGIES = {contract["topology"] for contract in RUNNER_CONTRACTS.values()}
-SUPPORTED_METRIC_KINDS = {"span", "counter"}
-SUPPORTED_METRIC_UNITS = {"ns", "frames", "records"}
-SUPPORTED_CLOCK_DOMAINS = {"source-to-host", "source", "host", "none"}
-SUPPORTED_UI_GROUPS = {"pipeline", "quality"}
+SUPPORTED_METRIC_KINDS = {"span"}
+SUPPORTED_METRIC_UNITS = {"ns"}
+SUPPORTED_CLOCK_DOMAINS = {"source-to-host", "source", "host"}
+SUPPORTED_UI_GROUPS = {"pipeline"}
 SUPPORTED_SETTING_TYPES = {"enum", "integer", "number", "string"}
 SUPPORTED_WORKLOAD_KINDS = {"critical-kernel", "gpu-antagonist"}
 SUPPORTED_CAPABILITIES = {"nvidia-gpu", "holoscan-sdk", "ucxx", "hololink", "v4l2"}
 SUPPORTED_SMOKE_SCENARIOS = {"synthetic-baseline", "synthetic-ai-load"}
 SUPPORTED_AGGREGATIONS = {
     "n", "min", "mean", "p50", "p90", "p99", "max", "std", "abs_jitter",
-    "sum", "ratio",
 }
 SUPPORTED_METRIC_QUALIFICATIONS = {"comparison-grade", "experimental", "unavailable"}
 EFFECTIVE_SOURCE_IDS = {"hsb": "hsb", "v4l2": "v4l2", "sim": "synthetic"}
@@ -317,57 +316,35 @@ def validate_catalog(catalog):
         if not isinstance(kind, str) or kind not in SUPPORTED_METRIC_KINDS:
             raise ValueError(f"metric {metric_id!r} has unsupported kind {kind!r}")
         unit = metric.get("unit")
-        if (not isinstance(unit, str) or unit not in SUPPORTED_METRIC_UNITS
-                or (kind == "span" and unit != "ns")
-                or (kind == "counter" and unit not in {"frames", "records"})):
+        if not isinstance(unit, str) or unit not in SUPPORTED_METRIC_UNITS:
             raise ValueError(f"metric {metric_id!r} has unsupported unit {unit!r}")
         clock_domain = metric.get("clock_domain")
-        if (not isinstance(clock_domain, str) or clock_domain not in SUPPORTED_CLOCK_DOMAINS
-                or (kind == "span" and clock_domain == "none")
-                or (kind == "counter" and clock_domain not in {"host", "none"})):
+        if not isinstance(clock_domain, str) or clock_domain not in SUPPORTED_CLOCK_DOMAINS:
             raise ValueError(
                 f"metric {metric_id!r} has unsupported clock_domain {clock_domain!r}")
         ui_group = metric.get("ui_group")
-        if (not isinstance(ui_group, str) or ui_group not in SUPPORTED_UI_GROUPS
-                or (kind == "span" and ui_group != "pipeline")
-                or (kind == "counter" and ui_group != "quality")):
+        if not isinstance(ui_group, str) or ui_group not in SUPPORTED_UI_GROUPS:
             raise ValueError(f"metric {metric_id!r} has unsupported ui_group {ui_group!r}")
         aggregations = metric.get("aggregations")
         if (not isinstance(aggregations, list) or not aggregations
                 or any(not isinstance(value, str) or value not in SUPPORTED_AGGREGATIONS
                        for value in aggregations)
-                or len(aggregations) != len(set(aggregations))
-                or (kind == "span" and any(value in {"sum", "ratio"}
-                                            for value in aggregations))
-                or (kind == "counter" and any(value not in {"sum", "ratio"}
-                                               for value in aggregations))):
+                or len(aggregations) != len(set(aggregations))):
             raise ValueError(f"metric {metric_id!r} has unsupported aggregations")
-        if kind == "span":
-            field = metric.get("state_field")
-            if not isinstance(field, str) or not _ID_PATTERN.fullmatch(field):
-                raise ValueError(f"span metric {metric_id!r} has no valid state_field")
-            state_fields.append(field)
-            ui_key = metric.get("ui_key")
-            if not isinstance(ui_key, str) or not re.fullmatch(r"[A-Za-z0-9]{1,24}", ui_key):
-                raise ValueError(f"span metric {metric_id!r} has invalid ui_key")
-            ui_keys.append(ui_key)
-            if (not isinstance(metric.get("ui_color"), str)
-                    or not _COLOR_PATTERN.fullmatch(metric["ui_color"])):
-                raise ValueError(f"span metric {metric_id!r} has invalid ui_color")
-            for field_name in ("ui_subtitle", "chart_label"):
-                if not _nonempty_string(metric.get(field_name)):
-                    raise ValueError(f"span metric {metric_id!r} has invalid {field_name}")
-        else:
-            forbidden = {
-                "state_field", "ui_key", "ui_color", "ui_subtitle", "chart_label",
-                "source_qualification", "source_validity", "transport_qualification",
-                "default_qualification", "topology_qualification", "derived_from",
-                "diagnostic_only",
-                "deadline_role", "lock_scale", "availability_field", "unavailable_reason",
-                "empty_reason", "observation_semantics",
-            }
-            if any(field in metric for field in forbidden):
-                raise ValueError(f"counter metric {metric_id!r} has unsupported span fields")
+        field = metric.get("state_field")
+        if not isinstance(field, str) or not _ID_PATTERN.fullmatch(field):
+            raise ValueError(f"span metric {metric_id!r} has no valid state_field")
+        state_fields.append(field)
+        ui_key = metric.get("ui_key")
+        if not isinstance(ui_key, str) or not re.fullmatch(r"[A-Za-z0-9]{1,24}", ui_key):
+            raise ValueError(f"span metric {metric_id!r} has invalid ui_key")
+        ui_keys.append(ui_key)
+        if (not isinstance(metric.get("ui_color"), str)
+                or not _COLOR_PATTERN.fullmatch(metric["ui_color"])):
+            raise ValueError(f"span metric {metric_id!r} has invalid ui_color")
+        for field_name in ("ui_subtitle", "chart_label"):
+            if not _nonempty_string(metric.get(field_name)):
+                raise ValueError(f"span metric {metric_id!r} has invalid {field_name}")
 
         if "availability_field" in metric:
             availability = metric["availability_field"]
@@ -542,6 +519,23 @@ def validate_catalog(catalog):
                     or not isinstance(profile.get("cuda_arch"), str)
                     or not re.fullmatch(r"[0-9]{2,3}", profile["cuda_arch"])):
                 raise ValueError(f"qualified platform {platform['id']!r} has invalid build_profile")
+            clock = platform.get("clock_profile")
+            if (not isinstance(clock, dict)
+                    or set(clock) != {"backend", "profile", "nvsmi_index",
+                                      "target_sm_mhz", "target_mem_mhz"}
+                    or clock.get("backend") not in {"nvidia-smi", "devfreq"}
+                    or not isinstance(clock.get("profile"), str)
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,39}", clock["profile"])
+                    or type(clock.get("nvsmi_index")) is not int
+                    or clock["nvsmi_index"] < 0
+                    or type(clock.get("target_sm_mhz")) is not int
+                    or clock["target_sm_mhz"] <= 0
+                    or (clock.get("target_mem_mhz") is not None
+                        and (type(clock["target_mem_mhz"]) is not int
+                             or clock["target_mem_mhz"] <= 0))):
+                raise ValueError(
+                    f"qualified platform {platform['id']!r} has invalid clock_profile"
+                )
         elif profile is not None:
             raise ValueError(
                 f"experimental platform {platform['id']!r} must not imply a build_profile"

@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+import contextlib
+import copy
 import csv
 import io
 import json
@@ -49,13 +51,37 @@ def qualified_row(source="sim", samples=2000, load=False):
         spans["transport"] = {"n": samples}
     if source == "hsb":
         spans["readout"] = {"n": samples}
+    image_id = "sha256:" + "c" * 64
+    deployment_sha = "d" * 64
+    git_revision = "a" * 40
+    binary_sha = "b" * 64
+    gpu_uuid = "GPU-11111111-2222-3333-4444-555555555555"
+    engine_path = "/work/models/da3_DA3-BASE_dgpu.engine"
+    engine_sha = "e" * 64
     return {
         "manifest_status": "verified",
         "requested_config": {"load": load},
         "spans": spans,
         "samples_target": samples,
-        "readiness": {"status": "ready"},
-        "clocks": {"locked": True},
+        "readiness": {
+            "status": "ready", "image_mode": "dgpu",
+            "image_identity": {"image_id": image_id},
+            "deployment_identity": {
+                "content_manifest_sha256": deployment_sha,
+                "git_revision": git_revision, "git_dirty": False,
+            },
+            "application_identities": {
+                "single_process": binary_sha, "distributed": "f" * 64,
+            },
+            "engine_identities": {
+                "DA3-BASE": {"path": engine_path, "engine_sha256": engine_sha},
+            },
+        },
+        "clocks": {
+            "locked": True, "evidence_status": "verified",
+            "attestation": {"gpu_uuid": gpu_uuid},
+        },
+        "sample_window": "post-settle-role-fixed-n",
         "ai_admission_drops": 0 if load else None,
         "ai_input_attempts": samples if load else None,
         "ai_admission_drop_pct": 0.0 if load else None,
@@ -63,9 +89,19 @@ def qualified_row(source="sim", samples=2000, load=False):
         "effective_config": {
             "application_id": "critical-path",
             "topology": "single",
+            "load": load,
             "effective_source": source,
             "transport": "sockets" if source == "hsb" else ("v4l2" if source == "v4l2" else "memory"),
             "git_dirty": False,
+            "git_revision": git_revision,
+            "image_id": image_id, "image_digest": image_id,
+            "deployment_manifest_sha256": deployment_sha,
+            "binary_sha256": binary_sha,
+            "gpu_target": 2, "gpu_uuid": gpu_uuid,
+            "ai_model": "DA3-BASE" if load else "",
+            "engine_path": engine_path if load else "",
+            "engine_sha256": engine_sha if load else "",
+            "result_sync": True,
             "ptp_locked": source == "hsb",
             "ptp_offset_ns": 0,
             "cuda_mps_requested": False, "cuda_mps_active": False,
@@ -190,12 +226,104 @@ class ManifestAndDeadlineTest(unittest.TestCase):
         self.old_registry = profile.REGISTRY_PATH
         profile.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
         self.device_uuid = str(uuid.uuid4())
+        self.target_fingerprint = "9" * 64
         profile.save_registry([profile.HostEntry(
             1, "Device", "fixture", "dgx-spark", "sim", setup_complete=True,
-            device_uuid=self.device_uuid)])
+            device_uuid=self.device_uuid,
+            target_fingerprint_sha256=self.target_fingerprint)])
 
     def tearDown(self):
         profile.REGISTRY_PATH = self.old_registry
+
+    @staticmethod
+    def _clock_probe_output(*, marker_uuid=None, marker_index=1, applied=1_700_000_000,
+                            backend="nvidia-smi", profile_id="rtx-pro-6000-v1",
+                            target_sm=2325, target_mem=13365, gpu_index=1,
+                            gpu_uuid="GPU-11111111-2222-3333-4444-555555555555",
+                            gpu_name="NVIDIA RTX PRO 6000 Blackwell", sm=300,
+                            devfreq="none"):
+        boot = "11111111-2222-3333-4444-555555555555"
+        marker_uuid = marker_uuid or gpu_uuid
+        encoded_name = base64.b64encode(gpu_name.encode()).decode()
+        memory = "-" if target_mem is None else str(target_mem)
+        evidence = "\t".join((
+            "v1", boot, backend, str(marker_index), marker_uuid, encoded_name,
+            profile_id, str(target_sm), memory, str(applied),
+        ))
+        return "\n".join((
+            "inactive",
+            f"{gpu_index}, {gpu_uuid}, {gpu_name}, 0, 20, 100, {sm}, 5000",
+            f"devfreq:{devfreq}",
+            "clocklock:active",
+            f"bootid:{boot}",
+            "clocknow:1700000100",
+            f"clockevidence:{evidence}",
+            "mps:off", "rt:no", "dist:yes", "",
+        ))
+
+    def test_clock_lock_requires_current_selected_gpu_attestation(self):
+        valid = self._clock_probe_output()
+        with mock.patch.object(collector.subprocess, "run",
+                               return_value=mock.Mock(stdout=valid)):
+            _graphics, gpu = collector.host_probe(
+                "device", 1, self.target_fingerprint)
+        self.assertTrue(gpu["_clocks"]["locked"])
+        self.assertEqual(gpu["_clocks"]["evidence_status"], "verified")
+        self.assertEqual(gpu["_clocks"]["attestation"]["profile"],
+                         "rtx-pro-6000-v1")
+        self.assertEqual(gpu["_clocks"]["attestation"]["gpu_uuid"],
+                         "GPU-11111111-2222-3333-4444-555555555555")
+        self.assertEqual(gpu["_clocks"]["attestation"]["target_sm_mhz"], 2325)
+
+        cases = {
+            "wrong UUID": self._clock_probe_output(
+                marker_uuid="GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            "wrong index": self._clock_probe_output(marker_index=0),
+            "stale": self._clock_probe_output(applied=1_699_900_000),
+            "wrong profile": valid.replace("rtx-pro-6000-v1", "unreviewed-v1"),
+            "wrong boot": valid.replace(
+                "clockevidence:v1\t11111111-2222-3333-4444-555555555555",
+                "clockevidence:v1\t99999999-2222-3333-4444-555555555555",
+            ),
+            "inactive service": valid.replace("clocklock:active", "clocklock:inactive"),
+            "no evidence": "\n".join(
+                line for line in valid.splitlines() if not line.startswith("clockevidence:")),
+            "malformed base64": valid.replace(
+                base64.b64encode(b"NVIDIA RTX PRO 6000 Blackwell").decode(), "%%%"),
+        }
+        for label, output in cases.items():
+            with self.subTest(label=label), mock.patch.object(
+                    collector.subprocess, "run", return_value=mock.Mock(stdout=output)):
+                _graphics, gpu = collector.host_probe(
+                    "device", 1, self.target_fingerprint)
+                self.assertFalse(gpu["_clocks"]["locked"])
+
+        # A valid attestation for one GPU must never qualify a different selected GPU.
+        with mock.patch.object(collector.subprocess, "run",
+                               return_value=mock.Mock(stdout=valid)):
+            _graphics, gpu = collector.host_probe(
+                "device", 0, self.target_fingerprint)
+        self.assertFalse(gpu["_clocks"]["locked"])
+
+    def test_devfreq_lock_requires_exact_readback_and_bound_attestation(self):
+        output = self._clock_probe_output(
+            gpu_index=0, marker_index=0, backend="devfreq", profile_id="thor-1242-v1",
+            target_sm=1242, target_mem=None, sm="N/A", devfreq="1242000000:1242000000",
+        )
+        with mock.patch.object(collector.subprocess, "run",
+                               return_value=mock.Mock(stdout=output)):
+            _graphics, gpu = collector.host_probe(
+                "device", 0, self.target_fingerprint)
+        self.assertTrue(gpu["_clocks"]["locked"])
+        self.assertEqual(gpu["_clocks"]["sm_mhz"], 1242)
+
+        mismatch = output.replace("devfreq:1242000000:1242000000",
+                                  "devfreq:1000000000:1242000000")
+        with mock.patch.object(collector.subprocess, "run",
+                               return_value=mock.Mock(stdout=mismatch)):
+            _graphics, gpu = collector.host_probe(
+                "device", 0, self.target_fingerprint)
+        self.assertFalse(gpu["_clocks"]["locked"])
 
     def manifest(self):
         run_id = "run_123_host1"
@@ -306,6 +434,39 @@ class ManifestAndDeadlineTest(unittest.TestCase):
         )
         status, error, _ = collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")
         self.assertEqual((status, error), ("verified", ""))
+
+    def test_wire_source_transport_and_deadline_contracts_are_exact(self):
+        cfg = self.manifest()
+        cfg.update(
+            source=2, effective_source="hsb", requested_source="roce", transport="roce",
+            sim_transport="", ptp_locked=True, ptp_warm_start=True, ptp_offset_ns=0,
+            t0_clock="fpga_ptp", t0_semantics="hsb_frame_timestamp",
+            tm_clock="fpga_ptp", tm_semantics="hsb_payload_timestamp",
+        )
+        status, error, _ = collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")
+        self.assertEqual(status, "invalid")
+        self.assertIn("wire source", error)
+
+        for fps, deadline in ((float("nan"), 10), (30, float("inf")), (30, 25), (True, 1)):
+            with self.subTest(fps=fps, deadline=deadline):
+                cfg = self.manifest()
+                cfg.update(fps=fps, deadline_ms=deadline)
+                self.assertEqual(
+                    collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[0],
+                    "invalid",
+                )
+
+        cfg = self.manifest()
+        cfg["kernel"] = "off"
+        self.assertEqual(
+            collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[:2],
+            ("verified", ""),
+        )
+        cfg["scheduler"] = "simple"
+        self.assertEqual(
+            collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[:2],
+            ("verified", ""),
+        )
 
     def test_ai_model_identity_is_exact_and_missing_field_is_legacy(self):
         cfg = self.manifest()
@@ -436,6 +597,14 @@ class ManifestAndDeadlineTest(unittest.TestCase):
 
 
 class IdentityPersistenceBundleTest(unittest.TestCase):
+    def test_empty_store_is_created_lazily_on_first_mutation(self):
+        root = pathlib.Path(tempfile.mkdtemp())
+        store = root / "not-created-yet"
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        self.assertFalse(store.exists())
+        lab.register(1, {"source": "sim"}, samples=100)
+        self.assertTrue((store / "state.json").is_file())
+
     def test_recycled_host_slot_does_not_inherit_queue_or_results(self):
         store = pathlib.Path(tempfile.mkdtemp())
         current = {"uuid": str(uuid.uuid4()), "name": "Old"}
@@ -538,6 +707,72 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         self.assertEqual([row["label"] for row in csv_rows], ["point-0", "point-1"])
         self.assertEqual(manifest["result_count"], 2)
 
+    def test_state_write_failure_rolls_back_in_memory_mutation_and_fails_loud(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        before_queue = copy.deepcopy(lab.queue)
+        before_next = lab._next_id
+        real_atomic = bench._atomic_write
+
+        def fail_state(path, payload):
+            if pathlib.Path(path).name == "state.json":
+                raise OSError("fixture disk full")
+            return real_atomic(path, payload)
+
+        with mock.patch.object(bench, "_atomic_write", side_effect=fail_state), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            lab.register(1, {"source": "sim"})
+        self.assertEqual(lab.queue, before_queue)
+        self.assertEqual(lab._next_id, before_next)
+
+    def test_raw_evidence_write_is_all_or_nothing_and_fails_loud(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        record = (1, 2, 3, 4, 5, 6, 7, 8)
+        real_atomic = bench._atomic_write
+        raw_writes = 0
+
+        def fail_second_role(path, payload):
+            nonlocal raw_writes
+            if pathlib.Path(path).parent.name == "raw":
+                raw_writes += 1
+                if raw_writes == 2:
+                    raise OSError("fixture raw disk full")
+            return real_atomic(path, payload)
+
+        with mock.patch.object(bench, "_atomic_write", side_effect=fail_second_role), \
+                self.assertRaisesRegex(OSError, "raw disk full"):
+            lab._persist_raw("run-fixture", {"critical": [record], "ai": [record]})
+        raw_dir = store / "raw"
+        self.assertEqual(list(raw_dir.iterdir()) if raw_dir.exists() else [], [])
+        self.assertEqual(lab.results, [])
+
+    def test_corrupt_current_state_recovers_from_backup_but_never_silently_empties(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        exp = lab.register(1, {"source": "sim"})
+        (store / "state.json.bak").write_bytes((store / "state.json").read_bytes())
+        (store / "state.json").write_text("{broken", encoding="utf-8")
+        recovered = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        self.assertEqual(recovered.queue[1][0]["id"], exp["id"])
+
+        (store / "state.json").write_text("{broken", encoding="utf-8")
+        (store / "state.json.bak").write_text("{also-broken", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "refusing to replace"):
+            bench.Bench(lambda *_: None, lambda _hid: {}, store)
+
+    def test_structurally_corrupt_current_state_recovers_from_backup(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        exp = lab.register(1, {"source": "sim"})
+        good = (store / "state.json").read_bytes()
+        (store / "state.json.bak").write_bytes(good)
+        current = json.loads(good)
+        current["results"] = [1]
+        (store / "state.json").write_text(json.dumps(current), encoding="utf-8")
+        recovered = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        self.assertEqual(recovered.queue[1][0]["id"], exp["id"])
+
     def test_csv_neutralizes_spreadsheet_formulas_without_changing_json(self):
         store = pathlib.Path(tempfile.mkdtemp())
         lab = bench.Bench(lambda *_: None, lambda _hid: {}, store,
@@ -577,7 +812,8 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
         with mock.patch.object(collector.subprocess, "Popen", return_value=completed) as popen:
             result = collector.read_run_files(
                 "fixture", "~/results/run.bin", "~/results/ai.bin",
-                expected_records=2, expected_ai_records=2, timeout=1000)
+                expected_records=2, expected_ai_records=2, timeout=1000,
+                target_fingerprint_sha256="9" * 64)
         command = popen.call_args.args[0][-1]
         self.assertIn("critical_need=$((critical_base + 128))", command)
         self.assertIn("ai_need=$((ai_base + 192))", command)
@@ -613,7 +849,8 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
         with mock.patch.object(collector.subprocess, "Popen", return_value=process):
             result = collector.read_run_files(
                 "fixture", "~/results/run.bin", expected_records=1,
-                timeout=100_000, cancel_event=cancel)
+                timeout=100_000, cancel_event=cancel,
+                target_fingerprint_sha256="9" * 64)
         self.assertTrue(process.terminated)
         self.assertIn("cancelled", result["errors"][0])
 
@@ -709,12 +946,62 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
         row["short"] = True
         self.assertEqual(bench.qualify_result(row)[0], "invalid")
 
+    def test_no_result_sync_invalidates_every_metric_in_the_row(self):
+        row = qualified_row(load=True)
+        row["effective_config"]["result_sync"] = False
+        qualifications = bench.qualify_metrics(row)
+        expected = {metric_id for metric_id, value in qualifications.items()
+                    if value["status"] != "unavailable"}
+        self.assertTrue(expected)
+        self.assertTrue(all(qualifications[metric_id]["status"] == "invalid"
+                            for metric_id in expected))
+        self.assertTrue(all(any("synchronization" in reason
+                                for reason in qualifications[metric_id]["reasons"])
+                            for metric_id in expected))
+        qualification, reasons = bench.qualify_result(row)
+        self.assertEqual(qualification, "invalid")
+        self.assertTrue(any("synchronization" in reason for reason in reasons))
+
+    def test_frame_gaps_invalidate_complete_survivor_sample_sets(self):
+        row = qualified_row(load=True)
+        self.assertEqual(row["spans"]["compute"]["n"], row["samples_target"])
+        row["gaps"] = 7
+        qualifications = bench.qualify_metrics(row)
+        expected = [value for value in qualifications.values()
+                    if value["status"] != "unavailable"]
+        self.assertTrue(expected)
+        self.assertTrue(all(value["status"] == "invalid" for value in expected))
+        qualification, reasons = bench.qualify_result(row)
+        self.assertEqual(qualification, "invalid")
+        self.assertTrue(any("selection-biased" in reason for reason in reasons))
+
+    def test_live_capture_and_stale_artifact_identities_are_never_comparison_grade(self):
+        row = qualified_row(load=True)
+        row["sample_window"] = "live-first-accepted"
+        self.assertEqual(bench.qualify_result(row)[0], "invalid")
+
+        mutations = (
+            ("image_id", "sha256:" + "0" * 64),
+            ("deployment_manifest_sha256", "0" * 64),
+            ("binary_sha256", "0" * 64),
+            ("engine_sha256", "0" * 64),
+            ("gpu_uuid", "GPU-00000000-0000-0000-0000-000000000000"),
+        )
+        for field, value in mutations:
+            with self.subTest(field=field):
+                stale = qualified_row(load=True)
+                stale["effective_config"][field] = value
+                if field == "image_id":
+                    stale["effective_config"]["image_digest"] = value
+                self.assertEqual(bench.qualify_result(stale)[0], "invalid")
+
     def test_distributed_ai_is_topology_local_and_not_cross_topology_comparison_grade(self):
         row = qualified_row(load=True)
         row["requested_config"].update(
             application_id="critical-path-distributed", distributed=True)
         row["effective_config"].update(
-            application_id="critical-path-distributed", topology="distributed")
+            application_id="critical-path-distributed", topology="distributed",
+            binary_sha256="f" * 64)
         qualifications = bench.qualify_metrics(row)
         self.assertEqual(qualifications["critical_host_path"]["status"],
                          "comparison-grade")
@@ -775,15 +1062,18 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
         self.assertEqual(quals["critical_host_path"]["status"], "comparison-grade")
         self.assertEqual(quals["sensor_readout"]["status"], "comparison-grade")
 
-        # CoE currently puts t1 after CSI conversion, unlike sockets/RoCE. Only the span whose
-        # start boundary moved is transport-experimental; same-clock readout and downstream
-        # compute retain their independent qualifications.
+        # CoE currently puts t1 after CSI conversion, unlike sockets/RoCE. Both spans that begin
+        # at t1 are transport-experimental; same-clock readout and the downstream component retain
+        # their independent qualifications.
         row = qualified_row(source="hsb")
         row["effective_config"]["transport"] = "coe"
         quals = bench.qualify_metrics(row)
         self.assertEqual(quals["frame_preparation"]["status"], "experimental")
         self.assertTrue(any("boundary" in reason
                             for reason in quals["frame_preparation"]["reasons"]))
+        self.assertEqual(quals["critical_host_path"]["status"], "experimental")
+        self.assertTrue(any("must not be compared" in reason
+                            for reason in quals["critical_host_path"]["reasons"]))
         self.assertEqual(quals["sensor_readout"]["status"], "comparison-grade")
         self.assertEqual(quals["critical_compute"]["status"], "experimental")
         self.assertEqual(bench.qualify_result(row)[0], "experimental")
@@ -810,6 +1100,7 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
             "cross_clock_metadata_after_receiver"], 1)
         row = qualified_row(source="hsb", samples=1)
         row.update(result)
+        row["sample_window"] = "post-settle-role-fixed-n"
         quals = bench.qualify_metrics(row)
         self.assertEqual(quals["photon_to_memory"]["status"], "experimental")
         self.assertNotEqual(quals["sensor_readout"]["status"], "invalid")
@@ -857,27 +1148,25 @@ class RegistryLockAndExperimentalProfileTest(unittest.TestCase):
         with profile.registry_file_lock(timeout=0.1, retry=0.01):
             metadata = json.loads(lock_path.read_text(encoding="utf-8"))
             self.assertEqual(metadata["pid"], __import__("os").getpid())
-            self.assertIsInstance(metadata["created_at"], float)
-            self.assertEqual(str(uuid.UUID(metadata["token"])), metadata["token"])
-            with self.assertRaisesRegex(RuntimeError, "verify the PID"):
+            self.assertIsInstance(metadata["acquired_at"], float)
+            with self.assertRaisesRegex(ValidationError, "timed out waiting"):
                 with profile.registry_file_lock(timeout=0.03, retry=0.01):
                     pass
-            with self.assertRaisesRegex(ValidationError, "verify that PID"):
+            with self.assertRaisesRegex(ValidationError, "timed out waiting"):
                 with RegistryFileLock(profile.REGISTRY_PATH, timeout=0.03,
                                       poll_interval=0.01):
                     pass
             self.assertTrue(lock_path.exists(), "a waiter must not steal the owner's lock")
-        self.assertFalse(lock_path.exists())
+        self.assertTrue(lock_path.exists(), "advisory lock artifacts persist safely after unlock")
 
         with RegistryFileLock(profile.REGISTRY_PATH, timeout=0.1, poll_interval=0.01):
             metadata = json.loads(lock_path.read_text(encoding="utf-8"))
-            self.assertIsInstance(metadata["created_at"], float)
-            self.assertEqual(str(uuid.UUID(metadata["token"])), metadata["token"])
-            with self.assertRaisesRegex(RuntimeError, "verify the PID"):
+            self.assertIsInstance(metadata["acquired_at"], float)
+            with self.assertRaisesRegex(ValidationError, "timed out waiting"):
                 with profile.registry_file_lock(timeout=0.03, retry=0.01):
                     pass
             self.assertTrue(lock_path.exists(), "dashboard waiter must not steal labctl's lock")
-        self.assertFalse(lock_path.exists())
+        self.assertTrue(lock_path.exists())
 
     def test_unknown_profile_uses_onboarded_engine_target(self):
         entry = profile.HostEntry(1, "Experimental", "fixture", "", "sim",
@@ -920,6 +1209,38 @@ class RegistryLockAndExperimentalProfileTest(unittest.TestCase):
 
 
 class InputAndCatalogTest(unittest.TestCase):
+    def test_bundle_export_excludes_concurrent_result_clear(self):
+        acquired = []
+
+        class Fake:
+            path = "/benchmark/export"
+
+            def _serve_export(self, _body):
+                def contender():
+                    held = server._HOST_MUTATION_LEASE.acquire(timeout=0.05)
+                    acquired.append(held)
+                    if held:
+                        server._HOST_MUTATION_LEASE.release()
+
+                thread = threading.Thread(target=contender)
+                thread.start()
+                thread.join(timeout=1)
+                return "exported"
+
+        self.assertEqual(server.Handler._dispatch_post(Fake(), {}), "exported")
+        self.assertEqual(acquired, [False])
+
+    def test_benchmark_store_rebind_accepts_idle_none_run(self):
+        previous = collector.BENCH
+        replacement = mock.Mock(run=None)
+        collector.BENCH = mock.Mock(run=None)
+        try:
+            with mock.patch.object(collector, "_new_bench", return_value=replacement):
+                self.assertIs(collector.configure_benchmark_store(), replacement)
+                self.assertIs(collector.BENCH, replacement)
+        finally:
+            collector.BENCH = previous
+
     def test_dashboard_uses_one_configured_openssh_argv_for_every_target_path(self):
         old_base = list(control._SSH_BASE)
         try:
@@ -1035,7 +1356,8 @@ class InputAndCatalogTest(unittest.TestCase):
     def test_post_requires_origin_and_session_token(self):
         class Fake:
             path = "/control"
-            headers = {"Origin": "https://evil.invalid", "Content-Length": "2"}
+            headers = {"Origin": "https://evil.invalid", "Content-Length": "2",
+                       "Host": f"localhost:{server.HTTP_PORT}"}
             rfile = io.BytesIO(b"{}")
 
             def _json(self, payload, code=200):
@@ -1051,6 +1373,32 @@ class InputAndCatalogTest(unittest.TestCase):
             server.TEST_MODE = old
         self.assertEqual(code, 403)
         self.assertFalse(payload["ok"])
+
+    def test_every_route_rejects_non_loopback_or_malformed_host_authority(self):
+        class Fake:
+            def __init__(self, host):
+                self.headers = {"Host": host}
+                self.path = "/"
+
+            def _json(self, payload, code=200):
+                return code, payload
+
+        old = server.TEST_MODE
+        server.TEST_MODE = False
+        try:
+            for authority in (
+                "attacker.example:8000", "attacker.example@127.0.0.1:8000",
+                "127.0.0.1", "localhost:1", "[::1]@attacker:8000", "",
+            ):
+                with self.subTest(authority=authority):
+                    code, payload = server.Handler.do_GET(Fake(authority))
+                    self.assertEqual(code, 403)
+                    self.assertIn("Host", payload["error"])
+            self.assertTrue(server._valid_http_host(f"localhost:{server.HTTP_PORT}"))
+            self.assertTrue(server._valid_http_host(f"127.0.0.1:{server.HTTP_PORT}"))
+            self.assertFalse(server._valid_http_host(f"[::1]:{server.HTTP_PORT}"))
+        finally:
+            server.TEST_MODE = old
 
     def test_control_requires_explicit_host_id_even_in_test_mode(self):
         raw = json.dumps({"action": "stop"}).encode()
@@ -1116,6 +1464,28 @@ class InputAndCatalogTest(unittest.TestCase):
         finally:
             server.TEST_MODE = old_test_mode
 
+    def test_active_benchmark_rejects_destructive_queue_and_result_mutations(self):
+        class Fake:
+            def _json(self, payload, code=200):
+                return code, payload
+
+        old_bench = server.BENCH
+        server.BENCH = mock.Mock(run={"active": True})
+        try:
+            for action in (
+                "register", "update_exp", "unregister", "clear_queue", "clear_results",
+                "clear_results_all",
+            ):
+                with self.subTest(action=action):
+                    code, payload = server.Handler._benchmark(
+                        Fake(), None if action == "clear_results_all" else 1,
+                        {"action": action},
+                    )
+                    self.assertEqual(code, 409)
+                    self.assertIn("immutable", payload["error"])
+        finally:
+            server.BENCH = old_bench
+
     def test_benchmark_start_and_manual_mutation_acceptance_are_atomic(self):
         manual_entered = threading.Event()
         release_manual = threading.Event()
@@ -1152,20 +1522,23 @@ class InputAndCatalogTest(unittest.TestCase):
         old_bench, old_hosts = server.BENCH, server.HOSTS
         server.BENCH, server.HOSTS = AtomicBench(), {1: ("device", "~/results")}
         try:
-            manual_thread = threading.Thread(
-                target=server.Handler._dispatch_post,
-                args=(manual, {"host_id": 1, "action": "stop"}))
-            start_thread = threading.Thread(
-                target=server.Handler._dispatch_post,
-                args=(starter, {"action": "run_all"}))
-            manual_thread.start()
-            self.assertTrue(manual_entered.wait(1))
-            start_thread.start()
-            self.assertFalse(benchmark_started.wait(0.1),
-                             "benchmark start crossed an accepted manual mutation")
-            release_manual.set()
-            manual_thread.join(2)
-            start_thread.join(2)
+            with mock.patch.object(
+                    server, "_device_operation_lease",
+                    side_effect=lambda _ids: contextlib.nullcontext()):
+                manual_thread = threading.Thread(
+                    target=server.Handler._dispatch_post,
+                    args=(manual, {"host_id": 1, "action": "stop"}))
+                start_thread = threading.Thread(
+                    target=server.Handler._dispatch_post,
+                    args=(starter, {"action": "run_all"}))
+                manual_thread.start()
+                self.assertTrue(manual_entered.wait(1))
+                start_thread.start()
+                self.assertFalse(benchmark_started.wait(0.1),
+                                 "benchmark start crossed an accepted manual mutation")
+                release_manual.set()
+                manual_thread.join(2)
+                start_thread.join(2)
             self.assertFalse(manual_thread.is_alive())
             self.assertFalse(start_thread.is_alive())
             self.assertTrue(getattr(manual, "assert_released", False))
@@ -1195,6 +1568,8 @@ class InputAndCatalogTest(unittest.TestCase):
         server.TEST_MODE = True
         try:
             with mock.patch.object(server, "HOSTS", {1: ("bench", "~/results")}), \
+                    mock.patch.object(server, "_device_operation_lease",
+                                      side_effect=lambda _ids: contextlib.nullcontext()), \
                     mock.patch.object(server, "launch", return_value={"ok": True}) as launch:
                 code, payload = server.Handler.do_POST(Fake())
         finally:
@@ -1314,6 +1689,43 @@ class HostApiLifecycleTest(unittest.TestCase):
         code, payload = self.call({"op": "update", "host_id": 1, "name": "   "})
         self.assertEqual(code, 400)
         self.assertIn("name must be", payload["error"])
+
+    def test_material_host_updates_invalidate_readiness_but_rename_preserves_it(self):
+        ready = {
+            "status": "ready", "image_identity": {"image_id": "sha256:" + "a" * 64},
+            "source_probe": "completed", "selected_source": "synthetic",
+            "source_evidence": {"synthetic": {"smoke_status": "ready"}},
+            "application_data": "ready", "last_valid_run": {"run_id": "old"},
+        }
+        profile.save_registry([
+            profile.HostEntry(1, "One", "one", "dgx-spark", "sim",
+                              setup_complete=True, readiness=ready),
+        ])
+        control.resolve_address = lambda alias: alias
+
+        code, payload = self.call({"op": "update", "host_id": 1, "name": "Renamed"})
+        self.assertEqual((code, payload["ok"]), (200, True))
+        entry = profile.load_registry()[0]
+        self.assertTrue(entry.setup_complete)
+        self.assertEqual(entry.readiness, ready)
+
+        code, payload = self.call({"op": "update", "host_id": 1, "sim_fps": 30.0})
+        self.assertEqual((code, payload["ok"]), (200, True))
+        entry = profile.load_registry()[0]
+        self.assertFalse(entry.setup_complete)
+        self.assertEqual(entry.readiness["status"], "needs_setup")
+        self.assertNotIn("source_evidence", entry.readiness)
+        self.assertEqual(entry.readiness["image_identity"], ready["image_identity"])
+
+        entry.setup_complete = True
+        entry.readiness = ready
+        profile.save_registry([entry])
+        code, payload = self.call({"op": "update", "host_id": 1, "alias": "one-new"})
+        self.assertEqual((code, payload["ok"]), (200, True))
+        entry = profile.load_registry()[0]
+        self.assertFalse(entry.setup_complete)
+        self.assertEqual(entry.readiness["status"], "not_started")
+        self.assertNotIn("image_identity", entry.readiness)
 
 
 if __name__ == "__main__":

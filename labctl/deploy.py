@@ -27,7 +27,10 @@ OPTIONAL_ROOTS = (pathlib.Path("catalog"),)
 REQUIRED_SENTINELS = (
     pathlib.Path("src/CMakeLists.txt"),
     pathlib.Path("scripts/run_app.sh"),
+    pathlib.Path("scripts/with_target_lock.sh"),
     pathlib.Path("scripts/build_engine_da3.sh"),
+    pathlib.Path("scripts/build_engines_transactional.sh"),
+    pathlib.Path("scripts/build_apps_transactional.sh"),
     pathlib.Path("scripts/smoke_test.py"),
     pathlib.Path("external/operators/ucxx_send_receive/CMakeLists.txt"),
     pathlib.Path("external/hololink/docker/build.sh"),
@@ -85,9 +88,15 @@ def deployment_files(repo: pathlib.Path) -> list[pathlib.Path]:
                 "deployment contains unverified symlink(s): " + sample
                 + (" ..." if len(links) > 5 else "")
             )
-        files.extend(
-            path for path in base.rglob("*") if path.is_file() and _include(path, repo)
-        )
+        for path in base.rglob("*"):
+            if not path.is_file() or not _include(path, repo):
+                continue
+            rel_text = path.relative_to(repo).as_posix()
+            if any(char in rel_text for char in ("\n", "\r", "\t", "\\")) or "  " in rel_text:
+                raise ValidationError(
+                    f"deployment path cannot be represented safely in checksum manifests: {rel_text!r}"
+                )
+            files.append(path)
     ordered = sorted(set(files), key=lambda path: path.as_posix())
     return ordered
 
@@ -296,36 +305,125 @@ def build_archive(repo: pathlib.Path, output: pathlib.Path | None = None) -> Arc
 
 _REMOTE_INSTALL_SCRIPT = r'''set -Eeuo pipefail
 umask 077
-target="$HOME/determinism-lab"
-mkdir -p "$target/.labctl-generations"
-deploy_lock="$target/.labctl-deploy.lock"
-if ! mkdir "$deploy_lock" 2>/dev/null; then
-  echo "labctl: deployment lock exists at $deploy_lock; verify no deployment is active before removing it" >&2
+
+safe_user_directory() {
+  local path="$1" owner mode
+  test ! -L "$path" || { echo "labctl: refusing symlink directory $path" >&2; return 1; }
+  test -d "$path" || { echo "labctl: expected a directory at $path" >&2; return 1; }
+  owner=$(stat -c '%u' "$path")
+  mode=$(stat -c '%a' "$path")
+  test "$owner" = "$(id -u)" || {
+    echo "labctl: directory is not owned by the deployment user: $path" >&2; return 1;
+  }
+  if [[ "$mode" =~ [2367][0-7]$ || "$mode" =~ [0-7][2367]$ ]]; then
+    echo "labctl: refusing group/world-writable deployment directory $path ($mode)" >&2
+    return 1
+  fi
+}
+
+resolved_home=$(cd -P -- "$HOME" && pwd)
+safe_user_directory "$resolved_home"
+target="$resolved_home/determinism-lab"
+if test -L "$target"; then
+  echo "labctl: refusing symlink deployment root $target" >&2
+  exit 72
+fi
+if ! test -e "$target"; then
+  mkdir -m 0700 -- "$target"
+fi
+safe_user_directory "$target"
+generation_root="$target/.labctl-generations"
+if test -L "$generation_root"; then
+  echo "labctl: refusing symlink generation root $generation_root" >&2
+  exit 72
+fi
+if ! test -e "$generation_root"; then
+  mkdir -m 0700 -- "$generation_root"
+fi
+safe_user_directory "$generation_root"
+
+# A persistent advisory-lock file has no stale-lock failure mode: the kernel releases it on every
+# exit, including SIGKILL. Keeping the inode avoids the unlink-and-recreate race between deployers.
+deploy_lock="$target/.labctl-operation.lock"
+if test -L "$deploy_lock"; then
+  echo "labctl: refusing symlink deployment lock $deploy_lock" >&2
+  exit 72
+fi
+# noclobber creates the first persistent inode with O_EXCL. Concurrent losers leave it intact and
+# open that same inode below; unlike `install`, no creator can replace a lock another process has
+# already opened.
+if ! test -e "$deploy_lock"; then
+  (set -o noclobber; : > "$deploy_lock") 2>/dev/null || true
+fi
+test -f "$deploy_lock" && test "$(stat -c '%u:%a' "$deploy_lock")" = "$(id -u):600" || {
+  echo "labctl: deployment lock is not a user-owned 0600 regular file" >&2
+  exit 72
+}
+lock_identity=$(stat -c '%d:%i' "$deploy_lock")
+exec 9<>"$deploy_lock"
+test "$(stat -Lc '%d:%i' /proc/$$/fd/9)" = "$lock_identity" || {
+  echo "labctl: deployment lock inode changed while opening it" >&2
+  exit 72
+}
+if ! flock -n 9; then
+  echo "labctl: another deployment holds $deploy_lock" >&2
   exit 73
 fi
-printf 'pid=%s\n' "$$" > "$deploy_lock/owner"
+test "$(stat -c '%d:%i' "$deploy_lock")" = "$lock_identity" || {
+  echo "labctl: deployment lock pathname changed while acquiring it" >&2
+  exit 72
+}
+start_ticks=$(awk '{print $22}' /proc/$$/stat 2>/dev/null || printf unavailable)
+printf 'pid=%s start_ticks=%s\n' "$$" "$start_ticks" >&9
+
 stage=$(mktemp -d "$target/.labctl-stage.XXXXXX")
 backup=
 commit_started=0
 committed=0
+installed_log=
+moved_log=
 items='src scripts external/operators external/hololink catalog .labctl-source-provenance .labctl-deployment.json .labctl-modes .labctl-manifest.sha256'
 cleanup() {
-  rc=$?
+  rc=$? restore_failed=0
   trap - EXIT HUP INT TERM
   if [ "$commit_started" = 1 ] && [ "$committed" != 1 ]; then
     set +e
-    for rel in $items; do
-      if [ -e "$target/$rel" ] || [ -L "$target/$rel" ]; then
-        rm -rf -- "$target/$rel"
-      fi
-      if [ -e "$backup/$rel" ] || [ -L "$backup/$rel" ]; then
-        mkdir -p "$(dirname "$target/$rel")"
-        mv -- "$backup/$rel" "$target/$rel"
-      fi
-    done
+    # Remove only paths whose staged replacement was attempted. During the preceding backup
+    # phase, untouched active paths must survive even if an earlier `mv` failed.
+    if [ -n "$installed_log" ] && [ -f "$installed_log" ]; then
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ -e "$target/$rel" ] || [ -L "$target/$rel" ]; then
+          rm -rf -- "$target/$rel" || restore_failed=1
+        fi
+      done < "$installed_log"
+    fi
+    # A move is journaled before it is attempted. Restore only entries that actually reached the
+    # backup, leaving a failed move's still-active source untouched.
+    if [ -n "$moved_log" ] && [ -f "$moved_log" ]; then
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ -e "$backup/$rel" ] || [ -L "$backup/$rel" ]; then
+          if [ -e "$target/$rel" ] || [ -L "$target/$rel" ]; then
+            rm -rf -- "$target/$rel" || restore_failed=1
+          fi
+          mkdir -p "$(dirname "$target/$rel")" || restore_failed=1
+          mv -- "$backup/$rel" "$target/$rel" || restore_failed=1
+        fi
+      done < "$moved_log"
+    fi
+    if [ "$restore_failed" -eq 0 ] \
+        && [ "${backup#"$generation_root/"}" != "$backup" ] \
+        && grep -Fxq 'schema=determinism-lab/deployment-generation/v1' \
+             "$backup/.labctl-generation-owner" 2>/dev/null; then
+      rm -rf -- "$backup" || restore_failed=1
+    fi
   fi
-  rm -rf -- "$stage"
-  rm -rf -- "$deploy_lock"
+  rm -rf -- "$stage" || restore_failed=1
+  if [ "$restore_failed" -ne 0 ]; then
+    echo "labctl: ERROR: deployment rollback/cleanup failed; quarantine $target until inspected" >&2
+    rc=76
+  fi
   exit "$rc"
 }
 trap cleanup EXIT HUP INT TERM
@@ -358,29 +456,150 @@ while read -r expected rel; do
   }
 done < "$stage/.labctl-modes"
 manifest=$(sha256sum "$stage/.labctl-manifest.sha256" | awk '{print $1}')
-generation="$(date -u +%Y%m%dT%H%M%SZ)-${manifest%${manifest#????????????}}-$$"
-backup="$target/.labctl-generations/$generation"
-mkdir -p "$backup"
+stage_kib=$(du -sk "$stage" | awk '{print $1}')
+free_kib=$(df -Pk "$target" | awk 'END {print $4}')
+printf 'labctl_deployment_stage_kib=%s\n' "$stage_kib"
+printf 'labctl_deployment_free_kib=%s\n' "$free_kib"
+
+# Refuse active symlinks before either no-op verification or replacement. In particular,
+# `external` is a persistent parent rather than one replace-item and must never redirect the
+# nested operators/hololink moves outside the managed root.
+for active in "$target/src" "$target/scripts" "$target/catalog" \
+              "$target/external" "$target/external/operators" "$target/external/hololink"; do
+  test ! -L "$active" || { echo "labctl: refusing symlink managed path $active" >&2; exit 72; }
+done
+for metadata in .labctl-source-provenance .labctl-deployment.json \
+                .labctl-modes .labctl-manifest.sha256; do
+  test ! -L "$target/$metadata" || {
+    echo "labctl: refusing symlink managed metadata $target/$metadata" >&2
+    exit 72
+  }
+  if test -e "$target/$metadata" && ! test -f "$target/$metadata"; then
+    echo "labctl: refusing non-regular managed metadata $target/$metadata" >&2
+    exit 72
+  fi
+done
+if test -e "$target/external"; then
+  safe_user_directory "$target/external"
+fi
+for root in "$target/src" "$target/scripts" "$target/catalog" \
+            "$target/external/operators" "$target/external/hololink"; do
+  if test -e "$root" && find "$root" -type l -print -quit | grep -q .; then
+    echo "labctl: refusing symlink inside active managed root $root" >&2
+    exit 72
+  fi
+  if test -e "$root" && find "$root" ! -type f ! -type d -print -quit | grep -q .; then
+    echo "labctl: refusing special file inside active managed root $root" >&2
+    exit 72
+  fi
+done
+
+# Exact retries are no-ops only after checking bytes, modes, and the complete managed file set.
+# A stale manifest beside modified/deleted/extra files is not current-deployment evidence.
+active_exact=0
+if test -f "$target/.labctl-manifest.sha256" \
+    && cmp -s "$stage/.labctl-manifest.sha256" "$target/.labctl-manifest.sha256" \
+    && (cd "$target" && sha256sum -c .labctl-manifest.sha256 >/dev/null); then
+  modes_ok=1
+  while read -r expected rel; do
+    test -f "$target/$rel" && test "$(stat -c '%a' "$target/$rel")" = "${expected#0}" \
+      || { modes_ok=0; break; }
+  done < "$target/.labctl-modes"
+  for generated in .labctl-source-provenance .labctl-deployment.json \
+                   .labctl-modes .labctl-manifest.sha256; do
+    test -f "$target/$generated" && test "$(stat -c '%a' "$target/$generated")" = 644 \
+      || modes_ok=0
+  done
+  sed -E 's/^[0-9a-f]{64}  //' "$target/.labctl-manifest.sha256" \
+    | sort > "$stage/.labctl-expected-paths"
+  (
+    cd "$target"
+    for root in src scripts catalog external/operators external/hololink; do
+      test ! -d "$root" || find "$root" -type f -print
+    done
+    printf '%s\n' .labctl-source-provenance .labctl-deployment.json .labctl-modes
+  ) | sort > "$stage/.labctl-actual-paths"
+  if [ "$modes_ok" = 1 ] \
+      && cmp -s "$stage/.labctl-expected-paths" "$stage/.labctl-actual-paths"; then
+    active_exact=1
+  fi
+fi
+if [ "$active_exact" = 1 ]; then
+  committed=1
+  printf 'labctl_deployment_generation=unchanged\n'
+  printf 'labctl_deployment_backup=none\n'
+  printf 'labctl_deployment_pruned=0\n'
+  exit 0
+fi
+
+if ! test -e "$target/external"; then
+  mkdir -m 0700 -- "$target/external"
+fi
+safe_user_directory "$target/external"
+
+generation_prefix="$(date -u +%Y%m%dT%H%M%SZ)-${manifest%${manifest#????????????}}"
+backup=$(mktemp -d "$generation_root/$generation_prefix.XXXXXXXXXXXX")
+generation=${backup##*/}
+printf 'schema=determinism-lab/deployment-generation/v1\n' > "$backup/.labctl-generation-owner"
+chmod 0600 "$backup/.labctl-generation-owner"
+commit_started=1
+moved_log="$backup/.labctl-moved"
+installed_log="$backup/.labctl-installed"
+: > "$moved_log"
+: > "$installed_log"
+chmod 0600 "$moved_log" "$installed_log"
 
 # Replace every managed root from one verified generation. Removed controller files disappear;
 # build/, models/, results/ and any other target-owned state are deliberately untouched. If a
 # move fails, the EXIT trap restores the prior managed generation from this backup.
-commit_started=1
 for rel in $items; do
   if [ -e "$target/$rel" ] || [ -L "$target/$rel" ]; then
     mkdir -p "$(dirname "$backup/$rel")"
+    printf '%s\n' "$rel" >> "$moved_log"
     mv -- "$target/$rel" "$backup/$rel"
   fi
 done
 for rel in $items; do
   if [ -e "$stage/$rel" ] || [ -L "$stage/$rel" ]; then
     mkdir -p "$(dirname "$target/$rel")"
+    printf '%s\n' "$rel" >> "$installed_log"
     mv -- "$stage/$rel" "$target/$rel"
   fi
 done
+# Keep current + two owned rollback generations. Pre-marker/foreign directories are never
+# deleted automatically; they are reported by inventory and require explicit owner review.
+pruned=0
+owned_generations=()
+for candidate in "$generation_root"/*; do
+  test -e "$candidate" || continue
+  name=${candidate##*/}
+  [[ "$name" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.[A-Za-z0-9]{12}$ ]] || continue
+  test ! -L "$candidate" && test -d "$candidate" || continue
+  test "$(stat -c '%u' "$candidate")" = "$(id -u)" || continue
+  grep -Fxq 'schema=determinism-lab/deployment-generation/v1' \
+    "$candidate/.labctl-generation-owner" 2>/dev/null || continue
+  [ "$candidate" = "$backup" ] && continue
+  owned_generations+=("$name")
+done
+if [ "${#owned_generations[@]}" -gt 1 ]; then
+  mapfile -t owned_generations < <(printf '%s\n' "${owned_generations[@]}" | sort)
+  # The in-flight `$backup` is always retained, plus the newest prior owned generation.
+  remove_count=$((${#owned_generations[@]} - 1))
+  for ((index=0; index<remove_count; index+=1)); do
+    candidate="$generation_root/${owned_generations[$index]}"
+    test ! -L "$candidate" && test -d "$candidate" \
+      && test "$(stat -c '%u' "$candidate")" = "$(id -u)" \
+      && grep -Fxq 'schema=determinism-lab/deployment-generation/v1' \
+           "$candidate/.labctl-generation-owner" \
+      || { echo "labctl: refusing to prune unverifiable generation $candidate" >&2; exit 75; }
+    rm -rf -- "$candidate"
+    pruned=$((pruned + 1))
+  done
+fi
 committed=1
 printf 'labctl_deployment_generation=%s\n' "$generation"
 printf 'labctl_deployment_backup=%s\n' "$backup"
+printf 'labctl_deployment_pruned=%s\n' "$pruned"
 '''
 
 # OpenSSH supplies the archive on stdin; quote the installer as one bash -c argument so the

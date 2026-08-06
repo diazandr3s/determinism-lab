@@ -62,8 +62,9 @@ below, but same-clock arithmetic alone does not make an asynchronous component b
 comparison-grade or make different AI topology endpoints equivalent.
 
 `t2` is taken after `cudaStreamSynchronize` by default, so it means *result resident on the host*
-rather than *kernel dispatched*. `--no-result-sync` stamps it right after the async copy is
-launched; the two answer different questions and are not comparable.
+rather than *kernel dispatched*. `--no-result-sync` deliberately does not enqueue the D2H copy and
+stamps a downstream dispatch observation; the result is unavailable and the entire row is invalid
+for comparison.
 
 ## Per platform
 
@@ -77,7 +78,9 @@ launched; the two answer different questions and are not comparable.
 | Critical host path | same `t2−t1` contract | same `t2−t1` contract | same `t2−t1` contract |
 | AI | pre-workload entry in single-process; post-UCXX entry in distributed | same topology rule | same topology rule |
 
-The complete critical host path has one same-clock contract on all three machines. The two `tf`
+The complete critical host path has one same-clock arithmetic contract on all three machines, but
+CoE currently moves its `t1` start after fused CSI conversion and is therefore cross-transport
+experimental. The two `tf`
 components use the same arithmetic but remain experimental because the boundary is asynchronous.
 AI endpoints are consistent within a topology, not across topologies. This distinction was missing
 from the original interpretation below.

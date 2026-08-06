@@ -116,6 +116,7 @@
 #include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "common/network_identity.hpp"
 #include "common/parse_number.hpp"
 #include "common/platform_probe.hpp"
 #include "common/run_sidecar.hpp"
@@ -208,11 +209,11 @@ struct Config {
     int32_t digital_gain = 4;
     int32_t pattern = 11;
     bool pattern_set = true;
-    std::string hololink_ip = "192.168.0.3";
+    std::string hololink_ip;
     bool skip_reset = false;
     std::string ibv_name = "roceP4p3s0f1";
     uint32_t ibv_port = 1;
-    int32_t expander_configuration = 1;
+    int32_t expander_configuration = -1;
     int64_t frame_limit = 0;
     int camera_mode_index = 0;
     std::string kernel = "roi"; // off | roi | nbody
@@ -1167,8 +1168,16 @@ int main(int argc, char** argv)
         std::cerr << "Invalid capture/workload/scheduler configuration" << std::endl;
         return EXIT_FAILURE;
     }
+    if (cfg.source == "roce"
+        && (!determinism_lab::valid_ipv4_address(cfg.hololink_ip)
+            || cfg.expander_configuration < 0 || cfg.expander_configuration > 7)) {
+        std::cerr << "HSB source requires explicit --hololink=<IPv4> and "
+                     "--expander-configuration=0..7 from discovery/registry"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
     if ((cfg.pattern_set && (cfg.pattern < 0 || cfg.pattern > 255)) || cfg.ibv_port == 0
-        || cfg.ibv_port > 255 || cfg.expander_configuration < 0
+        || cfg.ibv_port > 255
         || (cfg.exposure != -1 && (cfg.exposure < 12 || cfg.exposure > 65535))
         || cfg.analog_gain < -1 || cfg.analog_gain > 65535
         || (cfg.digital_gain != -1 && cfg.digital_gain != 0 && cfg.digital_gain != 1

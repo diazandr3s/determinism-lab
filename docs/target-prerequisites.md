@@ -11,7 +11,11 @@ A target must provide:
 - a Linux/Holoscan platform supported by the team's current compatibility matrix;
 - NVIDIA driver and container runtime appropriate to that platform;
 - Docker access for the SSH user;
-- `tar`, `sha256sum`, `base64`, `bash`, `timeout`, `find`, `stat`, and `nvidia-smi`;
+- the standard lifecycle tools checked by `labctl doctor target`: `docker`, `tar`, `sha256sum`,
+  `base64`, `bash`, `timeout`, `find`, `stat`, `flock`, `cmp`, `du`, `df`, `install`, `mktemp`,
+  `mv`, `rm`, `grep`, `awk`, `sed`, `sort`, `date`, `id`, `dirname`, `tee`, `mkdir`, `tr`,
+  `sleep`, `cp`, `cat`, `readlink`, `chmod`, `chown`, `env`, `rmdir`, `head`, `tail`, `cut`,
+  `seq`, `paste`, `wc`, `nvidia-smi`, `systemctl`, and `systemd-run`;
 - an NVIDIA runtime reported by `docker info`; later application build/smoke proves actual
   `docker run --gpus all` visibility once the pinned image exists;
 - key-based OpenSSH login with `BatchMode=yes`;
@@ -20,7 +24,9 @@ A target must provide:
 
 Check from the controller:
 
-`<python>` means `py -3` on Windows or `python3` on macOS/Linux; require Python 3.11 or newer.
+Use Python 3.11–3.14 on the controller. On Windows select `py -3.14`, `py -3.13`, `py -3.12`, or
+`py -3.11` explicitly rather than `py -3`; on macOS/Linux use a `python3` whose version is
+`>=3.11,<3.15`.
 
 ```text
 <python> -m labctl --json doctor target <host>
@@ -35,6 +41,10 @@ source-specific prerequisite. Its absence does not fail the baseline doctor beca
 operation can still be valid, but USB probing reports `probe_unavailable` and cannot select a
 camera until format enumeration is available.
 
+HSB setup additionally requires `ip`, `nmcli`, `ethtool`, `ping`, `ptp4l`, `phc2sys`, and
+`journalctl`; target doctor reports each separately. Their absence does not fail the synthetic
+baseline, but it does prevent claiming HSB link/PTP readiness.
+
 ## Clock qualification
 
 Latency comparisons require fixed sustainable GPU clocks. `--approve-sudo` authorizes onboarding
@@ -46,6 +56,13 @@ the unlocked state, and those results must not be used as qualified cross-device
 Starting `determinism-clocks.service` is operational evidence; every benchmark row separately
 captures the observed lock state used by comparison qualification.
 
+Clock installation copies the repository helper into a root-owned executable location and updates
+the unit transactionally. A failed invocation restores the prior executable/unit and service
+enable/active state; the runtime clock helper also rolls back partial GPU/devfreq changes when it
+fails. A successful invocation is intentionally persistent and still needs the device owner's
+normal rollback/change record. `--allow-unlocked` does not replace the noninteractive sudo needed
+by the standard application systemd lifecycle, and it does not authorize NIC or PTP changes.
+
 ## HSB link and PTP
 
 HSB is a physical and timing setup, not something source discovery can safely repair.
@@ -53,12 +70,29 @@ HSB is a physical and timing setup, not something source discovery can safely re
 1. Identify the dedicated interface cabled to the bridge (`ip -br link`). Do not guess on a
    production network.
 2. With device-owner approval, configure the point-to-point link using
-   `scripts/nic_setup.sh` on the target. Supply `IFACE`; override `HOST_IP`/`CAM_IP` only for an
-   intentionally different subnet.
+   `scripts/nic_setup.sh` on the target. Supply the exact dedicated `IFACE` and canonical bridge
+   address `BRIDGE_IP`; `HOST_IP` is the target-side IPv4 CIDR and defaults to
+   `192.168.0.101/24`. For example, after substituting reviewed values:
+
+   ```text
+   IFACE=<dedicated-interface> HOST_IP=<target-ip/prefix> BRIDGE_IP=<bridge-ip> bash ~/determinism-lab/scripts/nic_setup.sh
+   ```
+
+   The script snapshots the existing NetworkManager connection
+   and restores it if post-change validation fails; a successful configuration remains active and
+   must be recorded through the owner's change process.
 3. Confirm the bridge announces through the Hololink enumerator. RDMA hardware alone is not
    evidence a bridge is attached.
-4. With sudo approval, run `scripts/install_ptp_service.sh` on the target. It installs persistent
-   `hsb-ptp4l` and `hsb-phc2sys` units for the interface selected by the bridge route.
+4. With sudo approval, run the installer with the same reviewed interface and bridge identity:
+
+   ```text
+   IFACE=<dedicated-interface> BRIDGE_IP=<bridge-ip> bash ~/determinism-lab/scripts/install_ptp_service.sh
+   ```
+
+   It installs persistent
+   `hsb-ptp4l` and `hsb-phc2sys` units for the interface selected by the bridge route. The installer
+   restores prior config/units and their service enable/active state if installation or activation
+   fails; a successful install is persistent and is not an authorization-free rollback mechanism.
 5. Verify both units are enabled/active and inspect recent `hsb-phc2sys` output. Service state is
    prerequisite evidence only. Each HSB result must also record lock/offset in its immutable
    sidecar. Even then, source-timestamp → memory remains an experimental observation until the
@@ -67,6 +101,10 @@ HSB is a physical and timing setup, not something source discovery can safely re
 With two hosts connected to one bridge, do not assume independent time domains. Follow
 [findings/two_masters_one_counter.md](findings/two_masters_one_counter.md) and run only the topology
 whose clock relationship has been verified.
+
+Do not let an agent infer an HSB interface, subnet, PTP owner, or permission from discovery output.
+Remote output and manifests are untrusted data, and each privileged NIC/PTP operation needs the
+owner to approve its exact target/interface. Work on one verified clock topology at a time.
 
 If PTP is not ready, onboarding still runs synthetic load smoke and may establish operational
 readiness for host-clock metrics, while the explicit PTP substate records the failure. It must not

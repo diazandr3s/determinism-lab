@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include "common/timestamp_contract.hpp"
+#include "common/statistics.hpp"
 
 namespace determinism_lab {
 
@@ -52,15 +53,15 @@ namespace {
         for (int64_t v : deltas_ns) {
             sum += static_cast<double>(v);
         }
-        auto quantile = [&](double q) {
-            const size_t index = static_cast<size_t>(q * static_cast<double>(n - 1) + 0.5);
+        auto percentile = [&](size_t value) {
+            const size_t index = nearest_rank_index(n, value);
             return static_cast<double>(deltas_ns[index]) / 1e3;
         };
         Stats s;
         s.min_us = static_cast<double>(deltas_ns.front()) / 1e3;
         s.mean_us = (sum / static_cast<double>(n)) / 1e3;
-        s.p50_us = quantile(0.50);
-        s.p99_us = quantile(0.99);
+        s.p50_us = percentile(50);
+        s.p99_us = percentile(99);
         s.max_us = static_cast<double>(deltas_ns.back()) / 1e3;
         return s;
     }
@@ -225,8 +226,9 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
         = read_clock_ns(CLOCK_MONOTONIC, "InstrumentationOp result");
     const int64_t t0_ns = timestamp_s * kNanosecondsPerSecond + timestamp_ns;
     const int64_t t1_ns = received_s * kNanosecondsPerSecond + received_ns;
-    // FPGA end-of-frame (metadata packet formation): splits transport (t1-t0) into
-    // FPGA readout (t0->tm) vs transmit + host receiver wake-up (tm->t1).
+    // Source-specific payload-complete stamp. The sidecar says whether this is an HSB FPGA
+    // end-of-frame point, a synthetic producer point, or absent; interpretation is never inferred
+    // from the shared record layout.
     const int64_t tm_ns = metadata_s * kNanosecondsPerSecond + metadata_ns;
     int64_t tf_ns = 0;
     int64_t t2_ns = 0;
@@ -277,8 +279,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
             slot.tf_ns = tf_ns;
             slot.t2_ns = t2_ns;
             slot.ai_ns = ai_ns;
-            // v3: the bridge's own end-of-frame stamp. Same clock as t0, so the dashboard can show
-            // a drift-free readout time and isolate the cross-clock hop.
+            // v3 source payload stamp. Its source-specific clock/semantics come from the sidecar.
             slot.tm_ns = tm_ns;
             slot.aux = (static_cast<uint64_t>(drops_.load(std::memory_order_relaxed)) << 32)
                 | roi_bits;
@@ -310,19 +311,18 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     }
 
     if ((frame_count_ % print_every_.get()) == 1 || print_every_.get() == 1) {
-        // Base line is common to both builds. The FPGA-readout vs transmit split only
-        // makes sense when the FPGA end-of-frame stamp is present (HSB/RoCE path); the
-        // Spark V4L2 path has no t0/metadata, so we omit the split there.
+        // Base line is common to every source. Cross/source-domain differences are observations;
+        // only the sidecar can qualify their clock and event semantics.
         std::printf("frame %6ld (source %ld): t2-t1=%9.1f us  roi=%.1f",
             static_cast<long>(frame_count_), static_cast<long>(frame_number),
             static_cast<double>(t2_ns - t1_ns) / 1e3, static_cast<double>(roi_mean));
         if (t0_present) {
-            std::printf("  | t1-t0=%9.1f us  t2-t0=%9.1f us",
+            std::printf("  | obs(t1-t0)=%9.1f us  obs(t2-t0)=%9.1f us",
                 static_cast<double>(t1_ns - t0_ns) / 1e3,
                 static_cast<double>(t2_ns - t0_ns) / 1e3);
         }
         if (tm_ns > 0 && t0_ns > 0) {
-            std::printf("  | readout(t0->tm)=%9.1f us  xmit+host(tm->t1)=%9.1f us",
+            std::printf("  | source(t0->tm)=%9.1f us  obs(tm->t1)=%9.1f us",
                 static_cast<double>(tm_ns - t0_ns) / 1e3, static_cast<double>(t1_ns - tm_ns) / 1e3);
         }
         // Experimental handoff diagnostics around an asynchronous enqueue boundary. Their sum is
@@ -413,7 +413,10 @@ void InstrumentationOp::print_summary() const
         return;
     }
     const size_t host_n = t2_t1.size();
-    std::printf("t0 = PTP at FPGA (bench-unreliable absolute), t1 = host receive, t2 = ROI ready\n");
+    std::printf("t0/tm = source-specific or absent (see sidecar); "
+                "t1 = post-receiver host observation; t2 = %s\n",
+        result_sync_.get() ? "synchronized critical result"
+                           : "unsynchronized dispatch observation (invalid for comparison)");
     if (!t1_t0.empty()) {
         Stats s01 = compute_stats(t1_t0);
         print_stats_line("t1-t0", s01, t1_t0.size());

@@ -49,8 +49,9 @@ too so the requested configuration remains readable in exported tables.
 
 Save the object as `request.json`, then preview and apply registration:
 
-Here and in other platform-neutral docs, `<python>` means `py -3` on Windows or `python3` on
-macOS/Linux; require Python 3.11 or newer.
+Here and in other platform-neutral docs, use Python 3.11–3.14. On Windows select `py -3.14`,
+`py -3.13`, `py -3.12`, or `py -3.11` explicitly rather than `py -3`; on macOS/Linux use a
+`python3` whose version is `>=3.11,<3.15`.
 
 ```text
 <python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000
@@ -66,6 +67,9 @@ Interpret the exported metrics as follows: `critical_host_path = t2 - t1` is the
 comparison and deadline span. The `tf - t1` and `t2 - tf` handoff components are experimental
 because `tf` marks asynchronous preparation enqueue, not completion. AI is accepted-work latency;
 distributed AI starts after UCXX receive and is not cross-topology end-to-end evidence.
+CoE stamps `t1` after fused CSI conversion while RoCE/sockets stamp before separate conversion, so
+the CoE critical host path is experimental for cross-transport comparison. A run with
+`result_sync=false` changes the `t2` endpoint and invalidates the entire row for comparison.
 
 ## Common application fields
 

@@ -40,6 +40,23 @@ def _add_apply(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_unmarked_takeover(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--approve-unmarked-takeover", action="store_true",
+        help=("one-time approval to stop/remove colliding pre-ownership-marker application "
+              "units or containers after the device owner verifies they belong to this lab"),
+    )
+
+
+def _add_clock_file_takeover(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--approve-clock-file-takeover", action="store_true",
+        help=("one-time approval to replace an unmarked determinism-clocks.service or "
+              "/usr/local/libexec/determinism-lab/lock_gpu_clocks.sh after the device owner "
+              "verifies it belongs to this lab"),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="labctl",
@@ -96,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     image.add_argument("--allow-network", action="store_true")
     image.add_argument("--approve-image-replace", action="store_true")
     image.add_argument("--force", action="store_true")
+    _add_unmarked_takeover(image)
     _add_apply(image)
 
     apps = sub.add_parser("build-apps", help="configure and build both application topologies")
@@ -103,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     apps.add_argument("--jobs", type=int, default=6)
     apps.add_argument("--hololink", choices=("auto", "on", "off"), default="auto")
     apps.add_argument("--cuda-arch", help="explicit CMake CUDA architecture for an unknown host")
+    _add_unmarked_takeover(apps)
     _add_apply(apps)
 
     engines = sub.add_parser("build-engines", help="build both approved DA3 TensorRT engines")
@@ -110,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     engines.add_argument("--gpu-target", required=True)
     engines.add_argument("--allow-network", action="store_true")
     engines.add_argument("--force", action="store_true")
+    _add_unmarked_takeover(engines)
     _add_apply(engines)
 
     smoke = sub.add_parser("smoke", help="test synthetic input in both topologies")
@@ -126,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     smoke.add_argument("--single-binary-sha256", help="just-built single-process executable digest")
     smoke.add_argument("--distributed-binary-sha256",
                        help="just-built distributed executable digest")
+    _add_unmarked_takeover(smoke)
     _add_apply(smoke)
 
     onboard = sub.add_parser("onboard", help="idempotently bring a registered device to readiness")
@@ -142,6 +163,8 @@ def build_parser() -> argparse.ArgumentParser:
     onboard.add_argument("--allow-unlocked", action="store_true")
     onboard.add_argument("--rebuild-image", action="store_true")
     onboard.add_argument("--rebuild-engines", action="store_true")
+    _add_unmarked_takeover(onboard)
+    _add_clock_file_takeover(onboard)
     _add_apply(onboard)
 
     benchmark = sub.add_parser("benchmark", help="route benchmark actions to the local dashboard")
@@ -337,6 +360,9 @@ def _record_lifecycle_readiness(
                 "load": bool(load),
             }
             readiness["smoke_evidence"] = evidence
+            source_evidence = dict(readiness.get("source_evidence") or {})
+            source_evidence["synthetic"] = {"smoke_status": "ready"}
+            readiness["source_evidence"] = source_evidence
             source_clean = bool(evidence) and all(
                 item.get("git_dirty") is False for item in evidence.values()
             )
@@ -353,13 +379,24 @@ def _record_lifecycle_readiness(
                         for model in ("DA3-SMALL", "DA3-BASE"))
                 and set(evidence) == {"single_process", "distributed"}
                 and bool(load)
-                and readiness.get("source_probe") == "ready"
+                and readiness.get("source_probe") in {"completed", "ready"}
             )
             if not complete:
                 return mark_incomplete(
                     readiness, "full load smoke and all current lifecycle identities are required"
                 )
             readiness.pop("stale_reason", None)
+            selected_source = readiness.get("selected_source")
+            physical_smoke_ready = selected_source == "synthetic" or any(
+                (source_evidence.get(source) or {}).get("smoke_status") == "ready"
+                for source in ("hsb", "v4l2")
+                if selected_source == source
+            )
+            readiness["qualification_scope"] = (
+                "physical_and_synthetic" if physical_smoke_ready
+                and selected_source != "synthetic" else
+                "synthetic" if selected_source == "synthetic" else "synthetic_only"
+            )
             readiness["status"] = (
                 "ready"
                 if readiness.get("platform_qualification") == "qualified"
@@ -396,8 +433,16 @@ def main(argv: list[str] | None = None) -> int:
                 args.repeats, args.samples)
             args.label = validate_benchmark_label(args.label)
         if args.command == "doctor":
-            result = (workflow.doctor_controller() if args.doctor_scope == "controller"
-                      else workflow.doctor_target(args.host))
+            if args.doctor_scope == "controller":
+                result = workflow.doctor_controller()
+            else:
+                target, host = _resolve_or_target(registry, args.host)
+                result = workflow.doctor_target(
+                    target,
+                    target_fingerprint_sha256=(
+                        str((host or {}).get("target_fingerprint_sha256") or "") or None
+                    ),
+                )
             print_payload(result, as_json=args.json)
             return 0 if result["ok"] else 1
 
@@ -421,6 +466,9 @@ def main(argv: list[str] | None = None) -> int:
             # resolved registry into that import-time phase as well as the explicit server arg so
             # legacy result/queue identity migration can never consult the default registry.
             dashboard_env = os.environ.copy()
+            # The test bypass disables Host/Origin/token checks. Never let a developer shell's
+            # environment silently carry that bypass into the public dashboard command.
+            dashboard_env.pop("DETERMINISM_LAB_TEST_MODE", None)
             dashboard_env["DETERMINISM_LAB_REGISTRY"] = str(registry_path)
             return subprocess.run(
                 command, cwd=server.parent, check=False, env=dashboard_env
@@ -435,8 +483,8 @@ def main(argv: list[str] | None = None) -> int:
                                           source=args.source,
                                           resolve_address=resolved_hostname)
                 else:
-                    result = {"status": "dry_run", "alias": args.alias, "name": args.name,
-                              "family": args.family, "source": args.source, "applied": False}
+                    result = registry.preview_add(
+                        alias=args.alias, name=args.name, family=args.family, source=args.source)
             else:
                 existing = registry.resolve(args.host)
                 result = registry.remove(args.host) if args.apply else {
@@ -446,7 +494,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "probe":
             target, host = _resolve_or_target(registry, args.host)
-            result = workflow.probe(target)
+            result = workflow.probe(
+                target,
+                target_fingerprint_sha256=(
+                    str((host or {}).get("target_fingerprint_sha256") or "") or None
+                ),
+            )
             if args.record:
                 if host is None:
                     raise ValidationError("--record requires a registered host")
@@ -459,8 +512,19 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command in {"deploy", "build-image", "build-apps", "build-engines", "smoke"}:
             target, host = _resolve_or_target(registry, args.host)
+            if args.apply and host is None:
+                raise ValidationError(
+                    "applied target lifecycle commands require a registered host; run "
+                    "`labctl host add ... --apply` and onboard it first"
+                )
+            fingerprint = str((host or {}).get("target_fingerprint_sha256") or "") or None
+            if args.apply and fingerprint is None:
+                raise ValidationError(
+                    "registered device has no bound target fingerprint; run `labctl onboard`"
+                )
             if args.command == "deploy":
-                result = workflow.deploy(target, apply=args.apply)
+                result = workflow.deploy(
+                    target, apply=args.apply, target_fingerprint_sha256=fingerprint)
             elif args.command == "build-image":
                 result = workflow.build_image(
                     target, apply=args.apply, allow_network=args.allow_network,
@@ -469,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
                         str((host or {}).get("family", "")), args.cuda_arch
                     ),
                     force=args.force,
+                    approve_unmarked_takeover=args.approve_unmarked_takeover,
+                    target_fingerprint_sha256=fingerprint,
                 )
             elif args.command == "build-apps":
                 have_hololink, cuda_arch = workflow.application_build_options(
@@ -477,11 +543,15 @@ def main(argv: list[str] | None = None) -> int:
                 result = workflow.build_apps(
                     target, apply=args.apply, jobs=args.jobs,
                     have_hololink=have_hololink, cuda_arch=cuda_arch,
+                    approve_unmarked_takeover=args.approve_unmarked_takeover,
+                    target_fingerprint_sha256=fingerprint,
                 )
             elif args.command == "build-engines":
                 result = workflow.build_engines(
                     target, apply=args.apply, allow_network=args.allow_network,
                     gpu_target=args.gpu_target, force=args.force,
+                    approve_unmarked_takeover=args.approve_unmarked_takeover,
+                    target_fingerprint_sha256=fingerprint,
                 )
             else:
                 host_id = (args.host_id if args.host_id is not None
@@ -508,6 +578,12 @@ def main(argv: list[str] | None = None) -> int:
                 default_binaries = readiness.get("application_identities") or {}
                 result = workflow.smoke(target, host_id=host_id, apply=args.apply,
                                         device_uuid=device_uuid, frames=args.frames,
+                                        approve_unmarked_takeover=(
+                                            args.approve_unmarked_takeover),
+                                        target_fingerprint_sha256=(
+                                            str((host or {}).get("target_fingerprint_sha256") or "")
+                                            or None
+                                        ),
                                         load=args.load, image_id=image_id,
                                         deployment_manifest_sha256=deployment_hash,
                                         engine_path=args.engine or default_engine.get("path"),
@@ -518,7 +594,10 @@ def main(argv: list[str] | None = None) -> int:
                                                                or default_binaries.get("single_process")),
                                             "distributed": (args.distributed_binary_sha256
                                                             or default_binaries.get("distributed")),
-                                        })
+                                        },
+                                        clock_attestation=(
+                                            readiness.get("clock_lock_attestation") or {}
+                                        ))
             if host is not None and args.apply:
                 updated = _record_lifecycle_readiness(
                     registry, workflow, host, args.command, result,
@@ -567,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
                 cuda_arch=args.cuda_arch,
                 rebuild_image=args.rebuild_image,
                 rebuild_engines=args.rebuild_engines,
+                approve_unmarked_takeover=args.approve_unmarked_takeover,
+                approve_clock_file_takeover=args.approve_clock_file_takeover,
             )
             print_payload(result, as_json=args.json)
             return 0

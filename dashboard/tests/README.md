@@ -5,7 +5,8 @@ Headless checks for the parts of the dashboard that are easy to break and expens
 sends,
 so these are safe to run from anywhere, including while the bench is measuring.
 
-Use `py -3` on Windows or `python3` on macOS/Linux (Python 3.11+):
+Use Python 3.11–3.14. On Windows select `py -3.14`, `py -3.13`, `py -3.12`, or `py -3.11`
+explicitly rather than `py -3`; on macOS/Linux use a `python3` whose version is `>=3.11,<3.15`:
 
 ```text
 <python> tools/run_tests.py --group dashboard
@@ -20,7 +21,8 @@ repository README.
 cannot touch the real lab even by accident.
 
 No Python or npm packages are required: the checks use Python's stdlib and Node's `vm` with a
-small DOM stub. Node 22 is a release-test prerequisite; it is not required to run the dashboard.
+small DOM stub. Node 22 is a release-test prerequisite; it is not required to run the dashboard
+and this contract is not real-browser end-to-end or visual-layout coverage.
 
 Each check exists because something was actually wrong:
 
@@ -50,5 +52,5 @@ presentational failure passes every check while the page is unusable — that ha
 here (a modal scrim that was never hidden, and a flex child that pushed a button out of its
 panel). `test_hidden_overrides.py` and `test_no_duplicate_defs.py` catch two narrow textual
 versions of that class; the general case needs a headless browser, which would add a runtime test
-dependency to a project whose controller floor is Python 3.11+, OpenSSH, and a browser. That trade
+dependency to a project whose controller range is Python 3.11–3.14, OpenSSH, and a browser. That trade
 has not been made, deliberately — but it is why CSS here is still verified by eye.

@@ -112,8 +112,10 @@ SPAN_AGGREGATIONS = {
 # from the registry when it draws the table, which is what makes a rename relabel old rows.
 LABEL_VERSION = 2
 STORE_SCHEMA_VERSION = 2
-QUALIFICATION_POLICY_VERSION = 4
+QUALIFICATION_POLICY_VERSION = 5
 MIN_P99_SAMPLES = 1000
+MAX_BUNDLE_RAW_FILE_BYTES = 32 * 1024 * 1024
+MAX_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 METRIC_BY_ID = {metric["id"]: metric for metric in SPAN_METRICS}
 METRIC_BY_FIELD = {metric["state_field"]: metric for metric in SPAN_METRICS}
 
@@ -292,13 +294,34 @@ def _atomic_write(path, text_or_bytes):
     """Durable write-then-rename used by all benchmark state/artifacts."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass  # Windows and externally managed directories may not expose POSIX modes.
     tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
     binary = isinstance(text_or_bytes, (bytes, bytearray))
-    with tmp.open("wb" if binary else "w", encoding=None if binary else "utf-8") as fh:
-        fh.write(text_or_bytes)
-        fh.flush()
-        os.fsync(fh.fileno())
-    tmp.replace(path)
+    fd = None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb" if binary else "w",
+                       encoding=None if binary else "utf-8") as fh:
+            fd = None
+            fh.write(text_or_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     try:
         fd = os.open(path.parent, os.O_RDONLY)
         try:
@@ -357,6 +380,14 @@ def _environment_reasons(row):
         invalid.append(str(row["aborted"]))
     if row.get("short"):
         invalid.append("one or more required fixed-N sample sets are short")
+    gaps = row.get("gaps", 0)
+    if type(gaps) is not int or gaps < 0:
+        invalid.append("critical frame-gap evidence is missing or malformed")
+    elif gaps > 0:
+        invalid.append(
+            f"critical capture contains {gaps} missing frame index"
+            f"{'es' if gaps != 1 else ''}; survivor-only latency is selection-biased"
+        )
     requested = row.get("requested_config") or row.get("config") or {}
     requested = canonicalize_run_request(requested)
     if requested.get("load") or requested.get("show_depth"):
@@ -377,9 +408,69 @@ def _environment_reasons(row):
     readiness = row.get("readiness") or {}
     if readiness.get("status") != "ready":
         experimental.append(f"device readiness is {readiness.get('status') or 'unknown'}")
-    if (row.get("clocks") or {}).get("locked") is not True:
+    clocks = row.get("clocks") or {}
+    if clocks.get("locked") is not True or clocks.get("evidence_status") != "verified":
         experimental.append("measurement GPU clocks were not verified locked")
     effective = row.get("effective_config") or {}
+    if row.get("sample_window") != "post-settle-role-fixed-n":
+        invalid.append(
+            "capture did not use the canonical post-settle, role-fixed-N quiet sample window"
+        )
+    # `--no-result-sync` is a legitimate diagnostic/A-B mode, so the sidecar may truthfully
+    # contain false and remain structurally verified.  It is never comparison evidence: t2 then
+    # marks downstream dispatch observation rather than a synchronized critical result.  Reject
+    # the complete row so no other metric from that changed execution contract is promoted.
+    if effective.get("result_sync") is not True:
+        invalid.append("critical result synchronization was not active")
+
+    # A current readiness graph is an allow-list for the exact artifacts and measurement GPU.
+    # Merely carrying well-formed hashes in the sidecar is insufficient: an older image/binary,
+    # a different engine, or a different GPU can otherwise inherit another onboarding run's
+    # `ready` status.  These are row-invalidating identity conflicts, not experimental factors.
+    def require_equal(label, observed, expected):
+        if not expected:
+            invalid.append(f"readiness has no verified {label} identity")
+        elif observed != expected:
+            invalid.append(
+                f"effective {label} identity does not match current device readiness"
+            )
+
+    image_identity = readiness.get("image_identity") or {}
+    observed_image = effective.get("image_digest") or effective.get("image_id")
+    require_equal("image", observed_image, image_identity.get("image_id"))
+    deployment = readiness.get("deployment_identity") or {}
+    require_equal(
+        "deployment manifest",
+        effective.get("deployment_manifest_sha256"),
+        deployment.get("content_manifest_sha256"),
+    )
+    require_equal("Git revision", effective.get("git_revision"), deployment.get("git_revision"))
+    topology_key = {
+        "single": "single_process", "distributed": "distributed",
+    }.get(effective.get("topology"))
+    expected_binary = (readiness.get("application_identities") or {}).get(topology_key or "")
+    require_equal("application binary", effective.get("binary_sha256"), expected_binary)
+
+    expected_gpu_target = {"igpu": 1, "dgpu": 2}.get(readiness.get("image_mode"))
+    if expected_gpu_target is None:
+        invalid.append("readiness has no verified GPU target mode")
+    elif effective.get("gpu_target") != expected_gpu_target:
+        invalid.append("effective GPU target does not match current device readiness")
+    if clocks.get("locked") is True and clocks.get("evidence_status") == "verified":
+        require_equal(
+            "measurement GPU",
+            effective.get("gpu_uuid"),
+            (clocks.get("attestation") or {}).get("gpu_uuid"),
+        )
+
+    if effective.get("load"):
+        model = effective.get("ai_model")
+        expected_engine = (readiness.get("engine_identities") or {}).get(model) or {}
+        require_equal("AI engine path", effective.get("engine_path"), expected_engine.get("path"))
+        require_equal(
+            "AI engine hash", effective.get("engine_sha256"),
+            expected_engine.get("engine_sha256"),
+        )
     if effective.get("git_dirty") is not False:
         experimental.append("deployment Git state was dirty or unavailable")
     return list(dict.fromkeys(invalid)), list(dict.fromkeys(experimental))
@@ -722,7 +813,8 @@ class Bench:
     """
 
     def __init__(self, launch, host_state, store_dir, host_name=None,
-                 quiet=None, read_records=None, host_identity=None, sensitive_values=None):
+                 quiet=None, read_records=None, host_identity=None, sensitive_values=None,
+                 operation_lease=None):
         self._launch = launch
         self._host_state = host_state
         # (begin, end) for suspending this host's live stream, and a reader for the finished run
@@ -734,6 +826,8 @@ class Bench:
         self._host_identity = host_identity or (
             lambda hid: {"device_uuid": f"host-id:{hid}", "name": self._host_name(hid)})
         self._sensitive_values = sensitive_values or (lambda: ())
+        self._operation_lease = operation_lease
+        self._active_operation_lease = None
         self.dir = Path(store_dir)
         self._lock = threading.Lock()
         self._captures = {}        # host_id -> Capture, armed. Read lock-free by the reader.
@@ -751,17 +845,43 @@ class Bench:
     def _load(self):
         label_v = 1
         loaded_unified = False
-        try:
-            saved = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
-            if int(saved.get("schema_version", 0)) != STORE_SCHEMA_VERSION:
-                raise ValueError("unsupported benchmark state schema")
-            self.queue = {int(k): v for k, v in saved.get("queue", {}).items()}
-            self.results = list(saved.get("results") or [])
-            self._next_id = int(saved.get("next_id", 1))
-            label_v = int(saved.get("label_v", 1))
-            loaded_unified = True
-        except (OSError, ValueError, TypeError):
-            pass
+        state_path = self.dir / "state.json"
+        backup_path = self.dir / "state.json.bak"
+        state_present = state_path.exists() or backup_path.exists()
+        legacy_present = ((self.dir / "queue.json").exists()
+                          or (self.dir / "results.json").exists())
+        for candidate in (state_path, backup_path):
+            try:
+                saved = json.loads(candidate.read_text(encoding="utf-8"))
+                if int(saved.get("schema_version", 0)) != STORE_SCHEMA_VERSION:
+                    raise ValueError("unsupported benchmark state schema")
+                if not isinstance(saved.get("queue", {}), dict) or not isinstance(
+                        saved.get("results", []), list):
+                    raise ValueError("benchmark state queue/results have invalid types")
+                candidate_queue = {int(k): v for k, v in saved.get("queue", {}).items()}
+                candidate_results = list(saved.get("results") or [])
+                if (any(not isinstance(experiments, list)
+                        or any(not isinstance(experiment, dict) for experiment in experiments)
+                        for experiments in candidate_queue.values())
+                        or any(not isinstance(row, dict) for row in candidate_results)):
+                    raise ValueError("benchmark state contains malformed experiment/result rows")
+                self.queue = candidate_queue
+                self.results = candidate_results
+                self._next_id = int(saved.get("next_id", 1))
+                label_v = int(saved.get("label_v", 1))
+                loaded_unified = True
+                if candidate == backup_path:
+                    # Restore a known-good commit boundary before any migration save can rotate a
+                    # corrupt current file over the recovery generation.
+                    _atomic_write(state_path, candidate.read_bytes())
+                break
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+        if state_present and not loaded_unified:
+            raise RuntimeError(
+                f"benchmark state and backup are unreadable in {self.dir}; refusing to replace "
+                "them with an empty generation"
+            )
         try:
             if loaded_unified:
                 raise FileNotFoundError
@@ -781,10 +901,14 @@ class Bench:
                 self.results = []
         identity_changed = self._migrate_identities()
         request_changed = self._migrate_run_requests()
-        if label_v < LABEL_VERSION:
+        # Importing the dashboard must not create an empty, registry-hash-namespaced results
+        # directory. Persist on the first mutation, or when an existing legacy generation really
+        # needs migration. This also keeps repeated test/import probes from polluting results/.
+        persisted_generation = state_present or legacy_present
+        if persisted_generation and label_v < LABEL_VERSION:
             self._strip_baked_host_names()
             self._save()
-        elif identity_changed or request_changed or not loaded_unified:
+        elif identity_changed or request_changed or (legacy_present and not loaded_unified):
             self._save()
 
     def _identity(self, host_id):
@@ -879,18 +1003,27 @@ class Bench:
         return 0
 
     def _save(self):
-        try:
-            self.dir.mkdir(parents=True, exist_ok=True)
-            q = {"queue": {str(k): v for k, v in self.queue.items()},
-                 "next_id": self._next_id, "label_v": LABEL_VERSION}
-            unified = dict(q, schema_version=STORE_SCHEMA_VERSION, results=self.results)
-            # state.json is the transaction boundary. The two legacy files are compatibility
-            # mirrors only; a crash between them cannot create a mixed generation on next load.
-            _atomic_write(self.dir / "state.json", json.dumps(unified, indent=1) + "\n")
-            _atomic_write(self.dir / "queue.json", json.dumps(q, indent=1) + "\n")
-            _atomic_write(self.dir / "results.json", json.dumps(self.results, indent=1) + "\n")
-        except OSError as exc:
-            print(f"[bench] could not persist to {self.dir}: {exc}", flush=True)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        q = {"queue": {str(k): v for k, v in self.queue.items()},
+             "next_id": self._next_id, "label_v": LABEL_VERSION}
+        unified = dict(q, schema_version=STORE_SCHEMA_VERSION, results=self.results)
+        # state.json is the transaction boundary. Preserve the prior complete generation first;
+        # failure of either operation propagates so callers never report an in-memory-only change.
+        state_path = self.dir / "state.json"
+        if state_path.is_file():
+            _atomic_write(self.dir / "state.json.bak", state_path.read_bytes())
+        _atomic_write(state_path, json.dumps(unified, indent=1) + "\n")
+        # Compatibility mirrors are not commit boundaries. Warn if one fails after state.json has
+        # committed; turning that into an API failure would falsely imply the durable mutation did
+        # not happen.
+        for path, payload in (
+            (self.dir / "queue.json", json.dumps(q, indent=1) + "\n"),
+            (self.dir / "results.json", json.dumps(self.results, indent=1) + "\n"),
+        ):
+            try:
+                _atomic_write(path, payload)
+            except OSError as exc:
+                print(f"[bench] compatibility mirror {path.name} failed: {exc}", flush=True)
 
     # -- registry ------------------------------------------------------------------------------
 
@@ -930,6 +1063,7 @@ class Bench:
         except (TypeError, ValueError) as exc:
             raise ValueError("repeats and samples must be integers") from exc
         with self._lock:
+            before_queue, before_next = copy.deepcopy(self.queue), self._next_id
             exp = {
             "id": self._next_id,
             # AUTO-LABELLED POINTS STORE NO NAME, ONLY A NUMBER.
@@ -960,7 +1094,11 @@ class Bench:
             }
             self._next_id += 1
             self.queue.setdefault(host_id, []).append(exp)
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                self.queue, self._next_id = before_queue, before_next
+                raise
         return exp
 
     def _belongs_to_current(self, host_id, obj):
@@ -989,6 +1127,7 @@ class Bench:
         register another point; that is what the queue is for.
         """
         with self._lock:
+            before_queue = copy.deepcopy(self.queue)
             if self.run and self.run.get("active"):
                 return False, "a benchmark is running"
             if any(r.get("experiment_id") == exp_id and r.get("host_id") == host_id
@@ -1017,28 +1156,66 @@ class Bench:
                 if samples is not None:
                     e["samples"] = max(100, min(50000, int(samples))) if int(samples) else \
                         DEFAULT_SAMPLES
-                self._save()
+                try:
+                    self._save()
+                except OSError:
+                    self.queue = before_queue
+                    raise
                 return True, ""
             return False, f"no experiment {exp_id} on host {host_id}"
 
     def unregister(self, host_id, exp_id):
         with self._lock:
+            before = copy.deepcopy(self.queue)
             self.queue[host_id] = [e for e in self.queue.get(host_id, [])
                                    if e["id"] != exp_id or not self._belongs_to_current(host_id, e)]
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                self.queue = before
+                raise
 
     def clear_queue(self, host_id):
         with self._lock:
+            before = copy.deepcopy(self.queue)
             self.queue[host_id] = [e for e in self.queue.get(host_id, [])
                                    if not self._belongs_to_current(host_id, e)]
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                self.queue = before
+                raise
 
     def clear_results(self, host_id=None):
         with self._lock:
+            before = copy.deepcopy(self.results)
             self.results = [r for r in self.results
                             if host_id is not None and
                             (r["host_id"] != host_id or not self._belongs_to_current(host_id, r))]
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                self.results = before
+                raise
+            retained = {rel for row in self.results for rel in (row.get("raw_files") or [])}
+            removed = {rel for row in before for rel in (row.get("raw_files") or [])}
+            self._purge_raw_files(removed - retained)
+
+    def _purge_raw_files(self, relative_paths):
+        raw_root = (self.dir / "raw").resolve()
+        for rel in relative_paths:
+            path = Path(str(rel))
+            if path.is_absolute() or not path.parts or path.parts[0] != "raw" or ".." in path.parts:
+                print(f"[bench] refusing unsafe raw artifact path during cleanup: {rel!r}",
+                      flush=True)
+                continue
+            target = (self.dir / path).resolve()
+            try:
+                target.relative_to(raw_root)
+                target.unlink(missing_ok=True)
+            except (OSError, ValueError) as exc:
+                print(f"[bench] could not remove unreferenced raw artifact {rel}: {exc}",
+                      flush=True)
 
     # -- capture hookup ------------------------------------------------------------------------
 
@@ -1085,11 +1262,43 @@ class Bench:
             if not points:
                 return False, ("none of the selected experiments are still registered"
                                if wanted is not None else "no experiments registered")
+            expected_identities = {}
+            for host_id, exp, _repeat in points:
+                expected_identities.setdefault(host_id, exp.get("device_uuid"))
+            if self._operation_lease is not None:
+                try:
+                    lease = self._operation_lease(sorted({point[0] for point in points}))
+                    lease.__enter__()
+                    self._active_operation_lease = lease
+                    changed = [
+                        host_id for host_id, expected_uuid in expected_identities.items()
+                        if expected_uuid != self._identity(host_id).get("device_uuid")
+                    ]
+                    if changed:
+                        lease.__exit__(None, None, None)
+                        self._active_operation_lease = None
+                        return False, (
+                            "benchmark target identity changed while acquiring its operation "
+                            f"lease: {changed}; review and re-register the point"
+                        )
+                except Exception as exc:  # an external lease refusal is a normal conflict
+                    if self._active_operation_lease is not None:
+                        self._active_operation_lease.__exit__(None, None, None)
+                        self._active_operation_lease = None
+                    return False, str(exc)
             self.run = {"active": True, "host_id": points[0][0], "total": len(points), "index": 0,
                         "point": None, "repeat": 0, "phase": "starting", "captured": 0,
                         "target": 0, "started_at": time.time(), "message": "", "batch": []}
         self._stop.clear()
-        threading.Thread(target=self._drive, args=(points,), daemon=True).start()
+        try:
+            threading.Thread(target=self._drive, args=(points,), daemon=True).start()
+        except Exception:
+            if self._active_operation_lease is not None:
+                self._active_operation_lease.__exit__(*sys.exc_info())
+                self._active_operation_lease = None
+            with self._lock:
+                self.run = None
+            raise
         return True, ""
 
     def stop(self):
@@ -1142,10 +1351,15 @@ class Bench:
                 except Exception:  # noqa: BLE001 - a failed stop must not lose the results
                     import traceback
                     traceback.print_exc()
-            with self._lock:
-                if self.run:
-                    self.run["active"] = False
-                self._save()
+            try:
+                with self._lock:
+                    if self.run:
+                        self.run["active"] = False
+                    self._save()
+            finally:
+                if self._active_operation_lease is not None:
+                    self._active_operation_lease.__exit__(None, None, None)
+                    self._active_operation_lease = None
 
     def _drive_inner(self, points, primed):
         dead = set()   # hosts whose priming failed; their remaining points are skipped
@@ -1528,9 +1742,22 @@ class Bench:
         row["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
         with self._lock:
             self.results.append(row)
+            batch = None
             if self.run:
-                self.run.setdefault("batch", []).append(row)
-            self._save()
+                batch = self.run.setdefault("batch", [])
+                batch.append(row)
+            try:
+                self._save()
+            except OSError:
+                self.results.pop()
+                if batch is not None:
+                    batch.pop()
+                for rel in row["raw_files"]:
+                    try:
+                        (self.dir / rel).unlink()
+                    except OSError:
+                        pass
+                raise
 
     def _record_failure(self, host_id, exp, repeat, why, state_at_failure=None):
         st = state_at_failure or {}
@@ -1556,26 +1783,49 @@ class Bench:
             row["qualification"], row["qualification_reasons"] = qualify_result(row)
             row["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
             self.results.append(row)
+            batch = None
             if self.run:
-                self.run.setdefault("batch", []).append(row)
-            self._save()
+                batch = self.run.setdefault("batch", [])
+                batch.append(row)
+            try:
+                self._save()
+            except OSError:
+                self.results.pop()
+                if batch is not None:
+                    batch.pop()
+                raise
 
     def _persist_raw(self, run_id, roles):
-        """Persist quiet-capture raw v3 records locally and return relative artifact paths."""
+        """Persist one complete quiet-capture raw generation or fail without partial files."""
         if not roles:
             return []
         token = hashlib.sha256(str(run_id or time.time_ns()).encode()).hexdigest()[:24]
-        paths = []
-        for role, records in roles.items():
+        prepared = []
+        for role, records in sorted(roles.items()):
             if not records:
                 continue
+            if not re.fullmatch(r"[a-z0-9_-]{1,32}", str(role)):
+                raise OSError(f"unsafe raw-evidence role {role!r}")
             try:
                 payload = b"".join(metrics_wire.RECORD.pack(*r) for r in records)
-                rel = Path("raw") / f"{token}-{role}-wire-v{metrics_wire.VERSION}.bin"
+            except struct.error as exc:
+                raise OSError(
+                    f"could not encode raw records for {run_id} role {role}: {exc}"
+                ) from exc
+            rel = Path("raw") / f"{token}-{role}-wire-v{metrics_wire.VERSION}.bin"
+            prepared.append((rel, payload))
+        paths = []
+        try:
+            for rel, payload in prepared:
                 _atomic_write(self.dir / rel, payload)
                 paths.append(str(rel).replace(os.sep, "/"))
-            except (OSError, struct.error) as exc:
-                print(f"[bench] could not persist raw records for {run_id}: {exc}", flush=True)
+        except OSError:
+            for rel in paths:
+                try:
+                    (self.dir / rel).unlink()
+                except OSError:
+                    pass
+            raise
         return paths
 
     # -- views ---------------------------------------------------------------------------------
@@ -1762,6 +2012,7 @@ class Bench:
             run_sidecars.append(name)
 
         copied_raw = []
+        bundle_bytes = sum(len(data) for data in files.values())
         for row in rows:
             for rel in row.get("raw_files") or []:
                 candidate = (self.dir / rel).resolve()
@@ -1770,8 +2021,15 @@ class Bench:
                 except ValueError:
                     continue
                 if candidate.is_file():
+                    size = candidate.stat().st_size
+                    if size > MAX_BUNDLE_RAW_FILE_BYTES:
+                        raise ValueError(
+                            f"raw evidence file {candidate.name} exceeds the 32 MiB bundle limit")
+                    if bundle_bytes + size > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                        raise ValueError("result bundle exceeds the 256 MiB uncompressed limit")
                     name = "raw/" + candidate.name
                     files[name] = candidate.read_bytes()
+                    bundle_bytes += size
                     copied_raw.append(name)
         manifest = {
             "schema": "determinism-lab/result-bundle/v1",

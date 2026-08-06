@@ -64,18 +64,15 @@ enum KnobBit : uint8_t {
 // decomposable. t1-t0 crosses source/host clocks and is not promoted by PTP evidence alone.
 struct MetricsRecord {
     uint64_t frame_idx; // HSB frame number (or local counter)
-    int64_t t0_ns; // FPGA clock: frame start
+    int64_t t0_ns; // source timestamp per sidecar; HSB FPGA, synthetic host projection, or absent
     int64_t t1_ns; // HOST clock: repository post-receiver observation boundary
     int64_t tf_ns; // HOST clock: after async frame-preparation enqueue; 0 = not measured
-    int64_t t2_ns; // HOST clock: after critical-branch result ready
+    int64_t t2_ns; // HOST point; synchronized result only when sidecar result_sync is true
     int64_t ai_ns; // accepted-work AI duration in AI-only stream; always 0 in critical records
     uint64_t aux; // (drops << 32) | roi_result_bits
-    // v3. FPGA clock: when the bridge emitted the end-of-frame metadata block. Same clock as t0,
-    // so tm - t0 is a drift-free, same-FPGA-clock Sensor Readout duration. It also makes the
-    // cross-domain difference (t1 - tm) visible as clock/event evidence; either sign is possible
-    // across domains and is not itself a latency or a structural ordering failure. It was decoded but
-    // discarded before v3, printed only to a console line, which is why an impossible negative
-    // split survived a full day of measurement without anyone seeing it. 0 = not supplied.
+    // v3 source payload timestamp per sidecar. On HSB it is the FPGA end-of-frame metadata stamp
+    // and tm-t0 is same-FPGA-clock Sensor Readout. Synthetic uses a projected host producer point;
+    // V4L2 supplies 0. Cross-domain t1-tm is clock/event evidence, not latency or an ordering rule.
     int64_t tm_ns;
 };
 static_assert(sizeof(MetricsRecord) == 64, "MetricsRecord must be 64 bytes");

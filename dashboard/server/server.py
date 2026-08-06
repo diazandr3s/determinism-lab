@@ -22,13 +22,14 @@ The routes:
 
     GET  /                    the single-file UI
     GET  /stream              server-sent events, one snapshot at 15 Hz
-    GET  /benchmark/export    CSV or JSON of benchmark results
+    POST /benchmark/export    token-protected CSV, JSON, or bounded evidence bundle
     POST /control             start / restart / stop the app, toggle the desktop
     POST /benchmark           register, run and clear experiments
     POST /hosts               the device registry: probe, add, rename, remove
 """
 
 import argparse
+import contextlib
 import hmac
 import json
 import math
@@ -37,11 +38,18 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# ``labctl dashboard`` and field runbooks execute this file directly. Resolve repository imports
+# from the file location, independent of the caller's working directory.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import collector
 import control
@@ -53,6 +61,8 @@ from labctl.request_schema import (
     validate_benchmark_counts,
     validate_benchmark_label,
 )
+from labctl.errors import ValidationError
+from labctl.registry import DeviceOperationLease
 # Imported by name so the handler body reads the way it did when this was one file. These are
 # collector's singletons -- the live host table, the shared lock, the per-host state, the
 # benchmark driver -- and the server only reads them.
@@ -60,8 +70,46 @@ from collector import BENCH, HOSTS, WEB_DIR, _lock, launch, snapshot, state
 
 MAX_REQUEST_BYTES = 1024 * 1024
 SESSION_TOKEN = secrets.token_urlsafe(32)
-TEST_MODE = os.environ.get("DETERMINISM_LAB_TEST_MODE") == "1"
+HTTP_PORT = 8000
+# The bypass exists only for an imported in-process unit-test handler. A field user invoking
+# this file directly must never inherit a developer shell variable that disables Host, Origin,
+# and session-token checks.
+TEST_MODE = (__name__ != "__main__"
+             and os.environ.get("DETERMINISM_LAB_TEST_MODE") == "1")
 _HOST_MUTATION_LEASE = threading.RLock()
+
+
+@contextlib.contextmanager
+def _device_operation_lease(host_ids):
+    """Lease immutable identities and reject a recycled host slot after acquisition."""
+    profiles = platform_profile.profiles()
+    expected = {host_id: profiles[host_id] for host_id in host_ids if host_id in profiles}
+    if len(expected) != len(set(host_ids)):
+        raise ValidationError("one or more target hosts are no longer registered")
+    keys = []
+    for profile in expected.values():
+        keys.append("device-uuid:" + profile.device_uuid)
+        if profile.target_fingerprint_sha256:
+            keys.append("target-fingerprint:" + profile.target_fingerprint_sha256)
+    with DeviceOperationLease(platform_profile.REGISTRY_PATH, keys):
+        current = platform_profile.profiles()
+        for host_id, prior in expected.items():
+            if (host_id not in current
+                    or current[host_id].device_uuid != prior.device_uuid):
+                raise ValidationError(
+                    f"host {host_id} changed physical identity while waiting for its lease")
+        yield expected
+
+
+def _alias_operation_lease(entries, alias):
+    entry = next((item for item in entries if item.alias.casefold() == alias.casefold()), None)
+    keys = (["device-uuid:" + entry.device_uuid]
+            if entry else ["unregistered-target:" + alias.casefold()])
+    if entry and entry.target_fingerprint_sha256:
+        keys.append("target-fingerprint:" + entry.target_fingerprint_sha256)
+    return DeviceOperationLease(platform_profile.REGISTRY_PATH, keys)
+
+
 def load_catalog():
     """Load the canonical descriptor and reproducibility lock in their public API shape."""
     return descriptor_catalog.load_artifacts()
@@ -190,6 +238,36 @@ def _validated_host_updates(body):
     return updates
 
 
+def _invalidate_readiness_for_host_updates(entry, changed_fields):
+    """Fail closed when identity, platform, or source facts change.
+
+    A display-name edit is metadata-only.  Every other editable field can change the machine or
+    the measurement contract and must not inherit an earlier green readiness badge.
+    """
+    changed_fields = set(changed_fields)
+    if not changed_fields or changed_fields == {"name"}:
+        return
+    entry.setup_complete = False
+    if changed_fields & {"alias", "family"}:
+        reason = ("SSH target changed; re-onboard to verify the bound physical target"
+                  if "alias" in changed_fields
+                  else "platform family changed; re-onboard with the reviewed platform profile")
+        entry.readiness = {"status": "not_started", "stale_reason": reason}
+        return
+
+    readiness = dict(entry.readiness or {})
+    for key in (
+        "source_probe", "selected_source", "source_evidence", "qualification_scope",
+        "ptp", "source_clean", "application_data", "last_valid_run",
+    ):
+        readiness.pop(key, None)
+    readiness.update({
+        "status": "needs_setup",
+        "stale_reason": "source or cabling settings changed; probe again before measuring",
+    })
+    entry.readiness = readiness
+
+
 def _parse_hosts_arg(value):
     """Argparse type for a strict comma-separated host-id filter."""
     if value == "":
@@ -227,6 +305,16 @@ def _benchmark_active():
     return bool(isinstance(run, dict) and run.get("active"))
 
 
+def _valid_http_host(value):
+    """Reject DNS-rebinding and authority-confusion shapes before serving any route."""
+    if not isinstance(value, str):
+        return False
+    allowed = {f"localhost:{HTTP_PORT}", f"127.0.0.1:{HTTP_PORT}"}
+    if HTTP_PORT == 80:
+        allowed.update({"localhost", "127.0.0.1"})
+    return value.strip().casefold() in allowed
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -241,13 +329,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ("/control", "/benchmark", "/hosts"):
+        if not TEST_MODE and not _valid_http_host(self.headers.get("Host")):
+            return self._json({"ok": False, "error": "request Host is not this loopback server"}, 403)
+        if self.path not in ("/control", "/benchmark", "/benchmark/export", "/hosts", "/logs"):
             self.send_error(404)
             return
         if not TEST_MODE:
             origin = self.headers.get("Origin", "")
             parsed = urllib.parse.urlparse(origin)
-            if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            origin_port = parsed.port if parsed.port is not None else 80
+            if (parsed.scheme != "http"
+                    or parsed.hostname not in ("localhost", "127.0.0.1")
+                    or origin_port != HTTP_PORT):
                 return self._json({"ok": False, "error": "mutating requests require a loopback Origin"}, 403)
             supplied = self.headers.get("X-Determinism-Token", "")
             if not supplied or not hmac.compare_digest(supplied, SESSION_TOKEN):
@@ -267,6 +360,12 @@ class Handler(BaseHTTPRequestHandler):
         return self._dispatch_post(body)
 
     def _dispatch_post(self, body):
+        if self.path == "/benchmark/export":
+            # Bundle construction snapshots rows and then reads their bounded raw-evidence files.
+            # Serialize it with result clearing/host edits so those files cannot disappear between
+            # the snapshot and read. Background capture append remains isolated by Bench._lock.
+            with _HOST_MUTATION_LEASE:
+                return self._serve_export(body)
         if self.path == "/hosts":
             with _HOST_MUTATION_LEASE:
                 if _benchmark_active():
@@ -286,7 +385,19 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._json({"ok": False, "error": str(exc)}, 400)
         if self.path == "/benchmark":
-            return self._benchmark(host_id, body)
+            with _HOST_MUTATION_LEASE:
+                try:
+                    return self._benchmark(host_id, body)
+                except OSError as exc:
+                    return self._json({
+                        "ok": False,
+                        "error": f"benchmark state could not be persisted: {exc}",
+                    }, 507)
+                except ValidationError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 409)
+        if self.path == "/logs":
+            with _HOST_MUTATION_LEASE:
+                return self._logs(host_id, body)
         with _HOST_MUTATION_LEASE:
             if _benchmark_active():
                 return self._json({
@@ -294,7 +405,13 @@ class Handler(BaseHTTPRequestHandler):
                     "error": ("host controls are locked while a benchmark is active; use the "
                               "benchmark Stop action so capture cleanup remains coordinated"),
                 }, 409)
-            return self._control(host_id, action, body)
+            if host_id not in HOSTS:
+                return self._control(host_id, action, body)
+            try:
+                with _device_operation_lease([host_id]):
+                    return self._control(host_id, action, body)
+            except ValidationError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 409)
 
     def _control(self, host_id, action, body):
         """Execute one accepted manual host mutation while the shared lease is held."""
@@ -307,7 +424,27 @@ class Handler(BaseHTTPRequestHandler):
             if "enabled" in body and not isinstance(body["enabled"], bool):
                 return self._json({"ok": False, "error": "enabled must be a boolean"}, 400)
             want_on = bool(body.get("enabled", True))
-            cmd = ("sudo systemctl start gdm" if want_on else "sudo systemctl stop gdm")
+            device = platform_profile.PROFILES.get(host_id)
+            fingerprint = str(
+                getattr(device, "target_fingerprint_sha256", "") or ""
+            )
+            if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+                return self._json({
+                    "ok": False,
+                    "error": "device has no bound target fingerprint; re-run labctl onboard",
+                }, 409)
+            lifecycle = ("sudo -n systemctl start gdm" if want_on
+                         else "sudo -n systemctl stop gdm")
+            cmd = (
+                "machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]'); "
+                "product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null "
+                "| tr -d '[:space:]'); "
+                "actual=$(printf 'machine-id=%s\\nproduct-uuid=%s\\n' "
+                '"$machine_id" "$product_uuid" | sha256sum | cut -d\' \' -f1); '
+                f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{fingerprint}\" ] || "
+                "{ echo 'target fingerprint mismatch; refusing graphics mutation' >&2; exit 42; }; "
+                + lifecycle
+            )
             try:
                 alias = control.validate_ssh_target(alias)
                 result = subprocess.run(
@@ -358,20 +495,26 @@ class Handler(BaseHTTPRequestHandler):
             # Ask the machine what it is, so the operator does not have to know our vocabulary.
             # Read-only and safe against a box that is off or unreachable: an unknown family is a
             # perfectly good answer, and the host is still usable with K3 disabled.
-            alias = str(body.get("alias", ""))
+            alias = body.get("alias", "")
             families = [{"slug": s, "label": f.label}
                         for s, f in sorted(platform_profile.FAMILIES.items(),
                                            key=lambda kv: kv[1].label)]
-            if not alias:
+            if alias == "":
                 # No address: the caller just wants the family list, which is what the Settings
                 # dropdown needs before anyone has typed anything.
                 return self._json({"ok": True, "reachable": None, "probe": {},
                                    "family": None, "families": families})
             try:
+                if type(alias) is not str:
+                    raise ValueError("alias must be a string")
                 alias = control.validate_ssh_target(alias)
             except ValueError as exc:
                 return self._json({"ok": False, "error": str(exc), "families": families}, 400)
-            rc, fields = control.ssh_probe(alias)
+            try:
+                with _alias_operation_lease(entries, alias):
+                    rc, fields = control.ssh_probe(alias)
+            except ValidationError as exc:
+                return self._json({"ok": False, "error": str(exc), "families": families}, 409)
             fam = platform_profile.recognise(fields) if rc == 0 else None
             return self._json({
                 "ok": rc == 0, "reachable": rc == 0,
@@ -383,22 +526,28 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if op == "add":
-            alias = str(body.get("alias", ""))
-            name = str(body.get("name", "") or alias).strip()
-            family = str(body.get("family", "")).strip()
-            if not alias:
-                return self._json({"ok": False, "error": "no address given"}, 400)
-            if not 1 <= len(name) <= 60:
-                return self._json({"ok": False,
-                                   "error": "name must be between 1 and 60 characters"}, 400)
-            if family not in ("", "auto", "unknown") and family not in platform_profile.FAMILIES:
-                return self._json({"ok": False,
-                                   "error": "family must be a catalogued platform family or unknown"},
-                                  400)
             try:
-                alias = control.validate_ssh_target(alias)
+                alias_value = body.get("alias", "")
+                if type(alias_value) is not str or not alias_value:
+                    raise ValueError("alias must be a non-empty string")
+                name_value = body.get("name", "")
+                if name_value in (None, ""):
+                    name_value = alias_value
+                candidate = {
+                    "alias": alias_value,
+                    "name": name_value,
+                    "family": body.get("family", ""),
+                    "source": body.get("source", "sim"),
+                    "hsb_ip": body.get("hsb_ip", ""),
+                }
+                if body.get("expander") not in (None, ""):
+                    candidate["expander"] = body["expander"]
+                validated = _validated_host_updates(candidate)
             except ValueError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
+            alias = validated["alias"]
+            name = validated["name"]
+            family = validated["family"]
 
             # ALREADY IN THE LAB? Compare RESOLVED addresses, not the strings that were typed.
             # "mini" and "192.0.2.143" are the same machine, and the registry stores whichever
@@ -420,24 +569,18 @@ class Handler(BaseHTTPRequestHandler):
             # inheriting another platform's SM geometry on the strength of a shared word.
             probe = {}
             if family in ("", "auto", "unknown"):
-                rc, probe = control.ssh_probe(alias)
+                try:
+                    with _alias_operation_lease(entries, alias):
+                        rc, probe = control.ssh_probe(alias)
+                except ValidationError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 409)
                 family = (platform_profile.recognise(probe) or "") if rc == 0 else ""
             # Keep what the board called itself even when we recognised it: it is the display name
             # for a platform we do NOT know, and the tooltip's corroboration for one we do.
             reported = (probe.get("product") or probe.get("model") or "")[:120]
-            source = str(body.get("source", "sim"))
-            if source not in ("roce", "v4l2", "sim"):
-                return self._json({"ok": False, "error": "source must be roce, v4l2, or sim"}, 400)
-            ip = str(body.get("hsb_ip", "")).strip()
-            if ip and not _looks_like_ipv4(ip):
-                return self._json({"ok": False, "error": "hsb_ip must be an IPv4 address"}, 400)
-            try:
-                expander = (int(body["expander"])
-                            if str(body.get("expander", "")).strip() != "" else None)
-            except (TypeError, ValueError):
-                return self._json({"ok": False, "error": "expander must be an integer"}, 400)
-            if expander is not None and not 0 <= expander <= 7:
-                return self._json({"ok": False, "error": "expander must be between 0 and 7"}, 400)
+            source = validated["source"]
+            ip = validated.get("hsb_ip")
+            expander = validated.get("expander")
             try:
                 def add_entry(current):
                     duplicate, address = _duplicate_host(current, alias)
@@ -452,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("the v3 wire format has no free host IDs")
                     entry = platform_profile.HostEntry(
                         host_id=host_id, name=name, alias=alias, family=family,
-                        reported_product=reported, source=source, hsb_ip=(ip or None),
+                        reported_product=reported, source=source, hsb_ip=ip,
                         expander=expander)
                     current.append(entry)
                     return entry
@@ -483,13 +626,19 @@ class Handler(BaseHTTPRequestHandler):
                 host_id = _body_host_id(body)
             except ValueError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
+            expected = by_id.get(host_id)
+            if expected is None:
+                return self._json({"ok": False, "error": f"no host {host_id}"}, 404)
+            expected_uuid = expected.device_uuid
             try:
                 updates = _validated_host_updates(body)
 
                 def update_entry(current):
-                    entry = next((item for item in current if item.host_id == host_id), None)
+                    entry = next((item for item in current
+                                  if item.device_uuid == expected_uuid), None)
                     if entry is None:
-                        raise LookupError(f"no host {host_id}")
+                        raise LookupError(
+                            f"host {host_id} changed identity while waiting for its lease")
                     if "alias" in updates:
                         duplicate, address = _duplicate_host(
                             current, updates["alias"], exclude_host_id=host_id)
@@ -497,14 +646,22 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError(
                                 f"{address} is already host {duplicate.host_id} "
                                 f'("{duplicate.name}", registered as "{duplicate.alias}")')
+                    changed = {
+                        key for key, value in updates.items() if getattr(entry, key) != value
+                    }
                     for key, value in updates.items():
                         setattr(entry, key, value)
+                    _invalidate_readiness_for_host_updates(entry, changed)
                     return entry
 
-                platform_profile.mutate_registry(update_entry)
+                keys = ["device-uuid:" + expected_uuid]
+                if expected.target_fingerprint_sha256:
+                    keys.append("target-fingerprint:" + expected.target_fingerprint_sha256)
+                with DeviceOperationLease(platform_profile.REGISTRY_PATH, keys):
+                    platform_profile.mutate_registry(update_entry)
             except LookupError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 404)
-            except (RuntimeError, ValueError) as exc:
+            except (RuntimeError, ValueError, ValidationError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
             # A connection-coordinate change gives the watcher a new identity; the old tail exits
             # and this starts the replacement immediately. Other edits must not start workers in
@@ -563,18 +720,27 @@ class Handler(BaseHTTPRequestHandler):
                 host_id = _body_host_id(body)
             except ValueError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
+            expected = by_id.get(host_id)
+            if expected is None:
+                return self._json({"ok": False, "error": f"no host {host_id}"}, 404)
+            expected_uuid = expected.device_uuid
             try:
                 def remove_entry(current):
                     index = next((i for i, entry in enumerate(current)
-                                  if entry.host_id == host_id), None)
+                                  if entry.device_uuid == expected_uuid), None)
                     if index is None:
-                        raise LookupError(f"no host {host_id}")
+                        raise LookupError(
+                            f"host {host_id} changed identity while waiting for its lease")
                     return current.pop(index)
 
-                platform_profile.mutate_registry(remove_entry)
+                keys = ["device-uuid:" + expected_uuid]
+                if expected.target_fingerprint_sha256:
+                    keys.append("target-fingerprint:" + expected.target_fingerprint_sha256)
+                with DeviceOperationLease(platform_profile.REGISTRY_PATH, keys):
+                    platform_profile.mutate_registry(remove_entry)
             except LookupError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 404)
-            except RuntimeError as exc:
+            except (RuntimeError, ValidationError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, 409)
             with _lock:
                 state.pop(host_id, None)
@@ -585,6 +751,14 @@ class Handler(BaseHTTPRequestHandler):
     def _benchmark(self, host_id, body):
         """Registry + driver control. One endpoint, an `action` field, same shape as /control."""
         action = body.get("action", "")
+        if action in {
+            "register", "update_exp", "unregister", "clear_queue", "clear_results",
+            "clear_results_all",
+        } and _benchmark_active():
+            return self._json({
+                "ok": False,
+                "error": "benchmark queue/results are immutable while a run is active",
+            }, 409)
         # Whole-lab actions come first, because they are not addressed to a host. The Experiments
         # page drives every device at once, so it has no host_id to send -- rejecting these on the
         # host check below would 400 the only button on that page.
@@ -626,8 +800,9 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("samples", BENCHMARK_DEFAULT_SAMPLES),
                 )
                 label = validate_benchmark_label(body.get("label", ""))
-                exp = BENCH.register(host_id, config, label,
-                                     repeats, samples)
+                with _device_operation_lease([host_id]):
+                    exp = BENCH.register(host_id, config, label,
+                                         repeats, samples)
             except (TypeError, ValueError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
             return self._json({"ok": True, "experiment": exp})
@@ -640,22 +815,26 @@ class Handler(BaseHTTPRequestHandler):
                            if body.get("samples") is not None else None)
                 label = (validate_benchmark_label(body["label"])
                          if body.get("label") is not None else None)
-                ok, err = BENCH.update(host_id, exp_id, label=label,
-                                       repeats=repeats, samples=samples)
+                with _device_operation_lease([host_id]):
+                    ok, err = BENCH.update(host_id, exp_id, label=label,
+                                           repeats=repeats, samples=samples)
             except (TypeError, ValueError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "unregister":
             try:
-                BENCH.unregister(host_id, int(body.get("id", 0)))
+                with _device_operation_lease([host_id]):
+                    BENCH.unregister(host_id, int(body.get("id", 0)))
             except (TypeError, ValueError):
                 return self._json({"ok": False, "error": "id must be an integer"}, 400)
             return self._json({"ok": True})
         if action == "clear_queue":
-            BENCH.clear_queue(host_id)
+            with _device_operation_lease([host_id]):
+                BENCH.clear_queue(host_id)
             return self._json({"ok": True})
         if action == "clear_results":
-            BENCH.clear_results(host_id)
+            with _device_operation_lease([host_id]):
+                BENCH.clear_results(host_id)
             return self._json({"ok": True})
         if action == "run":
             ids = body.get("exp_ids")
@@ -668,16 +847,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": False, "error": "unknown action"}, 400)
 
     def do_GET(self):
+        if not TEST_MODE and not _valid_http_host(self.headers.get("Host")):
+            return self._json({"ok": False, "error": "request Host is not this loopback server"}, 403)
         if self.path in ("/", "/index.html"):
             return self._serve_page()
         if self.path == "/stream":
             return self._serve_stream()
         if self.path.split("?", 1)[0] == "/api/catalog":
             return self._serve_catalog()
-        if self.path.startswith("/benchmark/export"):
-            return self._serve_export()
-        if self.path.startswith("/logs"):
-            return self._serve_logs()
         if (self.path.startswith("/js/") or self.path.startswith("/css/")
                 or self.path.startswith("/vendor/")):
             return self._serve_static(self.path)
@@ -721,20 +898,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": f"catalog is invalid: {exc}"}, 500)
         return self._json({"ok": True, **catalog})
 
-    def _serve_logs(self):
-        """The app's journal on one device, on demand.
+    def _logs(self, host_id, body):
+        """Token-protected, bounded, explicit target log read.
 
-        GET, not part of /stream, and deliberately not polled: the stream carries every host on
-        every tick, and putting a journal read in it would mean an ssh round trip per host per
-        tick -- more load on the machine than the thing being measured. The UI asks for this when
-        someone opens the Logs section or presses Refresh.
+        This is POST because even a response a hostile web origin cannot read would still spawn
+        SSH on the measured target. It is manual and never part of the live stream.
         """
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        try:
-            host_id = int(q.get("host_id", ["0"])[0])
-            lines = int(q.get("lines", ["300"])[0])
-        except ValueError:
-            return self._json({"ok": False, "error": "bad host_id or lines"}, 400)
+        lines = body.get("lines", 300)
+        if type(lines) is not int or not 1 <= lines <= 2000:
+            return self._json({
+                "ok": False, "error": "lines must be an integer between 1 and 2000"
+            }, 400)
         host = HOSTS.get(host_id)
         if not host:
             return self._json({"ok": False, "error": f"unknown host {host_id}"}, 400)
@@ -746,31 +920,44 @@ class Handler(BaseHTTPRequestHandler):
         # Reading the log is cheap now (a tail, not a journalctl), but "cheap" is not "free": it is
         # still an sshd fork on a host that is supposed to be running the app and nothing else, and
         # a benchmark point is 2000 samples whose p99 and max are the output.
-        if BENCH.run and BENCH.run.get("active"):
-            return self._json({"ok": False, "error":
-                               "a benchmark is capturing — the log is not read while measuring. "
-                               "Stop the run, or wait for it to finish."}, 409)
-        return self._json({"ok": True, "text": control.ssh_logs(host[0], lines, host_id)})
+        with _HOST_MUTATION_LEASE:
+            if _benchmark_active():
+                return self._json({"ok": False, "error":
+                                   "a benchmark is capturing — the log is not read while measuring. "
+                                   "Stop the run, or wait for it to finish."}, 409)
+            try:
+                with _device_operation_lease([host_id]) as expected:
+                    profile = expected[host_id]
+                    text = control.ssh_logs(
+                        profile.alias, lines, host_id,
+                        profile.target_fingerprint_sha256 or "")
+            except ValidationError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 409)
+            return self._json({"ok": True, "text": text})
 
-    def _serve_export(self):
-        from urllib.parse import parse_qs, urlparse
-        q = parse_qs(urlparse(self.path).query)
-        try:
-            host_id = int(q["host_id"][0]) if q.get("host_id") else None
-        except (TypeError, ValueError):
-            return self._json({"ok": False, "error": "host_id must be an integer"}, 400)
-        fmt = (q.get("fmt") or ["csv"])[0]
-        if fmt == "bundle":
-            body = BENCH.result_bundle(host_id)
-            ctype, ext = "application/zip", "zip"
-        elif fmt == "json":
-            body = (json.dumps(BENCH.export_rows(host_id), indent=1) + "\n").encode()
-            ctype, ext = "application/json", "json"
-        elif fmt == "csv":
-            body = BENCH.csv(host_id).encode()
-            ctype, ext = "text/csv", "csv"
-        else:
+    def _serve_export(self, request):
+        host_id = request.get("host_id")
+        if host_id is not None and (type(host_id) is not int or not 1 <= host_id <= 255):
+            return self._json({
+                "ok": False, "error": "host_id must be an integer from 1 through 255"
+            }, 400)
+        fmt = request.get("fmt", "csv")
+        if not isinstance(fmt, str):
             return self._json({"ok": False, "error": "fmt must be csv, json, or bundle"}, 400)
+        try:
+            if fmt == "bundle":
+                body = BENCH.result_bundle(host_id)
+                ctype, ext = "application/zip", "zip"
+            elif fmt == "json":
+                body = (json.dumps(BENCH.export_rows(host_id), indent=1) + "\n").encode()
+                ctype, ext = "application/json", "json"
+            elif fmt == "csv":
+                body = BENCH.csv(host_id).encode()
+                ctype, ext = "text/csv", "csv"
+            else:
+                return self._json({"ok": False, "error": "fmt must be csv, json, or bundle"}, 400)
+        except (OSError, ValueError) as exc:
+            return self._json({"ok": False, "error": str(exc)}, 413)
         name = f"determinism-lab-benchmark{'-host' + str(host_id) if host_id else ''}.{ext}"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -828,6 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global HTTP_PORT, BENCH
     # Fail before spawning SSH workers or serving a page. A dangling descriptor reference would
     # otherwise hide controls or label metrics incorrectly while the UI still looked healthy.
     load_catalog()
@@ -855,8 +1043,12 @@ def main():
     ap.add_argument("--hosts", type=_parse_hosts_arg, default=None,
                     help="comma host_ids to pull (default: every host in the registry)")
     args = ap.parse_args()
+    HTTP_PORT = args.http_port
     if args.registry is not None:
         platform_profile.REGISTRY_PATH = args.registry.resolve()
+    # ``labctl dashboard`` seeds the path before import; direct ``server.py --registry`` cannot.
+    # Rebind durable benchmark state after parsing so custom labs never share queues/results.
+    BENCH = collector.configure_benchmark_store()
     control.configure_ssh(
         config_file=args.ssh_config.resolve() if args.ssh_config is not None else None,
         identity_file=args.identity.resolve() if args.identity is not None else None,
@@ -876,20 +1068,40 @@ def main():
     if not wanted:
         print(f"[dashboard] no hosts in {platform_profile.REGISTRY_PATH}. "
               f"Start it anyway and add one from Settings, or delete that file to re-seed.")
-    # Watch whoever is in the registry, and KEEP watching whoever is in the registry. This used to
-    # be a one-shot loop over `wanted`, which made "is this machine watched?" depend on how it was
-    # registered rather than on whether it is: a host added by a dashboard running older code, or
-    # written into the registry by hand, was never picked up, and since `reachable` comes from a
-    # poll only a worker performs, it read "unreachable" indefinitely with nothing to say why.
-    only = set(wanted) if args.hosts is not None else None
-    for hid in wanted:
-        collector.ensure_watched(hid)
-    threading.Thread(target=collector.watch_registry, args=(only,), daemon=True).start()
-    named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
-    print(f"[dashboard] pulling {named or '(none)'} via ssh tail"
-          f"{'' if args.hosts is not None else ' (all hosts in the registry)'}")
-    print(f"[dashboard] open http://localhost:{args.http_port}")
-    ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler).serve_forever()
+    # One dashboard per controller user, across *all* registry paths. Quiet capture is coordinated
+    # in-process; allowing a second dashboard with another registry to tail the same physical
+    # target would silently perturb the first one's benchmark window.
+    instance_lease = DeviceOperationLease(
+        platform_profile.REGISTRY_PATH,
+        ["dashboard-controller-instance"], timeout=0.05)
+    try:
+        instance_lease.__enter__()
+    except ValidationError as exc:
+        ap.error(f"another dashboard is already running for this controller user: {exc}")
+    httpd = None
+    try:
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler)
+        except OSError as exc:
+            ap.error(f"cannot bind 127.0.0.1:{args.http_port}: {exc}")
+
+        # Watch whoever is in the registry, and KEEP watching whoever is in the registry. This
+        # used to be a one-shot loop over `wanted`, which made "is this machine watched?" depend
+        # on how it was registered rather than on whether it is. A host written by an older
+        # dashboard was never picked up and therefore looked unreachable indefinitely.
+        only = set(wanted) if args.hosts is not None else None
+        for hid in wanted:
+            collector.ensure_watched(hid)
+        threading.Thread(target=collector.watch_registry, args=(only,), daemon=True).start()
+        named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
+        print(f"[dashboard] pulling {named or '(none)'} via ssh tail"
+              f"{'' if args.hosts is not None else ' (all hosts in the registry)'}")
+        print(f"[dashboard] open http://127.0.0.1:{args.http_port}")
+        httpd.serve_forever()
+    finally:
+        if httpd is not None:
+            httpd.server_close()
+        instance_lease.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

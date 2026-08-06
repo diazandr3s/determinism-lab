@@ -26,10 +26,14 @@ Zero dependencies (stdlib only).
 """
 
 import json
+import hashlib
+import math
 import os
 import atexit
+import contextlib
 import sys
 import base64
+import binascii
 import queue
 import re
 import signal
@@ -44,6 +48,13 @@ import bench
 import control
 import descriptor_catalog
 import metrics_wire
+
+# Keep direct imports and ``python server.py`` independent of the caller's working directory.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from labctl.errors import ValidationError  # noqa: E402
+from labctl.registry import DeviceOperationLease  # noqa: E402
 
 WINDOW = 2000
 CHART = 600
@@ -71,6 +82,7 @@ _QUIET = set()
 _quiet_lock = threading.Lock()
 _quiet_changed = threading.Condition(_quiet_lock)
 _quiet_ack = defaultdict(set)
+_remote_activity = defaultdict(int)
 
 
 def quiet_begin(host_id, timeout=8.0):
@@ -81,7 +93,8 @@ def quiet_begin(host_id, timeout=8.0):
         _quiet_changed.notify_all()
         deadline = time.monotonic() + timeout
         required = {"critical", "ai"}
-        while not required.issubset(_quiet_ack[host_id]):
+        while (not required.issubset(_quiet_ack[host_id])
+               or _remote_activity.get(host_id, 0) != 0):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 print(f"[host {host_id}] quiet-mode acknowledgement timed out; "
@@ -108,6 +121,45 @@ def _ack_quiet(host_id, component):
         if host_id in _QUIET:
             _quiet_ack[host_id].add(component)
             _quiet_changed.notify_all()
+
+
+def _reserve_remote_activity(host_id):
+    """Atomically refuse new target probes/polls after quiet mode starts."""
+    with _quiet_changed:
+        if host_id in _QUIET:
+            return False
+        _remote_activity[host_id] += 1
+        return True
+
+
+def _release_remote_activity(host_id):
+    with _quiet_changed:
+        remaining = _remote_activity.get(host_id, 0) - 1
+        if remaining > 0:
+            _remote_activity[host_id] = remaining
+        else:
+            _remote_activity.pop(host_id, None)
+        _quiet_changed.notify_all()
+
+
+@contextlib.contextmanager
+def _target_operation_lease(host_id, expected_device_uuid=None):
+    prof = PROFILES.get(host_id)
+    if prof is None:
+        raise ValidationError(f"host {host_id} is no longer registered")
+    if expected_device_uuid is not None and prof.device_uuid != expected_device_uuid:
+        raise ValidationError(f"host {host_id} changed physical identity")
+    keys = ["device-uuid:" + prof.device_uuid]
+    if prof.target_fingerprint_sha256:
+        keys.append("target-fingerprint:" + prof.target_fingerprint_sha256)
+    with DeviceOperationLease(
+            platform_profile.REGISTRY_PATH, keys,
+            owner_token=_dashboard_lease_owner()):
+        current = PROFILES.get(host_id)
+        if current is None or current.device_uuid != prof.device_uuid:
+            raise ValidationError(
+                f"host {host_id} changed physical identity while waiting for its lease")
+        yield current
 
 
 _PIPE_EOF = object()
@@ -164,6 +216,10 @@ class PipeReader:
 # K3 became a silent no-op on that host.
 import platform_profile
 from platform_profile import PROFILES, greenctx_split
+
+def _dashboard_lease_owner():
+    """One explicit re-entrant owner for the dashboard's coordinated worker threads."""
+    return ("dashboard", os.getpid(), str(platform_profile.REGISTRY_PATH.resolve()))
 
 
 class _HostAddrs(dict):
@@ -258,6 +314,18 @@ def _watch_identity(profile):
     return (profile.device_uuid, profile.alias, profile.results_dir)
 
 
+def _worker_device_uuid(identity):
+    return identity[0] if isinstance(identity, tuple) else identity
+
+
+def _worker_state_current(host_id, identity):
+    """Cheap in-process generation check immediately before a worker publishes."""
+    expected = _worker_device_uuid(identity)
+    with _lock:
+        current = state.get(host_id)
+        return bool(current and current.get("_device_uuid") == expected)
+
+
 def host_removed(host_id, device_uuid=None):
     """True once this host is no longer in the registry.
 
@@ -327,6 +395,8 @@ START_GRACE = 60.0  # after a start/restart request, show "starting" until data 
 
 state = defaultdict(
     lambda: {
+        # Bound by ensure_watched. Recycled host IDs must never inherit a prior worker's state.
+        "_device_uuid": None,
         # Drift anchors: the FIRST and most recent (t0, t1) pair of this run. The frequency ratio
         # between the FPGA's clock and the host's is (dt1/dt0) over the longest interval available.
         # This is useful clock-rate evidence; it cannot establish the event semantics needed to
@@ -424,16 +494,17 @@ def stats(vals):
             for k in ("n", "min", "mean", "p50", "p99", "max", "std")}
 
 
-def latest_run(alias, rdir, host_id):
+def latest_run(alias, rdir, host_id, target_fingerprint_sha256=""):
     """Return (bin_path, config_dict) for the newest run on a host, or (None, {})."""
     try:
+        guard = control.target_fingerprint_guard(target_fingerprint_sha256)
         response = subprocess.run(
             control.ssh_argv(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6")
-            + [f"ls -t {rdir}/run_*_host{host_id}.bin 2>/dev/null | head -1"],
+            + [guard + f"ls -t {rdir}/run_*_host{host_id}.bin 2>/dev/null | head -1"],
             capture_output=True, text=True, timeout=12,
         )
         out = response.stdout.strip() if response.returncode == 0 else ""
-    except (subprocess.SubprocessError, OSError):
+    except (subprocess.SubprocessError, OSError, ValueError):
         return None, {}
     if not out:
         return None, {}
@@ -445,7 +516,8 @@ def latest_run(alias, rdir, host_id):
     cfg = {}
     try:
         response = subprocess.run(
-            control.ssh_argv(alias, "-o", "BatchMode=yes") + [f"cat {out[:-4]}.json"],
+            control.ssh_argv(alias, "-o", "BatchMode=yes")
+            + [guard + f"cat {out[:-4]}.json"],
             capture_output=True, text=True, timeout=12,
         )
         js = response.stdout.strip() if response.returncode == 0 else ""
@@ -632,11 +704,15 @@ def validate_sidecar(cfg, host_id, path):
         if type(source_code) is not int or source_code not in metrics_wire.SOURCE_NAMES:
             return "invalid", "invalid wire source code", normalized
         observed = metrics_wire.SOURCE_NAMES[source_code]
-        expected_observed = {"hsb": {"roce", "linux", "coe"},
-                             "v4l2": {"usb"}, "sim": {"sim"}}
-        if observed not in expected_observed[cfg["effective_source"]]:
-            return "invalid", "wire source conflicts with effective source", normalized
-    if cfg.get("gpu_target") is not None and cfg["gpu_target"] not in (1, 2):
+        expected_observed = {
+            ("hsb", "sockets"): "linux", ("hsb", "coe"): "coe",
+            ("hsb", "roce"): "roce", ("v4l2", "v4l2"): "usb",
+            ("sim", "sim"): "sim",
+        }.get((cfg["effective_source"], cfg["transport"]))
+        if observed != expected_observed:
+            return "invalid", "wire source conflicts with effective transport", normalized
+    if cfg.get("gpu_target") is not None and (
+            type(cfg["gpu_target"]) is not int or cfg["gpu_target"] not in (1, 2)):
         return "invalid", "invalid GPU target", normalized
     if not any(cfg.get(key) is None for key in (
             "cuda_mps_requested", "cuda_mps_active", "critical_sms", "load_sms",
@@ -659,9 +735,43 @@ def validate_sidecar(cfg, host_id, path):
                 return "invalid", "V4L2 sidecar has an invalid effective FOURCC", normalized
         elif cfg["video_format"]:
             return "invalid", "non-V4L2 sidecar carries a video format", normalized
-    for key in ("start_unix_s", "start_unix_ns", "width", "height", "workers"):
+    for key in ("start_unix_s", "start_unix_ns", "width", "height", "workers", "bodies"):
         if cfg.get(key) is not None and (type(cfg[key]) is not int or cfg[key] <= 0):
             return "invalid", f"effective {key} must be a positive integer", normalized
+    if cfg.get("ai_input_size") is not None and (
+            type(cfg["ai_input_size"]) is not int or not 294 <= cfg["ai_input_size"] <= 1400
+            or cfg["ai_input_size"] % 14):
+        return "invalid", "effective ai_input_size must be a multiple of 14 in 294..1400", normalized
+    for key in ("frame_limit", "sim_chunk", "pattern"):
+        if cfg.get(key) is not None and (type(cfg[key]) is not int or cfg[key] < 0):
+            return "invalid", f"effective {key} must be a non-negative integer", normalized
+    if cfg.get("camera_mode") is not None and (
+            type(cfg["camera_mode"]) is not int or not 0 <= cfg["camera_mode"] <= 2):
+        return "invalid", "effective camera_mode must be an integer in 0..2", normalized
+    if cfg.get("pattern") is not None and cfg["pattern"] > 255:
+        return "invalid", "effective pattern must fit the 0..255 sensor field", normalized
+    exposure = cfg.get("exposure")
+    if exposure is not None and (
+            type(exposure) is not int or (exposure != -1 and not 12 <= exposure <= 65535)):
+        return "invalid", "effective exposure must be -1 or 12..65535", normalized
+    analog_gain = cfg.get("analog_gain")
+    if analog_gain is not None and (
+            type(analog_gain) is not int or not -1 <= analog_gain <= 65535):
+        return "invalid", "effective analog_gain must be -1..65535", normalized
+    digital_gain = cfg.get("digital_gain")
+    if digital_gain is not None and (
+            type(digital_gain) is not int
+            or digital_gain not in {-1, 0, 1, 2, 4, 8, 16, 32, 64}):
+        return "invalid", "effective digital_gain is not supported by the sensor", normalized
+    if cfg.get("kernel") is not None and cfg["kernel"] not in ("off", "roi", "nbody"):
+        return "invalid", "effective kernel is unknown", normalized
+    if cfg.get("scheduler") is not None and cfg["scheduler"] not in ("busypoll", "simple"):
+        return "invalid", "effective scheduler is unknown", normalized
+    if cfg.get("knobs") is not None and (
+            type(cfg["knobs"]) is not int or cfg["knobs"] < 0):
+        return "invalid", "effective knobs must be a non-negative integer bitmask", normalized
+    if cfg.get("knobs_requested") is not None and not isinstance(cfg["knobs_requested"], str):
+        return "invalid", "effective knobs_requested must be a string", normalized
     if cfg.get("sim_transport") is not None:
         if cfg["effective_source"] == "sim" and cfg["sim_transport"] not in (
                 "memory", "pcie", "udp", "tcp"):
@@ -671,6 +781,9 @@ def validate_sidecar(cfg, host_id, path):
     for key in ("pattern_enabled", "dynamic_input_dims", "result_sync"):
         if cfg.get(key) is not None and not isinstance(cfg[key], bool):
             return "invalid", f"effective {key} must be boolean", normalized
+    # result_sync=false is structurally valid evidence for the intentional no-sync diagnostic
+    # mode. Scientific qualification rejects that entire row; provenance validation must retain
+    # the truthful value rather than rewriting the run or pretending its synchronized contract ran.
     if not isinstance(cfg.get("ptp_locked"), bool):
         provenance_issues.append("ptp_locked is missing or not boolean")
     if not isinstance(cfg.get("ptp_warm_start"), bool):
@@ -681,11 +794,16 @@ def validate_sidecar(cfg, host_id, path):
           cfg.get("ptp_locked") is not False or cfg.get("ptp_warm_start") is not False
           or cfg["ptp_offset_ns"] != 0):
         provenance_issues.append("non-HSB source carries inconsistent PTP provenance")
-    try:
-        if float(cfg["fps"]) <= 0 or float(cfg["deadline_ms"]) <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        return "invalid", "effective fps/deadline must be positive", normalized
+    if (isinstance(cfg["fps"], bool) or isinstance(cfg["deadline_ms"], bool)
+            or not isinstance(cfg["fps"], (int, float))
+            or not isinstance(cfg["deadline_ms"], (int, float))):
+        return "invalid", "effective fps/deadline must be finite positive numbers", normalized
+    fps, deadline_ms = float(cfg["fps"]), float(cfg["deadline_ms"])
+    if not math.isfinite(fps) or not math.isfinite(deadline_ms) or fps <= 0 or deadline_ms <= 0:
+        return "invalid", "effective fps/deadline must be finite positive numbers", normalized
+    expected_deadline = 1000.0 / fps
+    if not math.isclose(deadline_ms, expected_deadline, rel_tol=1e-6, abs_tol=1e-6):
+        return "invalid", "effective deadline_ms does not equal 1000/fps", normalized
     if provenance_issues:
         return ("legacy", "sidecar provenance is not comparison-grade: "
                 + "; ".join(provenance_issues), normalized)
@@ -717,6 +835,7 @@ def ai_tail_worker(host_id, alias, rdir, device_uuid=None):
     Harmless when inotify is in use, because then the interval is never consulted.
     """
     path = f"{rdir}/ai_host{host_id}.bin"
+    expected_device_uuid = _worker_device_uuid(device_uuid)
     rec = metrics_wire.RECORD_SIZE
     proc = reader = None
     buf = b""
@@ -733,15 +852,18 @@ def ai_tail_worker(host_id, alias, rdir, device_uuid=None):
             continue
         if proc is None:
             try:
+                prof = PROFILES.get(host_id)
+                guard = control.target_fingerprint_guard(
+                    prof.target_fingerprint_sha256 if prof else "")
                 proc = _track_tail(subprocess.Popen(
                     control.ssh_argv(
                         alias, "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5")
-                    + [# {path} is deliberately UNQUOTED: rdir starts with '~', which only the
+                    + [guard + # {path} is deliberately UNQUOTED: rdir starts with '~', which only the
                        # remote shell can expand.
                        f"tail -F -s 0.05 -c +1 {path} 2>/dev/null"],
                     stdout=subprocess.PIPE))
                 reader = PipeReader(proc.stdout)
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, ValueError):
                 _stop_tail(proc)
                 proc = reader = None
                 time.sleep(2)
@@ -761,9 +883,18 @@ def ai_tail_worker(host_id, alias, rdir, device_uuid=None):
         n = len(buf) // rec
         if not n:
             continue
+        if not _worker_state_current(host_id, device_uuid):
+            _stop_tail(proc)
+            return
         readiness_details = None
         with _lock:
             st = state[host_id]
+            # The generation check must be in the same critical section as publication.  A
+            # remove/re-add can otherwise replace state after the check above and before this
+            # lock, allowing an old tail to publish into the replacement device's dashboard row.
+            if st.get("_device_uuid") != expected_device_uuid:
+                _stop_tail(proc)
+                return
             if not st.get("ai_inline"):
                 started = st["run_started_at"]
                 cap = BENCH.capture_for(host_id, st["run_id"])
@@ -809,7 +940,8 @@ def ai_tail_worker(host_id, alias, rdir, device_uuid=None):
                             st["run_max_ai"] = a
         buf = buf[n * rec:]
         if readiness_details:
-            platform_profile.mark_application_data_ready(host_id, readiness_details)
+            platform_profile.mark_application_data_ready(
+                host_id, readiness_details, expected_device_uuid=expected_device_uuid)
 
 
 _bridge_inflight = set()
@@ -828,33 +960,66 @@ def detect_bridge(host_id, alias, persist=True):
     differs.
     """
     prof = PROFILES.get(host_id)
+    if prof is None:
+        return
+    expected_device_uuid = prof.device_uuid
+    # ``alias`` is retained for source compatibility with injected adapters, but connection
+    # coordinates are re-resolved under the immutable-device lease below.  A saved alias is not
+    # an identity and may have changed while a manual probe was waiting for another operation.
+    _ = alias
     stored = (prof.hsb_ip if prof else "") or ""
     with _lock:
+        marker = state[host_id].get("_device_uuid")
+        if marker not in (None, expected_device_uuid):
+            return
+        state[host_id]["_device_uuid"] = expected_device_uuid
         state[host_id]["bridge"] = {"status": "detecting"}
-    rc, f = control.ssh_probe_bridge(alias, stored)
+    try:
+        with _target_operation_lease(host_id, expected_device_uuid):
+            current = PROFILES.get(host_id)
+            if current is None or current.device_uuid != expected_device_uuid:
+                return
+            stored = current.hsb_ip or ""
+            image_id = str((((current.readiness or {}).get("image_identity") or {})
+                            .get("image_id") or ""))
+            rc, f = control.ssh_probe_bridge(
+                current.alias, stored, image_id, current.target_fingerprint_sha256)
+    except ValidationError as exc:
+        rc, f = 1, {"error": str(exc)}
     found = f.get("bridge_ip") or ""
     moved = bool(found) and bool(stored) and found != stored
 
     if found and persist:
         def persist_bridge(entries):
             for e in entries:
-                if e.host_id != host_id:
+                if e.device_uuid != expected_device_uuid:
                     continue
                 if e.hsb_ip != found:
                     # The ADDRESS is authoritative: the bridge said it about itself, so nothing a
                     # human typed can be more correct.
                     e.hsb_ip = found
+                    platform_profile.invalidate_source_readiness(
+                        e, "detected bridge address changed; probe and smoke the physical source"
+                    )
                 sn = f.get("sensor_number")
                 # The CAMERA is not. It is offered as a detected default when nothing is set, and
                 # corrected when the cable has demonstrably moved -- but a value someone chose by
                 # hand on a working bench is left alone.
                 if isinstance(sn, int) and (e.expander is None or moved):
-                    e.expander = sn
+                    if e.expander != sn:
+                        e.expander = sn
+                        platform_profile.invalidate_source_readiness(
+                            e, "detected bridge camera changed; probe the physical source again"
+                        )
                 return
 
         platform_profile.mutate_registry(persist_bridge)
 
+    if host_removed(host_id, expected_device_uuid):
+        return
     with _lock:
+        if state[host_id].get("_device_uuid") != expected_device_uuid:
+            return
         state[host_id]["bridge"] = {
             "status": "ok" if found else "failed",
             "ip": found, "mac": f.get("bridge_mac"),
@@ -874,13 +1039,30 @@ def detect_camera(host_id, alias, persist=True):
     plugged into this machine", and neither should be something an operator types.
     """
     prof = PROFILES.get(host_id)
+    if prof is None:
+        return
+    expected_device_uuid = prof.device_uuid
+    _ = alias
     with _lock:
+        marker = state[host_id].get("_device_uuid")
+        if marker not in (None, expected_device_uuid):
+            return
+        state[host_id]["_device_uuid"] = expected_device_uuid
         state[host_id]["camera"] = {"status": "detecting"}
-    rc, f = control.ssh_probe_camera(
-        alias, prof.video_device if prof else "", prof.video_width if prof else 0,
-        prof.video_height if prof else 0, prof.video_format if prof else "",
-        prof.video_fps if prof else 0)
+    try:
+        with _target_operation_lease(host_id, expected_device_uuid):
+            current = PROFILES.get(host_id)
+            if current is None or current.device_uuid != expected_device_uuid:
+                return
+            rc, f = control.ssh_probe_camera(
+                current.alias, current.video_device, current.video_width,
+                current.video_height, current.video_format, current.video_fps,
+                current.target_fingerprint_sha256)
+    except ValidationError as exc:
+        rc, f = 1, {"error": str(exc)}
     capture = f.get("capture") or ""
+    if not re.fullmatch(r"/dev/video[0-9]+", str(capture)):
+        capture = ""
 
     if capture and persist and prof and capture != prof.video_device:
         # The DEVICE NODE is authoritative when the configured one enumerates nothing: a UVC camera
@@ -888,13 +1070,20 @@ def detect_camera(host_id, alias, persist=True):
         # not a preference anyone can express by looking.
         def persist_camera(entries):
             for e in entries:
-                if e.host_id == host_id:
+                if e.device_uuid == expected_device_uuid:
                     e.video_device = capture
+                    platform_profile.invalidate_source_readiness(
+                        e, "detected USB capture node changed; probe the physical source again"
+                    )
                     return
 
         platform_profile.mutate_registry(persist_camera)
 
+    if host_removed(host_id, expected_device_uuid):
+        return
     with _lock:
+        if state[host_id].get("_device_uuid") != expected_device_uuid:
+            return
         state[host_id]["camera"] = {
             "status": "ok" if capture else "failed",
             "device": capture, "card": f.get("card"), "nodes": f.get("nodes") or [],
@@ -919,13 +1108,17 @@ def maybe_detect_source(host_id, alias, reachable):
               ("camera", detect_camera) if prof.source == "v4l2" else (None, None)
     if key is None:
         return
+    if not _reserve_remote_activity(host_id):
+        return
     with _lock:
         st = state[host_id].get(key)
         if not reachable:
             if st:
                 state[host_id][key] = None   # re-arm; it will be re-detected on return
+            _release_remote_activity(host_id)
             return
         if st is not None or (host_id, key) in _bridge_inflight:
+            _release_remote_activity(host_id)
             return
         _bridge_inflight.add((host_id, key))
 
@@ -935,6 +1128,7 @@ def maybe_detect_source(host_id, alias, reachable):
         finally:
             with _lock:
                 _bridge_inflight.discard((host_id, key))
+            _release_remote_activity(host_id)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -943,7 +1137,7 @@ def maybe_detect_source(host_id, alias, reachable):
 maybe_detect_bridge = maybe_detect_source
 
 
-def host_probe(alias, nvsmi_index):
+def host_probe(alias, nvsmi_index, target_fingerprint_sha256=""):
     """One ssh round-trip for the two host facts the dashboard needs:
 
     - is the desktop (gdm -> Xorg/gnome-shell/NoMachine) running? It renders on the measurement
@@ -960,9 +1154,13 @@ def host_probe(alias, nvsmi_index):
     # Query EVERY GPU, not just the measurement one. The T7000 has two (Thor iGPU + RTX PRO 6000)
     # and reporting a single anonymous "GPU" hid that entirely -- which matters because the whole
     # iGPU-graphics plan turns on there being a second device to move work onto.
-    cmd = ("systemctl is-active gdm 2>/dev/null || true; "
+    try:
+        guard = control.target_fingerprint_guard(target_fingerprint_sha256)
+    except ValueError:
+        return None, None
+    cmd = (guard + "systemctl is-active gdm 2>/dev/null || true; "
            "nvidia-smi "
-           "--query-gpu=index,name,utilization.gpu,power.draw,power.max_limit,clocks.gr,clocks.mem "
+           "--query-gpu=index,uuid,name,utilization.gpu,power.draw,power.max_limit,clocks.gr,clocks.mem "
            "--format=csv,noheader,nounits 2>/dev/null || true; "
            # Clock-lock state. Unlocked clocks move with load and temperature, so every latency
            # number carries that variation and an A/B can end up measuring a clock difference
@@ -978,6 +1176,9 @@ def host_probe(alias, nvsmi_index):
            "|| echo devfreq:none; "
            "(systemctl is-active determinism-clocks.service 2>/dev/null "
            "| sed 's/^/clocklock:/') || true; "
+           "printf 'bootid:'; cat /proc/sys/kernel/random/boot_id 2>/dev/null || true; "
+           "printf 'clocknow:'; date +%s 2>/dev/null || true; "
+           "sed 's/^/clockevidence:/' /run/determinism-lab/clock-lock-v1.tsv 2>/dev/null || true; "
            "(pgrep -f nvidia-cuda-mps-control >/dev/null && echo mps:on || echo mps:off); "
            "(uname -v 2>/dev/null | grep -qi PREEMPT_RT && echo rt:yes || echo rt:no); "
            # Is the two-process build actually present on this machine? The UI used to decide
@@ -1007,7 +1208,7 @@ def host_probe(alias, nvsmi_index):
     gpus = []
     for line in out[1:]:
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 4 or not parts[0].isdigit():
+        if len(parts) < 5 or not parts[0].isdigit():
             continue
 
         def num(i):
@@ -1016,11 +1217,12 @@ def host_probe(alias, nvsmi_index):
             except (ValueError, IndexError):
                 return None
 
-        util, power, power_max = num(2), num(3), num(4)
-        sm_clk, mem_clk = num(5), num(6)
+        util, power, power_max = num(3), num(4), num(5)
+        sm_clk, mem_clk = num(6), num(7)
         if util is None:
             continue
-        entry = {"index": int(parts[0]), "name": parts[1], "util": int(util)}
+        entry = {"index": int(parts[0]), "uuid": parts[1],
+                 "name": parts[2], "util": int(util)}
         if power is not None:
             entry["power"] = int(power)
         if power_max is not None:
@@ -1050,25 +1252,90 @@ def host_probe(alias, nvsmi_index):
     service_locked = any(l.strip() == "clocklock:active" for l in out)
     measured = next((g for g in gpus if g["index"] == nvsmi_index), None)
 
-    clocks = {"locked": False, "sm_mhz": None, "mem_mhz": None, "how": None}
+    clocks = {"locked": False, "sm_mhz": None, "mem_mhz": None, "how": None,
+              "evidence_status": "missing_or_mismatched"}
     df_lo = df_hi = None
     parts = devfreq.split(":")
     if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
         df_lo, df_hi = int(parts[1]) // 1_000_000, int(parts[2]) // 1_000_000
 
     sm = measured.get("sm_mhz") if measured else None
+    current_boot = next((line.split(":", 1)[1].strip() for line in out
+                         if line.startswith("bootid:")), "")
+    try:
+        clock_now = int(next((line.split(":", 1)[1].strip() for line in out
+                             if line.startswith("clocknow:")), "0"))
+    except ValueError:
+        clock_now = 0
+    expected_profiles = {
+        ("nvidia-smi", "rtx-pro-6000-v1"): (2325, 13365),
+        ("nvidia-smi", "gb10-v1"): (2400, None),
+        ("devfreq", "thor-1242-v1"): (1242, None),
+    }
+    attested = {}
+    for line in out:
+        if not line.startswith("clockevidence:"):
+            continue
+        fields = line[len("clockevidence:"):].split("\t")
+        if len(fields) != 10 or fields[0] != "v1":
+            continue
+        _version, boot_id, backend, index, gpu_uuid, name_b64, profile, target_sm, \
+            target_mem, applied_unix = fields
+        expected = expected_profiles.get((backend, profile))
+        try:
+            index_value = int(index)
+            target_sm_value = int(target_sm)
+            target_mem_value = None if target_mem == "-" else int(target_mem)
+            applied_value = int(applied_unix)
+            decoded_name = base64.b64decode(name_b64, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            continue
+        if (expected != (target_sm_value, target_mem_value)
+                or boot_id != current_boot or clock_now <= 0
+                or not 0 <= clock_now - applied_value <= 86400):
+            continue
+        key = (backend, index_value, gpu_uuid, decoded_name,
+               target_sm_value, target_mem_value)
+        attested[key] = {
+            "schema": "determinism-lab/clock-lock/v1",
+            "boot_id": boot_id,
+            "backend": backend,
+            "gpu_index": index_value,
+            "gpu_uuid": gpu_uuid,
+            "gpu_name": decoded_name,
+            "profile": profile,
+            "target_sm_mhz": target_sm_value,
+            "target_mem_mhz": target_mem_value,
+            "applied_unix_s": applied_value,
+        }
+
+    def have_attestation(backend, target_sm, target_mem=None):
+        if not measured:
+            return False
+        return attested.get((backend, nvsmi_index, measured.get("uuid"),
+                             measured.get("name"), target_sm, target_mem))
+
     # Does devfreq describe the MEASURED GPU? Match on the reported clock rather than on the
     # device's name: on a two-GPU host devfreq belongs to the integrated part, and comparing the
     # frequency says so directly, where a name test ("is it a Thor?") is the kind of per-host
     # assumption that goes stale the moment a new platform arrives.
     if df_hi is not None and (sm is None or abs(sm - df_hi) <= 1):
         # min == max is a real lock: the governor has no range left to move within.
-        clocks.update(sm_mhz=df_hi, how="devfreq", locked=(df_lo == df_hi))
+        attested_devfreq = have_attestation("devfreq", df_hi)
+        locked = bool(service_locked and df_lo == df_hi and attested_devfreq)
+        clocks.update(sm_mhz=df_hi, how="devfreq+attested", locked=locked,
+                      evidence_status="verified" if locked else "missing_or_mismatched",
+                      attestation=attested_devfreq if locked else None)
     elif sm is not None:
-        # No lock flag is queryable for discrete/SBSA parts, so our own service is the honest
-        # authority for "locked" -- and it is named as such rather than implied.
+        profiles = [(2325, 13365), (2400, None)]
+        attested_profile = next((have_attestation("nvidia-smi", *profile)
+                                 for profile in profiles
+                                 if have_attestation("nvidia-smi", *profile)), None)
+        locked = service_locked and attested_profile is not None
         clocks.update(sm_mhz=sm, mem_mhz=measured.get("mem_mhz"),
-                      how="service", locked=service_locked)
+                      how="service+attested", locked=locked,
+                      evidence_status="verified" if locked else "missing_or_mismatched",
+                      attestation=attested_profile if locked else None)
 
     gpu["_gpus"] = gpus
     gpu['_mps'] = mps_daemon
@@ -1096,7 +1363,20 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
             cur = None  # force the current run to be re-announced so its killed tail is reopened
             time.sleep(1.0)
             continue
-        newest, cfg = latest_run(alias, rdir, host_id)
+        if not _reserve_remote_activity(host_id):
+            time.sleep(0.1)
+            continue
+        try:
+            with _target_operation_lease(
+                    host_id, _worker_device_uuid(device_uuid)):
+                prof = PROFILES.get(host_id)
+                newest, cfg = latest_run(
+                    alias, rdir, host_id,
+                    prof.target_fingerprint_sha256 if prof else "")
+        except ValidationError:
+            newest, cfg = None, {}
+        finally:
+            _release_remote_activity(host_id)
         if newest and newest != cur:
             cur = newest
             switch["pending"] = (newest, cfg)  # picked up by the reader
@@ -1106,8 +1386,17 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
         # same experiment); it is not a supported operating mode, because without it the UI
         # loses GPU utilisation, the clock-lock state and the UNLOCKED flag that says a result
         # is not comparable.
-        if GPU_POLL_ENABLED and not is_quiet(host_id):
-            g, gpu = host_probe(alias, PROFILES[host_id].nvsmi_index)
+        if GPU_POLL_ENABLED and _reserve_remote_activity(host_id):
+            try:
+                with _target_operation_lease(
+                        host_id, _worker_device_uuid(device_uuid)):
+                    prof = PROFILES[host_id]
+                    g, gpu = host_probe(
+                        alias, prof.nvsmi_index, prof.target_fingerprint_sha256)
+            except (ValidationError, KeyError):
+                g, gpu = None, None
+            finally:
+                _release_remote_activity(host_id)
         else:
             g, gpu = None, None
         # Cabling detection, once per host per time it comes up. NOT on a timer: a cable does not
@@ -1115,17 +1404,22 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
         # than behind a button is the point -- the warning it produces ("the bridge address
         # changed, so your camera channel is probably wrong") is only useful to somebody who is
         # NOT already thinking about cabling, and a button is only ever pressed by somebody who is.
+        if not _worker_state_current(host_id, device_uuid):
+            return
         maybe_detect_source(host_id, alias, reachable=(g is not None))
         with _lock:
-            state[host_id]["graphics"] = g
+            st = state[host_id]
+            if st.get("_device_uuid") != _worker_device_uuid(device_uuid):
+                return
+            st["graphics"] = g
             gpu_clean = {k: v for k, v in (gpu or {}).items()
                          if k not in ("_mps", "_gpus", "_dist", "_clocks")}
-            state[host_id]["gpu"] = gpu_clean
-            state[host_id]["mps_daemon"] = (gpu or {}).get("_mps")
-            state[host_id]["gpus"] = (gpu or {}).get("_gpus") or []
-            state[host_id]["distributed_built"] = (gpu or {}).get("_dist")
-            state[host_id]["clocks"] = (gpu or {}).get("_clocks") or {}
-            state[host_id]["rt_kernel"] = (gpu or {}).get("_rt") if gpu is not None else None
+            st["gpu"] = gpu_clean
+            st["mps_daemon"] = (gpu or {}).get("_mps")
+            st["gpus"] = (gpu or {}).get("_gpus") or []
+            st["distributed_built"] = (gpu or {}).get("_dist")
+            st["clocks"] = (gpu or {}).get("_clocks") or {}
+            st["rt_kernel"] = (gpu or {}).get("_rt") if gpu is not None else None
         time.sleep(5)
 
 
@@ -1161,7 +1455,7 @@ def _decode_record_file(encoded, role):
 
 def read_run_files(alias, critical_path, ai_path="", expected_records=0,
                    expected_ai_records=0, timeout=240, max_records=200000,
-                   cancel_event=None):
+                   cancel_event=None, target_fingerprint_sha256=""):
     """Capture fixed-N role windows with one remote size snapshot and one SSH transfer.
 
     For a benchmark point the controller has already waited through settling and stopped its live
@@ -1176,6 +1470,7 @@ def read_run_files(alias, critical_path, ai_path="", expected_records=0,
     ``read_run_file``: retrieve the bounded tail of an already-finished critical file.
     """
     try:
+        guard = control.target_fingerprint_guard(target_fingerprint_sha256)
         alias = control.validate_ssh_target(alias)
     except ValueError as exc:
         return {"critical": [], "ai": [], "errors": [str(exc)]}
@@ -1242,7 +1537,7 @@ def read_run_files(alias, critical_path, ai_path="", expected_records=0,
     try:
         p = subprocess.Popen(
             control.ssh_argv(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
-            + [command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            + [guard + command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + wait_s + 30
         while True:
             try:
@@ -1285,15 +1580,16 @@ def read_run_file(alias, path, max_records=200000):
     return read_run_files(alias, path, max_records=max_records).get("critical", [])
 
 
-def run_file_path(alias, rdir, host_id):
+def run_file_path(alias, rdir, host_id, target_fingerprint_sha256=""):
     """Newest run file for a host, as an absolute path on the device."""
     try:
+        guard = control.target_fingerprint_guard(target_fingerprint_sha256)
         p = subprocess.run(
             control.ssh_argv(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
-            + [f"ls -t {rdir}/run_*_host{host_id}.bin 2>/dev/null | head -1"],
+            + [guard + f"ls -t {rdir}/run_*_host{host_id}.bin 2>/dev/null | head -1"],
             capture_output=True, text=True, timeout=25)
         return (p.stdout or "").strip()
-    except (subprocess.SubprocessError, OSError):
+    except (subprocess.SubprocessError, OSError, ValueError):
         return ""
 
 
@@ -1308,6 +1604,8 @@ def read_current_run(host_id, samples=None, fps=None, timeout=None):
         critical = st.get("run_file") or ""
         manifest = dict(st.get("config") or {})
         expected_run_id = st.get("run_id")
+    prof = PROFILES.get(host_id)
+    fingerprint = prof.target_fingerprint_sha256 if prof else ""
     # Bench has already timed the settle interval from the first critical record.  The remote
     # reader now snapshots both role-file sizes and captures records produced strictly afterwards,
     # so no FPS-derived estimate or replay of pre-window records is needed here.
@@ -1318,7 +1616,8 @@ def read_current_run(host_id, samples=None, fps=None, timeout=None):
     result = read_run_files(alias, critical, ai_path, expected_records=expected,
                             expected_ai_records=expected if expect_ai else 0,
                             timeout=timeout or bench.CAPTURE_TIMEOUT,
-                            cancel_event=getattr(globals().get("BENCH"), "_stop", None))
+                            cancel_event=getattr(globals().get("BENCH"), "_stop", None),
+                            target_fingerprint_sha256=fingerprint)
     result["run_id"] = expected_run_id
     return result
 
@@ -1342,6 +1641,10 @@ def ensure_watched(host_id):
         if _WATCHED.get(host_id) == identity:
             return False
         _WATCHED[host_id] = identity
+    with _lock:
+        if state[host_id].get("_device_uuid") != profile.device_uuid:
+            state[host_id] = state.default_factory()
+            state[host_id]["_device_uuid"] = profile.device_uuid
     alias, rdir = HOSTS[host_id]
     # Three positional arguments are the long-standing worker adapter contract; host_worker reads
     # the immutable UUID captured in _WATCHED so injected adapters remain source-compatible.
@@ -1399,6 +1702,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
     tail = reader = None
     buf = b""
     rec = metrics_wire.RECORD_SIZE
+    expected_device_uuid = _worker_device_uuid(device_uuid)
     while True:
         # Removed from the lab? Kill the tail on the way out. This is the thread that owns the
         # `ssh ... tail -f` for this host, and an orphaned one keeps streaming from the device
@@ -1410,6 +1714,8 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
             return
         pend = switch["pending"]
         if pend is not None:
+            if not _worker_state_current(host_id, device_uuid):
+                return
             switch["pending"] = None
             newest, cfg = pend
             if tail:
@@ -1419,6 +1725,8 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
             manifest_status, manifest_error, normalized = validate_sidecar(cfg, host_id, newest)
             with _lock:
                 st = state[host_id]
+                if st.get("_device_uuid") != expected_device_uuid:
+                    return
                 st["compute"].clear()
                 st["host_path"].clear()
                 st["transport"].clear()
@@ -1450,6 +1758,8 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                     st["distributed"] = normalized["topology"] == "distributed"
             with _lock:
                 st = state[host_id]
+                if st.get("_device_uuid") != expected_device_uuid:
+                    return
                 st["run_max"] = 0.0
                 st["run_max_host_path"] = 0.0
                 st["run_max_transport"] = 0.0
@@ -1474,12 +1784,15 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                       "Rebuild the app if this is a stale sidecar/wire contract.", flush=True)
                 continue
             try:
+                prof = PROFILES.get(host_id)
+                guard = control.target_fingerprint_guard(
+                    prof.target_fingerprint_sha256 if prof else "")
                 tail = _track_tail(subprocess.Popen(
                     control.ssh_argv(
                         alias, "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5")
-                    + [f"tail -f -c +1 {newest}"], stdout=subprocess.PIPE))
+                    + [guard + f"tail -f -c +1 {newest}"], stdout=subprocess.PIPE))
                 reader = PipeReader(tail.stdout)
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, ValueError):
                 _stop_tail(tail)
                 tail = reader = None
                 switch["refresh"] = True
@@ -1515,10 +1828,16 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
         buf += chunk
         n = len(buf) // rec
         if n:
+            if not _worker_state_current(host_id, device_uuid):
+                _stop_tail(tail)
+                return
             now = time.time()
             readiness_details = None
             with _lock:
                 st = state[host_id]
+                if st.get("_device_uuid") != expected_device_uuid:
+                    _stop_tail(tail)
+                    return
                 valid = []
                 for i in range(n):
                     raw = metrics_wire.RECORD.unpack_from(buf, i * rec)
@@ -1631,7 +1950,8 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                     }
             buf = buf[n * rec :]
             if readiness_details:
-                platform_profile.mark_application_data_ready(host_id, readiness_details)
+                platform_profile.mark_application_data_ready(
+                    host_id, readiness_details, expected_device_uuid=expected_device_uuid)
 
 
 def clock_health(st):
@@ -1716,30 +2036,77 @@ def host_view(host_id):
         }
 
 
-# Benchmark results land next to the run files, on the Mac: determinism-lab/results/benchmarks.
-BENCH = bench.Bench(launch=lambda hid, act, cfg: launch(hid, act, cfg),
-                    host_state=host_view,
-                    # Quiet capture: the stream comes down for the length of a benchmark point and
-                    # the samples are read from the run file afterwards. See _QUIET above.
-                    quiet=(quiet_begin, quiet_end) if QUIET_CAPTURE else None,
-                    # DETERMINISM_LAB_QUIET_CAPTURE=0 falls back to the streamed path, which is
-                    # what the A/B that justifies this feature compares against. Not a tuning
-                    # knob: the streamed path is measurably noisier on the device.
-                    read_records=read_current_run if QUIET_CAPTURE else None,
-                    # Resolved per export, not cached: the registry is the one place a device's
-                    # name lives, and renaming one in Settings has to reach the CSV too.
-                    host_name=lambda hid: getattr(platform_profile.profiles().get(hid), "name",
-                                                  f"host {hid}"),
-                    host_identity=lambda hid: (
-                        {"device_uuid": platform_profile.profiles()[hid].device_uuid,
-                         "name": platform_profile.profiles()[hid].name}
-                        if hid in platform_profile.profiles() else
-                        {"device_uuid": f"removed-host:{hid}", "name": f"host {hid}"}),
-                    sensitive_values=lambda: [value for profile in platform_profile.profiles().values()
-                                              for value in (profile.alias,
-                                                            control.resolve_address(profile.alias),
-                                                            profile.hsb_ip) if value],
-                    store_dir=Path(__file__).resolve().parents[2] / "results" / "benchmarks")
+def benchmark_store_dir(registry_path):
+    """Namespace durable benchmark state by the canonical registry identity."""
+    registry = Path(registry_path).resolve()
+    default_registry = (REPO_ROOT / "dashboard" / "registry.json").resolve()
+    suffix = "" if registry == default_registry else "-" + hashlib.sha256(
+        str(registry).encode("utf-8")
+    ).hexdigest()[:16]
+    return REPO_ROOT / "results" / ("benchmarks" + suffix)
+
+
+@contextlib.contextmanager
+def _benchmark_operation_lease(host_ids):
+    """Lease every physical target and revalidate slot identity after waiting."""
+    profiles = platform_profile.profiles()
+    missing = [hid for hid in host_ids if hid not in profiles]
+    if missing:
+        raise ValidationError(f"benchmark target(s) no longer registered: {missing}")
+    keys = []
+    for hid in host_ids:
+        profile = profiles[hid]
+        keys.append("device-uuid:" + profile.device_uuid)
+        if profile.target_fingerprint_sha256:
+            keys.append("target-fingerprint:" + profile.target_fingerprint_sha256)
+    expected = {hid: profiles[hid].device_uuid for hid in host_ids}
+    with DeviceOperationLease(
+            platform_profile.REGISTRY_PATH, keys, owner_token=_dashboard_lease_owner()):
+        current = platform_profile.profiles()
+        changed = [hid for hid, device_uuid in expected.items()
+                   if hid not in current or current[hid].device_uuid != device_uuid]
+        if changed:
+            raise ValidationError(
+                f"benchmark target identity changed while waiting for its lease: {changed}")
+        yield
+
+
+def _new_bench():
+    return bench.Bench(
+        launch=lambda hid, act, cfg: launch(hid, act, cfg),
+        host_state=host_view,
+        # Quiet capture: the stream comes down for the length of a benchmark point and the
+        # samples are read from the run file afterwards. See _QUIET above.
+        quiet=(quiet_begin, quiet_end) if QUIET_CAPTURE else None,
+        # DETERMINISM_LAB_QUIET_CAPTURE=0 falls back to the measurably noisier streamed path.
+        read_records=read_current_run if QUIET_CAPTURE else None,
+        host_name=lambda hid: getattr(platform_profile.profiles().get(hid), "name",
+                                      f"host {hid}"),
+        host_identity=lambda hid: (
+            {"device_uuid": platform_profile.profiles()[hid].device_uuid,
+             "name": platform_profile.profiles()[hid].name}
+            if hid in platform_profile.profiles() else
+            {"device_uuid": f"removed-host:{hid}", "name": f"host {hid}"}),
+        sensitive_values=lambda: [
+            value for profile in platform_profile.profiles().values()
+            for value in (profile.alias, control.resolve_address(profile.alias), profile.hsb_ip)
+            if value
+        ],
+        operation_lease=_benchmark_operation_lease,
+        store_dir=benchmark_store_dir(platform_profile.REGISTRY_PATH),
+    )
+
+
+def configure_benchmark_store():
+    """Rebind import-time state after direct ``server.py --registry`` argument parsing."""
+    global BENCH
+    if "BENCH" in globals() and (getattr(BENCH, "run", None) or {}).get("active"):
+        raise RuntimeError("cannot change registry while a benchmark is active")
+    BENCH = _new_bench()
+    return BENCH
+
+
+BENCH = _new_bench()
 
 
 def snapshot():

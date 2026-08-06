@@ -393,6 +393,12 @@ assert(/remains experimental in either PTP state/.test(icon),
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: null, ptp4l: "inactive"});
 assert(/srcstate ok/.test(icon), "a failed pmc is not a failed detection");
 assert(/says nothing about the bridge/.test(icon), "our probe failing must not implicate the bridge");
+icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: `0\" onmouseover=\"steal()`,
+              board: `<img src=x onerror=steal()>`, serving: true, rate: 1});
+assert(!/onmouseover="steal/.test(icon) && !/<img/.test(icon),
+       "bridge metadata must not escape the tooltip attribute: " + icon);
+assert(/&quot;/.test(icon) && /&lt;img/.test(icon),
+       "hostile bridge metadata should be rendered as escaped text");
 console.log("ok  the detection glyph separates busy / found / found-but-not-clock / none");
 
 // The row itself carries no text input and no Detect button -- that is the whole design.

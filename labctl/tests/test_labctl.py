@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import platform
+import shlex
 import struct
 import subprocess
 import tarfile
@@ -19,11 +20,11 @@ from unittest import mock
 
 import agent.sync_skills as sync_skills
 import tools.check_docs as check_docs
-from labctl.api import DashboardClient
+from labctl.api import DashboardClient, _DashboardHTTPError
 from labctl.cli import main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
-from labctl.errors import LabctlError, RemoteError, ValidationError
+from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
 from labctl.registry import HostRegistry, RegistryFileLock
 from labctl.ssh import CompletedRemote, OpenSSH, SSHOptions
 from labctl.util import validate_ssh_target
@@ -55,11 +56,32 @@ class FakeSSH:
                 "labctl_tool_sha256sum=yes\nlabctl_tool_base64=yes\nlabctl_tool_git=yes\n"
                 "labctl_tool_bash=yes\nlabctl_tool_timeout=yes\n"
                 "labctl_tool_find=yes\nlabctl_tool_stat=yes\n"
+                "labctl_tool_flock=yes\nlabctl_tool_cmp=yes\n"
+                "labctl_tool_du=yes\nlabctl_tool_df=yes\n"
+                "labctl_tool_install=yes\nlabctl_tool_mktemp=yes\n"
+                "labctl_tool_mv=yes\nlabctl_tool_rm=yes\n"
+                "labctl_tool_grep=yes\nlabctl_tool_awk=yes\n"
+                "labctl_tool_sed=yes\nlabctl_tool_sort=yes\n"
+                "labctl_tool_date=yes\nlabctl_tool_id=yes\n"
+                "labctl_tool_dirname=yes\n"
+                "labctl_tool_tee=yes\nlabctl_tool_mkdir=yes\nlabctl_tool_tr=yes\n"
+                "labctl_tool_sleep=yes\nlabctl_tool_cp=yes\nlabctl_tool_cat=yes\n"
+                "labctl_tool_readlink=yes\nlabctl_tool_chmod=yes\nlabctl_tool_chown=yes\n"
+                "labctl_tool_env=yes\nlabctl_tool_rmdir=yes\nlabctl_tool_head=yes\n"
+                "labctl_tool_tail=yes\nlabctl_tool_cut=yes\nlabctl_tool_seq=yes\n"
+                "labctl_tool_paste=yes\nlabctl_tool_wc=yes\n"
                 f"labctl_tool_v4l2-ctl={'yes' if self.v4l2_ctl else 'no'}\n"
+                "labctl_tool_sudo=yes\nlabctl_tool_ip=yes\nlabctl_tool_nmcli=yes\n"
+                "labctl_tool_ethtool=yes\nlabctl_tool_ping=yes\n"
+                "labctl_tool_ptp4l=yes\nlabctl_tool_phc2sys=yes\n"
+                "labctl_tool_systemctl=yes\nlabctl_tool_systemd-run=yes\n"
+                "labctl_tool_journalctl=yes\n"
+                "labctl_sudo_noninteractive=yes\n"
                 "labctl_tool_nvidia-smi=yes\nlabctl_docker_access=yes\n"
                 f"labctl_nvidia_runtime={'yes' if self.nvidia_runtime else 'no'}\n"
                 f"labctl_image={image}\nlabctl_gpu_names=NVIDIA RTX\n"
                 "labctl_rdma=yes\nlabctl_ptp_active=yes\nlabctl_clock_service=yes\n"
+                "labctl_target_fingerprint_sha256=" + "9" * 64 + "\n"
             ), "")
         if "labctl_step=hsb" in command:
             if self.hsb_json is not None:
@@ -99,6 +121,9 @@ def make_deploy_repo(root: pathlib.Path) -> None:
         "src/CMakeLists.txt": "project(test)\n",
         "src/main.cpp": "int main() {}\n",
         "scripts/run_app.sh": "#!/bin/sh\n",
+        "scripts/with_target_lock.sh": "#!/bin/sh\n",
+        "scripts/build_apps_transactional.sh": "#!/bin/sh\n",
+        "scripts/build_engines_transactional.sh": "#!/bin/sh\n",
         "scripts/build_engine_da3.sh": "#!/bin/sh\n",
         "scripts/smoke_test.py": "print('ok')\n",
         "external/operators/ucxx_send_receive/CMakeLists.txt": "# operator\n",
@@ -145,7 +170,10 @@ def valid_sidecar(
     return {
         "schema_version": 1,
         "wire_version": 3,
+        "run_id": "run_fixture",
         "run_uuid": str(uuid.uuid4()),
+        "start_unix_s": 1_700_000_000,
+        "start_unix_ns": 1_700_000_000_000_000_000,
         "host_id": host_id,
         "device_uuid": device_uuid,
         "application_id": "critical-path-distributed" if distributed else "critical-path",
@@ -153,9 +181,50 @@ def valid_sidecar(
         "distributed": distributed,
         "requested_source": "sim",
         "effective_source": "sim",
+        "source": 4,
+        "gpu_target": 2,
         "transport": "sim",
         "sim_transport": "memory",
+        "video_format": "",
         "manifest_complete": True,
+        "result_sync": True,
+        "width": 640,
+        "height": 480,
+        "camera_mode": 0,
+        "show_camera": False,
+        "show_depth": False,
+        "kernel": "roi",
+        "bodies": 65536,
+        "ai_input_size": 714,
+        "sim_chunk": 0,
+        "dynamic_input_dims": True,
+        "scheduler": "busypoll",
+        "workers": 3,
+        "knobs": 1 if load else 0,
+        "knobs_requested": "",
+        "knobs_effective": 1 if load else 0,
+        "critical_sms": 0,
+        "load_sms": 0,
+        "cuda_mps_requested": False,
+        "cuda_mps_active": False,
+        "pattern_enabled": False,
+        "pattern": 11,
+        "exposure": -1,
+        "analog_gain": -1,
+        "digital_gain": -1,
+        "ptp_locked": False,
+        "ptp_warm_start": False,
+        "ptp_offset_ns": 0,
+        "timestamp_contract": "determinism-lab/timestamps/v1",
+        "t0_clock": "host_realtime_projected",
+        "t0_semantics": "scheduled_frame_time",
+        "tm_clock": "host_realtime_projected",
+        "tm_semantics": "producer_payload_complete",
+        "t1_clock": "host_realtime",
+        "t1_semantics": "post_receiver_observation",
+        "host_duration_clock": "host_monotonic",
+        "tf_t2_encoding": "t1_plus_monotonic_delta",
+        "ai_duration_clock": "host_monotonic",
         "load": load,
         "frame_limit": frames,
         "fps": 60,
@@ -165,6 +234,10 @@ def valid_sidecar(
         "image_digest": image_id,
         "git_revision": "a" * 40,
         "git_dirty": False,
+        "gpu_uuid": "GPU-11111111-2222-3333-4444-555555555555",
+        "gpu_name": "Fixture Measurement GPU",
+        "cuda_driver_version": 13000,
+        "kernel_release": "6.8.0-fixture",
         "deployment_manifest_sha256": deployment_hash,
         "engine_path": engine_path if load else "",
         "engine_sha256": engine_sha if load else "",
@@ -214,16 +287,31 @@ class TargetValidationTests(unittest.TestCase):
 
 
 class AgentAdapterTests(unittest.TestCase):
-    def test_generated_adapter_rejects_extra_references_or_scripts(self):
+    def test_sync_preserves_unknown_skills_and_prunes_only_owned_stale_adapter(self):
         with tempfile.TemporaryDirectory() as raw:
-            adapters = pathlib.Path(raw) / ".claude/skills"
-            skill = adapters / "example"
-            (skill / "references").mkdir(parents=True)
-            (skill / "SKILL.md").write_text("canonical adapter\n")
-            wanted = {skill / "SKILL.md": "canonical adapter\n"}
-            with mock.patch.object(sync_skills, "ADAPTERS", adapters):
-                extras = sync_skills.unexpected_paths(wanted)
-            self.assertEqual(extras, [skill / "references"])
+            root = pathlib.Path(raw)
+            canonical = root / "agent/skills"
+            adapters = root / ".claude/skills"
+            (canonical / "example").mkdir(parents=True)
+            (canonical / "example/SKILL.md").write_text(
+                "---\nname: example\ndescription: Example workflow.\n---\n\n# Example\n",
+                encoding="utf-8",
+            )
+            personal = adapters / "personal/SKILL.md"
+            personal.parent.mkdir(parents=True)
+            personal.write_text("personal and not generated\n", encoding="utf-8")
+            stale = adapters / "old/SKILL.md"
+            stale.parent.mkdir(parents=True)
+            stale.write_text(sync_skills.adapter_text("old", "Old."), encoding="utf-8")
+            with mock.patch.multiple(
+                    sync_skills, ROOT=root, CANONICAL=canonical, ADAPTERS=adapters,
+                    ADAPTER_README=adapters / "README.md"):
+                self.assertEqual(sync_skills.main([]), 0)
+                self.assertTrue(personal.is_file())
+                self.assertTrue(stale.is_file())
+                self.assertEqual(sync_skills.main(["--prune"]), 0)
+                self.assertTrue(personal.is_file())
+                self.assertFalse(stale.exists())
 
 
 class DocumentationLinkTests(unittest.TestCase):
@@ -298,11 +386,41 @@ class RegistryTests(unittest.TestCase):
             "selected_source": "v4l2",
             "probed_at": "now",
             "capabilities": {"sources": ["v4l2", "synthetic"]},
-            "hsb": {},
-            "usb": {"device": "/dev/video4"},
+            "hsb": {"status": "not_detected"},
+            "usb": {"status": "detected", "device": "/dev/video4"},
         })
         self.assertEqual(updated["source"], "v4l2")
         self.assertEqual(updated["video_device"], "/dev/video4")
+        self.assertEqual(updated["readiness"]["source_probe"], "completed")
+        self.assertEqual(
+            updated["readiness"]["source_evidence"]["v4l2"]["smoke_status"],
+            "not_tested",
+        )
+
+    def test_probe_update_rejects_failed_or_inconsistent_fallback(self):
+        host = self.registry.add(alias="a", name="A")
+        failures = (
+            {
+                "selected_source": "synthetic",
+                "hsb": {"status": "probe_failed"},
+                "usb": {"status": "not_detected"},
+            },
+            {
+                "selected_source": "synthetic",
+                "hsb": {"status": "not_detected"},
+                "usb": {"status": "detected", "device": "/dev/video4"},
+            },
+            {
+                "selected_source": "hsb",
+                "hsb": {"status": "detected"},
+                "usb": {"status": "not_detected"},
+            },
+        )
+        for probe in failures:
+            with self.subTest(probe=probe), self.assertRaises(ValidationError):
+                self.registry.set_probe(str(host["device_uuid"]), probe)
+        saved = self.registry.resolve(str(host["device_uuid"]))
+        self.assertNotEqual(saved["readiness"].get("source_probe"), "completed")
 
     def test_legacy_row_is_migrated_once_and_persisted(self):
         self.registry.path.write_text(json.dumps([{
@@ -336,22 +454,15 @@ class RegistryTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     self.registry.list()
 
-    def test_stale_lock_is_not_stolen_and_timeout_is_actionable(self):
-        lock = self.registry.path.with_name("registry.json.lock")
-        lock.write_text(json.dumps({"pid": 987654, "token": "old"}))
+    def test_registry_lock_refuses_a_live_writer_and_releases_automatically(self):
+        lock_path = self.registry.path.with_name("registry.json.lock")
         registry = HostRegistry(self.registry.path, lock_timeout=0.03,
                                 lock_poll_interval=0.005)
-        with self.assertRaisesRegex(ValidationError, "verify that PID"):
-            registry.list()
-        self.assertTrue(lock.exists())
-
-    def test_lock_release_does_not_remove_a_replacement_owner(self):
-        lock_path = self.registry.path.with_name("registry.json.lock")
-        with RegistryFileLock(self.registry.path, timeout=0.1) as owned:
-            lock_path.unlink()
-            lock_path.write_text(json.dumps({"pid": 2, "token": "replacement"}))
-            self.assertNotEqual(owned.token, "replacement")
+        with RegistryFileLock(self.registry.path, timeout=0.1):
+            with self.assertRaisesRegex(ValidationError, "timed out waiting"):
+                registry.list()
         self.assertTrue(lock_path.exists())
+        self.assertEqual(registry.list(), [])
 
     def test_resolved_alias_and_ip_cannot_register_one_device_twice(self):
         addresses = {"bench-alias": "192.0.2.10", "192.0.2.10": "192.0.2.10"}
@@ -367,7 +478,9 @@ class RegistryTests(unittest.TestCase):
             with self.subTest(sensor=sensor), self.assertRaises(ValidationError):
                 self.registry.set_probe(str(host["device_uuid"]), {
                     "selected_source": "hsb", "capabilities": {},
-                    "hsb": {"ip": "192.0.2.1", "sensor_number": sensor}, "usb": {},
+                    "hsb": {"status": "detected", "ip": "192.0.2.1",
+                            "sensor_number": sensor},
+                    "usb": {"status": "not_detected"},
                 })
 
 
@@ -666,6 +779,77 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if ! command -v v4l2-ctl", usb_command)
         self.assertNotIn("if command -v v4l2-ctl", usb_command)
 
+    def test_probe_distinguishes_enumerator_failure_from_absent_hardware(self):
+        class FailedEnumerator(FakeSSH):
+            def run(self, target, command, **kwargs):
+                if "labctl_step=hsb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(
+                        0,
+                        "labctl_hsb_status=probe_failed\n"
+                        "labctl_hsb_reason=enumerator_exit_124\n",
+                        "",
+                    )
+                return super().run(target, command, **kwargs)
+
+        fake = FailedEnumerator()
+        result = self.workflow(fake).probe("device")
+        self.assertEqual(result["hsb"]["status"], "probe_failed")
+        self.assertEqual(result["hsb"]["reason"], "enumerator_exit_124")
+        command = next(value for _target, value, _kwargs in fake.calls
+                       if "labctl_step=hsb" in value)
+        self.assertIn("rc=$?", command)
+        self.assertNotIn("2>/dev/null | tail", command)
+
+    def test_probe_ignores_partial_success_output_when_remote_transport_fails(self):
+        class BrokenTransport(FakeSSH):
+            def run(self, target, command, **kwargs):
+                if "labctl_step=hsb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(
+                        255,
+                        "labctl_hsb_status=detected\n"
+                        'labctl_hsb_json={"ip":"192.168.0.2","sensor_number":0}\n',
+                        "connection lost",
+                    )
+                if "labctl_step=usb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(
+                        23,
+                        "labctl_usb_status=detected\nlabctl_usb_device=/dev/video2\n",
+                        "shell failed",
+                    )
+                return super().run(target, command, **kwargs)
+
+        result = self.workflow(BrokenTransport()).probe("device")
+        self.assertEqual(result["hsb"], {"status": "probe_failed", "reason": "remote_exit_255"})
+        self.assertEqual(result["usb"]["status"], "probe_failed")
+        self.assertEqual(result["usb"]["reason"], "remote_exit_23")
+        self.assertIsNone(result["usb"]["device"])
+        self.assertEqual(result["selected_source"], "synthetic")
+
+    def test_probe_rejects_contradictory_or_partial_source_evidence(self):
+        class Contradictory(FakeSSH):
+            def run(self, target, command, **kwargs):
+                if "labctl_step=hsb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(
+                        0,
+                        "labctl_hsb_status=not_detected\n"
+                        'labctl_hsb_json={"ip":"192.168.0.2","sensor_number":0}\n',
+                        "",
+                    )
+                if "labctl_step=usb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(0, "labctl_usb_status=detected\n", "")
+                return super().run(target, command, **kwargs)
+
+        result = self.workflow(Contradictory()).probe("device")
+        self.assertEqual(result["hsb"]["status"], "invalid_probe_response")
+        self.assertEqual(result["usb"]["status"], "invalid_probe_response")
+        self.assertIsNone(result["usb"]["device"])
+        self.assertEqual(result["selected_source"], "synthetic")
+
     def test_probe_rejects_null_malformed_and_out_of_range_hsb_metadata(self):
         values = (
             '{"ip":null,"sensor_number":0}',
@@ -696,6 +880,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["checks"]["timeout"])
 
+    def test_target_doctor_requires_noninteractive_sudo_and_systemd_lifecycle(self):
+        for field in ("sudo_noninteractive", "tool_systemctl", "tool_systemd-run"):
+            class MissingLifecycle(FakeSSH):
+                def run(self, target, command, **kwargs):
+                    result = super().run(target, command, **kwargs)
+                    result.stdout = result.stdout.replace(
+                        f"labctl_{field}=yes", f"labctl_{field}=no")
+                    return result
+            with self.subTest(field=field):
+                result = self.workflow(MissingLifecycle()).doctor_target("device")
+                self.assertFalse(result["ok"])
+
     def test_target_doctor_reports_v4l2_as_source_specific(self):
         result = self.workflow(FakeSSH(v4l2_ctl=False)).doctor_target("device")
         self.assertTrue(result["ok"])
@@ -713,6 +909,63 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(apps["status"], "dry_run")
         self.assertEqual(smoke["topologies"], ["single_process", "distributed"])
         self.assertEqual(fake.calls, [])
+
+    def test_clock_configuration_binds_selected_profile_on_mixed_gpu_host(self):
+        class ClockSSH(FakeSSH):
+            def run(self, target, command, **kwargs):
+                self.calls.append((target, command, kwargs))
+                if "install_clock_lock_service.sh" in command:
+                    thor_name = base64.b64encode(b"NVIDIA Thor iGPU").decode()
+                    rtx_name = base64.b64encode(b"NVIDIA RTX PRO 6000 Blackwell").decode()
+                    rows = (
+                        "v1\t11111111-2222-3333-4444-555555555555\tdevfreq\t0\t"
+                        f"GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\t{thor_name}\t"
+                        "thor-1242-v1\t1242\t-\t1700000000",
+                        "v1\t11111111-2222-3333-4444-555555555555\tnvidia-smi\t1\t"
+                        f"GPU-11111111-2222-3333-4444-555555555555\t{rtx_name}\t"
+                        "rtx-pro-6000-v1\t2325\t13365\t1700000000",
+                    )
+                    return CompletedRemote(
+                        0,
+                        "labctl_clock_lock_verified=yes\n" + "".join(
+                            f"labctl_clock_evidence={row}\n" for row in rows
+                        ),
+                        "",
+                    )
+                return super().run(target, command, **kwargs)
+
+        workflow = self.workflow(ClockSSH())
+        expected = {
+            "backend": "nvidia-smi", "profile": "rtx-pro-6000-v1",
+            "nvsmi_index": 1, "target_sm_mhz": 2325, "target_mem_mhz": 13365,
+        }
+        result = workflow.configure_clocks(
+            "device", apply=True, approve_sudo=True, expected_profile=expected,
+            expected_content_manifest_sha256="9" * 64,
+        )
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["selected_attestation"]["nvsmi_index"], 1)
+        self.assertIn(
+            "APPROVE_UNMARKED_TAKEOVER=0",
+            next(command for _target, command, _kwargs in workflow.ssh.calls
+                 if "install_clock_lock_service.sh" in command),
+        )
+        workflow.configure_clocks(
+            "device", apply=True, approve_sudo=True,
+            approve_clock_file_takeover=True, expected_profile=expected,
+            expected_content_manifest_sha256="9" * 64,
+        )
+        self.assertIn(
+            "APPROVE_UNMARKED_TAKEOVER=1",
+            [command for _target, command, _kwargs in workflow.ssh.calls
+             if "install_clock_lock_service.sh" in command][-1],
+        )
+        wrong = dict(expected, nvsmi_index=0)
+        with self.assertRaisesRegex(RemoteError, "selected measurement GPU profile"):
+            workflow.configure_clocks(
+                "device", apply=True, approve_sudo=True, expected_profile=wrong,
+                expected_content_manifest_sha256="9" * 64,
+            )
 
     def test_applied_smoke_requires_exact_complete_evidence_and_unit_success(self):
         class SmokeSSH(FakeSSH):
@@ -736,6 +989,7 @@ class WorkflowTests(unittest.TestCase):
                         engine_path=engine_path,
                         engine_sha=engine_sha,
                     )
+                    sidecar["run_id"] = "run"
                     sidecar["binary_sha256"] = identities[
                         "distributed" if self.distributed else "single_process"
                     ]
@@ -787,6 +1041,20 @@ class WorkflowTests(unittest.TestCase):
         checks = [command for _target, command, _kwargs in fake.calls
                   if "labctl_smoke_critical_b64=" in command]
         self.assertEqual(len(checks), 2)
+        starts = [command for _target, command, _kwargs in fake.calls
+                  if "run_app.sh\" start" in command]
+        self.assertEqual(len(starts), 2)
+        for start in starts:
+            for assignment in (
+                "SOURCE=sim", "IMAGE=sha256:" + "c" * 64, "GPU=0",
+                "SIM_TRANSPORT=memory", "SIM_WIDTH=640", "SIM_HEIGHT=480",
+                "SIM_BYTES=''", "SIM_CHUNK=8192", "MPS=0", "KNOBS=''",
+                "KERNEL=roi", "BODIES=65536", "AI_SIZE=714", "TRANSPORT=''",
+                "PTP_MONITOR=''", "LATENCY_PROBE=''", "STATIC_ENGINE=''",
+                "CRITICAL_CORE=''", "LOAD_CORE=''", "CRITICAL_SMS=''", "LOAD_SMS=''",
+                "SOURCE_PROVENANCE_FILE=''", "GIT_REVISION=''", "GIT_DIRTY=''",
+            ):
+                self.assertIn(assignment, start)
         for command in checks:
             self.assertIn("SMOKE_RETAIN_UNITS=1", next(
                 start for _target, start, _kwargs in fake.calls
@@ -821,6 +1089,7 @@ class WorkflowTests(unittest.TestCase):
                     return CompletedRemote(0, "", "")
                 if "labctl_smoke_critical_b64=" in command:
                     sidecar = valid_sidecar(device, frames=frames)
+                    sidecar["run_id"] = "run"
                     sidecar["binary_sha256"] = identities["single_process"]
                     return CompletedRemote(
                         0,
@@ -856,7 +1125,7 @@ class WorkflowTests(unittest.TestCase):
             )
 
         self.assertEqual(fake.stop_calls, 2)
-        self.assertTrue(any(command.startswith("rm -f /tmp/determinism-lab-smoke-")
+        self.assertTrue(any('run_app.sh" stop' in command and "SMOKE_MARKER=" in command
                             for _target, command, _kwargs in fake.calls))
 
     def test_applied_smoke_preserves_evidence_failure_when_cleanup_also_fails(self):
@@ -912,7 +1181,7 @@ class WorkflowTests(unittest.TestCase):
             for note in notes
         ), notes)
         self.assertEqual(fake.stop_calls, 2)
-        self.assertTrue(any(command.startswith("rm -f /tmp/determinism-lab-smoke-")
+        self.assertTrue(any('run_app.sh" stop' in command and "SMOKE_MARKER=" in command
                             for _target, command, _kwargs in fake.calls))
 
     def test_onboard_failure_is_visible_in_registry_without_setup_complete(self):
@@ -932,6 +1201,57 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(saved["readiness"]["steps"]["controller_doctor"], "failed")
         self.assertIn("report", saved["readiness"])
 
+    def test_onboard_rejected_probe_never_becomes_source_ready(self):
+        class ProbeFailureWorkflow(LabWorkflow):
+            def platform_build_profile(self, _family):
+                return {"gpu_mode": "igpu", "engine_target": "igpu",
+                        "hololink": True, "cuda_arch": "110"}
+
+            def doctor_controller(self):
+                return {"ok": True}
+
+            def doctor_target(self, _target, **_kwargs):
+                return {"ok": True, "facts": {
+                    "product": "NVIDIA IGX Thor Developer Kit Mini",
+                    "target_fingerprint_sha256": "9" * 64,
+                }}
+
+            def deploy(self, _target, *, apply, **_kwargs):
+                return {"status": "deployed", "applied": apply,
+                        "content_manifest_sha256": "d" * 64}
+
+            def build_image(self, _target, **_kwargs):
+                return {"status": "built", "applied": True,
+                        "identity": {"image_id": "sha256:" + "c" * 64}}
+
+            def probe(self, _target, **_kwargs):
+                return {
+                    "selected_source": "synthetic", "probed_at": "now",
+                    "hsb": {"status": "probe_failed", "reason": "remote_exit_255"},
+                    "usb": {"status": "not_detected"},
+                    "capabilities": {"rt_kernel": False},
+                }
+
+            def build_apps(self, *_args, **_kwargs):
+                raise AssertionError("build must not follow a rejected probe")
+
+        base = self.workflow(FakeSSH())
+        workflow = ProbeFailureWorkflow(base.repo, base.ssh, base.registry)
+        host = workflow.registry.add(
+            alias="device", name="Device", family="igx-thor-t5000"
+        )
+        with self.assertRaisesRegex(LabctlError, "refusing an unproven fallback"):
+            workflow.onboard(
+                host, apply=True, allow_network=True, approve_image_replace=False,
+                approve_sudo=False, allow_unlocked=True, gpu_mode="auto",
+                gpu_target="auto", hololink_mode="auto", cuda_arch=None,
+                rebuild_image=False, rebuild_engines=False,
+            )
+        saved = workflow.registry.resolve(str(host["device_uuid"]))
+        self.assertFalse(saved["setup_complete"])
+        self.assertNotEqual(saved["readiness"].get("source_probe"), "ready")
+        self.assertEqual(saved["readiness"]["steps"]["probe"], "failed")
+
     def test_onboard_success_records_component_readiness(self):
         class SuccessfulWorkflow(LabWorkflow):
             def platform_build_profile(self, family):
@@ -943,24 +1263,44 @@ class WorkflowTests(unittest.TestCase):
             def platform_qualification(self, family):
                 return "qualified" if family == "igx-thor-t5000" else "experimental"
 
+            def platform_clock_profile(self, family):
+                return {
+                    "profile_id": "thor-1242-v1", "backend": "devfreq", "gpu_index": 0,
+                    "target_sm_mhz": 1242, "target_mem_mhz": None,
+                } if family == "igx-thor-t5000" else None
+
             def doctor_controller(self):
                 return {"ok": True}
 
-            def doctor_target(self, target):
-                return {"ok": True, "facts": {}}
+            def doctor_target(self, target, **_kwargs):
+                return {"ok": True, "facts": {
+                    "product": "NVIDIA IGX Thor Developer Kit Mini",
+                    "target_fingerprint_sha256": (
+                        "8" * 64 if target == "hsb-device" else "9" * 64
+                    ),
+                }}
 
-            def deploy(self, target, *, apply):
+            def deploy(self, target, *, apply, **_kwargs):
                 return {"status": "deployed", "applied": True}
 
             def build_image(self, target, **kwargs):
                 return {"status": "built", "applied": True,
                         "identity": {"image_id": "sha256:" + "c" * 64}}
 
-            def probe(self, target):
+            def probe(self, target, **_kwargs):
+                selected = getattr(self, "probe_source", "synthetic")
                 return {
-                    "selected_source": getattr(self, "probe_source", "synthetic"),
+                    "selected_source": selected,
                     "probed_at": "now",
-                    "hsb": {}, "usb": {},
+                    "hsb": {
+                        "status": "detected" if selected == "hsb" else "not_detected",
+                        **({"ip": "192.168.0.2", "sensor_number": 0}
+                           if selected == "hsb" else {}),
+                    },
+                    "usb": {
+                        "status": "detected" if selected == "v4l2" else "not_detected",
+                        **({"device": "/dev/video2"} if selected == "v4l2" else {}),
+                    },
                     "capabilities": {
                         "ptp_active": getattr(self, "probe_ptp_active", False),
                         "rt_kernel": False,
@@ -984,6 +1324,10 @@ class WorkflowTests(unittest.TestCase):
                     {"topology": "single_process", "evidence": {"git_dirty": False}},
                     {"topology": "distributed", "evidence": {"git_dirty": False}},
                 ]}
+
+            def configure_clocks(self, target, **kwargs):
+                return {"status": "applied", "applied": True, "verified": True,
+                        "evidence": ["fixture-clock-evidence"]}
 
         base = self.workflow(FakeSSH())
         workflow = SuccessfulWorkflow(base.repo, base.ssh, base.registry)
@@ -1020,6 +1364,11 @@ class WorkflowTests(unittest.TestCase):
         )
         hsb_saved = workflow.registry.resolve(str(hsb_host["device_uuid"]))
         self.assertEqual(hsb_saved["readiness"]["status"], "ready")
+        self.assertEqual(hsb_saved["readiness"]["qualification_scope"], "synthetic_only")
+        self.assertEqual(
+            hsb_saved["readiness"]["source_evidence"]["hsb"]["smoke_status"],
+            "not_tested",
+        )
         self.assertEqual(hsb_saved["readiness"]["family"], "igx-thor-t5000")
         self.assertEqual(hsb_saved["readiness"]["platform_qualification"], "qualified")
         self.assertEqual(
@@ -1082,9 +1431,13 @@ class BuildProfileTests(unittest.TestCase):
 
         class Workflow(LabWorkflow):
             def _build_inputs(self):
-                return {"source_revision": "1" * 40, "hololink_tree_sha256": "2" * 64}
+                return {
+                    "source_revision": "1" * 40,
+                    "hololink_tree_sha256": "2" * 64,
+                    "content_manifest_sha256": "3" * 64,
+                }
 
-            def _inspect_image(self, target):
+            def _inspect_image(self, target, **_kwargs):
                 return {
                     "present": True, "schema": "v1", "source_revision": "1" * 40,
                     "hololink_tree_sha256": "2" * 64, "gpu_mode": "igpu",
@@ -1099,21 +1452,30 @@ class BuildProfileTests(unittest.TestCase):
                 "spark", apply=True, have_hololink=False, cuda_arch="121"
             )
             command = ssh.calls[-1][1]
-            self.assertIn("-DHAVE_HOLOLINK=OFF", command)
-            self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=121", command)
-            self.assertIn("--gpus all --runtime=nvidia", command)
+            self.assertIn("HAVE_HOLOLINK=0", command)
+            self.assertIn("CUDA_ARCH=121", command)
             self.assertIn("sha256:" + "c" * 64, command)
-            stop = 'bash "$HOME/determinism-lab/scripts/run_app.sh" stop'
-            self.assertIn(stop, command)
-            self.assertLess(command.index(stop), command.index("docker run"))
-            self.assertNotIn(stop + " || true", command)
+            self.assertIn("with_target_lock.sh", command)
+            self.assertIn("build_apps_transactional.sh", command)
+            self.assertIn("EXPECTED_CONTENT_MANIFEST_SHA256=" + "3" * 64, command)
             self.assertEqual(result["identities"]["distributed"], "b" * 64)
 
     def test_image_rebuild_command_restores_backup_and_selects_t7000_dgpu(self):
-        class Workflow(LabWorkflow):
-            def __post_init__(self):
-                pass
+        class BuildSSH(FakeSSH):
+            def run(self, target, command, **kwargs):
+                self.calls.append((target, command, kwargs))
+                return CompletedRemote(0, (
+                    "labctl_image_status=built\n"
+                    "labctl_image_backup=hololink-demo:2.7.0-backup-lock-scoped\n"
+                    "labctl_image_id=sha256:" + "c" * 64 + "\n"
+                    "labctl_image_schema=v1\n"
+                    "labctl_image_source_revision=" + "1" * 40 + "\n"
+                    "labctl_image_gpu_mode=dgpu\n"
+                    "labctl_image_cuda_arch=120\n"
+                    "labctl_image_hololink_tree_sha256=" + "2" * 64 + "\n"
+                ), "")
 
+        class Workflow(LabWorkflow):
             def _build_inputs(self):
                 return {
                     "source_revision": "1" * 40,
@@ -1121,34 +1483,175 @@ class BuildProfileTests(unittest.TestCase):
                     "content_manifest_sha256": "3" * 64,
                 }
 
-            def _inspect_image(self, target):
-                return self.identities.pop(0)
+            def _inspect_image(self, target, **_kwargs):
+                raise AssertionError("applied builds must not inspect outside the target lock")
 
         with tempfile.TemporaryDirectory() as raw:
-            ssh = FakeSSH()
+            ssh = BuildSSH()
             workflow = Workflow(pathlib.Path(raw), ssh,
                                 HostRegistry(pathlib.Path(raw) / "registry.json"))
-            workflow.identities = [
-                {"present": True, "image_id": "sha256:" + "9" * 64},
-                {
-                    "present": True, "schema": "v1", "source_revision": "1" * 40,
-                    "hololink_tree_sha256": "2" * 64, "gpu_mode": "dgpu",
-                    "cuda_arch": "120", "image_id": "sha256:" + "c" * 64,
-                },
-            ]
-            workflow.build_image(
+            result = workflow.build_image(
                 "t7000", apply=True, allow_network=True, approve_replace=True,
                 gpu_mode="dgpu", cuda_arch="120", force=True,
             )
             command = ssh.calls[-1][1]
+            self.assertIn("with_target_lock.sh", command)
+            self.assertLess(command.index("with_target_lock.sh"), command.index("inspect_current"))
+            inner = shlex.split(command)[-1]
+            syntax = subprocess.run(
+                ["bash", "-n", "-c", inner], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            first_guard = inner.index("grep -Fx CONTENT_MANIFEST_SHA256=")
+            backup_mutation = inner.index(
+                'if [ "$image_present" -eq 1 ]; then\n  docker tag "$IMAGE"'
+            )
+            stop = 'bash "$HOME/determinism-lab/scripts/run_app.sh" stop'
+            self.assertLess(first_guard, backup_mutation)
+            self.assertLess(first_guard, inner.index(stop))
+
+            # Execute the exact generated critical section against a stale deployment.  Docker
+            # inspection is read-only and may occur, but neither backup tagging nor application
+            # shutdown may be reached before the content guard succeeds.
+            shell_root = pathlib.Path(raw) / "stale-target"
+            target_repo = shell_root / "determinism-lab"
+            fake_bin = shell_root / "fake-bin"
+            (target_repo / "scripts").mkdir(parents=True)
+            fake_bin.mkdir()
+            (target_repo / ".labctl-source-provenance").write_text(
+                "CONTENT_MANIFEST_SHA256=" + "3" * 64 + "\n", encoding="utf-8"
+            )
+            (target_repo / ".labctl-manifest.sha256").write_text(
+                "0" * 64 + "  stale.txt\n", encoding="utf-8"
+            )
+            (target_repo / ".labctl-modes").write_text(
+                "0644  stale.txt\n", encoding="utf-8"
+            )
+            (target_repo / "stale.txt").write_text("stale\n", encoding="utf-8")
+            docker_log = shell_root / "docker.log"
+            stop_log = shell_root / "stop.log"
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$*\" >>\"$IMAGE_TEST_DOCKER_LOG\"\n"
+                "if [ \"$1\" = image ] && [ \"$2\" = inspect ]; then exit 1; fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            fake_run_app = target_repo / "scripts/run_app.sh"
+            fake_run_app.write_text(
+                "#!/bin/sh\nprintf 'stop\\n' >>\"$IMAGE_TEST_STOP_LOG\"\n",
+                encoding="utf-8",
+            )
+            fake_run_app.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update({
+                "HOME": str(shell_root),
+                "PATH": str(fake_bin) + os.pathsep + environment["PATH"],
+                "IMAGE_TEST_DOCKER_LOG": str(docker_log),
+                "IMAGE_TEST_STOP_LOG": str(stop_log),
+            })
+            stale = subprocess.run(
+                ["bash", "-c", inner], capture_output=True, text=True,
+                check=False, env=environment,
+            )
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertEqual(docker_log.read_text(encoding="utf-8").splitlines(), [
+                "image inspect hololink-demo:2.7.0"
+            ])
+            self.assertFalse(stop_log.exists())
+            self.assertIn("APPROVE_REPLACE=1", command)
+            self.assertIn("FORCE=1", command)
             self.assertIn("restore_image", command)
             self.assertIn("trap restore_image EXIT", command)
             self.assertIn("labctl-candidate", command)
             self.assertIn("CUDA_VISIBLE_DEVICES=0 bash docker/build.sh --dgpu", command)
-            stop = 'bash "$HOME/determinism-lab/scripts/run_app.sh" stop'
             self.assertIn(stop, command)
             self.assertLess(command.index(stop), command.index("docker/build.sh"))
             self.assertNotIn(stop + " || true", command)
+            self.assertFalse(ssh.calls[-1][2]["check"])
+            self.assertEqual(result["identity"]["image_id"], "sha256:" + "c" * 64)
+            self.assertEqual(
+                result["backup"], "hololink-demo:2.7.0-backup-lock-scoped"
+            )
+
+    def test_image_apply_reuses_lock_scoped_identity_without_build_approvals(self):
+        class LockedIdentitySSH(FakeSSH):
+            def run(self, target, command, **kwargs):
+                self.calls.append((target, command, kwargs))
+                return CompletedRemote(0, (
+                    "labctl_image_status=already_verified\n"
+                    "labctl_image_id=sha256:" + "c" * 64 + "\n"
+                    "labctl_image_schema=v1\n"
+                    "labctl_image_source_revision=" + "1" * 40 + "\n"
+                    "labctl_image_gpu_mode=dgpu\n"
+                    "labctl_image_cuda_arch=120\n"
+                    "labctl_image_hololink_tree_sha256=" + "2" * 64 + "\n"
+                ), "")
+
+        class Workflow(LabWorkflow):
+            def _build_inputs(self):
+                return {
+                    "source_revision": "1" * 40,
+                    "hololink_tree_sha256": "2" * 64,
+                    "content_manifest_sha256": "3" * 64,
+                }
+
+            def _inspect_image(self, target, **_kwargs):
+                raise AssertionError("applied builds must use the lock-scoped inspection")
+
+        with tempfile.TemporaryDirectory() as raw:
+            ssh = LockedIdentitySSH()
+            workflow = Workflow(pathlib.Path(raw), ssh,
+                                HostRegistry(pathlib.Path(raw) / "registry.json"))
+            result = workflow.build_image(
+                "t7000", apply=True, allow_network=False, approve_replace=False,
+                gpu_mode="dgpu", cuda_arch="120",
+            )
+            self.assertEqual(result["status"], "already_verified")
+            self.assertFalse(result["applied"])
+            self.assertEqual(result["identity"]["image_id"], "sha256:" + "c" * 64)
+            command = ssh.calls[-1][1]
+            self.assertIn("ALLOW_NETWORK=0", command)
+            self.assertIn("APPROVE_REPLACE=0", command)
+
+    def test_image_apply_maps_lock_scoped_race_authorization_failures(self):
+        class RaceSSH(FakeSSH):
+            response = CompletedRemote(81, "", "labctl_image_error=provenance_invalid\n")
+
+            def run(self, target, command, **kwargs):
+                self.calls.append((target, command, kwargs))
+                return self.response
+
+        class Workflow(LabWorkflow):
+            def _build_inputs(self):
+                return {
+                    "source_revision": "1" * 40,
+                    "hololink_tree_sha256": "2" * 64,
+                    "content_manifest_sha256": "3" * 64,
+                }
+
+            def _inspect_image(self, target, **_kwargs):
+                raise AssertionError("applied builds must use the lock-scoped inspection")
+
+        with tempfile.TemporaryDirectory() as raw:
+            ssh = RaceSSH()
+            workflow = Workflow(pathlib.Path(raw), ssh,
+                                HostRegistry(pathlib.Path(raw) / "registry.json"))
+            with self.assertRaisesRegex(ValidationError, "existing image tag"):
+                workflow.build_image(
+                    "t7000", apply=True, allow_network=True, approve_replace=True,
+                    gpu_mode="dgpu", cuda_arch="120", force=False,
+                )
+            ssh.response = CompletedRemote(
+                82, "", "labctl_image_error=network_approval_required\n"
+            )
+            with self.assertRaisesRegex(ApprovalRequired, "allow-network"):
+                workflow.build_image(
+                    "t7000", apply=True, allow_network=False, approve_replace=False,
+                    gpu_mode="dgpu", cuda_arch="120", force=False,
+                )
 
     def test_fresh_auto_onboarding_recognises_and_persists_t7000(self):
         class Workflow(LabWorkflow):
@@ -1162,19 +1665,22 @@ class BuildProfileTests(unittest.TestCase):
                 return "qualified" if family == "igx-thor-t7000" else "experimental"
 
             def doctor_controller(self): return {"ok": True}
-            def doctor_target(self, target):
+            def doctor_target(self, target, **_kwargs):
                 return {"ok": True, "facts": {
                     "product": "NVIDIA IGX Thor Developer Kit",
                     "compatible": "nvidia,p3740-0002",
+                    "target_fingerprint_sha256": "9" * 64,
                 }}
             def deploy(self, target, **kwargs):
                 return {"content_manifest_sha256": "d" * 64, "git_dirty": False}
             def build_image(self, target, **kwargs):
                 self.image_args = kwargs
                 return {"identity": {"image_id": "sha256:" + "c" * 64}}
-            def probe(self, target):
-                return {"selected_source": "synthetic", "probed_at": "now", "hsb": {},
-                        "usb": {}, "capabilities": {"ptp_active": False, "rt_kernel": False}}
+            def probe(self, target, **_kwargs):
+                return {"selected_source": "synthetic", "probed_at": "now",
+                        "hsb": {"status": "not_detected"},
+                        "usb": {"status": "not_detected"},
+                        "capabilities": {"ptp_active": False, "rt_kernel": False}}
             def build_apps(self, target, **kwargs):
                 self.app_args = kwargs
                 return {"identities": {"single_process": "a" * 64,
@@ -1231,10 +1737,11 @@ class EngineProvenanceTests(unittest.TestCase):
         class SSH(FakeSSH):
             def run(inner, target, command, **kwargs):
                 inner.calls.append((target, command, kwargs))
-                lines = []
+                lines = ["labctl_engine_state_verified=yes"]
                 for model, key in (("DA3-SMALL", "small"), ("DA3-BASE", "base")):
                     value = metadata[model]
                     lines.extend([
+                        f"labctl_engine_{key}_state_sha256=" + ("d" if key == "small" else "e") * 64,
                         f"labctl_engine_{key}_status=present",
                         f"labctl_engine_{key}_sha256={value['engine_sha256']}",
                         f"labctl_engine_{key}_metadata_b64="
@@ -1252,8 +1759,9 @@ class EngineProvenanceTests(unittest.TestCase):
                     "model_revisions": {"DA3-SMALL": "5" * 40, "DA3-BASE": "6" * 40},
                     "dependency_lock_sha256": "7" * 64,
                     "constraints_sha256": "8" * 64,
+                    "content_manifest_sha256": "9" * 64,
                 }
-            def _inspect_image(self, target):
+            def _inspect_image(self, target, **_kwargs):
                 return {"present": True, "schema": "v1", "source_revision": "1" * 40,
                         "hololink_tree_sha256": "2" * 64, "gpu_mode": "dgpu",
                         "cuda_arch": "120", "image_id": "sha256:" + "c" * 64}
@@ -1270,6 +1778,20 @@ class EngineProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "already_verified")
         self.assertEqual(result["identities"]["DA3-BASE"]["engine_sha256"], "b" * 64)
+
+    def test_applied_engine_reuse_is_rechecked_under_target_lock(self):
+        metadata = {model: self.metadata(model) for model in ("DA3-SMALL", "DA3-BASE")}
+        workflow = self.workflow(metadata)
+        result = workflow.build_engines(
+            "device", apply=True, allow_network=False, gpu_target="dgpu"
+        )
+        self.assertEqual(result["status"], "already_verified")
+        command = [command for _target, command, _kwargs in workflow.ssh.calls
+                   if "build_engines_transactional.sh" in command][-1]
+        self.assertIn("with_target_lock.sh", command)
+        self.assertIn("VERIFY_ONLY=1", command)
+        self.assertIn("EXPECTED_SMALL_STATE_SHA256=" + "d" * 64, command)
+        self.assertIn("EXPECTED_BASE_STATE_SHA256=" + "e" * 64, command)
 
     def test_custom_or_stale_profile_is_not_reused(self):
         metadata = {model: self.metadata(model) for model in ("DA3-SMALL", "DA3-BASE")}
@@ -1297,13 +1819,12 @@ class EngineProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "built")
         commands = [command for _target, command, _kwargs in workflow.ssh.calls
-                    if "build_engine_da3.sh" in command]
+                    if "build_engines_transactional.sh" in command]
         self.assertEqual(len(commands), 1)
         command = commands[0]
-        stop = 'bash "$HOME/determinism-lab/scripts/run_app.sh" stop'
-        self.assertIn(stop, command)
-        self.assertLess(command.index(stop), command.index("docker run"))
-        self.assertNotIn(stop + " || true", command)
+        self.assertIn("with_target_lock.sh", command)
+        self.assertIn("EXPECTED_CONTENT_MANIFEST_SHA256=" + "9" * 64, command)
+        self.assertIn("VERIFY_ONLY=0", command)
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -1328,6 +1849,7 @@ class SmokeEvidenceTests(unittest.TestCase):
             expected_binary_sha256=overrides.pop("expected_binary_sha256", "b" * 64),
             expected_engine_path=overrides.pop("expected_engine_path", None),
             expected_engine_sha256=overrides.pop("expected_engine_sha256", None),
+            expected_run_id=overrides.pop("expected_run_id", sidecar.get("run_id")),
             **overrides,
         )
 
@@ -1339,10 +1861,10 @@ class SmokeEvidenceTests(unittest.TestCase):
 
     def test_load_smoke_reports_and_validates_observed_ai_admission_drops(self):
         device = str(uuid.uuid4())
-        sidecar = valid_sidecar(device, load=True)
+        sidecar = valid_sidecar(device, load=True, frames=40)
         drops = [i // 3 for i in range(30)]
         result = self.validate(
-            sidecar, device_uuid=device, load=True,
+            sidecar, device_uuid=device, load=True, frames=40,
             ai=encoded_records(30, ai_only=True, ai_drops=drops),
             expected_engine_path=sidecar["engine_path"],
             expected_engine_sha256=sidecar["engine_sha256"],
@@ -1354,11 +1876,54 @@ class SmokeEvidenceTests(unittest.TestCase):
         regressed[20] = 0
         with self.assertRaisesRegex(ValidationError, "regressed"):
             self.validate(
-                sidecar, device_uuid=device, load=True,
+                sidecar, device_uuid=device, load=True, frames=40,
                 ai=encoded_records(30, ai_only=True, ai_drops=regressed),
                 expected_engine_path=sidecar["engine_path"],
                 expected_engine_sha256=sidecar["engine_sha256"],
             )
+
+        with self.assertRaisesRegex(ValidationError, "at most 40"):
+            self.validate(
+                sidecar, device_uuid=device, load=True, frames=40,
+                ai=encoded_records(41, ai_only=True),
+                expected_engine_path=sidecar["engine_path"],
+                expected_engine_sha256=sidecar["engine_sha256"],
+            )
+
+        excessive_drops = list(range(30))
+        with self.assertRaisesRegex(ValidationError, "input attempts.*at most 40"):
+            self.validate(
+                sidecar, device_uuid=device, load=True, frames=40,
+                ai=encoded_records(30, ai_only=True, ai_drops=excessive_drops),
+                expected_engine_path=sidecar["engine_path"],
+                expected_engine_sha256=sidecar["engine_sha256"],
+            )
+
+    def test_smoke_requires_synchronized_result_endpoint(self):
+        device = str(uuid.uuid4())
+        for value in (False, None, 1):
+            sidecar = valid_sidecar(device)
+            if value is None:
+                sidecar.pop("result_sync")
+            else:
+                sidecar["result_sync"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValidationError, "result_sync"):
+                self.validate(sidecar, device_uuid=device)
+
+    def test_smoke_requires_complete_current_sidecar_provenance(self):
+        device = str(uuid.uuid4())
+        for field in (
+            "run_id", "start_unix_s", "start_unix_ns", "source", "gpu_target",
+            "timestamp_contract", "t0_clock", "t0_semantics", "tm_clock", "tm_semantics",
+            "t1_clock", "t1_semantics", "host_duration_clock", "tf_t2_encoding",
+            "ai_duration_clock", "pattern", "gpu_uuid", "gpu_name",
+            "cuda_driver_version", "kernel_release", "ai_model",
+        ):
+            sidecar = valid_sidecar(device)
+            sidecar.pop(field)
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                self.validate(sidecar, device_uuid=device)
 
     def test_garbage_records_and_empty_sidecar_fail_closed(self):
         device = str(uuid.uuid4())
@@ -1403,6 +1968,8 @@ class SmokeEvidenceTests(unittest.TestCase):
             ("run_uuid", str(uuid.uuid1())),
             ("git_dirty", 0),
             ("fps", "60"),
+            ("deadline_ms", float("nan")),
+            ("deadline_ms", True),
         ):
             changed = dict(base)
             changed[key] = value
@@ -1449,6 +2016,8 @@ class LegacyClient(DashboardClient):
         self.payload = payload
 
     def request(self, method, path, payload=None, **kwargs):
+        if method == "POST":
+            raise _DashboardHTTPError("legacy route missing", 405)
         if "bundle" in path:
             return b"legacy csv", "text/csv"
         return json.dumps(self.payload).encode(), "application/json"
@@ -1514,8 +2083,10 @@ class DashboardClientTests(unittest.TestCase):
         ):
             with self.subTest(url=url), self.assertRaises(LabctlError):
                 DashboardClient(url, token="secret")
-        for url in ("http://localhost:8000", "http://127.0.0.1", "http://[::1]:8000"):
+        for url in ("http://localhost:8000", "http://127.0.0.1"):
             DashboardClient(url)
+        with self.assertRaises(LabctlError):
+            DashboardClient("http://[::1]:8000")
 
     def test_host_and_experiment_selection_is_never_silently_widened(self):
         client = DashboardClient("http://127.0.0.1:8000")
@@ -1800,9 +2371,14 @@ class CliTests(unittest.TestCase):
             host = registry.add(
                 alias="device", name="Device", family="igx-thor-t5000"
             )
+            host = registry.update(
+                str(host["device_uuid"]), target_fingerprint_sha256="9" * 64
+            )
             registry.set_probe(str(host["device_uuid"]), {
                 "selected_source": "synthetic", "probed_at": "now",
-                "capabilities": {"rt_kernel": False}, "hsb": {}, "usb": {},
+                "capabilities": {"rt_kernel": False},
+                "hsb": {"status": "not_detected"},
+                "usb": {"status": "not_detected"},
             })
 
             def seed(readiness):

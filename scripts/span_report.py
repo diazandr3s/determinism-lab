@@ -19,6 +19,7 @@ confident wrong numbers from a 56-byte stride over 64-byte records.
 """
 
 import argparse
+import math
 import pathlib
 import statistics
 import sys
@@ -39,7 +40,7 @@ def summarize(vals):
         return None
     s = sorted(vals)
     n = len(s)
-    q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
+    q = lambda p: s[min(n - 1, max(0, math.ceil(p * n) - 1))]
     return {"n": n, "min": s[0], "p50": q(0.50), "p99": q(0.99), "max": s[-1],
             "std": statistics.pstdev(s) if n > 1 else 0.0}
 
@@ -98,6 +99,9 @@ def main(path, skip_seconds, label, sidecar_path=None):
         ("receiver->enqueue [experimental]", I_T1, I_TF, False),
         ("enqueue->result [experimental]", I_TF, I_T2, False),
     ])
+    if not sidecar["result_sync"]:
+        rows = [(f"{name.split(' [', 1)[0]} [invalid: unsynchronized]", a, b, signed)
+                for name, a, b, signed in rows]
     print(f"  source={source} topology={sidecar['topology']} result_sync={sidecar['result_sync']}")
     print(f"  {'span':<37s} {'n':>6s} {'p50':>8s} {'p99':>8s} {'max':>9s} {'std':>8s}")
     for nm, a, b, signed in rows:
@@ -112,7 +116,8 @@ def main(path, skip_seconds, label, sidecar_path=None):
               f"{st['max']:>9.3f} {st['std']:>8.3f}")
 
     if not sidecar["result_sync"]:
-        print("  INVALID FOR COMPARISON: result_sync=false; t2 is not a synchronized result.")
+        print("  INVALID FOR COMPARISON: result_sync=false changes the execution contract; "
+              "every reported span and the complete row are invalid.")
     print("  note: labels above are metric-level interpretation only. Device readiness, clocks, "
           "sample count, activation and immutable provenance still require a verified result bundle.")
     print("  note: AI is intentionally absent here: its fixed role file cannot be bound to this "

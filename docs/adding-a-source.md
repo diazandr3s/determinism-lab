@@ -23,7 +23,9 @@ below without allowing the implementations to disagree.
    responses. A NIC, device filename, or character node alone is not detection.
 6. Define the clock domain, timestamp validity and ordering, fallback behavior, metric-level
    qualification, and effective-manifest fields. Missing timestamps must make the affected metric
-   unavailable or invalid, never zero.
+   unavailable or invalid, never zero. Frame gaps, deadline misses, invalid/short capture state,
+   and AI admission/drop accounting remain fixed benchmark integrity/quality fields rather than
+   source-declared metric plug-ins.
 7. Add catalog, both-parser, factory, capability-absent build, launcher, controller-probe,
    collector, and browser tests. In particular, extend `dashboard/tests/test_catalog_contract.py`,
    `test_bridge_probe.py`, `test_ingest_settings.py`, `test_persistence.py`,

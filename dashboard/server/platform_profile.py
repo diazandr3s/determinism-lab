@@ -42,14 +42,22 @@ import os
 import pathlib
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
 import descriptor_catalog
+
+# Dashboard modules are intentionally executable directly from ``dashboard/server``. Do not
+# rely on another module's import side effect to make the repository package visible: tests,
+# support scripts, and field agents import this module independently.
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from labctl.registry import RegistryFileLock
 
 # Runtime registry. Beside the server that owns it, and GITIGNORED because it holds addresses.
 # Overridable for tests.
@@ -66,55 +74,10 @@ REGISTRY_PATH = pathlib.Path(
 _registry_lock = threading.Lock()
 
 
-@contextmanager
 def registry_file_lock(timeout=10.0, retry=0.05):
-    """Cross-process registry mutation lock shared by dashboard and labctl.
-
-    Atomic replacement prevents torn JSON, but it cannot prevent two controller processes from
-    reading generation N and independently replacing it with N+1. The sibling ``.lock`` file
-    serializes the complete read-modify-write transaction. Locks are never guessed stale or
-    stolen: after a timeout the operator gets an actionable error and can first verify that the
-    recorded PID is gone. Ownership is checked by both inode and a random token before unlinking.
-    """
-    lock_path = REGISTRY_PATH.with_name(REGISTRY_PATH.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + float(timeout)
-    token = str(uuid.uuid4())
-    acquired_stat = None
-    while True:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            acquired_stat = os.fstat(fd)
-            payload = json.dumps({
-                "pid": os.getpid(), "created_at": time.time(), "token": token,
-            }).encode("utf-8") + b"\n"
-            try:
-                os.write(fd, payload)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"timed out after {timeout:g}s waiting for registry lock {lock_path}; "
-                    "verify the PID recorded in that file is no longer running before removing it"
-                )
-            time.sleep(float(retry))
-    try:
-        yield
-    finally:
-        try:
-            current = lock_path.stat()
-            same_file = (current.st_dev, current.st_ino) == (
-                acquired_stat.st_dev, acquired_stat.st_ino)
-            metadata = json.loads(lock_path.read_text(encoding="utf-8"))
-            if same_file and metadata.get("token") == token:
-                lock_path.unlink()
-        except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
-            # Never remove a lock whose ownership cannot be proved. A leaked lock is loud and
-            # recoverable; deleting another process's live lock permits silent lost updates.
-            pass
+    """Cross-process, crash-releasing registry mutation lock shared with labctl."""
+    return RegistryFileLock(
+        REGISTRY_PATH, timeout=float(timeout), poll_interval=float(retry))
 
 
 @dataclass
@@ -306,7 +269,7 @@ AI_MODELS = descriptor_catalog.ai_model_ids()
 def _resolve_address(alias):
     """Late import so this module stays importable without control (and its ssh dependency).
 
-    platform_profile is the one thing scripts/smoke_test.py imports; it must not drag in the
+    platform_profile is imported by low-dependency controller and dashboard paths; it must not drag in the
     device-control layer just to read a host list.
     """
     try:
@@ -398,14 +361,18 @@ class HostEntry:
     # Flipped to True automatically the first time real records arrive from it -- data IS the
     # proof of setup, and a flag someone has to remember to clear is a flag that lies.
     setup_complete: bool = False
-    # Stable physical/logical identity.  host_id is only the one-byte slot used by the v3 wire
-    # format and may be recycled; it must never be used to join historical results to a device.
+    # Stable lab identity. host_id is only the one-byte slot used by the v3 wire format and may be
+    # recycled; target_fingerprint_sha256 separately binds this logical identity to hardware.
     # Kept after every legacy field so old positional constructors remain source-compatible.
     device_uuid: str = field(default_factory=lambda: str(uuid.uuid4()))
     # Component readiness replaces the old all-or-nothing setup flag. Values are JSON objects so
     # onboarding can add checks without a registry schema migration. `setup_complete` remains as a
     # compatibility alias for older browser builds and is derived when readiness changes.
     readiness: dict = field(default_factory=dict)
+    # SHA-256 over target-local machine-id plus optional DMI UUID. Raw hardware identifiers never
+    # leave the target. An alias edit retains this expected value and therefore cannot silently
+    # repoint a ready registry row at another physical machine.
+    target_fingerprint_sha256: Optional[str] = None
 
 
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
@@ -444,6 +411,7 @@ class PlatformProfile:
     """
     host_id: int
     device_uuid: str
+    target_fingerprint_sha256: Optional[str]
     name: str
     alias: str
     device_family: str          # LABEL, for display
@@ -574,7 +542,9 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
     engines = ({m: f"/work/models/da3_{m}_{engine_target}.engine" for m in AI_MODELS}
                if engine_target else {})
     return PlatformProfile(
-        host_id=entry.host_id, device_uuid=entry.device_uuid, name=entry.name, alias=entry.alias,
+        host_id=entry.host_id, device_uuid=entry.device_uuid,
+        target_fingerprint_sha256=entry.target_fingerprint_sha256,
+        name=entry.name, alias=entry.alias,
         # The LABEL is what the UI shows; the slug is what the registry stores.
         #
         # For an unrecognised platform, prefer what the BOARD called itself over anything typed
@@ -665,6 +635,9 @@ def _entry_validation_error(entry):
         return "has_display/setup_complete must be booleans"
     if not isinstance(entry.readiness, dict):
         return "readiness must be an object"
+    if entry.target_fingerprint_sha256 not in (None, "") and not re.fullmatch(
+            r"[0-9a-f]{64}", str(entry.target_fingerprint_sha256)):
+        return "target_fingerprint_sha256 must be 64 lowercase hex"
     if not isinstance(entry.reported_product, str) or len(entry.reported_product) > 120:
         return "reported_product must be a string of at most 120 characters"
     if not isinstance(entry.video_device, str) or not re.fullmatch(r"/dev/video\d+",
@@ -717,6 +690,7 @@ def _load_unlocked() -> tuple:
     migrated = False
     host_ids = set()
     device_uuids = set()
+    target_fingerprints = set()
     aliases = set()
     for index, r in enumerate(raw):
         entry, changed = _normalise_entry(r)
@@ -748,12 +722,56 @@ def _load_unlocked() -> tuple:
         if validation_error:
             raise RuntimeError(f"registry {REGISTRY_PATH} row {index} is invalid: "
                                f"{validation_error}; repair or restore the .bak file")
+        fingerprint = str(entry.target_fingerprint_sha256 or "")
+        if fingerprint and fingerprint in target_fingerprints:
+            raise RuntimeError(
+                f"registry {REGISTRY_PATH} row {index} duplicates a physical target "
+                "fingerprint; one device cannot have multiple host identities"
+            )
         host_ids.add(entry.host_id)
         device_uuids.add(entry.device_uuid)
+        if fingerprint:
+            target_fingerprints.add(fingerprint)
         aliases.add(folded_alias)
         out.append(entry)
         migrated = migrated or changed
     return out, migrated
+
+
+def _validate_registry_entries(entries) -> None:
+    """Validate the complete in-memory candidate before any registry byte is replaced."""
+    if not isinstance(entries, list) or not all(isinstance(entry, HostEntry) for entry in entries):
+        raise RuntimeError("registry candidate must be a list of HostEntry objects")
+    host_ids, device_uuids, target_fingerprints, aliases = set(), set(), set(), set()
+    for index, entry in enumerate(entries):
+        if type(entry.host_id) is not int or not 1 <= entry.host_id <= 255:
+            raise RuntimeError(f"registry candidate row {index} has an invalid host_id")
+        if entry.host_id in host_ids:
+            raise RuntimeError(f"registry candidate duplicates host_id {entry.host_id}")
+        if not _valid_uuid(entry.device_uuid) or entry.device_uuid in device_uuids:
+            raise RuntimeError(f"registry candidate row {index} has an invalid/duplicate device_uuid")
+        if (not isinstance(entry.alias, str) or entry.alias.startswith("-")
+                or len(entry.alias) > 255
+                or not re.fullmatch(r"[A-Za-z0-9_.:@%+\-\[\]]+", entry.alias)):
+            raise RuntimeError(f"registry candidate row {index} has an invalid SSH alias")
+        folded = entry.alias.casefold()
+        if folded in aliases:
+            raise RuntimeError(f"registry candidate duplicates SSH alias {entry.alias!r}")
+        if entry.source not in ("roce", "v4l2", "sim"):
+            raise RuntimeError(f"registry candidate row {index} has invalid source {entry.source!r}")
+        error = _entry_validation_error(entry)
+        if error:
+            raise RuntimeError(f"registry candidate row {index} is invalid: {error}")
+        fingerprint = str(entry.target_fingerprint_sha256 or "")
+        if fingerprint and fingerprint in target_fingerprints:
+            raise RuntimeError(
+                "registry candidate duplicates a physical target fingerprint"
+            )
+        host_ids.add(entry.host_id)
+        device_uuids.add(entry.device_uuid)
+        if fingerprint:
+            target_fingerprints.add(fingerprint)
+        aliases.add(folded)
 
 
 def load_registry() -> list:
@@ -771,20 +789,45 @@ def load_registry() -> list:
 
 
 def _write(entries) -> None:
+    _validate_registry_entries(entries)
     REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        REGISTRY_PATH.parent.chmod(0o700)
+    except OSError:
+        pass
     payload = json.dumps([asdict(e) for e in entries], indent=2) + "\n"
     # Write-then-rename: the aggregator reads this on every /control, and a half-written file
     # would take the dashboard down for every host rather than just the one being edited.
     tmp = REGISTRY_PATH.with_name(REGISTRY_PATH.name + f".{os.getpid()}.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    if REGISTRY_PATH.exists():
-        # One known-good previous generation is enough to recover a manually damaged registry.
-        backup = REGISTRY_PATH.with_name(REGISTRY_PATH.name + ".bak")
-        shutil.copy2(REGISTRY_PATH, backup)
-    tmp.replace(REGISTRY_PATH)
+    fd = None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if REGISTRY_PATH.exists():
+            # One known-good previous generation is enough to recover a manually damaged registry.
+            backup = REGISTRY_PATH.with_name(REGISTRY_PATH.name + ".bak")
+            shutil.copy2(REGISTRY_PATH, backup)
+            try:
+                backup.chmod(0o600)
+            except OSError:
+                pass
+        tmp.replace(REGISTRY_PATH)
+        try:
+            REGISTRY_PATH.chmod(0o600)
+        except OSError:
+            pass
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     try:
         dir_fd = os.open(REGISTRY_PATH.parent, os.O_RDONLY)
         try:
@@ -811,7 +854,8 @@ def mutate_registry(mutator):
             return result
 
 
-def mark_application_data_ready(host_id: int, details=None) -> bool:
+def mark_application_data_ready(host_id: int, details=None,
+                                expected_device_uuid: str | None = None) -> bool:
     """Record only what receiving valid records proves: one application data path works.
 
     Called when records first arrive. Idempotent and cheap to call repeatedly -- it returns early
@@ -829,6 +873,8 @@ def mark_application_data_ready(host_id: int, details=None) -> bool:
         for entry in entries:
             if entry.host_id != host_id:
                 continue
+            if expected_device_uuid is not None and entry.device_uuid != expected_device_uuid:
+                return
             readiness = dict(entry.readiness or {})
             if readiness.get("application_data") != "ready":
                 readiness["application_data"] = "ready"
@@ -868,6 +914,19 @@ def update_readiness(host_id: int, **checks) -> bool:
 
     mutate_registry(update)
     return changed
+
+
+def invalidate_source_readiness(entry: HostEntry, reason: str) -> None:
+    """Invalidate physical-source evidence after an automatic cabling reconciliation."""
+    readiness = dict(entry.readiness or {})
+    for key in (
+        "source_probe", "selected_source", "source_evidence", "qualification_scope",
+        "ptp", "source_clean", "application_data", "last_valid_run",
+    ):
+        readiness.pop(key, None)
+    readiness.update({"status": "needs_setup", "stale_reason": reason})
+    entry.readiness = readiness
+    entry.setup_complete = False
 
 
 def profiles() -> dict:

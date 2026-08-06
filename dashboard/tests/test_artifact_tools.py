@@ -22,6 +22,7 @@ import metrics_wire  # noqa: E402
 import probe_latency  # noqa: E402
 import run_artifact  # noqa: E402
 import span_report  # noqa: E402
+import transport_soak  # noqa: E402
 
 
 SOURCE_CODE = {"hsb": 3, "v4l2": 0, "sim": 4}
@@ -119,6 +120,19 @@ class ArtifactToolsTest(unittest.TestCase):
 
         unsynchronized = self.report("sim", result_sync=False)
         self.assertIn("critical host path [invalid: unsynchronized]", unsynchronized)
+        self.assertIn("source->memory [invalid: unsynchronized]", unsynchronized)
+        self.assertIn("receiver->enqueue [invalid: unsynchronized]", unsynchronized)
+        self.assertNotIn("[comparison]", unsynchronized)
+        self.assertNotIn("[experimental]", unsynchronized)
+
+    def test_standalone_reports_use_the_canonical_nearest_rank_estimator(self):
+        values = [1, 2, 3, 4, 5, 6]
+        # nearest-rank p50 is rank ceil(.5*6)=3, zero-based index 2. The old rounded-(n-1)
+        # estimator returned 4 and made standalone/native output disagree with the dashboard.
+        self.assertEqual(span_report.summarize(values)["p50"], 3)
+        self.assertEqual(transport_soak.summarize(values)["p50"], 3)
+        self.assertEqual(span_report.summarize(values)["p99"], 6)
+        self.assertEqual(transport_soak.summarize(values)["p99"], 6)
 
     def test_missing_conflicting_and_torn_artifacts_fail_closed(self):
         missing = self.root / "run_missing.bin"

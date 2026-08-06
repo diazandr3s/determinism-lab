@@ -642,10 +642,12 @@ function renderExperiments(hosts) {
         (r.res.short && !r.res.aborted
           ? `<span class="rflag" title="The capture stopped before reaching its sample target — ` +
             `usually the pipeline dropping frames because it is over budget.">SHORT</span>` : ``) +
-        (r.res.clocks && r.res.clocks.locked === false
-          ? `<span class="rflag" title="GPU clocks were NOT locked for this run, so it is not ` +
-            `comparable with a locked one — the governor was free to move underneath it.">` +
-            `UNLOCKED</span>` : ``);
+        (r.res.clocks && (r.res.clocks.locked !== true
+                         || r.res.clocks.evidence_status !== "verified")
+          ? `<span class="rflag" title="${esc(
+              `GPU clock evidence was not verified for this run, so it is not comparable with ` +
+              `an attested run. ${(r.res.clocks && r.res.clocks.reason) || ""}`
+            )}">CLOCK UNVERIFIED</span>` : ``);
     }
     if (running(r)) return `<span class="qmeta">${esc(run.phase)}…</span>`;
     return `<span class="qmeta">queued</span>`;
@@ -666,8 +668,8 @@ function renderExperiments(hosts) {
              constantly while reading the table -- so the two destinations one pixel away were a
              download you did not want and, worse, Clear results. Putting them at the other end
              separates "change what I am looking at" from "act on the whole result set". -->
-        <a class="rtab" href="/benchmark/export?fmt=csv" download>Export CSV</a>
-        <a class="rtab" href="/benchmark/export?fmt=json" download>Export JSON</a>
+        <button class="rtab" onclick="downloadExport('csv')">Export CSV</button>
+        <button class="rtab" onclick="downloadExport('json')">Export JSON</button>
         ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
         <span class="spacer"></span>
         <span class="expmeasure">show

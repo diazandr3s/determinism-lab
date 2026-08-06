@@ -44,8 +44,8 @@ namespace sensors {
 namespace determinism_lab {
 
 struct BridgeOptions {
-    std::string hololink_ip = "192.168.0.3";
-    int expander_configuration = 1;
+    std::string hololink_ip;
+    int expander_configuration = -1;
     int camera_mode = 0;
 
     // Warm restart: skip the FPGA reset/full convergence wait, then perform a fast multi-sample

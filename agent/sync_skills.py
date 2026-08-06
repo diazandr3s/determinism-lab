@@ -6,13 +6,19 @@ from __future__ import annotations
 import argparse
 import pathlib
 import re
-import shutil
 import sys
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CANONICAL = ROOT / "agent/skills"
 ADAPTERS = ROOT / ".claude/skills"
+ADAPTER_README = ADAPTERS / "README.md"
+ADAPTER_README_TEXT = """# Claude skill adapters
+
+These files are generated discovery adapters. Canonical procedures live in `agent/skills/`.
+Use `py -3.14 agent/sync_skills.py --check` (or another supported 3.11–3.14 launcher) on
+Windows, or `python3 agent/sync_skills.py --check` on macOS/Linux, to detect drift.
+"""
 
 
 def metadata(path: pathlib.Path) -> tuple[str, str]:
@@ -48,48 +54,68 @@ def expected() -> dict[pathlib.Path, str]:
     return result
 
 
-def unexpected_paths(wanted: dict[pathlib.Path, str]) -> list[pathlib.Path]:
-    """Anything below a generated adapter directory except its one SKILL.md is drift."""
-    allowed_dirs = {path.parent for path in wanted}
-    unexpected: list[pathlib.Path] = []
+def stale_generated_adapters(wanted: dict[pathlib.Path, str]) -> list[pathlib.Path]:
+    """Return stale adapters that unmistakably carry this generator's ownership marker.
+
+    Unknown directories and extra files may be a colleague's personal/project skills. They are
+    outside this repository generator's authority and are deliberately ignored and preserved.
+    """
+    stale: list[pathlib.Path] = []
     if not ADAPTERS.is_dir():
-        return unexpected
-    for child in ADAPTERS.iterdir():
-        if child.is_dir() and child not in allowed_dirs:
-            unexpected.append(child)
-    for directory in allowed_dirs:
-        if not directory.is_dir():
+        return stale
+    for skill_file in ADAPTERS.glob("*/SKILL.md"):
+        if skill_file in wanted:
             continue
-        unexpected.extend(path for path in directory.iterdir() if path.name != "SKILL.md")
-    return sorted(unexpected)
+        try:
+            body = skill_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if ("# Canonical skill adapter" in body
+                and "CANONICAL_SKILL: `agent/skills/" in body):
+            stale.append(skill_file)
+    return sorted(stale)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--prune", action="store_true",
+        help="remove only stale files carrying this generator's ownership marker",
+    )
     args = parser.parse_args(argv)
     wanted = expected()
-    existing = set(ADAPTERS.glob("*/SKILL.md"))
-    stale = sorted(existing - set(wanted))
-    extras = unexpected_paths(wanted)
+    stale = stale_generated_adapters(wanted)
     mismatched = [path for path, text in wanted.items()
                   if not path.is_file() or path.read_text(encoding="utf-8") != text]
+    readme_mismatch = (not ADAPTER_README.is_file()
+                       or ADAPTER_README.read_text(encoding="utf-8") != ADAPTER_README_TEXT)
     if args.check:
         for path in stale:
             print(f"stale adapter: {path.relative_to(ROOT)}", file=sys.stderr)
         for path in mismatched:
             print(f"out-of-date adapter: {path.relative_to(ROOT)}", file=sys.stderr)
-        for path in extras:
-            print(f"unexpected adapter content: {path.relative_to(ROOT)}", file=sys.stderr)
-        return 1 if stale or mismatched or extras else 0
-    for path in sorted(extras, reverse=True):
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
-    for path in stale:
-        path.unlink()
+        if readme_mismatch:
+            print(f"out-of-date adapter README: {ADAPTER_README.relative_to(ROOT)}",
+                  file=sys.stderr)
+        return 1 if stale or mismatched or readme_mismatch else 0
+    if args.prune:
+        for path in stale:
+            path.unlink()
+            try:
+                path.parent.rmdir()  # succeeds only when no colleague-owned content is present
+            except OSError:
+                pass
     for path, text in wanted.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         print(path.relative_to(ROOT))
+    ADAPTERS.mkdir(parents=True, exist_ok=True)
+    ADAPTER_README.write_text(ADAPTER_README_TEXT, encoding="utf-8")
+    print(ADAPTER_README.relative_to(ROOT))
+    if stale and not args.prune:
+        print("stale generated adapters were preserved; pass --prune to remove them",
+              file=sys.stderr)
     return 0
 
 

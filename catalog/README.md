@@ -15,9 +15,10 @@ Extension rules:
   C++, but it must emit the effective-run manifest and pass every declared smoke scenario.
 - A source adds a `SourceDescriptor`, a probe adapter, and a `CaptureSource` factory registration.
   Source and transport are separate identifiers.
-- A metric adds a stable descriptor and emitter field. Timing-span discovery and aggregation are
-  descriptor-driven. Counters still require explicit collector/export/browser support; `gauge`
-  is not a supported kind yet. Do not assume a descriptor alone makes a new metric visible.
+- A metric adds a stable timing-span descriptor and emitter field. Span discovery and aggregation
+  are descriptor-driven. Frame gaps, deadline misses, invalid/short capture state, and AI
+  admission/drop accounting are fixed benchmark integrity/quality fields, not catalog plug-ins;
+  `counter` and `gauge` are not supported descriptor extension kinds.
 - A qualified platform owns one reviewed `build_profile` (GPU/image mode, engine target, Hololink
   capability, and CUDA architecture). `labctl` consumes this profile directly; an experimental
   platform deliberately has no inferred build defaults.

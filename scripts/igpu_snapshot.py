@@ -134,9 +134,11 @@ class SnapshotApplication(holoscan.core.Application):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--hololink", default="192.168.0.3")
+    parser.add_argument("--hololink", required=True,
+                        help="announced/registered HSB IPv4 address (no bench default)")
     parser.add_argument("--ibv-name", default="roceP4p3s0f1")
-    parser.add_argument("--expander-configuration", type=int, default=1)
+    parser.add_argument("--expander-configuration", type=int, required=True,
+                        choices=range(8), help="announced camera index 0..7")
     parser.add_argument("--pattern", type=int, default=None)
     parser.add_argument("--camera-mode", type=int, default=0)
     parser.add_argument("--out", default="/tmp/igpu.ppm")

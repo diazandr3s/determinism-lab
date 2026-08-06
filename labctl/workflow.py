@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import functools
 import hashlib
 import ipaddress
 import json
@@ -21,13 +22,14 @@ from typing import Any
 
 from .deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_content_identity
 from .evidence import validate_smoke_evidence, wire_record_contract
-from .errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
+from .errors import ApprovalRequired, HostNotFound, LabctlError, RemoteError, ValidationError
 from .platform_catalog import (
     platform_build_profile as catalog_build_profile,
+    platform_clock_profile as catalog_clock_profile,
     platform_descriptors,
     platform_qualification as catalog_platform_qualification,
 )
-from .registry import HostRegistry
+from .registry import DeviceOperationLease, HostRegistry, device_operation_keys
 from .ssh import OpenSSH
 from .util import atomic_write_json, load_json, validate_slug, validate_ssh_target
 
@@ -39,6 +41,38 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 
+def _target_guard(expected: str | None) -> str:
+    """Return a same-command hardware identity guard for registered target operations."""
+    if expected in (None, ""):
+        return ""
+    value = str(expected)
+    if not _SHA256_RE.fullmatch(value):
+        raise ValidationError("target fingerprint must be 64 lowercase hex")
+    return (
+        "machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]'); "
+        "product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]'); "
+        "actual=$(printf 'machine-id=%s\\nproduct-uuid=%s\\n' \"$machine_id\" "
+        "\"$product_uuid\" | sha256sum | cut -d' ' -f1); "
+        f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{value}\" ] || "
+        "{ echo 'target fingerprint mismatch; refusing remote operation' >&2; exit 42; }; "
+    )
+
+
+def _target_content_guard(expected: str) -> str:
+    """Recompute the deployment identity instead of trusting a relabeled envelope."""
+    if not _SHA256_RE.fullmatch(str(expected)):
+        raise ValidationError("content manifest identity must be 64 lowercase hex")
+    return (
+        'cd "$HOME/determinism-lab"; '
+        'sha256sum -c .labctl-manifest.sha256 >/dev/null; '
+        "computed_content=$(awk -F '  ' 'NR == FNR { modes[$2] = $1; next } "
+        "($2 in modes) { print modes[$2] \"  \" $1 \"  \" $2 }' "
+        ".labctl-modes .labctl-manifest.sha256 | sha256sum | awk '{print $1}'); "
+        f'[ "$computed_content" = {shlex.quote(expected)} ] || '
+        "{ echo 'deployed content identity mismatch' >&2; exit 42; }; "
+    )
+
+
 def _parse_key_values(text: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for raw in text.splitlines():
@@ -46,6 +80,55 @@ def _parse_key_values(text: str) -> dict[str, str]:
         if sep and key.startswith("labctl_"):
             result[key.removeprefix("labctl_")] = value.strip()
     return result
+
+
+def _leased_target_operation(function):
+    """Serialize one complete registered target workflow with dashboard benchmark runs."""
+    @functools.wraps(function)
+    def wrapped(self, target, *args, **kwargs):
+        validated = validate_ssh_target(target)
+        try:
+            host = self.registry.resolve(validated)
+            keys = device_operation_keys(host)
+            expected_uuid = str(host["device_uuid"])
+        except HostNotFound:
+            # An unregistered target cannot be part of a dashboard benchmark. It still receives a
+            # stable alias-scoped lease so two standalone labctl processes do not collide.
+            keys = ["unregistered-target:" + validated.casefold()]
+            expected_uuid = None
+        with DeviceOperationLease(self.registry.path, keys, timeout=0.25):
+            if expected_uuid is not None:
+                try:
+                    current = self.registry.resolve(validated)
+                except HostNotFound as exc:
+                    raise ValidationError(
+                        "registered target changed while waiting for its operation lease"
+                    ) from exc
+                if str(current.get("device_uuid")) != expected_uuid:
+                    raise ValidationError(
+                        "registered target changed physical identity while waiting for its "
+                        "operation lease"
+                    )
+            return function(self, validated, *args, **kwargs)
+    return wrapped
+
+
+def _leased_onboarding(function):
+    @functools.wraps(function)
+    def wrapped(self, host, *args, **kwargs):
+        expected_uuid = str(host.get("device_uuid") or "")
+        with DeviceOperationLease(
+                self.registry.path, device_operation_keys(host), timeout=0.25):
+            try:
+                current = self.registry.resolve(expected_uuid)
+            except HostNotFound as exc:
+                raise ValidationError(
+                    "onboarding target was removed while waiting for its operation lease"
+                ) from exc
+            if str(current.get("device_uuid")) != expected_uuid:
+                raise ValidationError("onboarding target changed physical identity")
+            return function(self, host, *args, **kwargs)
+    return wrapped
 
 
 @dataclass
@@ -83,7 +166,8 @@ class LabWorkflow:
                 except OSError:
                     unresolved_lfs.append(str(path.relative_to(self.repo)))
         checks = {
-            "python_3_11": sys.version_info >= (3, 11),
+            # Key retained for report compatibility; supported means the release-tested range.
+            "python_3_11": (3, 11) <= sys.version_info < (3, 15),
             "git": shutil.which("git") is not None,
             "ssh": shutil.which(self.ssh.options.executable) is not None,
             "dashboard": (self.repo / "dashboard/server/server.py").is_file(),
@@ -121,24 +205,41 @@ class LabWorkflow:
             ),
         }
 
-    def doctor_target(self, target: str) -> dict[str, Any]:
+    @_leased_target_operation
+    def doctor_target(self, target: str,
+                      target_fingerprint_sha256: str | None = None) -> dict[str, Any]:
         target = validate_ssh_target(target)
-        command = r'''set +e
+        command = _target_guard(target_fingerprint_sha256) + r'''set +e
 echo labctl_step=system
 printf 'labctl_uname='; uname -srmo 2>/dev/null | tr '\n' ' '; echo
 printf 'labctl_kernel='; uname -r 2>/dev/null
 printf 'labctl_product='; { cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || cat /proc/device-tree/model 2>/dev/null; } | tr '\000\n' '  '; echo
 printf 'labctl_compatible='; cat /proc/device-tree/compatible 2>/dev/null | tr '\000\n' '  '; echo
+machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]')
+product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]')
+printf 'labctl_target_fingerprint_sha256='
+if [ -n "$machine_id" ]; then
+  printf 'machine-id=%s\nproduct-uuid=%s\n' "$machine_id" "$product_uuid" \
+    | sha256sum | { read -r fingerprint rest; printf '%s\n' "$fingerprint"; }
+else
+  echo
+fi
 printf 'labctl_python='; { python3 --version 2>&1 || true; } | tr '\n' ' '; echo
-for x in docker tar sha256sum base64 bash timeout find stat git nvidia-smi v4l2-ctl; do
+for x in docker tar sha256sum base64 bash timeout find stat flock cmp du df install mktemp \
+         mv rm grep awk sed sort date id dirname tee mkdir tr sleep cp cat readlink chmod chown \
+         env rmdir head tail cut seq paste wc git nvidia-smi v4l2-ctl sudo ip nmcli ethtool ping \
+         ptp4l phc2sys systemctl systemd-run journalctl; do
   command -v "$x" >/dev/null 2>&1 && echo "labctl_tool_${x}=yes" || echo "labctl_tool_${x}=no"
 done
+printf 'labctl_sudo_noninteractive='; sudo -n true >/dev/null 2>&1 && echo yes || echo no
 printf 'labctl_docker_access='; docker info >/dev/null 2>&1 && echo yes || echo no
 printf 'labctl_nvidia_runtime='; docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"' && echo yes || echo no
 printf 'labctl_image='; docker image inspect hololink-demo:2.7.0 >/dev/null 2>&1 && echo present || echo missing
 printf 'labctl_gpu_names='; nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | paste -sd '|' -; echo
 printf 'labctl_rdma='; { test -d /sys/class/infiniband && test -n "$(ls -A /sys/class/infiniband 2>/dev/null)"; } && echo yes || echo no
-printf 'labctl_ptp_active='; systemctl is-active --quiet hsb-phc2sys.service 2>/dev/null && echo yes || echo no
+printf 'labctl_ptp4l_active='; systemctl is-active --quiet hsb-ptp4l.service 2>/dev/null && echo yes || echo no
+printf 'labctl_phc2sys_active='; systemctl is-active --quiet hsb-phc2sys.service 2>/dev/null && echo yes || echo no
+printf 'labctl_ptp_active='; systemctl is-active --quiet hsb-ptp4l.service 2>/dev/null && systemctl is-active --quiet hsb-phc2sys.service 2>/dev/null && echo yes || echo no
 printf 'labctl_clock_service='; systemctl is-active --quiet determinism-clocks.service 2>/dev/null && echo yes || echo no
 '''
         result = self.ssh.run(target, command, timeout=45)
@@ -147,12 +248,29 @@ printf 'labctl_clock_service='; systemctl is-active --quiet determinism-clocks.s
         # a complete source tree, and networked engine clones happen inside the build container.
         required = (
             "docker", "tar", "sha256sum", "base64", "bash", "timeout", "find", "stat",
-            "nvidia-smi",
+            "flock", "cmp", "du", "df", "install", "mktemp", "mv", "rm", "grep",
+            "awk", "sed", "sort", "date", "id", "dirname", "tee", "mkdir", "tr",
+            "sleep", "cp", "cat", "readlink", "chmod", "chown", "env", "rmdir",
+            "head", "tail", "cut", "seq", "paste", "wc", "nvidia-smi", "systemctl",
+            "systemd-run",
         )
         checks = {name: facts.get(f"tool_{name}") == "yes" for name in required}
         checks["docker_access"] = facts.get("docker_access") == "yes"
         checks["nvidia_runtime"] = facts.get("nvidia_runtime") == "yes"
+        checks["sudo_noninteractive"] = facts.get("sudo_noninteractive") == "yes"
+        checks["target_identity"] = bool(_SHA256_RE.fullmatch(
+            str(facts.get("target_fingerprint_sha256") or "")
+        ))
+        hsb_tools = ("ip", "nmcli", "ethtool", "ping", "ptp4l", "phc2sys",
+                     "systemctl", "journalctl")
+        hsb_missing = [name for name in hsb_tools if facts.get(f"tool_{name}") != "yes"]
         source_prerequisites = {
+            "hsb": {
+                "ready": not hsb_missing and checks["sudo_noninteractive"],
+                "missing_tools": hsb_missing,
+                "ptp_services_active": facts.get("ptp_active") == "yes",
+                "note": "NIC/PTP setup additionally requires a dedicated, timestamp-capable link",
+            },
             "v4l2": {
                 "ready": facts.get("tool_v4l2-ctl") == "yes",
                 "required_tool": "v4l2-ctl",
@@ -173,10 +291,17 @@ printf 'labctl_clock_service='; systemctl is-active --quiet determinism-clocks.s
             ),
         }
 
-    def probe(self, target: str) -> dict[str, Any]:
+    @_leased_target_operation
+    def probe(self, target: str,
+              target_fingerprint_sha256: str | None = None) -> dict[str, Any]:
         """Probe HSB first and USB second on every invocation; synthetic is the honest fallback."""
         target = validate_ssh_target(target)
-        system = self.doctor_target(target)
+        guard = _target_guard(target_fingerprint_sha256)
+        system = self.doctor_target(
+            target, target_fingerprint_sha256=target_fingerprint_sha256)
+        image_identity = self._inspect_image(
+            target, target_fingerprint_sha256=target_fingerprint_sha256)
+        image_id = str(image_identity.get("image_id") or "")
         hsb_program = """import ipaddress, json
 import hololink as hl
 seen = []
@@ -195,11 +320,15 @@ except ValueError:
 print(json.dumps({'ip': str(address), 'sensor_number': sensor} if valid else {}))
 """
         hsb_command = (
-            "echo labctl_step=hsb; "
-            f"if ! docker image inspect {IMAGE} >/dev/null 2>&1; then "
+            guard + "set +e; echo labctl_step=hsb; "
+            f"if ! docker image inspect {shlex.quote(image_id)} >/dev/null 2>&1; then "
             "echo labctl_hsb_status=image_missing; exit 0; fi; "
-            "out=$(timeout 25 docker run --rm --net host "
-            f"{IMAGE} python3 -c {shlex.quote(hsb_program)} 2>/dev/null | tail -1); "
+            "tmp=$(mktemp); "
+            "timeout 25 docker run --pull=never --rm --net host "
+            f"{shlex.quote(image_id)} python3 -c {shlex.quote(hsb_program)} >\"$tmp\" 2>&1; rc=$?; "
+            "out=$(tail -n 1 \"$tmp\"); rm -f \"$tmp\"; "
+            "if [ \"$rc\" -ne 0 ]; then echo labctl_hsb_status=probe_failed; "
+            "echo \"labctl_hsb_reason=enumerator_exit_$rc\"; exit 0; fi; "
             "if [ -n \"$out\" ] && [ \"$out\" != \"{}\" ]; then "
             "echo labctl_hsb_status=detected; echo \"labctl_hsb_json=$out\"; "
             "else echo labctl_hsb_status=not_detected; fi"
@@ -207,12 +336,19 @@ print(json.dumps({'ip': str(address), 'sensor_number': sensor} if valid else {})
         hsb_result = self.ssh.run(target, hsb_command, timeout=40, check=False)
         hsb_fields = _parse_key_values(hsb_result.stdout)
         reported_hsb_status = hsb_fields.get("hsb_status", "probe_failed")
-        hsb: dict[str, Any] = {
-            "status": reported_hsb_status
-            if reported_hsb_status in {"not_detected", "image_missing"}
-            else "probe_failed"
-        }
-        if hsb_fields.get("hsb_json"):
+        if hsb_result.returncode != 0:
+            hsb: dict[str, Any] = {
+                "status": "probe_failed", "reason": f"remote_exit_{hsb_result.returncode}"
+            }
+        else:
+            hsb = {
+                "status": reported_hsb_status
+                if reported_hsb_status in {"not_detected", "image_missing", "probe_failed"}
+                else "probe_failed",
+                "reason": hsb_fields.get("hsb_reason"),
+            }
+        if (hsb_result.returncode == 0 and reported_hsb_status == "detected"
+                and hsb_fields.get("hsb_json")):
             try:
                 decoded = json.loads(hsb_fields["hsb_json"])
                 if not isinstance(decoded, dict):
@@ -231,6 +367,11 @@ print(json.dumps({'ip': str(address), 'sensor_number': sensor} if valid else {})
                 hsb["status"] = "detected"
             except (json.JSONDecodeError, ValueError):
                 hsb["status"] = "invalid_probe_response"
+        elif hsb_result.returncode == 0 and (
+                reported_hsb_status == "detected" or hsb_fields.get("hsb_json")):
+            # A status and payload that contradict one another is not absence evidence.
+            hsb["status"] = "invalid_probe_response"
+            hsb["reason"] = "contradictory_or_missing_hsb_payload"
 
         usb_command = r'''echo labctl_step=usb
 if ! command -v v4l2-ctl >/dev/null 2>&1; then
@@ -239,25 +380,51 @@ if ! command -v v4l2-ctl >/dev/null 2>&1; then
   exit 0
 fi
 found=
+candidates=0
+failures=0
 for dev in /dev/video*; do
   [ -c "$dev" ] || continue
-  v4l2-ctl -d "$dev" --list-formats-ext >/dev/null 2>&1 || continue
+  candidates=$((candidates + 1))
+  if ! v4l2-ctl -d "$dev" --list-formats-ext >/dev/null 2>&1; then
+    failures=$((failures + 1)); continue
+  fi
   found="$dev"; break
 done
 if [ -n "$found" ]; then
   echo labctl_usb_status=detected
   echo "labctl_usb_device=$found"
+elif [ "$candidates" -gt 0 ] && [ "$failures" -eq "$candidates" ]; then
+  echo labctl_usb_status=probe_failed
+  echo labctl_usb_reason=format_enumeration_failed
 else
   echo labctl_usb_status=not_detected
 fi
 '''
-        usb_result = self.ssh.run(target, usb_command, timeout=30, check=False)
+        usb_result = self.ssh.run(target, guard + usb_command, timeout=30, check=False)
         usb_fields = _parse_key_values(usb_result.stdout)
+        reported_usb_status = usb_fields.get("usb_status", "probe_failed")
         usb = {
-            "status": usb_fields.get("usb_status", "probe_failed"),
-            "device": usb_fields.get("usb_device"),
-            "reason": usb_fields.get("usb_reason"),
+            "status": (
+                reported_usb_status
+                if usb_result.returncode == 0 and reported_usb_status in {
+                    "detected", "not_detected", "probe_unavailable", "probe_failed"
+                }
+                else "probe_failed"
+            ),
+            "device": usb_fields.get("usb_device") if usb_result.returncode == 0 else None,
+            "reason": (
+                f"remote_exit_{usb_result.returncode}"
+                if usb_result.returncode != 0 else usb_fields.get("usb_reason")
+            ),
         }
+        usb_device = usb.get("device")
+        if usb_result.returncode == 0 and (
+            (reported_usb_status == "detected"
+             and not re.fullmatch(r"/dev/video[0-9]+", str(usb_device or "")))
+            or (reported_usb_status != "detected" and usb_device is not None)
+        ):
+            usb.update(status="invalid_probe_response", device=None,
+                       reason="contradictory_or_missing_video_device")
         if hsb.get("status") == "detected" and hsb.get("ip"):
             selected = "hsb"
         elif usb.get("status") == "detected":
@@ -292,7 +459,9 @@ fi
             "capabilities": capabilities,
         }
 
-    def deploy(self, target: str, *, apply: bool) -> dict[str, Any]:
+    @_leased_target_operation
+    def deploy(self, target: str, *, apply: bool,
+               target_fingerprint_sha256: str | None = None) -> dict[str, Any]:
         target = validate_ssh_target(target)
         summary = build_archive(self.repo)
         payload = {
@@ -317,7 +486,9 @@ fi
                     "dirty state; clone the repository instead of deploying an unpacked archive"
                 )
             with summary.path.open("rb") as stream:
-                result = self.ssh.stream_file(target, REMOTE_EXTRACT_COMMAND, stream, timeout=1200)
+                result = self.ssh.stream_file(
+                    target, _target_guard(target_fingerprint_sha256) + REMOTE_EXTRACT_COMMAND,
+                    stream, timeout=1200)
             payload["applied"] = True
             payload["verification"] = result.stdout.strip().splitlines()[-1:] or ["ok"]
             return payload
@@ -343,6 +514,9 @@ fi
 
     def platform_build_profile(self, family: str) -> dict[str, Any] | None:
         return catalog_build_profile(self.repo, family)
+
+    def platform_clock_profile(self, family: str) -> dict[str, Any] | None:
+        return catalog_clock_profile(self.repo, family)
 
     def application_build_options(
         self, family: str, hololink_mode: str, cuda_arch: str | None
@@ -480,7 +654,8 @@ fi
             "hololink_tree_sha256": hololink_hash,
         }
 
-    def _inspect_image(self, target: str) -> dict[str, Any]:
+    def _inspect_image(self, target: str,
+                       target_fingerprint_sha256: str | None = None) -> dict[str, Any]:
         labels = {
             "schema": f"{_IMAGE_LABEL_PREFIX}.image-schema",
             "source_revision": f"{_IMAGE_LABEL_PREFIX}.source-revision",
@@ -500,7 +675,9 @@ fi
                 + " " + shlex.quote(IMAGE)
             )
         lines.extend(["else", "echo labctl_image_status=missing", "fi"])
-        result = self.ssh.run(target, "\n".join(lines), check=False, timeout=30)
+        result = self.ssh.run(
+            target, _target_guard(target_fingerprint_sha256) + "\n".join(lines),
+            check=False, timeout=30)
         fields = _parse_key_values(result.stdout)
         if fields.get("image_status") != "present":
             return {"present": False}
@@ -543,6 +720,7 @@ fi
             errors.append("cuda_arch label is missing or invalid")
         return errors
 
+    @_leased_target_operation
     def build_image(
         self,
         target: str,
@@ -553,6 +731,8 @@ fi
         gpu_mode: str,
         cuda_arch: str,
         force: bool = False,
+        approve_unmarked_takeover: bool = False,
+        target_fingerprint_sha256: str | None = None,
     ) -> dict[str, Any]:
         target = validate_ssh_target(target)
         if gpu_mode not in {"igpu", "dgpu"}:
@@ -560,45 +740,39 @@ fi
         if not re.fullmatch(r"[0-9]{2,3}", cuda_arch):
             raise ValidationError("image CUDA architecture must be digits such as 110, 120, or 121")
         expected = self._build_inputs()
-        identity = self._inspect_image(target)
-        exists = bool(identity.get("present"))
-        provenance_errors = self._image_provenance_errors(identity, expected, gpu_mode, cuda_arch)
-        if exists and not provenance_errors and not force:
-            return {
-                "target": target, "image": IMAGE, "status": "already_verified",
-                "identity": identity, "applied": False,
-            }
         if not apply:
+            identity = self._inspect_image(
+                target, target_fingerprint_sha256=target_fingerprint_sha256)
+            exists = bool(identity.get("present"))
+            provenance_errors = self._image_provenance_errors(
+                identity, expected, gpu_mode, cuda_arch
+            )
             return {
                 "target": target, "image": IMAGE, "gpu_mode": gpu_mode,
                 "cuda_arch": cuda_arch,
-                "status": "provenance_invalid" if exists and provenance_errors else "dry_run",
+                "status": (
+                    "provenance_invalid" if exists and provenance_errors
+                    else "already_verified" if exists
+                    else "dry_run"
+                ),
                 "provenance_errors": provenance_errors if exists else [],
                 "would_replace": exists, "remediation": (
                     "repeat with --force --approve-image-replace --allow-network --apply"
                     if exists and provenance_errors else None
                 ), "applied": False,
             }
-        if exists and provenance_errors and not force:
-            raise ValidationError(
-                "existing image tag is not the requested verified build: "
-                + "; ".join(provenance_errors)
-                + "; repeat with --force --approve-image-replace --allow-network"
-            )
-        if not allow_network:
-            raise ApprovalRequired("image builds may download dependencies; repeat with --allow-network")
-        if exists and not approve_replace:
-            raise ApprovalRequired(
-                "the image tag already exists; repeat with --approve-image-replace (a backup tag is made)"
-            )
-        backup = ""
-        if exists:
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup = f"hololink-demo:2.7.0-backup-{stamp}"
-        prefix = f"docker tag {IMAGE} {backup}; " if backup else ""
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        base = f"hololink-demo:2.7.0-labctl-base-{stamp}"
-        candidate = f"hololink-demo:2.7.0-labctl-candidate-{stamp}"
+
+        # All authoritative image state checks for an applied operation happen under the target
+        # lock.  A controller-side check here creates a TOCTOU window when two independent
+        # controllers operate on the same target.  Dry-run inspection above is intentionally only
+        # advisory.
+        generation = (
+            dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            + "-" + uuid.uuid4().hex[:12]
+        )
+        backup_candidate = f"hololink-demo:2.7.0-backup-{generation}"
+        base = f"hololink-demo:2.7.0-labctl-base-{generation}"
+        candidate = f"hololink-demo:2.7.0-labctl-candidate-{generation}"
         label_lines = [
             f'LABEL {_IMAGE_LABEL_PREFIX}.image-schema="v1"',
             f'LABEL {_IMAGE_LABEL_PREFIX}.source-revision="{expected["source_revision"]}"',
@@ -607,53 +781,209 @@ fi
             f'LABEL {_IMAGE_LABEL_PREFIX}.hololink-tree-sha256="{expected["hololink_tree_sha256"]}"',
         ]
         dockerfile = "\n".join([f"FROM {base}", *label_lines, ""])
-        restore = (
-            "restore_image() { rc=$?; trap - EXIT; "
-            f"docker image rm {shlex.quote(base)} {shlex.quote(candidate)} >/dev/null 2>&1 || true; "
-            "if [ \"$rc\" -ne 0 ]; then "
-            + (f"docker tag {shlex.quote(backup)} {shlex.quote(IMAGE)} >/dev/null; " if backup
-               else f"docker image rm {shlex.quote(IMAGE)} >/dev/null 2>&1 || true; ")
-            + "fi; exit \"$rc\"; }; trap restore_image EXIT; "
-        )
+
+        def label_template(label: str) -> str:
+            return f'{{{{with .Config.Labels}}}}{{{{index . "{label}"}}}}{{{{end}}}}'
+
+        image = shlex.quote(IMAGE)
+        inspect_lines = [
+            "inspect_current() {",
+            f"  if docker image inspect {image} >/dev/null 2>&1; then",
+            "    image_present=1",
+            f"    current_id=$(docker image inspect --format '{{{{.Id}}}}' {image})",
+        ]
+        for variable, label in (
+            ("current_schema", f"{_IMAGE_LABEL_PREFIX}.image-schema"),
+            ("current_source_revision", f"{_IMAGE_LABEL_PREFIX}.source-revision"),
+            ("current_gpu_mode", f"{_IMAGE_LABEL_PREFIX}.gpu-mode"),
+            ("current_cuda_arch", f"{_IMAGE_LABEL_PREFIX}.cuda-arch"),
+            ("current_hololink_tree_sha256", f"{_IMAGE_LABEL_PREFIX}.hololink-tree-sha256"),
+        ):
+            inspect_lines.append(
+                f"    {variable}=$(docker image inspect --format "
+                f"{shlex.quote(label_template(label))} {image})"
+            )
+        inspect_lines.extend([
+            "  else",
+            "    image_present=0",
+            "    current_id=",
+            "    current_schema=",
+            "    current_source_revision=",
+            "    current_gpu_mode=",
+            "    current_cuda_arch=",
+            "    current_hololink_tree_sha256=",
+            "  fi",
+            "}",
+        ])
+        inner_lines = [
+            "set -eu",
+            f"IMAGE={image}",
+            f"BACKUP_CANDIDATE={shlex.quote(backup_candidate)}",
+            f"BASE={shlex.quote(base)}",
+            f"CANDIDATE={shlex.quote(candidate)}",
+            f"ALLOW_NETWORK={'1' if allow_network else '0'}",
+            f"APPROVE_REPLACE={'1' if approve_replace else '0'}",
+            f"FORCE={'1' if force else '0'}",
+            *inspect_lines,
+            "identity_matches() {",
+            "  [ \"$image_present\" -eq 1 ] &&",
+            "  [ \"$current_schema\" = v1 ] &&",
+            f"  [ \"$current_source_revision\" = {shlex.quote(expected['source_revision'])} ] &&",
+            f"  [ \"$current_gpu_mode\" = {shlex.quote(gpu_mode)} ] &&",
+            f"  [ \"$current_cuda_arch\" = {shlex.quote(cuda_arch)} ] &&",
+            "  [ \"$current_hololink_tree_sha256\" = "
+            f"{shlex.quote(expected['hololink_tree_sha256'])} ] &&",
+            "  [[ \"$current_id\" =~ ^sha256:[0-9a-f]{64}$ ]]",
+            "}",
+            "emit_identity() {",
+            "  printf 'labctl_image_id=%s\\n' \"$current_id\"",
+            "  printf 'labctl_image_schema=%s\\n' \"$current_schema\"",
+            "  printf 'labctl_image_source_revision=%s\\n' \"$current_source_revision\"",
+            "  printf 'labctl_image_gpu_mode=%s\\n' \"$current_gpu_mode\"",
+            "  printf 'labctl_image_cuda_arch=%s\\n' \"$current_cuda_arch\"",
+            "  printf 'labctl_image_hololink_tree_sha256=%s\\n' "
+            "\"$current_hololink_tree_sha256\"",
+            "}",
+            "inspect_current",
+            "if identity_matches && [ \"$FORCE\" -eq 0 ]; then",
+            "  printf 'labctl_image_status=already_verified\\n'",
+            "  emit_identity",
+            "  exit 0",
+            "fi",
+            "if [ \"$image_present\" -eq 1 ] && [ \"$FORCE\" -ne 1 ]; then",
+            "  printf 'labctl_image_error=provenance_invalid\\n' >&2",
+            "  exit 81",
+            "fi",
+            "if [ \"$ALLOW_NETWORK\" -ne 1 ]; then",
+            "  printf 'labctl_image_error=network_approval_required\\n' >&2",
+            "  exit 82",
+            "fi",
+            "if [ \"$image_present\" -eq 1 ] && [ \"$APPROVE_REPLACE\" -ne 1 ]; then",
+            "  printf 'labctl_image_error=replace_approval_required\\n' >&2",
+            "  exit 83",
+            "fi",
+            f"grep -Fx {shlex.quote('CONTENT_MANIFEST_SHA256=' + expected['content_manifest_sha256'])} "
+            '"$HOME/determinism-lab/.labctl-source-provenance" >/dev/null',
+            _target_content_guard(expected["content_manifest_sha256"]),
+            "actual_backup=",
+            "if [ \"$image_present\" -eq 1 ]; then",
+            "  docker tag \"$IMAGE\" \"$BACKUP_CANDIDATE\"",
+            "  actual_backup=$BACKUP_CANDIDATE",
+            "fi",
+            "restore_image() {",
+            "  rc=$?",
+            "  trap - EXIT",
+            "  docker image rm \"$BASE\" \"$CANDIDATE\" >/dev/null 2>&1 || true",
+            "  if [ \"$rc\" -ne 0 ]; then",
+            "    if [ -n \"$actual_backup\" ]; then",
+            "      docker tag \"$actual_backup\" \"$IMAGE\" >/dev/null || {",
+            "        printf 'image rollback failed; backup remains at %s\\n' "
+            "\"$actual_backup\" >&2",
+            "        exit 90",
+            "      }",
+            "    else",
+            "      docker image rm \"$IMAGE\" >/dev/null 2>&1 || true",
+            "    fi",
+            "  fi",
+            "  exit \"$rc\"",
+            "}",
+            "trap restore_image EXIT",
+            f"APPROVE_UNMARKED_TAKEOVER={'1' if approve_unmarked_takeover else '0'} "
+            'bash "$HOME/determinism-lab/scripts/run_app.sh" stop',
+            'cd "$HOME/determinism-lab/external/hololink"',
+            (("CUDA_VISIBLE_DEVICES=0 " if cuda_arch in {"120", "121"}
+              else "env -u CUDA_VISIBLE_DEVICES ")
+             + f"bash docker/build.sh --{gpu_mode}"),
+            'docker tag "$IMAGE" "$BASE"',
+            f"printf %s {shlex.quote(dockerfile)} | docker build --network=none "
+            '-t "$CANDIDATE" -',
+            f"grep -Fx {shlex.quote('CONTENT_MANIFEST_SHA256=' + expected['content_manifest_sha256'])} "
+            '"$HOME/determinism-lab/.labctl-source-provenance" >/dev/null',
+            _target_content_guard(expected["content_manifest_sha256"]),
+            'docker tag "$CANDIDATE" "$IMAGE"',
+            "inspect_current",
+            "if ! identity_matches; then",
+            "  printf 'labctl_image_error=post_build_provenance_invalid\\n' >&2",
+            "  exit 84",
+            "fi",
+            'docker image rm "$BASE" "$CANDIDATE" >/dev/null 2>&1 || true',
+            "trap - EXIT",
+            "printf 'labctl_image_status=built\\n'",
+            "printf 'labctl_image_backup=%s\\n' \"$actual_backup\"",
+            "emit_identity",
+        ]
+        inner = "\n".join(inner_lines)
         command = (
-            "set -eu; bash \"$HOME/determinism-lab/scripts/run_app.sh\" stop; "
-            + prefix + restore
-            + f"grep -Fx {shlex.quote('CONTENT_MANIFEST_SHA256=' + expected['content_manifest_sha256'])} "
-            + '"$HOME/determinism-lab/.labctl-source-provenance" >/dev/null; '
-            + 'cd "$HOME/determinism-lab"; sha256sum -c .labctl-manifest.sha256 >/dev/null; '
-            + "cd \"$HOME/determinism-lab/external/hololink\"; "
-            + ("CUDA_VISIBLE_DEVICES=0 " if cuda_arch in {"120", "121"}
-               else "env -u CUDA_VISIBLE_DEVICES ")
-            + f"bash docker/build.sh --{gpu_mode}; "
-            + f"docker tag {shlex.quote(IMAGE)} {shlex.quote(base)}; "
-            + f"printf %s {shlex.quote(dockerfile)} | docker build --network=none "
-            + f"-t {shlex.quote(candidate)} -; "
-            + f"test \"$(docker image inspect --format '{{{{with .Config.Labels}}}}{{{{index . \"{_IMAGE_LABEL_PREFIX}.image-schema\"}}}}{{{{end}}}}' {shlex.quote(candidate)})\" = v1; "
-            + f"test \"$(docker image inspect --format '{{{{with .Config.Labels}}}}{{{{index . \"{_IMAGE_LABEL_PREFIX}.source-revision\"}}}}{{{{end}}}}' {shlex.quote(candidate)})\" = {shlex.quote(expected['source_revision'])}; "
-            + f"test \"$(docker image inspect --format '{{{{with .Config.Labels}}}}{{{{index . \"{_IMAGE_LABEL_PREFIX}.gpu-mode\"}}}}{{{{end}}}}' {shlex.quote(candidate)})\" = {shlex.quote(gpu_mode)}; "
-            + f"test \"$(docker image inspect --format '{{{{with .Config.Labels}}}}{{{{index . \"{_IMAGE_LABEL_PREFIX}.cuda-arch\"}}}}{{{{end}}}}' {shlex.quote(candidate)})\" = {shlex.quote(cuda_arch)}; "
-            + f"test \"$(docker image inspect --format '{{{{with .Config.Labels}}}}{{{{index . \"{_IMAGE_LABEL_PREFIX}.hololink-tree-sha256\"}}}}{{{{end}}}}' {shlex.quote(candidate)})\" = {shlex.quote(expected['hololink_tree_sha256'])}; "
-            + f"docker tag {shlex.quote(candidate)} {shlex.quote(IMAGE)}"
+            _target_guard(target_fingerprint_sha256)
+            + "exec bash \"$HOME/determinism-lab/scripts/with_target_lock.sh\" "
+            + "bash -c " + shlex.quote(inner)
         )
-        result = self.ssh.run(target, command, timeout=7200)
-        built_identity = self._inspect_image(target)
+        result = self.ssh.run(target, command, timeout=7200, check=False)
+        fields = _parse_key_values(result.stdout + "\n" + result.stderr)
+        error = fields.get("image_error", "")
+        if result.returncode:
+            if result.returncode == 81 and error == "provenance_invalid":
+                raise ValidationError(
+                    "existing image tag is not the requested verified build; repeat with "
+                    "--force --approve-image-replace --allow-network"
+                )
+            if result.returncode == 82 and error == "network_approval_required":
+                raise ApprovalRequired(
+                    "image builds may download dependencies; repeat with --allow-network"
+                )
+            if result.returncode == 83 and error == "replace_approval_required":
+                raise ApprovalRequired(
+                    "the image tag already exists; repeat with --approve-image-replace "
+                    "(a backup tag is made)"
+                )
+            detail = (result.stderr or result.stdout).strip()[-2000:]
+            raise RemoteError(
+                f"remote image build on {target} exited {result.returncode}"
+                + (f": {detail}" if detail else "")
+            )
+        status = fields.get("image_status", "")
+        if status not in {"already_verified", "built"}:
+            raise RemoteError("remote image operation did not return a completion status")
+        built_identity = {
+            "present": True,
+            "image": IMAGE,
+            "image_id": fields.get("image_id", ""),
+            "schema": fields.get("image_schema", ""),
+            "source_revision": fields.get("image_source_revision", ""),
+            "gpu_mode": fields.get("image_gpu_mode", ""),
+            "cuda_arch": fields.get("image_cuda_arch", ""),
+            "hololink_tree_sha256": fields.get("image_hololink_tree_sha256", ""),
+        }
         built_errors = self._image_provenance_errors(
             built_identity, expected, gpu_mode, cuda_arch
         )
         if built_errors:
-            raise RemoteError("built image failed provenance verification: " + "; ".join(built_errors))
+            raise RemoteError(
+                "lock-scoped image identity failed provenance verification: "
+                + "; ".join(built_errors)
+            )
+        if status == "already_verified":
+            return {
+                "target": target,
+                "image": IMAGE,
+                "status": status,
+                "applied": False,
+                "identity": built_identity,
+                "output_tail": result.stdout.strip().splitlines()[-20:],
+            }
         return {
             "target": target,
             "image": IMAGE,
             "gpu_mode": gpu_mode,
             "cuda_arch": cuda_arch,
-            "backup": backup or None,
-            "status": "built",
+            "backup": fields.get("image_backup") or None,
+            "status": status,
             "applied": True,
             "identity": built_identity,
             "output_tail": result.stdout.strip().splitlines()[-20:],
         }
 
+    @_leased_target_operation
     def build_apps(
         self,
         target: str,
@@ -662,6 +992,8 @@ fi
         have_hololink: bool,
         cuda_arch: str,
         jobs: int = 6,
+        approve_unmarked_takeover: bool = False,
+        target_fingerprint_sha256: str | None = None,
     ) -> dict[str, Any]:
         target = validate_ssh_target(target)
         if not 1 <= jobs <= 64:
@@ -674,7 +1006,8 @@ fi
                     "actions": ["stop application", "configure CMake", "build both topologies"],
                     "applied": False}
         inputs = self._build_inputs()
-        image_identity = self._inspect_image(target)
+        image_identity = self._inspect_image(
+            target, target_fingerprint_sha256=target_fingerprint_sha256)
         image_errors = self._image_provenance_errors(
             image_identity, inputs, cuda_arch=cuda_arch
         )
@@ -684,24 +1017,18 @@ fi
                 + "; ".join(image_errors) + "; run `labctl build-image` first"
             )
         image_id = str(image_identity["image_id"])
-        cmake = (
-            "cmake -S /work/src -B /work/build "
-            f"-DHAVE_HOLOLINK={'ON' if have_hololink else 'OFF'} "
-            f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"
+        inner = (
+            f"DETERMINISM_BUILD_IMAGE_ID={shlex.quote(image_id)} "
+            f"EXPECTED_CONTENT_MANIFEST_SHA256={shlex.quote(inputs['content_manifest_sha256'])} "
+            f"HAVE_HOLOLINK={'1' if have_hololink else '0'} "
+            f"CUDA_ARCH={shlex.quote(cuda_arch)} JOBS={jobs} "
+            f"APPROVE_UNMARKED_TAKEOVER={'1' if approve_unmarked_takeover else '0'} "
+            'bash "$HOME/determinism-lab/scripts/build_apps_transactional.sh"'
         )
         command = (
-            "set -eu; "
-            "bash \"$HOME/determinism-lab/scripts/run_app.sh\" stop; "
-            "mkdir -p \"$HOME/determinism-lab/build\"; "
-            "docker run --rm --gpus all --runtime=nvidia -e CUDA_VISIBLE_DEVICES=0 "
-            "-v \"$HOME/determinism-lab:/work\" -w /work/build "
-            f"{shlex.quote(image_id)} sh -lc {shlex.quote(cmake + f' && cmake --build /work/build -j {jobs}')}; "
-            "test -x \"$HOME/determinism-lab/build/apps/critical_path/critical_path\"; "
-            "test -x \"$HOME/determinism-lab/build/apps/critical_path_distributed/critical_path_distributed\"; "
-            "sha256sum \"$HOME/determinism-lab/build/apps/critical_path/critical_path\" "
-            "| sed 's/^/labctl_app_single_sha256=/' | sed 's/  .*//'; "
-            "sha256sum \"$HOME/determinism-lab/build/apps/critical_path_distributed/critical_path_distributed\" "
-            "| sed 's/^/labctl_app_distributed_sha256=/' | sed 's/  .*//'"
+            _target_guard(target_fingerprint_sha256)
+            + "set -eu; exec bash \"$HOME/determinism-lab/scripts/with_target_lock.sh\" "
+            + "bash -c " + shlex.quote(inner)
         )
         result = self.ssh.run(target, command, timeout=3600)
         fields = _parse_key_values(result.stdout)
@@ -715,9 +1042,11 @@ fi
             "target": target, "status": "built", "applied": True,
             "have_hololink": have_hololink, "cuda_arch": cuda_arch,
             "image_id": image_id, "identities": identities,
+            "backup": fields.get("app_backup") or None,
             "output_tail": result.stdout.strip().splitlines()[-30:],
         }
 
+    @_leased_target_operation
     def build_engines(
         self,
         target: str,
@@ -726,11 +1055,14 @@ fi
         allow_network: bool,
         gpu_target: str,
         force: bool = False,
+        approve_unmarked_takeover: bool = False,
+        target_fingerprint_sha256: str | None = None,
     ) -> dict[str, Any]:
         target = validate_ssh_target(target)
         validate_slug(gpu_target, label="GPU target")
         inputs = self._build_inputs()
-        image_identity = self._inspect_image(target)
+        image_identity = self._inspect_image(
+            target, target_fingerprint_sha256=target_fingerprint_sha256)
         image_errors = self._image_provenance_errors(image_identity, inputs)
         if image_errors:
             raise ValidationError(
@@ -739,11 +1071,26 @@ fi
             )
         image_id = str(image_identity["image_id"])
         keys = {"DA3-SMALL": "small", "DA3-BASE": "base"}
-        command_parts = ["set +e"]
+        command_parts = [
+            "set +e",
+            "engine_state() {",
+            "  engine_state_path=$1",
+            "  { for engine_state_artifact in \"$engine_state_path\" \"$engine_state_path.build.json\"; do",
+            "      if [ -L \"$engine_state_artifact\" ]; then printf 'L\\n';",
+            "      elif [ -f \"$engine_state_artifact\" ]; then",
+            "        printf 'F:%s\\n' \"$(sha256sum \"$engine_state_artifact\" | awk '{print $1}')\";",
+            "      elif [ -e \"$engine_state_artifact\" ]; then printf 'O\\n';",
+            "      else printf 'A\\n'; fi;",
+            "    done; } | sha256sum | awk '{print $1}'",
+            "}",
+        ]
         for model, key in keys.items():
             path = f'$HOME/determinism-lab/models/da3_{model}_{gpu_target}.engine'
             command_parts.extend([
-                f'if [ -s "{path}" ] && [ -s "{path}.build.json" ]; then',
+                f'printf "labctl_engine_{key}_state_sha256="; engine_state "{path}"',
+                f'if [ -f "{path}" ] && [ ! -L "{path}" ] && [ -s "{path}" ] '
+                f'&& [ -f "{path}.build.json" ] && [ ! -L "{path}.build.json" ] '
+                f'&& [ -s "{path}.build.json" ]; then',
                 f"echo labctl_engine_{key}_status=present",
                 f'sha256sum "{path}" | sed "s/^/labctl_engine_{key}_sha256=/" | sed "s/  .*//"',
                 f'printf "labctl_engine_{key}_metadata_b64="; '
@@ -752,61 +1099,79 @@ fi
                 f"echo labctl_engine_{key}_status=missing",
                 "fi",
             ])
-        inspected = self.ssh.run(target, "\n".join(command_parts), check=False, timeout=60)
+        inspected = self.ssh.run(
+            target, _target_guard(target_fingerprint_sha256) + "\n".join(command_parts),
+            check=False, timeout=60)
         fields = _parse_key_values(inspected.stdout)
-        identities: dict[str, dict[str, Any]] = {}
-        errors: list[str] = []
-        missing: list[str] = []
-        for model, key in keys.items():
-            if fields.get(f"engine_{key}_status") != "present":
-                missing.append(model)
-                continue
-            try:
-                metadata = json.loads(base64.b64decode(
-                    fields.get(f"engine_{key}_metadata_b64", ""), validate=True
-                ))
-            except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                errors.append(f"{model} metadata is unreadable: {exc}")
-                continue
-            actual_sha = fields.get(f"engine_{key}_sha256", "")
-            expected_values = {
-                "schema": "determinism-lab/engine-build/v1",
-                "engine": f"da3_{model}_{gpu_target}.engine",
-                "engine_sha256": actual_sha,
-                "gpu_target": gpu_target,
-                "model": model,
-                "source_revision": inputs["exporter_revision"],
-                "exporter_revision": inputs["exporter_revision"],
-                "graph_surgeon_revision": inputs["graph_surgeon_revision"],
-                "model_repository": inputs["model_repositories"][model],
-                "model_revision": inputs["model_revisions"][model],
-                "dependency_lock_sha256": inputs["dependency_lock_sha256"],
-                "constraints_sha256": inputs["constraints_sha256"],
-                "image_id": image_id,
-                "cuda_visible_devices": "0",
-            }
-            model_errors = [
-                f"{field}={metadata.get(field)!r}, expected {value!r}"
-                for field, value in expected_values.items() if metadata.get(field) != value
-            ]
-            if not _SHA256_RE.fullmatch(str(actual_sha)):
-                model_errors.append("actual engine SHA-256 is invalid")
-            profile = metadata.get("profile")
-            approved_profile = {"minimum": 294, "optimum": 714, "maximum": 1400}
-            if profile != approved_profile:
-                model_errors.append(
-                    f"profile={profile!r}, expected field-approved {approved_profile!r}"
-                )
-            if model_errors:
-                errors.append(model + ": " + "; ".join(model_errors))
-            else:
-                identities[model] = {
-                    "path": f"/work/models/da3_{model}_{gpu_target}.engine",
+        if inspected.returncode:
+            raise RemoteError(
+                f"engine inspection on {target} exited {inspected.returncode}"
+            )
+        state_hashes = {
+            model: fields.get(f"engine_{key}_state_sha256", "")
+            for model, key in keys.items()
+        }
+        if not all(_SHA256_RE.fullmatch(value) for value in state_hashes.values()):
+            raise RemoteError("engine inspection did not return complete filesystem state")
+        def decode_engine_fields(candidate: dict[str, str]) -> tuple[
+                dict[str, dict[str, Any]], list[str], list[str]]:
+            decoded: dict[str, dict[str, Any]] = {}
+            decode_errors: list[str] = []
+            absent: list[str] = []
+            for model, key in keys.items():
+                if candidate.get(f"engine_{key}_status") != "present":
+                    absent.append(model)
+                    continue
+                try:
+                    metadata = json.loads(base64.b64decode(
+                        candidate.get(f"engine_{key}_metadata_b64", ""), validate=True
+                    ))
+                except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    decode_errors.append(f"{model} metadata is unreadable: {exc}")
+                    continue
+                actual_sha = candidate.get(f"engine_{key}_sha256", "")
+                expected_values = {
+                    "schema": "determinism-lab/engine-build/v1",
+                    "engine": f"da3_{model}_{gpu_target}.engine",
                     "engine_sha256": actual_sha,
-                    "build": metadata,
+                    "gpu_target": gpu_target,
+                    "model": model,
+                    "source_revision": inputs["exporter_revision"],
+                    "exporter_revision": inputs["exporter_revision"],
+                    "graph_surgeon_revision": inputs["graph_surgeon_revision"],
+                    "model_repository": inputs["model_repositories"][model],
+                    "model_revision": inputs["model_revisions"][model],
+                    "dependency_lock_sha256": inputs["dependency_lock_sha256"],
+                    "constraints_sha256": inputs["constraints_sha256"],
+                    "image_id": image_id,
+                    "cuda_visible_devices": "0",
                 }
+                model_errors = [
+                    f"{field}={metadata.get(field)!r}, expected {value!r}"
+                    for field, value in expected_values.items() if metadata.get(field) != value
+                ]
+                if not _SHA256_RE.fullmatch(str(actual_sha)):
+                    model_errors.append("actual engine SHA-256 is invalid")
+                profile = metadata.get("profile")
+                approved_profile = {"minimum": 294, "optimum": 714, "maximum": 1400}
+                if profile != approved_profile:
+                    model_errors.append(
+                        f"profile={profile!r}, expected field-approved {approved_profile!r}"
+                    )
+                if model_errors:
+                    decode_errors.append(model + ": " + "; ".join(model_errors))
+                else:
+                    decoded[model] = {
+                        "path": f"/work/models/da3_{model}_{gpu_target}.engine",
+                        "engine_sha256": actual_sha,
+                        "build": metadata,
+                    }
+            return decoded, decode_errors, absent
 
-        if len(identities) == 2 and not force:
+        identities, errors, missing = decode_engine_fields(fields)
+
+        all_verified = len(identities) == 2 and not errors and not missing
+        if all_verified and not force and not apply:
             return {
                 "target": target, "gpu_target": gpu_target,
                 "status": "already_verified", "identities": identities,
@@ -829,69 +1194,140 @@ fi
             return {"target": target, "gpu_target": gpu_target, "status": "dry_run",
                     "models": list(keys) if force else missing, "verified": identities,
                     "applied": False}
-        if not allow_network:
+        verify_only = all_verified and not force
+        if not verify_only and not allow_network:
             raise ApprovalRequired("engine builds download model/exporter inputs; repeat with --allow-network")
-        models_to_build = list(keys) if force else missing
-        backup = None
-        backup_prefix = ""
-        backup_suffix = ""
-        if force:
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup = f"$HOME/determinism-lab/.labctl-backups/engines/{stamp}-{gpu_target}"
-            backup_prefix = (
-                f'backup="{backup}"; mkdir -p "$backup"; '
-                'restore_engines() { rc=$?; if [ "$rc" -ne 0 ]; then '
-                f'for model in DA3-SMALL DA3-BASE; do path="$HOME/determinism-lab/models/da3_${{model}}_{gpu_target}.engine"; '
-                'rm -f -- "$path" "$path.build.json"; '
-                'test ! -e "$backup/${path##*/}" || mv -- "$backup/${path##*/}" "$path"; '
-                'test ! -e "$backup/${path##*/}.build.json" || mv -- "$backup/${path##*/}.build.json" "$path.build.json"; '
-                'done; fi; exit "$rc"; }; trap restore_engines EXIT; '
-                f'for model in DA3-SMALL DA3-BASE; do path="$HOME/determinism-lab/models/da3_${{model}}_{gpu_target}.engine"; '
-                'test ! -e "$path" || mv -- "$path" "$backup/${path##*/}"; '
-                'test ! -e "$path.build.json" || mv -- "$path.build.json" "$backup/${path##*/}.build.json"; done; '
-            )
-            backup_suffix = "; trap - EXIT"
+        models_to_build = [] if verify_only else (list(keys) if force else missing)
+        models_csv = ",".join(models_to_build)
+        inner = (
+            f"DETERMINISM_BUILD_IMAGE_ID={shlex.quote(image_id)} "
+            f"EXPECTED_CONTENT_MANIFEST_SHA256={shlex.quote(inputs['content_manifest_sha256'])} "
+            f"EXPECTED_SMALL_STATE_SHA256={shlex.quote(state_hashes['DA3-SMALL'])} "
+            f"EXPECTED_BASE_STATE_SHA256={shlex.quote(state_hashes['DA3-BASE'])} "
+            f"VERIFY_ONLY={'1' if verify_only else '0'} "
+            f"GPU_TARGET={shlex.quote(gpu_target)} MODELS={shlex.quote(models_csv)} "
+            f"APPROVE_UNMARKED_TAKEOVER={'1' if approve_unmarked_takeover else '0'} "
+            'bash "$HOME/determinism-lab/scripts/build_engines_transactional.sh"'
+        )
         command = (
-            "set -eu; bash \"$HOME/determinism-lab/scripts/run_app.sh\" stop; "
-            + backup_prefix + "docker run --rm --gpus all --runtime=nvidia "
-            "-e CUDA_VISIBLE_DEVICES=0 -v \"$HOME/determinism-lab:/work\" "
-            f"-e DETERMINISM_BUILD_IMAGE_ID={shlex.quote(image_id)} "
-            f"{shlex.quote(image_id)} bash /work/scripts/build_engine_da3.sh "
-            f"--gpu-target {shlex.quote(gpu_target)} --models {shlex.quote(','.join(models_to_build))}"
-            + backup_suffix
+            _target_guard(target_fingerprint_sha256)
+            + "set -eu; exec bash \"$HOME/determinism-lab/scripts/with_target_lock.sh\" "
+            + "bash -c " + shlex.quote(inner)
         )
         result = self.ssh.run(target, command, timeout=10800)
-        # Re-enter through the same verifier. Network and mutation are disabled, so this cannot
-        # recursively rebuild; it either returns both immutable identities or fails closed.
-        verified = self.build_engines(
-            target, apply=False, allow_network=False, gpu_target=gpu_target, force=False
-        )
-        if verified.get("status") != "already_verified":
+        build_fields = _parse_key_values(result.stdout)
+        if verify_only:
+            if build_fields.get("engine_state_verified") != "yes":
+                raise RemoteError("lock-scoped engine verification returned no completion marker")
+            return {
+                "target": target, "gpu_target": gpu_target,
+                "status": "already_verified", "identities": identities,
+                "image_id": image_id, "applied": False,
+                "output_tail": result.stdout.strip().splitlines()[-20:],
+            }
+
+        # The helper emits both final engine/metadata pairs before releasing the target lock. It
+        # already ran the same complete semantic verifier inside the immutable image; decode the
+        # emitted generation here instead of racing a second post-lock target inspection.
+        final_fields = dict(fields)
+        final_fields.update(build_fields)
+        final_identities, final_errors, final_missing = decode_engine_fields(final_fields)
+        if final_errors or final_missing or len(final_identities) != 2:
             raise RemoteError(
                 "engine build completed but immutable provenance verification failed: "
-                + "; ".join(verified.get("errors") or [str(verified.get("status"))])
+                + "; ".join(final_errors or [
+                    "missing final identities: " + ", ".join(final_missing)
+                ])
             )
         return {
             "target": target, "gpu_target": gpu_target, "status": "built", "applied": True,
-            "models_built": models_to_build, "backup": backup,
-            "identities": verified["identities"], "image_id": image_id,
+            "models_built": models_to_build,
+            "backup": build_fields.get("engine_backup") or None,
+            "identities": final_identities, "image_id": image_id,
             "output_tail": result.stdout.strip().splitlines()[-40:],
         }
 
-    def configure_clocks(self, target: str, *, apply: bool, approve_sudo: bool) -> dict[str, Any]:
+    @_leased_target_operation
+    def configure_clocks(
+        self, target: str, *, apply: bool, approve_sudo: bool,
+        approve_clock_file_takeover: bool = False,
+        expected_profile: dict[str, Any] | None = None,
+        expected_content_manifest_sha256: str | None = None,
+        target_fingerprint_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(expected_profile, dict):
+            raise ValidationError(
+                "clock qualification requires a reviewed catalog clock profile; "
+                "use --allow-unlocked for an unreviewed platform"
+            )
         if not apply:
             return {"target": target, "status": "dry_run", "requires": "--approve-sudo",
+                    "expected_profile": dict(expected_profile),
                     "applied": False}
         if not approve_sudo:
             raise ApprovalRequired("clock setup writes a systemd unit; repeat with --approve-sudo")
-        command = (
-            "set -eu; bash \"$HOME/determinism-lab/scripts/install_clock_lock_service.sh\"; "
-            "sudo systemctl start determinism-clocks.service; "
-            "systemctl is-active --quiet determinism-clocks.service"
+        if not _SHA256_RE.fullmatch(str(expected_content_manifest_sha256 or "")):
+            raise ValidationError("clock setup requires the deployed content manifest identity")
+        inner = (
+            "set -eu; "
+            + _target_content_guard(str(expected_content_manifest_sha256))
+            + f"APPROVE_UNMARKED_TAKEOVER={'1' if approve_clock_file_takeover else '0'} "
+            + "bash \"$HOME/determinism-lab/scripts/install_clock_lock_service.sh\"; "
+            "systemctl is-active --quiet determinism-clocks.service; "
+            "test \"$(systemctl show determinism-clocks.service -p ExecMainStatus --value)\" = 0; "
+            "test -s /run/determinism-lab/clock-lock-v1.tsv; "
+            "echo labctl_clock_lock_verified=yes; "
+            "sed 's/^/labctl_clock_evidence=/' /run/determinism-lab/clock-lock-v1.tsv"
         )
-        self.ssh.run(validate_ssh_target(target), command, timeout=180)
-        return {"target": target, "clock_service": "active", "applied": True}
+        command = (
+            _target_guard(target_fingerprint_sha256)
+            + "exec bash \"$HOME/determinism-lab/scripts/with_target_lock.sh\" "
+            + "bash -c " + shlex.quote(inner)
+        )
+        result = self.ssh.run(validate_ssh_target(target), command, timeout=180)
+        fields = _parse_key_values(result.stdout)
+        verified = fields.get("clock_lock_verified") == "yes"
+        if not verified:
+            raise RemoteError("clock service returned without verified lock evidence")
+        evidence = [line.split("=", 1)[1] for line in result.stdout.splitlines()
+                    if line.startswith("labctl_clock_evidence=")]
+        if not evidence:
+            raise RemoteError("clock service produced no GPU-bound evidence")
+        matches: list[dict[str, Any]] = []
+        for row in evidence:
+            fields = row.split("\t")
+            if len(fields) != 10 or fields[0] != "v1":
+                continue
+            (_version, boot_id, backend, index, gpu_uuid, name_b64, profile,
+             target_sm, target_mem, applied_unix) = fields
+            try:
+                decoded_name = base64.b64decode(name_b64, validate=True).decode("utf-8")
+                parsed = {
+                    "boot_id": boot_id, "backend": backend, "nvsmi_index": int(index),
+                    "gpu_uuid": gpu_uuid, "gpu_name": decoded_name, "profile": profile,
+                    "target_sm_mhz": int(target_sm),
+                    "target_mem_mhz": None if target_mem == "-" else int(target_mem),
+                    "applied_unix_s": int(applied_unix),
+                }
+            except (ValueError, UnicodeDecodeError, base64.binascii.Error):
+                continue
+            if (not re.fullmatch(r"[0-9A-Fa-f-]{16,64}", parsed["boot_id"])
+                    or not re.fullmatch(r"GPU-[A-Za-z0-9-]{8,128}", parsed["gpu_uuid"])
+                    or not parsed["gpu_name"] or len(parsed["gpu_name"]) > 256):
+                continue
+            if all(parsed[key] == expected_profile[key] for key in (
+                "backend", "profile", "nvsmi_index", "target_sm_mhz", "target_mem_mhz"
+            )):
+                matches.append(parsed)
+        if len(matches) != 1:
+            raise RemoteError(
+                "clock service evidence did not bind exactly one row to the selected "
+                f"measurement GPU profile {expected_profile!r}"
+            )
+        return {"target": target, "clock_service": "active", "verified": True,
+                "evidence": evidence, "selected_attestation": matches[0], "applied": True}
 
+    @_leased_target_operation
     def smoke(
         self,
         target: str,
@@ -906,6 +1342,9 @@ fi
         engine_path: str | None = None,
         engine_sha256: str | None = None,
         binary_identities: dict[str, str] | None = None,
+        clock_attestation: dict[str, Any] | None = None,
+        approve_unmarked_takeover: bool = False,
+        target_fingerprint_sha256: str | None = None,
     ) -> dict[str, Any]:
         target = validate_ssh_target(target)
         if isinstance(host_id, bool) or not isinstance(host_id, int) or not 1 <= host_id <= 255:
@@ -916,6 +1355,9 @@ fi
             raise ValidationError("smoke requires a canonical device UUID") from exc
         if canonical_uuid != device_uuid.lower():
             raise ValidationError("smoke device UUID must be canonical")
+        if target_fingerprint_sha256 is not None and not _SHA256_RE.fullmatch(
+                str(target_fingerprint_sha256)):
+            raise ValidationError("smoke target fingerprint must be 64 lowercase hex")
         if not 30 <= frames <= 5000:
             raise ValidationError("smoke frames must be between 30 and 5000")
         if not apply:
@@ -938,6 +1380,18 @@ fi
                 raise ValidationError(
                     f"smoke requires the just-built {topology} executable SHA-256"
                 )
+        clock_attestation = dict(clock_attestation or {})
+        clock_environment = {
+            "EXPECTED_CLOCK_BACKEND": str(clock_attestation.get("backend") or ""),
+            "EXPECTED_CLOCK_INDEX": str(clock_attestation.get("nvsmi_index") if
+                                        clock_attestation.get("nvsmi_index") is not None else ""),
+            "EXPECTED_CLOCK_UUID": str(clock_attestation.get("gpu_uuid") or ""),
+            "EXPECTED_CLOCK_PROFILE": str(clock_attestation.get("profile") or ""),
+            "EXPECTED_CLOCK_SM_MHZ": str(clock_attestation.get("target_sm_mhz") if
+                                         clock_attestation.get("target_sm_mhz") is not None else ""),
+            "EXPECTED_CLOCK_MEM_MHZ": str(clock_attestation.get("target_mem_mhz") if
+                                          clock_attestation.get("target_mem_mhz") is not None else "-"),
+        }
         _wire_version, record_size = wire_record_contract(self.repo)
         expected_bytes = frames * record_size
         minimum_ai_bytes = min(30, frames) * record_size
@@ -945,20 +1399,59 @@ fi
         for distributed in (False, True):
             topology = "distributed" if distributed else "single_process"
             marker = f"/tmp/determinism-lab-smoke-{uuid.uuid4().hex}"
-            env = (
-                f"SOURCE=sim HOST_ID={host_id} DEVICE_UUID={canonical_uuid} "
-                f"FRAMES={frames} SIM_TRANSPORT=memory "
-                f"SIM_WIDTH=640 SIM_HEIGHT=480 SIM_FPS=60 SMOKE_RETAIN_UNITS=1 "
-                f"DISTRIBUTED={'1' if distributed else ''}"
-                + (f" ENGINE={shlex.quote(str(engine_path))} AI_MODEL=DA3-BASE" if load else "")
+            # Build a clean-room launcher environment. Target login shells are allowed to carry
+            # interactive experiment defaults, so every launcher-owned graph/timing control is
+            # explicitly set or cleared for this mandatory standard smoke.
+            standard_environment = {
+                "SOURCE": "sim", "HOST_ID": str(host_id), "DEVICE_UUID": canonical_uuid,
+                "TARGET_FINGERPRINT_SHA256": str(target_fingerprint_sha256 or ""),
+                "APPROVE_UNMARKED_TAKEOVER": (
+                    "1" if approve_unmarked_takeover else "0"
+                ),
+                "SMOKE_MARKER": marker,
+                "FRAMES": str(frames), "IMAGE": str(image_id), "GPU": "0",
+                "APPLICATION_ID": (
+                    "critical-path-distributed" if distributed else "critical-path"
+                ),
+                "EXPECTED_IMAGE_ID": str(image_id),
+                "EXPECTED_BINARY_SHA256": str(binary_identities[topology]),
+                "EXPECTED_CONTENT_MANIFEST_SHA256": str(deployment_manifest_sha256),
+                "EXPECTED_ENGINE_SHA256": str(engine_sha256 or ""),
+                "EXPECTED_GIT_REVISION": "", "EXPECTED_GIT_DIRTY": "",
+                "SIM_TRANSPORT": "memory", "SIM_WIDTH": "640", "SIM_HEIGHT": "480",
+                "SIM_BYTES": "", "SIM_FPS": "60", "SIM_PORT": "55200",
+                "SIM_CHUNK": "8192", "SMOKE_RETAIN_UNITS": "1",
+                "DISTRIBUTED": "1" if distributed else "", "UCXX_PORT": "13337",
+                "MPS": "0", "MPS_GPU_UUID": "", "DGPU_UUID": "",
+                "PATTERN": "off", "HOLOLINK_IP": "", "EXPANDER": "",
+                "EXPOSURE": "", "ANALOG_GAIN": "", "DIGITAL_GAIN": "",
+                "VIDEO_DEVICE": "/dev/video0", "VIDEO_WIDTH": "1920",
+                "VIDEO_HEIGHT": "1080", "VIDEO_FORMAT": "MJPG", "VIDEO_FPS": "30",
+                "STATIC_ENGINE": "", "STATIC_ENGINE_SIZE": "", "AI_SIZE": "714",
+                "KERNEL": "roi", "BODIES": "65536", "KNOBS": "",
+                "CRITICAL_CORE": "", "LOAD_CORE": "", "DISPATCHER_CORE": "",
+                "CRITICAL_SMS": "", "LOAD_SMS": "", "TRANSPORT": "",
+                "PTP_MONITOR": "", "LATENCY_PROBE": "", "SKIP_RESET": "",
+                "VIZ_DISPLAY": "", "VIZ_XAUTH": "", "APP_LOG": "",
+                "SOURCE_PROVENANCE_FILE": "", "GIT_REVISION": "", "GIT_DIRTY": "",
+                "CONTENT_MANIFEST_SHA256": "", "ENGINE": "", "AI_MODEL": "",
+                **clock_environment,
+            }
+            if load:
+                standard_environment.update(
+                    ENGINE=str(engine_path), AI_MODEL="DA3-BASE"
+                )
+            env = " ".join(
+                f"{key}={shlex.quote(value)}" for key, value in standard_environment.items()
             )
             start = (
-                f"set -eu; touch {marker}; {env} "
+                f"set -eu; {env} "
                 "bash \"$HOME/determinism-lab/scripts/run_app.sh\" start"
                 + (" --load" if load else "")
             )
-            stop = "bash \"$HOME/determinism-lab/scripts/run_app.sh\" stop"
-            print(f"smoke: starting {topology} synthetic path on {target}", flush=True)
+            stop = f"{env} bash \"$HOME/determinism-lab/scripts/run_app.sh\" stop"
+            print(f"smoke: starting {topology} synthetic path on {target}",
+                  file=sys.stderr, flush=True)
             try:
                 # A smoke run never starts on top of residual managed state. run_app.sh verifies
                 # its own postcondition, so a failed/unverifiable stop must block launch.
@@ -974,7 +1467,7 @@ fi
                     f"-newer {marker} -size +0c -printf '%T@ %p\\n' 2>/dev/null ",
                     "| sort -nr | head -1 | cut -d' ' -f2-); ",
                     "done_units=1; for unit in $units; do ",
-                    "state=$(sudo systemctl show -p ActiveState --value \"$unit\" 2>/dev/null || true); ",
+                    "state=$(sudo -n systemctl show -p ActiveState --value \"$unit\" 2>/dev/null || true); ",
                     "[ \"$state\" = inactive ] || done_units=0; done; ",
                     "[ -n \"$found\" ] && [ \"$(stat -c %s \"$found\")\" -ge \"$expected\" ] ",
                     "&& [ -s \"${found%.bin}.json\" ] && [ \"$done_units\" -eq 1 ] && break; ",
@@ -982,9 +1475,9 @@ fi
                     "sidecar=\"${found%.bin}.json\"; ",
                     "test \"$(stat -c %s \"$sidecar\")\" -le 65536; ",
                     "for unit in $units; do ",
-                    "test \"$(sudo systemctl show -p ActiveState --value \"$unit\")\" = inactive; ",
-                    "test \"$(sudo systemctl show -p Result --value \"$unit\")\" = success; ",
-                    "test \"$(sudo systemctl show -p ExecMainStatus --value \"$unit\")\" = 0; done; ",
+                    "test \"$(sudo -n systemctl show -p ActiveState --value \"$unit\")\" = inactive; ",
+                    "test \"$(sudo -n systemctl show -p Result --value \"$unit\")\" = success; ",
+                    "test \"$(sudo -n systemctl show -p ExecMainStatus --value \"$unit\")\" = 0; done; ",
                     "test \"$(stat -c %s \"$found\")\" -eq \"$expected\"; ",
                 ]
                 if load:
@@ -1005,7 +1498,7 @@ fi
                         "printf 'labctl_smoke_ai_b64='; base64 \"$ai\" ",
                         "| tr -d '\\n'; echo; ",
                     ])
-                check = "".join(check_parts)
+                check = _target_guard(target_fingerprint_sha256) + "".join(check_parts)
                 completed = self.ssh.run(target, check, timeout=150)
                 fields = _parse_key_values(completed.stdout)
                 evidence = validate_smoke_evidence(
@@ -1023,12 +1516,16 @@ fi
                     expected_binary_sha256=binary_identities[topology],
                     expected_engine_path=engine_path,
                     expected_engine_sha256=engine_sha256,
+                    expected_run_id=pathlib.PurePosixPath(
+                        fields.get("smoke_file", "")
+                    ).stem,
                 )
                 results.append({
                     "topology": topology, "ok": True,
                     "file": fields.get("smoke_file"), "evidence": evidence,
                 })
             finally:
+                primary_error = sys.exc_info()[1]
                 cleanup_error = ""
                 try:
                     cleanup = self.ssh.run(target, stop, timeout=120, check=False)
@@ -1040,23 +1537,9 @@ fi
                         )
                 except Exception as exc:  # preserve a primary smoke error while surfacing cleanup
                     cleanup_error = f"post-smoke application cleanup on {target} failed: {exc}"
-                try:
-                    marker_cleanup = self.ssh.run(
-                        target, f"rm -f {marker}", timeout=30, check=False)
-                    if marker_cleanup.returncode:
-                        detail = (marker_cleanup.stderr or marker_cleanup.stdout).strip()[-2000:]
-                        marker_error = (
-                            f"smoke marker cleanup on {target} exited {marker_cleanup.returncode}"
-                            + (f": {detail}" if detail else "")
-                        )
-                        cleanup_error = "; ".join(filter(None, (cleanup_error, marker_error)))
-                except Exception as exc:
-                    marker_error = f"smoke marker cleanup on {target} failed: {exc}"
-                    cleanup_error = "; ".join(filter(None, (cleanup_error, marker_error)))
                 if cleanup_error:
-                    active_error = sys.exc_info()[1]
-                    if active_error is not None:
-                        active_error.add_note(cleanup_error)
+                    if primary_error is not None:
+                        primary_error.add_note(cleanup_error)
                     else:
                         raise RemoteError(cleanup_error)
         return {"target": target, "source": "synthetic", "load": load,
@@ -1067,6 +1550,7 @@ fi
         validate_slug(device_uuid, label="device UUID")
         return self.repo / "results/readiness" / f"{device_uuid}.json"
 
+    @_leased_onboarding
     def onboard(
         self,
         host: dict[str, Any],
@@ -1082,6 +1566,8 @@ fi
         cuda_arch: str | None,
         rebuild_image: bool,
         rebuild_engines: bool,
+        approve_unmarked_takeover: bool = False,
+        approve_clock_file_takeover: bool = False,
     ) -> dict[str, Any]:
         if not apply:
             return {
@@ -1148,18 +1634,47 @@ fi
             record("controller_doctor", controller)
             if not controller["ok"]:
                 raise LabctlError("controller doctor failed; see readiness report")
-            target_doctor = self.doctor_target(target)
+            bound_fingerprint = str(host.get("target_fingerprint_sha256") or "") or None
+            target_doctor = self.doctor_target(
+                target, target_fingerprint_sha256=bound_fingerprint)
             record("target_doctor", target_doctor)
             if not target_doctor["ok"]:
                 raise LabctlError("target prerequisites are missing; labctl will not install them")
+            observed_fingerprint = str(
+                (target_doctor.get("facts") or {}).get("target_fingerprint_sha256") or ""
+            )
+            if not _SHA256_RE.fullmatch(observed_fingerprint):
+                raise ValidationError("target doctor did not return a valid physical fingerprint")
+            current_host = self.registry.resolve(str(host["device_uuid"]))
+            expected_fingerprint = str(current_host.get("target_fingerprint_sha256") or "")
+            if expected_fingerprint and expected_fingerprint != observed_fingerprint:
+                raise ValidationError(
+                    "SSH target fingerprint does not match this registered device; refusing to "
+                    "deploy or mutate it. Restore the original alias or remove and register the "
+                    "replacement as a new device."
+                )
+            if not expected_fingerprint:
+                self.registry.update(
+                    str(host["device_uuid"]),
+                    target_fingerprint_sha256=observed_fingerprint,
+                )
             family = str(host.get("family") or "")
             defaults = self.platform_build_profile(family)
-            if defaults is None:
-                recognised = self._recognise_family(target_doctor.get("facts") or {})
-                if recognised:
-                    family = recognised
-                    defaults = self.platform_build_profile(family)
-                    self.registry.update(str(host["device_uuid"]), family=family)
+            recognised = self._recognise_family(target_doctor.get("facts") or {})
+            if defaults is not None:
+                if recognised is None:
+                    raise ValidationError(
+                        f"live target facts do not corroborate configured platform {family!r}"
+                    )
+                if recognised != family:
+                    raise ValidationError(
+                        f"configured platform {family!r} conflicts with live target "
+                        f"recognition {recognised!r}; register the physical device correctly"
+                    )
+            elif recognised:
+                family = recognised
+                defaults = self.platform_build_profile(family)
+                self.registry.update(str(host["device_uuid"]), family=family)
             if family in {"", "auto"}:
                 family = "unknown"
                 self.registry.update(str(host["device_uuid"]), family=family)
@@ -1174,6 +1689,22 @@ fi
             else:
                 resolved_hololink = hololink_mode == "on"
             resolved_arch = cuda_arch or (str(defaults["cuda_arch"]) if defaults else "")
+            if defaults is not None:
+                expected_profile = {
+                    "gpu_mode": str(defaults["gpu_mode"]),
+                    "gpu_target": str(defaults["engine_target"]),
+                    "hololink": bool(defaults["hololink"]),
+                    "cuda_arch": str(defaults["cuda_arch"]),
+                }
+                resolved_profile = {
+                    "gpu_mode": resolved_mode, "gpu_target": resolved_target,
+                    "hololink": resolved_hololink, "cuda_arch": resolved_arch,
+                }
+                if resolved_profile != expected_profile:
+                    raise ValidationError(
+                        f"catalogued platform {family!r} requires reviewed build profile "
+                        f"{expected_profile!r}; requested {resolved_profile!r}"
+                    )
             missing_overrides = [
                 name for name, value in (
                     ("--gpu-mode", resolved_mode), ("--gpu-target", resolved_target),
@@ -1190,32 +1721,65 @@ fi
                 raise ValidationError("resolved GPU mode must be igpu or dgpu")
             if not re.fullmatch(r"[0-9]{2,3}", resolved_arch):
                 raise ValidationError("resolved CUDA architecture is invalid")
-            deployment_result = self.deploy(target, apply=True)
+            deployment_result = self.deploy(
+                target, apply=True, target_fingerprint_sha256=observed_fingerprint)
             record("deploy", deployment_result)
             image_result = self.build_image(
                 target, apply=True, allow_network=allow_network,
                 approve_replace=approve_image_replace, gpu_mode=resolved_mode,
                 cuda_arch=resolved_arch,
                 force=rebuild_image,
+                approve_unmarked_takeover=approve_unmarked_takeover,
+                target_fingerprint_sha256=observed_fingerprint,
             )
             record("image", image_result)
-            probe = self.probe(target)
+            probe = self.probe(
+                target, target_fingerprint_sha256=observed_fingerprint)
+            hsb_status = str((probe.get("hsb") or {}).get("status") or "probe_failed")
+            usb_status = str((probe.get("usb") or {}).get("status") or "probe_failed")
+            if hsb_status not in {"detected", "not_detected"}:
+                record("probe", {**probe, "status": "failed"})
+                raise LabctlError(
+                    f"HSB capability probe is {hsb_status}; refusing an unproven fallback"
+                )
+            if hsb_status != "detected" and usb_status not in {
+                "detected", "not_detected", "probe_unavailable",
+            }:
+                record("probe", {**probe, "status": "failed"})
+                raise LabctlError(
+                    f"USB capability probe is {usb_status}; refusing an unproven fallback"
+                )
             record("probe", probe)
             self.registry.set_probe(str(host["device_uuid"]), probe)
             applications_result = self.build_apps(
                 target, apply=True, have_hololink=bool(resolved_hololink),
                 cuda_arch=resolved_arch,
+                approve_unmarked_takeover=approve_unmarked_takeover,
+                target_fingerprint_sha256=observed_fingerprint,
             )
             record("applications", applications_result)
             engines_result = self.build_engines(
                 target, apply=True, allow_network=allow_network,
                 gpu_target=resolved_target, force=rebuild_engines,
+                approve_unmarked_takeover=approve_unmarked_takeover,
+                target_fingerprint_sha256=observed_fingerprint,
             )
             record("engines", engines_result)
             if approve_sudo:
-                record("clocks", self.configure_clocks(target, apply=True, approve_sudo=True))
+                clock_result = self.configure_clocks(
+                    target, apply=True, approve_sudo=True,
+                    approve_clock_file_takeover=approve_clock_file_takeover,
+                    expected_profile=self.platform_clock_profile(family),
+                    expected_content_manifest_sha256=str(
+                        deployment_result.get("content_manifest_sha256") or ""
+                    ),
+                    target_fingerprint_sha256=observed_fingerprint,
+                )
             else:
-                record("clocks", {"status": "unlocked_accepted", "qualified": False})
+                clock_result = {"status": "unlocked_accepted", "qualified": False,
+                                "verified": False}
+            record("clocks", clock_result)
+            clocks_verified = clock_result.get("verified") is True
             smoke_result = self.smoke(
                 target, host_id=int(host["host_id"]),
                 device_uuid=str(host["device_uuid"]), apply=True, load=True,
@@ -1228,6 +1792,9 @@ fi
                     engines_result["identities"]["DA3-BASE"]["engine_sha256"]
                 ),
                 binary_identities=dict(applications_result["identities"]),
+                clock_attestation=dict(clock_result.get("selected_attestation") or {}),
+                approve_unmarked_takeover=approve_unmarked_takeover,
+                target_fingerprint_sha256=observed_fingerprint,
             )
             record("smoke", smoke_result)
             # Operational/platform readiness and metric qualification are deliberately separate.
@@ -1239,11 +1806,19 @@ fi
                 bool((item.get("evidence") or {}).get("git_dirty"))
                 for item in smoke_result["topologies"]
             )
+            physical_source_detected = probe["selected_source"] != "synthetic"
+            physical_source_smoke_status = (
+                "not_tested" if physical_source_detected else "not_applicable"
+            )
             report["qualification"] = {
-                "synthetic": True,
-                "physical_source": probe["selected_source"] != "synthetic",
+                "synthetic_smoke_status": "ready",
+                "physical_source_detected": physical_source_detected,
+                "physical_source_smoke_status": physical_source_smoke_status,
+                "qualified_scope": (
+                    "synthetic_only" if physical_source_detected else "synthetic"
+                ),
                 "ptp": ptp_qualification,
-                "clocks": approve_sudo,
+                "clocks": clocks_verified,
                 "image_mode": resolved_mode,
                 "engine_target": resolved_target,
                 "family": family or "unreviewed",
@@ -1254,7 +1829,7 @@ fi
             }
             report["status"] = (
                 "ready"
-                if platform_qualification == "qualified" and approve_sudo and source_clean
+                if platform_qualification == "qualified" and clocks_verified and source_clean
                 else "experimental"
             )
             report["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -1262,12 +1837,16 @@ fi
             readiness = dict(
                 self.registry.resolve(str(host["device_uuid"])).get("readiness") or {}
             )
+            source_evidence = dict(readiness.get("source_evidence") or {})
+            source_evidence["synthetic"] = {"smoke_status": "ready"}
             readiness.update({
                 "status": report["status"],
                 "connectivity": "ready",
                 "prerequisites": "ready",
-                "source_probe": "ready",
+                "source_probe": "completed",
                 "selected_source": probe["selected_source"],
+                "source_evidence": source_evidence,
+                "qualification_scope": report["qualification"]["qualified_scope"],
                 "image": "ready",
                 "image_identity": image_result.get("identity"),
                 "deployment_identity": {
@@ -1292,7 +1871,9 @@ fi
                 "have_hololink": bool(resolved_hololink),
                 "cuda_arch": resolved_arch,
                 "source_clean": "ready" if source_clean else "dirty_experimental",
-                "clock_lock": "ready" if approve_sudo else "unlocked_accepted",
+                "clock_lock": "ready" if clocks_verified else "unlocked_accepted",
+                "clock_lock_evidence": clock_result.get("evidence") or [],
+                "clock_lock_attestation": clock_result.get("selected_attestation"),
                 "ptp": ptp_qualification,
                 "rt_kernel": bool(probe["capabilities"].get("rt_kernel")),
                 "smoke": {"single_process": "ready", "distributed": "ready", "load": True},

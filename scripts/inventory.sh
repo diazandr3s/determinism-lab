@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Stage 0 inventory: collect hardware/software facts from each devkit over SSH.
 # Usage: ./inventory.sh <host> [host ...]
-# Output: results/inventory/<host>.txt — a first look at a machine before onboarding it.
+# Output: results/inventory/host-<sanitized-host>.txt — a first look before onboarding.
 #
 # It writes under results/ rather than beside this script because the dumps carry management IPs
 # and a devkit serial, and results/ is the gitignored place for anything a run produced.
-set -u
+set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=results/inventory
 mkdir -p "$OUT"
@@ -42,11 +42,19 @@ echo "== disk =="; df -h / | tail -1
 echo "== usb cameras =="; ls /dev/video* 2>/dev/null || echo "none"
 '
 
-for h in ${HOSTS[@]}; do
+for h in "${HOSTS[@]}"; do
+  case "$h" in
+    ""|-*|*[!A-Za-z0-9._:@%+\[\]-]*)
+      echo "invalid SSH target: $h" >&2
+      continue
+      ;;
+  esac
+  safe_name=$(printf '%s' "$h" | tr -c 'A-Za-z0-9._-' '_')
+  output="$OUT/host-${safe_name}.txt"
   echo "--- inventorying $h ---"
-  if ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "$REMOTE_SCRIPT" > "$OUT/$h.txt" 2>&1; then
-    echo "    wrote $OUT/$h.txt"
+  if ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "$REMOTE_SCRIPT" > "$output" 2>&1; then
+    echo "    wrote $output"
   else
-    echo "    FAILED (ssh key auth set up?)" | tee -a "$OUT/$h.txt"
+    echo "    FAILED (ssh key auth set up?)" | tee -a "$output"
   fi
 done

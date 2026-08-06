@@ -388,6 +388,11 @@ enum class LogLevel { TRACE, DEBUG, INFO, WARN, ERROR };
              "--ai-model", "DA3-SMALL"],
         ]
         invalid_cases = [
+            ["--source", "roce"],
+            ["--source", "roce", "--hololink", "999.1.1.1",
+             "--expander-configuration", "0"],
+            ["--source", "roce", "--hololink", "192.168.0.2",
+             "--expander-configuration", "8"],
             ["--source", "sim", "--transp", "sim"],
             ["--source", "sim", "--transport", "roce"],
             ["--source", "sim", "--sim-fps", "nan"],
@@ -481,6 +486,39 @@ int main() {
         run = subprocess.run([str(binary)], text=True, capture_output=True)
         require(run.returncode == 0,
                 f"timestamp projection arithmetic failed with {run.returncode}")
+
+
+def test_nearest_rank_contract() -> None:
+    harness = r'''
+#include <stdexcept>
+#include "common/statistics.hpp"
+
+int main() {
+    if (determinism_lab::nearest_rank_index(6, 50) != 2) return 1;
+    if (determinism_lab::nearest_rank_index(6, 99) != 5) return 2;
+    if (determinism_lab::nearest_rank_index(4, 90) != 3) return 3;
+    try {
+        (void)determinism_lab::nearest_rank_index(0, 50);
+        return 4;
+    } catch (const std::invalid_argument&) {
+    }
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix="detlab-nearest-rank-") as temp:
+        temp_path = Path(temp)
+        source = temp_path / "nearest_rank.cpp"
+        binary = temp_path / "nearest_rank"
+        source.write_text(harness, encoding="utf-8")
+        compiler = subprocess.run(
+            ["c++", "-std=c++17", f"-I{ROOT / 'src'}", str(source), "-o", str(binary)],
+            text=True, capture_output=True,
+        )
+        require(compiler.returncode == 0,
+                f"nearest-rank contract compile failed:\n{compiler.stderr}")
+        run = subprocess.run([str(binary)], text=True, capture_output=True)
+        require(run.returncode == 0,
+                f"nearest-rank arithmetic failed with {run.returncode}")
 
 
 def test_platform_probe_contract() -> None:
@@ -655,7 +693,9 @@ def test_static_fail_closed_contracts() -> None:
         ROOT / "external/operators/ucxx_send_receive/serialize_tensor.cpp"
     ).read_text(encoding="utf-8")
     smoke_test = (ROOT / "scripts/smoke_test.py").read_text(encoding="utf-8")
+    app_builder = (ROOT / "scripts/build_apps_transactional.sh").read_text(encoding="utf-8")
     span_report = (ROOT / "scripts/span_report.py").read_text(encoding="utf-8")
+    workflow = (ROOT / "labctl/workflow.py").read_text(encoding="utf-8")
 
     declared_single = set(re.findall(r'\{ "([a-z0-9-]+)",', single_options))
     declared_distributed = set(re.findall(r'\{ "([a-z0-9-]+)",', distributed))
@@ -799,10 +839,11 @@ def test_static_fail_closed_contracts() -> None:
                              launcher.index('case "$ACTION" in', cleanup_start)]
     stop_case = launcher[launcher.index("  stop)"):launcher.index("  start|restart)")]
     require('stop_app || cleanup_rc=$?' in cleanup_block
-            and 'stop_mps || cleanup_rc=$?' in cleanup_block
-            and cleanup_block.index("stop_app ||") < cleanup_block.index("stop_mps ||")
-            and 'stop_app || stop_rc=$?' in stop_case
-            and 'stop_mps ||' in stop_case
+            and 'trap - ERR EXIT' in cleanup_block
+            and 'stop_mps || return 1' in stop_app
+            and stop_app.index("application stop postcondition failed")
+                < stop_app.index("stop_mps || return 1")
+            and 'stop_app || {' in stop_case
             and 'exit "$stop_rc"' in stop_case,
             "launcher can skip lab-owned MPS cleanup or lose a stop failure")
     require('10#$HOST_ID < 1' in launcher and '10#$HOST_ID > 255' in launcher,
@@ -859,7 +900,8 @@ def test_static_fail_closed_contracts() -> None:
     require("launch_after_loopback_port" in launcher
             and "determinism-lab-role-waiter" in launcher
             and ") >/dev/null 2>&1 &" not in launcher
-            and "trap cleanup_failed_launch ERR" in launcher,
+            and "trap cleanup_failed_launch ERR EXIT" in launcher
+            and launcher.count("trap - ERR EXIT") == 3,
             "distributed optional roles can fail invisibly or leave unmanaged waiters")
     require('critical host path [' in span_report
             and 'receiver->enqueue [experimental]' in span_report
@@ -867,7 +909,7 @@ def test_static_fail_closed_contracts() -> None:
             and 'read_critical_records' in span_report
             and '"the application kernel"' not in span_report,
             "standalone span report still mislabels asynchronous components or omits host path")
-    distributed_launch = launcher.index('sudo systemd-run --unit="$UNIT_CRIT"', start_case)
+    distributed_launch = launcher.index('sudo -n systemd-run --unit="$UNIT_CRIT"', start_case)
     first_waiter = launcher.index('launch_after_loopback_port "$UNIT_AI"', distributed_launch)
     critical_observation = launcher.index('verify_unit_started "$UNIT_CRIT"', first_waiter)
     require(distributed_launch < first_waiter < critical_observation
@@ -892,8 +934,14 @@ def test_static_fail_closed_contracts() -> None:
             and 'V4L2=>gb10' in launcher
             and 'da3_${EFFECTIVE_AI_MODEL:-DA3-BASE}' not in launcher,
             "launcher still derives GPU-specific engine identity from the capture source")
-    require('p.engines["DA3-BASE"], "AI_MODEL": "DA3-BASE"' in smoke_test,
-            "legacy smoke launcher supplies an engine without its explicit model identity")
+    require("labctl smoke" in smoke_test and "retired" in smoke_test.lower(),
+            "legacy smoke wrapper does not direct users to the guarded labctl workflow")
+    require('ENGINE=str(engine_path), AI_MODEL="DA3-BASE"' in workflow
+            and 'expected_engine_path=engine_path' in workflow
+            and 'expected_engine_sha256=engine_sha256' in workflow
+            and 'engines_result["identities"]["DA3-BASE"]["path"]' in workflow
+            and 'engines_result["identities"]["DA3-BASE"]["engine_sha256"]' in workflow,
+            "guarded smoke workflow supplies an engine without its explicit model identity")
     validation_call = ucxx_receiver.index("validateTensorHeader(")
     shape_construction = ucxx_receiver.index("std::vector<int32_t> dims")
     require(validation_call < shape_construction
@@ -910,7 +958,6 @@ def test_static_fail_closed_contracts() -> None:
     cmake = (ROOT / "src/CMakeLists.txt").read_text(encoding="utf-8")
     require('CMAKE_CUDA_ARCHITECTURES "native"' in cmake and 'sm_121' in cmake,
             "target-native CUDA architecture contract does not cover GB10")
-    workflow = (ROOT / "labctl/workflow.py").read_text(encoding="utf-8")
     catalog = json.loads((ROOT / "catalog/catalog.json").read_text(encoding="utf-8"))
     platform_arches = {
         platform["id"]: (platform.get("build_profile") or {}).get("cuda_arch")
@@ -920,8 +967,9 @@ def test_static_fail_closed_contracts() -> None:
             and platform_arches.get("igx-thor-t5000") == "110"
             and platform_arches.get("dgx-spark") == "121",
             "registered platform families do not map to explicit CUDA architectures")
-    require('-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}' in workflow
-            and '--gpus all --runtime=nvidia -e CUDA_VISIBLE_DEVICES=0' in workflow
+    require('f"CUDA_ARCH={shlex.quote(cuda_arch)}' in workflow
+            and '-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH' in app_builder
+            and '--gpus all --runtime=nvidia -e CUDA_VISIBLE_DEVICES=0' in app_builder
             and 'platform was not recognised safely' in workflow,
             "labctl build does not apply or fail closed on the resolved GPU architecture")
 
@@ -931,6 +979,7 @@ def main() -> None:
         test_sidecar_and_synthetic_contract,
         test_single_option_parser,
         test_timestamp_projection_contract,
+        test_nearest_rank_contract,
         test_platform_probe_contract,
         test_launcher_early_validation,
         test_static_fail_closed_contracts,

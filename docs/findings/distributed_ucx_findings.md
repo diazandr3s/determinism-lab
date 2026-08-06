@@ -55,7 +55,8 @@ Three things had to be fixed before it would start at all:
 2. **`--gpus all` / `NVIDIA_VISIBLE_DEVICES=all` breaks fragment scheduling.** With the Thor iGPU
    visible, the driver fails with `GetFragmentInfo failed: Device with  not found.` and tears down
    both workers, because `nvmlDeviceGetMemoryInfo` is `Not Supported` on the iGPU. Pin the
-   container to the dGPU by UUID (`GPU-929f3918-...`) and scheduling succeeds.
+   container to the selected dGPU by its runtime-discovered UUID (`GPU-<redacted>`) and scheduling
+   succeeds.
 3. **The app's own `getopt_long` must ignore Holoscan's distributed flags** (`--driver`,
    `--worker`, `--fragments`, `--address`), or it prints `unrecognized option '--address'` and
    leaves `idx` stale. Fixed with `opterr = 0` and skipping `'?'`.

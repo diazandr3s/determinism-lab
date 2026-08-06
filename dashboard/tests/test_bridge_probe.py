@@ -28,7 +28,18 @@ tmp = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
 pp.REGISTRY_PATH = tmp
 pp.save_registry([
     pp.HostEntry(1, "Fixture A", "fixture-a", "igx-thor-t7000", "roce", "203.0.113.9", 1,
-                 setup_complete=True),
+                 setup_complete=True, target_fingerprint_sha256="9" * 64,
+                 readiness={
+                     "status": "ready",
+                     "image_identity": {"image_id": "sha256:" + "c" * 64},
+                     "deployment_identity": {
+                         "content_manifest_sha256": "d" * 64,
+                         "git_revision": "a" * 40, "git_dirty": False,
+                     },
+                     "application_identities": {
+                         "single_process": "b" * 64, "distributed": "e" * 64,
+                     },
+                 }),
 ])
 
 import control  # noqa: E402
@@ -74,7 +85,7 @@ def stub_ssh(stdout, rc=0):
 # being something anybody types.
 PROBE = ('iface=enP4p3s0f1np1\nptp4l=active\nphc2sys=active\n'
          'enum={{"peer_ip": "{ip}", "mac_id": "00:00:5e:00:53:01", '
-         '"serial_number": "10105f4343534c", "board_description": "hololink-lite", '
+         '"serial_number": "fixture-serial-0001", "board_description": "hololink-lite", '
          '"sensor_number": {sn}}}\n'
          'delay_req_a={a}\ndelay_req_b={b}\nport_state=MASTER\n'
          'phc=... offset -12 s2 freq -6968\n')
@@ -95,7 +106,7 @@ check(b["status"] == "ok", f"detection should succeed: {b}")
 check(b["serving"] is True, f"serving should be True: {b}")
 check(b["rate"] == 2.0, f"rate should be (1006-1000)/3 = 2.0, got {b['rate']}")
 check(b["moved"] is False, "the address did not change, so nothing moved")
-check(b["board"] == "hololink-lite" and b["serial"] == "10105f4343534c",
+check(b["board"] == "hololink-lite" and b["serial"] == "fixture-serial-0001",
       f"the bridge's own description should be carried through: {b}")
 print("ok  a bridge slaving to this host reads as serving, with a rate")
 
@@ -282,6 +293,28 @@ collector.detect_bridge(1, "fixture-a")
 check(pp.PROFILES[1].hsb_ip == "203.0.113.2",
       "automatic detection still persists -- there is nobody there to press Save")
 print("ok  hand-pressed Detect fills the form; automatic detection writes")
+
+# Remote announcement fields are attacker-controlled. Invalid identity/display metadata must not
+# reach the registry or an innerHTML tooltip, even when SSH and the probe command both succeed.
+hosts({"op": "update", "host_id": 1, "hsb_ip": "203.0.113.9", "expander": 1})
+stub_ssh(
+    'iface=bad\" onmouseover=\"steal()\nptp4l=<script>\nphc2sys=active\n'
+    'enum={"peer_ip":"not-an-ip","mac_id":"<img src=x>",'
+    '"serial_number":"\\u0001bad","board_description":"<script>steal()</script>",'
+    '"sensor_number":"0\\\" onmouseover=\\\"steal()"}\n'
+    'delay_req_a=1\ndelay_req_b=7\nport_state=MASTER\nphc=ok\n'
+)
+collector.state[1]["bridge"] = None
+collector.detect_bridge(1, "fixture-a")
+hostile = collector.state[1]["bridge"]
+check(hostile["status"] == "failed" and hostile["ip"] == "",
+      f"invalid remote identity must fail closed: {hostile}")
+check(pp.PROFILES[1].hsb_ip == "203.0.113.9" and pp.PROFILES[1].expander == 1,
+      "invalid remote bridge metadata must not mutate the registry")
+check(hostile["serial"] == "" and hostile["sensor_number"] is None
+      and hostile["board"] == "<script>steal()</script>",
+      f"invalid typed metadata must be discarded and bounded printable text retained: {hostile}")
+print("ok  hostile bridge metadata is rejected before UI or registry persistence")
 
 hosts({"op": "update", "host_id": 1, "source": "v4l2", "video_device": "/dev/video9"})
 stub_ssh(CAM)

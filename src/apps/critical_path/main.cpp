@@ -652,7 +652,7 @@ int main(int argc, char** argv)
     // ---- 1. OPTION PARSING -------------------------------------------------------------------
     // The flag surface, the getopt table and the cross-checks that need the whole picture all
     // live in options.cpp. It is this app's contract with run_app.sh, the dashboard and
-    // smoke_test.py, and it is worth being readable on its own rather than as 300 lines in the
+    // labctl's evidence validator, and it is worth being readable on its own rather than as 300 lines in the
     // middle of a function that also retains CUDA contexts.
     determinism_lab::Options o;
     switch (determinism_lab::parse_options(argc, argv, o)) {

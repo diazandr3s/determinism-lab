@@ -9,6 +9,7 @@
 #   run_app.sh start [--load] [extra app flags...]
 # Env: HOST_ID (default 1), GPU (default 0 = dGPU), FRAMES (default 0 = unlimited)
 set -Eeuo pipefail
+umask 077
 
 ACTION="${1:-start}"; shift || true
 case "$ACTION" in
@@ -47,6 +48,14 @@ UNIT=critical-path
 # joined by the holohub UCXX operators over CUDA IPC) instead of the single-process
 # critical_path. Two extra units, so stop_app has to clean up all three.
 DISTRIBUTED="${DISTRIBUTED:-}"
+EXPECTED_APPLICATION_ID=critical-path
+[ -n "$DISTRIBUTED" ] && EXPECTED_APPLICATION_ID=critical-path-distributed
+if [ "$ACTION" != "stop" ] && [ -n "${APPLICATION_ID:-}" ] \
+   && [ "$APPLICATION_ID" != "$EXPECTED_APPLICATION_ID" ]; then
+  echo "run_app.sh: APPLICATION_ID '$APPLICATION_ID' conflicts with selected topology '$EXPECTED_APPLICATION_ID'." >&2
+  exit 2
+fi
+APPLICATION_ID="${APPLICATION_ID:-$EXPECTED_APPLICATION_ID}"
 # CUDA MPS. Host-level state like gdm, not an app flag: clients bind to MPS when their CUDA
 # context is created, so the daemon must already be up before the apps start. Verified on this
 # box that two CONTAINERISED clients attach to one MPS server given --ipc=host, --pid=host and
@@ -75,8 +84,8 @@ if [ "$ACTION" != "stop" ]; then
       ;;
   esac
 fi
-MPS_PIPE_DIR=/tmp/nvidia-mps
-MPS_LOG_DIR=/var/log/nvidia-mps
+MPS_PIPE_DIR=/run/determinism-lab/mps
+MPS_LOG_DIR=/var/log/determinism-lab/mps
 MPS_OWNER_FILE="$MPS_PIPE_DIR/.determinism-lab-owner"
 UNIT_CRIT=dist-critical
 UNIT_AI=dist-ai
@@ -86,6 +95,16 @@ UNIT_DEPTH=dist-depth
 # not keep a container holding the camera or the RoCE queue pair. Safe to delete once every
 # device has been through one stop with this version.
 LEGACY_UNITS="cul-app ucxx-critical ucxx-ai ucxx-cam ucxx-depth"
+OWNER_MARKER=determinism-lab-v1
+OWNER_LABEL=io.determinism-lab.owner
+APPROVE_UNMARKED_TAKEOVER="${APPROVE_UNMARKED_TAKEOVER:-0}"
+case "$APPROVE_UNMARKED_TAKEOVER" in
+  0|1) ;;
+  *)
+    echo "run_app.sh: APPROVE_UNMARKED_TAKEOVER must be exactly 0 or 1." >&2
+    exit 2
+    ;;
+esac
 UCXX_PORT="${UCXX_PORT:-13337}"
 HOST_ID="${HOST_ID:-1}"
 if [ "$ACTION" != "stop" ] \
@@ -232,13 +251,40 @@ VIDEO_HEIGHT="${VIDEO_HEIGHT:-1080}"
 VIDEO_FORMAT="${VIDEO_FORMAT:-MJPG}"
 VIDEO_FPS="${VIDEO_FPS:-30}"
 HOME_DIR="$HOME/determinism-lab"
-if [ "$ACTION" != "stop" ]; then
-  mkdir -p "$HOME_DIR/results" # InstrumentationOp writes per-run metrics here; must exist
+
+# Bind every managed mutation to the hardware that onboarding verified. The controller stores only
+# this digest; raw machine-id/DMI identifiers never leave the target. Alias repoints therefore fail
+# before systemd, Docker, camera, clock, or result-directory state is touched.
+if [ -n "${TARGET_FINGERPRINT_SHA256:-}" ]; then
+  if ! [[ "$TARGET_FINGERPRINT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "run_app.sh: TARGET_FINGERPRINT_SHA256 must be 64 lowercase hex." >&2
+    exit 2
+  fi
+  machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]')
+  product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]')
+  if [ -z "$machine_id" ]; then
+    echo "run_app.sh: target machine-id is unavailable; refusing a hardware-bound mutation." >&2
+    exit 2
+  fi
+  actual_target_fingerprint=$(
+    printf 'machine-id=%s\nproduct-uuid=%s\n' "$machine_id" "$product_uuid" \
+      | sha256sum | { read -r fingerprint rest; printf '%s' "$fingerprint"; }
+  )
+  if [ "$actual_target_fingerprint" != "$TARGET_FINGERPRINT_SHA256" ]; then
+    echo "run_app.sh: target fingerprint mismatch; refusing to mutate this machine." >&2
+    exit 2
+  fi
+fi
+if [ -n "${SMOKE_MARKER:-}" ]; then
+  if ! [[ "$SMOKE_MARKER" =~ ^/tmp/determinism-lab-smoke-[0-9a-f]{32}$ ]]; then
+    echo "run_app.sh: SMOKE_MARKER is not a launcher-owned /tmp marker path." >&2
+    exit 2
+  fi
 fi
 
-# Stable physical-target identity. HOST_ID is only a recyclable UI/registry slot and must never be
-# used to join historical runs. The registry may supply DEVICE_UUID; otherwise use the host's
-# machine-id (read outside the container so every device does not inherit the image's identity).
+# Stable lab identity. HOST_ID is only a recyclable UI/registry slot and must never be used to join
+# historical runs. Registered launches supply DEVICE_UUID; direct/manual launches fall back to the
+# host machine-id. TARGET_FINGERPRINT_SHA256 above is the separate physical-hardware binding.
 if [ -z "${DEVICE_UUID:-}" ]; then
   for id_file in /etc/machine-id /var/lib/dbus/machine-id /sys/class/dmi/id/product_uuid; do
     if [ -r "$id_file" ]; then
@@ -276,6 +322,8 @@ APP_LOG="${APP_LOG:-$HOME_DIR/results/app_host${HOST_ID}.log}"
 # append:, not truncate:. The distributed topology starts four units against this one file and the
 # second to start must not wipe the first; rotation on start is what bounds it instead.
 LOG_PROPS=(-p "StandardOutput=append:$APP_LOG" -p "StandardError=append:$APP_LOG")
+SYSTEMD_OWNER_PROPS=(-p "Environment=DETERMINISM_LAB_OWNER=$OWNER_MARKER")
+DOCKER_OWNER_ARGS=(--label "$OWNER_LABEL=$OWNER_MARKER")
 SYSTEMD_LIFETIME_ARGS=()
 [ "$SMOKE_RETAIN_UNITS" = "1" ] || SYSTEMD_LIFETIME_ARGS=(--collect)
 
@@ -288,16 +336,55 @@ rotate_log() {
 
 read_mps_marker() {
   local key="$1"
-  sudo sed -n "s/^${key}=//p" "$MPS_OWNER_FILE" 2>/dev/null | head -1
+  sudo -n sed -n "s/^${key}=//p" "$MPS_OWNER_FILE" 2>/dev/null | head -1
 }
 
+root_directory_chain() {
+  local target="$1" create_missing="$2" current="" component owner_mode owner rest group mode
+  local -a components
+  [[ "$target" = /* ]] || return 1
+  IFS=/ read -r -a components <<< "${target#/}"
+  for component in "${components[@]}"; do
+    [ -n "$component" ] || continue
+    current="$current/$component"
+    if sudo -n test -L "$current" 2>/dev/null; then
+      echo "run_app.sh: refusing symlink in root MPS directory chain: $current" >&2
+      return 1
+    fi
+    if sudo -n test -e "$current" 2>/dev/null; then
+      sudo -n test -d "$current" 2>/dev/null || {
+        echo "run_app.sh: non-directory blocks MPS path: $current" >&2; return 1;
+      }
+      owner_mode=$(sudo -n stat -Lc '%u:%g:%a' "$current" 2>/dev/null || true)
+      owner="${owner_mode%%:*}"
+      rest="${owner_mode#*:}"
+      group="${rest%%:*}"
+      mode="${owner_mode##*:}"
+      if [ "$owner" != 0 ] || [ "$group" != 0 ] || [ "$rest" = "$owner_mode" ] \
+          || ! [[ "$mode" =~ ^[0-7]*[0145][0145]$ ]]; then
+        echo "run_app.sh: unsafe owner or permissions in MPS path: $current ($owner_mode)" >&2
+        return 1
+      fi
+    else
+      if [ "$create_missing" = 1 ]; then
+        sudo -n install -d -o root -g root -m 0755 "$current"
+      else
+        break
+      fi
+    fi
+  done
+}
+
+ensure_root_directory_chain() { root_directory_chain "$1" 1; }
+validate_root_directory_chain() { root_directory_chain "$1" 0; }
+
 mps_start_ticks() {
-  sudo awk '{print $22}' "/proc/$1/stat" 2>/dev/null
+  sudo -n awk '{print $22}' "/proc/$1/stat" 2>/dev/null
 }
 
 mps_environment_value() {
   local pid="$1" key="$2"
-  sudo cat "/proc/$pid/environ" 2>/dev/null | tr '\0' '\n' \
+  sudo -n cat "/proc/$pid/environ" 2>/dev/null | tr '\0' '\n' \
     | sed -n "s/^${key}=//p" | head -1
 }
 
@@ -305,28 +392,84 @@ mps_process_context_matches() {
   local pid="$1" expected_start="$2" expected_uuid="$3" expected_pipe_id="$4"
   local executable actual_start actual_uuid actual_pipe actual_log actual_pipe_id
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  sudo kill -0 "$pid" 2>/dev/null || return 1
+  sudo -n kill -0 "$pid" 2>/dev/null || return 1
   # /proc/<pid>/comm truncates names at 15 bytes ("nvidia-cuda-mp"), so it cannot distinguish
   # the full control executable reliably. Validate the executable target instead.
-  executable=$(sudo readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+  executable=$(sudo -n readlink -f "/proc/$pid/exe" 2>/dev/null || true)
   [ "${executable##*/}" = "nvidia-cuda-mps-control" ] || return 1
   actual_start=$(mps_start_ticks "$pid")
   [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ] || return 1
   actual_uuid=$(mps_environment_value "$pid" CUDA_VISIBLE_DEVICES)
   actual_pipe=$(mps_environment_value "$pid" CUDA_MPS_PIPE_DIRECTORY)
   actual_log=$(mps_environment_value "$pid" CUDA_MPS_LOG_DIRECTORY)
-  actual_pipe_id=$(sudo stat -Lc '%d:%i' "$MPS_PIPE_DIR" 2>/dev/null || true)
+  actual_pipe_id=$(sudo -n stat -Lc '%d:%i' "$MPS_PIPE_DIR" 2>/dev/null || true)
   [ "$actual_uuid" = "$expected_uuid" ] \
     && [ "$actual_pipe" = "$MPS_PIPE_DIR" ] \
     && [ "$actual_log" = "$MPS_LOG_DIR" ] \
     && [ "$actual_pipe_id" = "$expected_pipe_id" ]
 }
 
+mps_minimal_context_matches() {
+  local pid="$1" expected_start="$2" expected_uuid="$3" executable actual_start
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  sudo -n kill -0 "$pid" 2>/dev/null || return 1
+  executable=$(sudo -n readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+  [ "${executable##*/}" = "nvidia-cuda-mps-control" ] || return 1
+  actual_start=$(mps_start_ticks "$pid")
+  [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ] || return 1
+  [ "$(mps_environment_value "$pid" CUDA_VISIBLE_DEVICES)" = "$expected_uuid" ] \
+    && [ "$(mps_environment_value "$pid" CUDA_MPS_PIPE_DIRECTORY)" = "$MPS_PIPE_DIR" ] \
+    && [ "$(mps_environment_value "$pid" CUDA_MPS_LOG_DIRECTORY)" = "$MPS_LOG_DIR" ]
+}
+
+terminate_exact_new_mps() {
+  local pid="$1" start="$2" uuid="$3"
+  # This helper is used before a durable owner marker exists.  Kill only the exact process
+  # generation whose executable and complete CUDA/MPS environment match this invocation.
+  mps_minimal_context_matches "$pid" "$start" "$uuid" || return 1
+  echo quit | sudo -n env CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" \
+    timeout 5 nvidia-cuda-mps-control >/dev/null 2>&1 || true
+  sleep 0.2
+  if mps_minimal_context_matches "$pid" "$start" "$uuid"; then
+    sudo -n kill -9 "$pid" 2>/dev/null || true
+  fi
+  sleep 0.2
+  if sudo -n kill -0 "$pid" 2>/dev/null \
+      && [ "$(mps_start_ticks "$pid")" = "$start" ]; then
+    echo "run_app.sh: exact newly started MPS process $pid survived rollback." >&2
+    return 1
+  fi
+}
+
+mps_process_generation_matches() {
+  local pid="$1" start="$2" basename="$3" executable
+  [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || return 1
+  sudo -n kill -0 "$pid" 2>/dev/null || return 1
+  executable=$(sudo -n readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+  [ "${executable##*/}" = "$basename" ] \
+    && [ "$(mps_start_ticks "$pid")" = "$start" ]
+}
+
+mps_server_uses_lab_pipe() {
+  local pid="$1" executable
+  executable=$(sudo -n readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+  [ "${executable##*/}" = nvidia-cuda-mps-server ] \
+    && [ "$(mps_environment_value "$pid" CUDA_MPS_PIPE_DIRECTORY)" = "$MPS_PIPE_DIR" ]
+}
+
+lab_pipe_mps_server_exists() {
+  local pid
+  for pid in $(pidof nvidia-cuda-mps-server 2>/dev/null || true); do
+    mps_server_uses_lab_pipe "$pid" && return 0
+  done
+  return 1
+}
+
 owned_mps_context_matches() {
   local expected_uuid="${1:-}" schema pid start uuid pipe_dir log_dir pipe_id pipe_owner_mode
   local marker_mode actual_pipe_owner_mode
-  sudo test -r "$MPS_OWNER_FILE" 2>/dev/null || return 1
-  marker_mode=$(sudo stat -Lc '%u:%a' "$MPS_OWNER_FILE" 2>/dev/null || true)
+  sudo -n test -r "$MPS_OWNER_FILE" 2>/dev/null || return 1
+  marker_mode=$(sudo -n stat -Lc '%u:%a' "$MPS_OWNER_FILE" 2>/dev/null || true)
   [ "$marker_mode" = "0:600" ] || return 1
   schema=$(read_mps_marker schema)
   pid=$(read_mps_marker pid)
@@ -336,7 +479,7 @@ owned_mps_context_matches() {
   log_dir=$(read_mps_marker log_dir)
   pipe_id=$(read_mps_marker pipe_dev_inode)
   pipe_owner_mode=$(read_mps_marker pipe_owner_mode)
-  actual_pipe_owner_mode=$(sudo stat -Lc '%u:%g:%a' "$MPS_PIPE_DIR" 2>/dev/null || true)
+  actual_pipe_owner_mode=$(sudo -n stat -Lc '%u:%g:%a' "$MPS_PIPE_DIR" 2>/dev/null || true)
   [ "$schema" = "determinism-lab/mps-owner/v1" ] \
     && [ "$pipe_dir" = "$MPS_PIPE_DIR" ] \
     && [ "$log_dir" = "$MPS_LOG_DIR" ] \
@@ -374,10 +517,34 @@ resolve_mps_gpu_uuid() {
 }
 
 preflight_mps() {
-  local existing
+  local existing tool
+  for tool in nvidia-smi nvidia-cuda-mps-control pidof sudo stat awk cat tr sed head \
+              readlink install mktemp timeout sleep env grep; do
+    command -v "$tool" >/dev/null 2>&1 || {
+      echo "run_app.sh: MPS prerequisite is missing: $tool" >&2
+      return 1
+    }
+  done
+  sudo -n true >/dev/null 2>&1 || {
+    echo "run_app.sh: MPS requires noninteractive sudo." >&2
+    return 1
+  }
+  if ! DETERMINISM_MPS_ENV_PROBE=preserved sudo -n -E env 2>/dev/null \
+      | grep -Fxq DETERMINISM_MPS_ENV_PROBE=preserved; then
+    echo "run_app.sh: sudo policy does not preserve the requested MPS environment." >&2
+    return 1
+  fi
+  validate_root_directory_chain "$MPS_PIPE_DIR"
+  validate_root_directory_chain "$MPS_LOG_DIR"
   resolve_mps_gpu_uuid
   existing=$(pidof nvidia-cuda-mps-control 2>/dev/null || true)
-  [ -n "$existing" ] || return 0
+  if [ -z "$existing" ]; then
+    if lab_pipe_mps_server_exists; then
+      echo "run_app.sh: orphaned MPS server is bound to the lab pipe; recover it manually before launch." >&2
+      return 1
+    fi
+    return 0
+  fi
   if owned_mps_context_matches "$MPS_RESOLVED_GPU_UUID"; then
     return 0
   fi
@@ -387,9 +554,10 @@ preflight_mps() {
 }
 
 start_mps() {
-  local owned_pid start_ticks pipe_identity pipe_owner_mode existing marker_tmp
+  local owned_pid start_ticks pipe_identity pipe_owner_mode existing marker_tmp pid cleanup_rc=0
   resolve_mps_gpu_uuid
-  sudo install -d -o root -g root -m 0755 "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
+  ensure_root_directory_chain "$MPS_PIPE_DIR"
+  ensure_root_directory_chain "$MPS_LOG_DIR"
   existing=$(pidof nvidia-cuda-mps-control 2>/dev/null || true)
   if [ -n "$existing" ]; then
     if owned_mps_context_matches "$MPS_RESOLVED_GPU_UUID"; then
@@ -401,39 +569,68 @@ start_mps() {
   fi
   # With no live control daemon, a marker can only describe a dead process. Remove that stale
   # claim before creating a new one; a live but mismatched process is never modified here.
-  sudo rm -f "$MPS_OWNER_FILE"
+  sudo -n rm -f "$MPS_OWNER_FILE"
   # Pin the daemon to the GPU BY UUID. Clients inherit the server's device, so getting this
   # wrong is silent and total: a daemon on the Thor iGPU makes every client sm_110, and the
   # sm_120 TRT engine then fails to deserialize with "expecting compute 11.0 got compute 12.0".
   # Do NOT use a bare index here -- nvidia-smi and CUDA number these GPUs differently (the dGPU
   # is nvidia-smi 1 but CUDA 0), which is exactly how this went wrong the first time.
-  CUDA_VISIBLE_DEVICES="$MPS_RESOLVED_GPU_UUID" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    sudo -E nvidia-cuda-mps-control -d >/dev/null 2>&1
+  if ! CUDA_VISIBLE_DEVICES="$MPS_RESOLVED_GPU_UUID" \
+      CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
+      sudo -n -E nvidia-cuda-mps-control -d >/dev/null 2>&1; then
+    echo "run_app.sh: MPS control command failed to start." >&2
+    sleep 0.2
+    existing=$(pidof nvidia-cuda-mps-control 2>/dev/null || true)
+    for pid in $existing; do
+      start_ticks=$(mps_start_ticks "$pid")
+      [ -n "$start_ticks" ] \
+        && terminate_exact_new_mps "$pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID" \
+        || cleanup_rc=1
+    done
+    [ "$cleanup_rc" -eq 0 ] || echo \
+      "run_app.sh: ERROR: failed MPS start left an ambiguous process; quarantine target." >&2
+    return 1
+  fi
   for _ in $(seq 20); do
     existing=$(pidof nvidia-cuda-mps-control 2>/dev/null || true)
     [ -n "$existing" ] && break
     sleep 0.1
   done
-  # Exactly one new control process is required. Multiple PIDs make ownership unknowable, so do
-  # not create a marker and, critically, do not kill any of them.
+  # Exactly one new control process is required. If the launch produced more, clean only process
+  # generations whose executable and full MPS environment prove they came from this invocation.
   set -- $existing
   if [ "$#" -ne 1 ]; then
     echo "run_app.sh: MPS start did not produce exactly one identifiable control daemon." >&2
+    for pid in "$@"; do
+      start_ticks=$(mps_start_ticks "$pid")
+      [ -n "$start_ticks" ] \
+        && terminate_exact_new_mps "$pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID" \
+        || cleanup_rc=1
+    done
+    [ "$cleanup_rc" -eq 0 ] \
+      || echo "run_app.sh: at least one ambiguous MPS process was left untouched." >&2
     return 1
   fi
   owned_pid="$1"
   start_ticks=$(mps_start_ticks "$owned_pid")
-  pipe_identity=$(sudo stat -Lc '%d:%i' "$MPS_PIPE_DIR" 2>/dev/null || true)
-  pipe_owner_mode=$(sudo stat -Lc '%u:%g:%a' "$MPS_PIPE_DIR" 2>/dev/null || true)
+  pipe_identity=$(sudo -n stat -Lc '%d:%i' "$MPS_PIPE_DIR" 2>/dev/null || true)
+  pipe_owner_mode=$(sudo -n stat -Lc '%u:%g:%a' "$MPS_PIPE_DIR" 2>/dev/null || true)
   if [ -z "$start_ticks" ] || [ -z "$pipe_identity" ] || [ "$pipe_owner_mode" != "0:0:755" ] \
       || ! mps_process_context_matches "$owned_pid" "$start_ticks" \
            "$MPS_RESOLVED_GPU_UUID" "$pipe_identity"; then
     echo "run_app.sh: the new MPS process does not match the requested GPU/pipe context; refusing ownership." >&2
+    if [ -n "$start_ticks" ] \
+        && ! terminate_exact_new_mps "$owned_pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID"; then
+      echo "run_app.sh: ERROR: exact MPS rollback could not be verified; quarantine target." >&2
+    fi
     return 1
   fi
-  marker_tmp="${MPS_OWNER_FILE}.tmp.$$"
-  printf '%s\n' \
+  if ! marker_tmp=$(sudo -n mktemp "$MPS_PIPE_DIR/.determinism-lab-owner.tmp.XXXXXX"); then
+    terminate_exact_new_mps "$owned_pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID" || echo \
+      "run_app.sh: ERROR: unmarked MPS process survived marker failure; quarantine target." >&2
+    return 1
+  fi
+  if ! printf '%s\n' \
     'schema=determinism-lab/mps-owner/v1' \
     "pid=$owned_pid" \
     "start_ticks=$start_ticks" \
@@ -442,18 +639,30 @@ start_mps() {
     "log_dir=$MPS_LOG_DIR" \
     "pipe_dev_inode=$pipe_identity" \
     "pipe_owner_mode=$pipe_owner_mode" \
-    | sudo tee "$marker_tmp" >/dev/null
-  sudo chmod 600 "$marker_tmp"
-  sudo mv -f "$marker_tmp" "$MPS_OWNER_FILE"
+    | sudo -n tee "$marker_tmp" >/dev/null; then
+    terminate_exact_new_mps "$owned_pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID" || echo \
+      "run_app.sh: ERROR: unmarked MPS process survived marker failure; quarantine target." >&2
+    return 1
+  fi
+  if ! sudo -n chmod 600 "$marker_tmp" || ! sudo -n mv -f "$marker_tmp" "$MPS_OWNER_FILE"; then
+    sudo -n rm -f "$marker_tmp" "$MPS_OWNER_FILE" 2>/dev/null || true
+    terminate_exact_new_mps "$owned_pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID" || echo \
+      "run_app.sh: ERROR: unmarked MPS process survived marker failure; quarantine target." >&2
+    return 1
+  fi
   owned_mps_context_matches "$MPS_RESOLVED_GPU_UUID" || {
     echo "run_app.sh: MPS ownership marker could not be verified; refusing to continue." >&2
+    sudo -n rm -f "$MPS_OWNER_FILE" 2>/dev/null || true
+    terminate_exact_new_mps "$owned_pid" "$start_ticks" "$MPS_RESOLVED_GPU_UUID" || echo \
+      "run_app.sh: ERROR: unmarked MPS process survived marker verification failure; quarantine target." >&2
     return 1
   }
   echo "MPS daemon pinned to $MPS_RESOLVED_GPU_UUID" >&2
 }
 
 stop_mps() {
-  local owned_pid owned_start active_control_pids
+  local owned_pid owned_start active_control_pids server_pid server_start server_parent record
+  local -a owned_servers=()
   # Be forceful. A wedged MPS daemon takes DOCKER DOWN WITH IT on this box: containers stick in
   # Created forever and even `docker rm -f` hangs, while dockerd looks active and nvidia-smi
   # answers fine. `echo quit` did NOT clear it; SIGKILL did, immediately.
@@ -462,7 +671,19 @@ stop_mps() {
   # check itself, so it always reports a false positive.
   # Never stop a daemon merely because it exists: another workload may own it. start_mps writes
   # this marker only when the lab created the control daemon itself.
-  sudo test -e "$MPS_OWNER_FILE" 2>/dev/null || return 0
+  if sudo -n test -L "$MPS_PIPE_DIR" 2>/dev/null; then
+    echo "run_app.sh: refusing symlink at the lab MPS directory $MPS_PIPE_DIR" >&2
+    return 1
+  fi
+  sudo -n test -e "$MPS_PIPE_DIR" 2>/dev/null || return 0
+  ensure_root_directory_chain "$MPS_PIPE_DIR" || return 1
+  if ! sudo -n test -e "$MPS_OWNER_FILE" 2>/dev/null; then
+    if lab_pipe_mps_server_exists; then
+      echo "run_app.sh: unowned MPS server is bound to the lab pipe; refusing teardown." >&2
+      return 1
+    fi
+    return 0
+  fi
   owned_pid=$(read_mps_marker pid)
   owned_start=$(read_mps_marker start_ticks)
   active_control_pids=" $(pidof nvidia-cuda-mps-control 2>/dev/null || true) "
@@ -471,29 +692,75 @@ stop_mps() {
   # turn that ambiguity into a kill.
   if [[ "$owned_pid" =~ ^[0-9]+$ ]] \
       && { [[ "$active_control_pids" != *" $owned_pid "* ]] \
-           || ! sudo kill -0 "$owned_pid" 2>/dev/null; }; then
-    sudo rm -f "$MPS_OWNER_FILE"
+           || ! sudo -n kill -0 "$owned_pid" 2>/dev/null; }; then
+    for server_pid in $(pidof nvidia-cuda-mps-server 2>/dev/null || true); do
+      if mps_server_uses_lab_pipe "$server_pid"; then
+        echo "run_app.sh: orphaned lab-pipe MPS server exists; retaining marker." >&2
+        return 1
+      fi
+    done
+    sudo -n rm -f "$MPS_OWNER_FILE"
     return 0
   fi
   if ! owned_mps_context_matches; then
     if [ -z "${active_control_pids// }" ]; then
-      sudo rm -f "$MPS_OWNER_FILE"
+      if lab_pipe_mps_server_exists; then
+        echo "run_app.sh: corrupt/stale marker accompanies a live lab-pipe MPS server." >&2
+        return 1
+      fi
+      sudo -n rm -f "$MPS_OWNER_FILE"
       return 0
     fi
     echo "run_app.sh: refusing to stop MPS: the live daemon no longer matches determinism-lab ownership." >&2
     return 1
   fi
-  echo quit | sudo env CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" \
+  for server_pid in $(pidof nvidia-cuda-mps-server 2>/dev/null || true); do
+    server_start=$(mps_start_ticks "$server_pid")
+    server_parent=$(sudo -n awk '{print $4}' "/proc/$server_pid/stat" 2>/dev/null || true)
+    if [ "$server_parent" = "$owned_pid" ] \
+        && mps_process_generation_matches "$server_pid" "$server_start" \
+             nvidia-cuda-mps-server; then
+      owned_servers+=("$server_pid:$server_start")
+    fi
+  done
+  echo quit | sudo -n env CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" \
     timeout 10 nvidia-cuda-mps-control >/dev/null 2>&1 || true
   sleep 1
   # Only the control PID we recorded is safe to target. The quit request normally removes its
   # server too; an unrelated MPS server must never be swept up by a global pidof/kill loop.
-  if sudo kill -0 "$owned_pid" 2>/dev/null \
+  if sudo -n kill -0 "$owned_pid" 2>/dev/null \
       && [ "$(mps_start_ticks "$owned_pid")" = "$owned_start" ]; then
-    sudo kill -9 "$owned_pid" 2>/dev/null || true
+    sudo -n kill -9 "$owned_pid" 2>/dev/null || true
   fi
-  sudo rm -f "$MPS_OWNER_FILE"
   sleep 1
+  if sudo -n kill -0 "$owned_pid" 2>/dev/null \
+      && [ "$(mps_start_ticks "$owned_pid")" = "$owned_start" ]; then
+    echo "run_app.sh: verified lab-owned MPS process survived stop; retaining its owner marker." >&2
+    return 1
+  fi
+  for record in "${owned_servers[@]}"; do
+    server_pid=${record%%:*}; server_start=${record#*:}
+    if mps_process_generation_matches "$server_pid" "$server_start" \
+        nvidia-cuda-mps-server; then
+      sudo -n kill -9 "$server_pid" 2>/dev/null || true
+    fi
+  done
+  sleep 0.5
+  for record in "${owned_servers[@]}"; do
+    server_pid=${record%%:*}; server_start=${record#*:}
+    if mps_process_generation_matches "$server_pid" "$server_start" \
+        nvidia-cuda-mps-server; then
+      echo "run_app.sh: verified lab-owned MPS server survived stop; retaining marker." >&2
+      return 1
+    fi
+  done
+  for server_pid in $(pidof nvidia-cuda-mps-server 2>/dev/null || true); do
+    if mps_server_uses_lab_pipe "$server_pid"; then
+      echo "run_app.sh: a lab-pipe MPS server appeared during stop; retaining marker." >&2
+      return 1
+    fi
+  done
+  sudo -n rm -f "$MPS_OWNER_FILE"
 }
 
 stop_app() {
@@ -503,14 +770,66 @@ stop_app() {
   # postcondition is not best-effort: builds call this function to establish exclusive ownership
   # of the application files and GPU, so an active unit, residual container, or unverifiable
   # daemon state must fail closed.
-  local u active containers residual=0
+  local u active containers residual=0 load environment label
   for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH" $LEGACY_UNITS; do
-    sudo systemctl stop "$u" 2>/dev/null || true
-    sudo systemctl reset-failed "$u" 2>/dev/null || true
-    docker rm -f "$u" 2>/dev/null || true
+    load=$(sudo -n systemctl show "$u" -p LoadState --value 2>/dev/null || true)
+    case "$load" in
+      not-found) ;;
+      loaded)
+        environment=$(sudo -n systemctl show "$u" -p Environment --value 2>/dev/null || true)
+        if [[ " $environment " != *" DETERMINISM_LAB_OWNER=$OWNER_MARKER "* ]]; then
+          if [ "$APPROVE_UNMARKED_TAKEOVER" != "1" ]; then
+            echo "run_app.sh: refusing to stop unowned/unmarked systemd unit $u." >&2
+            echo "Obtain the device owner's approval, then repeat once with --approve-unmarked-takeover." >&2
+            residual=1
+            continue
+          fi
+          echo "run_app.sh: explicit takeover approval accepted for unmarked unit $u." >&2
+        fi
+        timeout 20 sudo -n systemctl stop "$u" 2>/dev/null || true
+        timeout 10 sudo -n systemctl reset-failed "$u" 2>/dev/null || true
+        ;;
+      *)
+        echo "run_app.sh: cannot establish ownership of systemd unit $u (LoadState=${load:-empty})." >&2
+        residual=1
+        ;;
+    esac
+
+  done
+  # Prove every client unit is down before removing its owned container. MPS is stopped only after
+  # both postconditions hold, so no surviving client can race a new server into existence while
+  # stop_mps inventories the owned control daemon's children.
+  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH" $LEGACY_UNITS; do
+    load=$(sudo -n systemctl show "$u" -p LoadState --value 2>/dev/null || true)
+    [ "$load" = not-found ] && continue
+    active=$(sudo -n systemctl show "$u" -p ActiveState --value 2>/dev/null || true)
+    case "$active" in inactive|failed) ;; *) residual=1 ;; esac
+  done
+  if [ "$residual" -ne 0 ]; then
+    echo "run_app.sh: unit stop/ownership precondition failed before MPS teardown." >&2
+    return 1
+  fi
+  for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH" $LEGACY_UNITS; do
+    if ! containers=$(docker container ls -a --filter "name=^/${u}$" \
+        --format '{{.Names}}' 2>/dev/null); then
+      echo "run_app.sh: cannot enumerate Docker container $u for ownership." >&2
+      residual=1
+    elif [ -n "$containers" ]; then
+      label=$(docker container inspect -f \
+        '{{ index .Config.Labels "io.determinism-lab.owner" }}' "$u" 2>/dev/null || true)
+      if [ "$label" != "$OWNER_MARKER" ] && [ "$APPROVE_UNMARKED_TAKEOVER" != "1" ]; then
+        echo "run_app.sh: refusing to remove unowned/unmarked Docker container $u." >&2
+        residual=1
+      else
+        timeout 20 docker rm -f "$u" 2>/dev/null || true
+      fi
+    fi
   done
   for u in "$UNIT" "$UNIT_CRIT" "$UNIT_AI" "$UNIT_CAM" "$UNIT_DEPTH" $LEGACY_UNITS; do
-    if ! active=$(sudo systemctl show "$u" -p ActiveState --value 2>/dev/null); then
+    load=$(sudo -n systemctl show "$u" -p LoadState --value 2>/dev/null || true)
+    if [ "$load" = not-found ]; then
+      active=inactive
+    elif ! active=$(sudo -n systemctl show "$u" -p ActiveState --value 2>/dev/null); then
       echo "run_app.sh: cannot verify systemd state for managed unit $u after stop." >&2
       residual=1
     else
@@ -539,6 +858,91 @@ stop_app() {
     echo "run_app.sh: application stop postcondition failed; refusing subsequent mutation." >&2
     return 1
   fi
+  stop_mps || return 1
+}
+
+preflight_clock_service() {
+  local state fragment environment exec_start unit_mode executable_mode dropins
+  local manifest modes expected_hash deployed_hash installed_hash expected_count content_identity
+  state=$(systemctl is-enabled determinism-clocks.service 2>/dev/null || true)
+  case "$state" in
+    not-found|"") CLOCK_SERVICE_STATE=not-found; return 0 ;;
+    disabled|masked)
+      if systemctl is-active --quiet determinism-clocks.service 2>/dev/null; then
+        echo "run_app.sh: clock service is active but $state; refusing stale/foreign state." >&2
+        return 1
+      fi
+      CLOCK_SERVICE_STATE="$state"; return 0
+      ;;
+    enabled|enabled-runtime) ;;
+    *) echo "run_app.sh: unexpected clock-service state: $state" >&2; return 1 ;;
+  esac
+  fragment=$(systemctl show determinism-clocks.service -p FragmentPath --value 2>/dev/null || true)
+  environment=$(systemctl show determinism-clocks.service -p Environment --value 2>/dev/null || true)
+  exec_start=$(systemctl show determinism-clocks.service -p ExecStart --value 2>/dev/null || true)
+  dropins=$(systemctl show determinism-clocks.service -p DropInPaths --value 2>/dev/null || true)
+  [ "$fragment" = /etc/systemd/system/determinism-clocks.service ] \
+    && [[ " $environment " = *" DETERMINISM_LAB_OWNER=$OWNER_MARKER "* ]] \
+    && [[ "$exec_start" = *"/usr/local/libexec/determinism-lab/lock_gpu_clocks.sh"* ]] \
+    && [ -z "$dropins" ] \
+    || { echo "run_app.sh: refusing unowned or unexpected determinism-clocks.service." >&2; return 1; }
+  sudo -n test ! -L "$fragment" \
+    && sudo -n test ! -L /usr/local/libexec/determinism-lab/lock_gpu_clocks.sh \
+    || { echo "run_app.sh: refusing symlinked clock service generation." >&2; return 1; }
+  unit_mode=$(sudo -n stat -Lc '%u:%g:%a' "$fragment" 2>/dev/null || true)
+  executable_mode=$(sudo -n stat -Lc '%u:%g:%a' \
+    /usr/local/libexec/determinism-lab/lock_gpu_clocks.sh 2>/dev/null || true)
+  [ "$unit_mode" = 0:0:644 ] && [ "$executable_mode" = 0:0:755 ] || {
+    echo "run_app.sh: clock service files have unsafe ownership or modes." >&2; return 1;
+  }
+  [[ "${EXPECTED_CLOCK_BACKEND:-}" =~ ^(nvidia-smi|devfreq)$ ]] \
+    && [[ "${EXPECTED_CLOCK_INDEX:-}" =~ ^([0-9]|[12][0-9]|3[01])$ ]] \
+    && [[ "${EXPECTED_CLOCK_UUID:-}" =~ ^GPU-[A-Za-z0-9-]{8,128}$ ]] \
+    && [[ "${EXPECTED_CLOCK_PROFILE:-}" =~ ^[a-z0-9][a-z0-9-]{0,79}$ ]] \
+    && [[ "${EXPECTED_CLOCK_SM_MHZ:-}" =~ ^[0-9]{1,5}$ ]] \
+    && [[ "${EXPECTED_CLOCK_MEM_MHZ:-}" =~ ^(-|[0-9]{1,6})$ ]] || {
+      echo "run_app.sh: enabled clock service requires the onboarded measurement-GPU attestation." >&2
+      return 1
+    }
+  grep -Fxq 'ExecStart=/usr/local/libexec/determinism-lab/lock_gpu_clocks.sh' "$fragment" \
+    && [ "$(grep -c '^ExecStart=' "$fragment")" = 1 ] || {
+      echo "run_app.sh: clock unit does not contain the exact reviewed ExecStart." >&2; return 1;
+    }
+  manifest="$HOME_DIR/.labctl-manifest.sha256"
+  modes="$HOME_DIR/.labctl-modes"
+  sudo -n test ! -L "$manifest" && sudo -n test ! -L "$modes" \
+    && sudo -n test ! -L "$HOME_DIR/scripts/lock_gpu_clocks.sh" \
+    && [ -f "$manifest" ] && [ -f "$modes" ] \
+    && [ -f "$HOME_DIR/scripts/lock_gpu_clocks.sh" ] || {
+      echo "run_app.sh: deployed clock-helper manifest inputs are missing or symlinked." >&2
+      return 1
+    }
+  (cd "$HOME_DIR" && sha256sum -c .labctl-manifest.sha256 >/dev/null) || {
+    echo "run_app.sh: deployed source no longer matches its checksummed manifest." >&2; return 1;
+  }
+  content_identity=$(awk -F '  ' '
+      NR == FNR { modes[$2] = $1; next }
+      ($2 in modes) { print modes[$2] "  " $1 "  " $2 }
+    ' "$modes" "$manifest" | sha256sum | awk '{print $1}')
+  [[ "${CONTENT_MANIFEST_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
+    && [ "$content_identity" = "$CONTENT_MANIFEST_SHA256" ] \
+    && { [ -z "${EXPECTED_CONTENT_MANIFEST_SHA256:-}" ] \
+         || [ "$content_identity" = "$EXPECTED_CONTENT_MANIFEST_SHA256" ]; } || {
+      echo "run_app.sh: deployed content identity does not match the reviewed launch identity." >&2
+      return 1
+    }
+  expected_count=$(awk -F '  ' '$2 == "scripts/lock_gpu_clocks.sh" {count += 1} END {print count + 0}' \
+    "$manifest")
+  expected_hash=$(awk -F '  ' '$2 == "scripts/lock_gpu_clocks.sh" {print $1}' "$manifest")
+  deployed_hash=$(sha256sum "$HOME_DIR/scripts/lock_gpu_clocks.sh" | awk '{print $1}')
+  installed_hash=$(sudo -n sha256sum \
+    /usr/local/libexec/determinism-lab/lock_gpu_clocks.sh | awk '{print $1}')
+  [ "$expected_count" = 1 ] && [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] \
+    && [ "$deployed_hash" = "$expected_hash" ] && [ "$installed_hash" = "$expected_hash" ] || {
+      echo "run_app.sh: installed clock helper does not match this deployed manifest; rerun setup." >&2
+      return 1
+    }
+  CLOCK_SERVICE_STATE="$state"
 }
 
 verify_unit_started() {
@@ -550,9 +954,9 @@ verify_unit_started() {
   if [ "$(docker inspect -f '{{.State.Running}}' "$unit" 2>/dev/null || true)" = "true" ]; then
     return 0
   fi
-  state=$(sudo systemctl show "$unit" -p ActiveState --value 2>/dev/null || true)
-  result=$(sudo systemctl show "$unit" -p Result --value 2>/dev/null || true)
-  status=$(sudo systemctl show "$unit" -p ExecMainStatus --value 2>/dev/null || true)
+  state=$(sudo -n systemctl show "$unit" -p ActiveState --value 2>/dev/null || true)
+  result=$(sudo -n systemctl show "$unit" -p Result --value 2>/dev/null || true)
+  status=$(sudo -n systemctl show "$unit" -p ExecMainStatus --value 2>/dev/null || true)
   case "$state:$result:$status" in
     active:*|activating:*|inactive:success:0) return 0 ;;
   esac
@@ -567,7 +971,8 @@ launch_after_loopback_port() {
   # that fails immediately is visible through the unit state/log and fails this launcher call.
   local unit="$1" port="$2" tries="$3"
   shift 3
-  sudo systemd-run --unit="$unit" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
+  sudo -n systemd-run --unit="$unit" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
+    "${SYSTEMD_OWNER_PROPS[@]}" \
     /bin/bash -c '
 set -Eeuo pipefail
 port="$1"; tries="$2"; shift 2
@@ -585,25 +990,84 @@ exit 1
 
 cleanup_failed_launch() {
   local rc=$? cleanup_rc=0
-  trap - ERR
+  # ERR does not run for every explicit `exit`, while EXIT does.  Clear both first so the
+  # cleanup's own commands and final exit cannot recursively re-enter this handler.
+  trap - ERR EXIT
   echo "run_app.sh: launch failed; removing all application units and lab-owned MPS state." >&2
   stop_app || cleanup_rc=$?
-  stop_mps || cleanup_rc=$?
   if [ "$cleanup_rc" -ne 0 ]; then
     echo "run_app.sh: launch cleanup was incomplete (cleanup rc=$cleanup_rc); preserving original failure rc=$rc." >&2
   fi
   exit "$rc"
 }
 
+acquire_lifecycle_lock() {
+  local resolved_home resolved_target lock identity owner_mode mode
+  for lock_tool in flock stat id; do
+    command -v "$lock_tool" >/dev/null 2>&1 || {
+      echo "run_app.sh: lifecycle lock prerequisite is missing: $lock_tool" >&2
+      return 1
+    }
+  done
+  resolved_home=$(cd -P -- "$HOME" && pwd) || return 1
+  [ ! -L "$HOME_DIR" ] && [ -d "$HOME_DIR" ] || {
+    echo "run_app.sh: deployment root is missing or symlinked: $HOME_DIR" >&2; return 1;
+  }
+  resolved_target=$(cd -P -- "$HOME_DIR" && pwd) || return 1
+  [ "$resolved_target" = "$resolved_home/determinism-lab" ] || {
+    echo "run_app.sh: deployment root escapes the canonical target home" >&2; return 1;
+  }
+  owner_mode=$(stat -Lc '%u:%a' "$HOME_DIR" 2>/dev/null || true)
+  mode="${owner_mode#*:}"
+  [ "${owner_mode%%:*}" = "$(id -u)" ] && [[ "$mode" =~ ^[0-7]*[0145][0145]$ ]] || {
+    echo "run_app.sh: deployment root has unsafe ownership or permissions ($owner_mode)" >&2
+    return 1
+  }
+  lock="$HOME_DIR/.labctl-operation.lock"
+  [ ! -L "$lock" ] || { echo "run_app.sh: refusing symlink lifecycle lock" >&2; return 1; }
+  if [ ! -e "$lock" ]; then
+    (set -o noclobber; : > "$lock") 2>/dev/null || true
+    chmod 0600 "$lock" 2>/dev/null || true
+  fi
+  [ -f "$lock" ] && [ ! -L "$lock" ] \
+    && [ "$(stat -Lc '%u:%a' "$lock" 2>/dev/null || true)" = "$(id -u):600" ] || {
+      echo "run_app.sh: lifecycle lock is not a user-owned 0600 regular file" >&2; return 1;
+    }
+  identity=$(stat -c '%d:%i' "$lock")
+  if [ "${DETERMINISM_LIFECYCLE_LOCK_FD:-}" = 9 ] \
+      && [ "$(stat -Lc '%d:%i' /proc/$$/fd/9 2>/dev/null || true)" = "$identity" ]; then
+    # with_target_lock.sh deliberately passes the same open file description. Reapplying flock
+    # is safe and also acquires the lock if a caller merely opened, but did not lock, fd 9.
+    flock -n 9 || {
+      echo "run_app.sh: inherited lifecycle descriptor is not lockable" >&2; return 1;
+    }
+    exec 8>&9
+  else
+    exec 8<>"$lock"
+  fi
+  [ "$(stat -Lc '%d:%i' /proc/$$/fd/8 2>/dev/null || true)" = "$identity" ] || {
+    echo "run_app.sh: lifecycle lock inode changed while opening it" >&2; return 1;
+  }
+  flock -w 10 8 || {
+    echo "run_app.sh: another agent/controller owns the target lifecycle lock" >&2; return 1;
+  }
+  [ "$(stat -c '%d:%i' "$lock" 2>/dev/null || true)" = "$identity" ] || {
+    echo "run_app.sh: lifecycle lock pathname changed while acquiring it" >&2; return 1;
+  }
+  printf 'pid=%s action=%s\n' "$$" "$ACTION" >&8
+}
+
+acquire_lifecycle_lock
+
 case "$ACTION" in
   stop)
     stop_rc=0
-    stop_app || stop_rc=$?
-    stop_mps || { mps_rc=$?; [ "$stop_rc" -ne 0 ] || stop_rc=$mps_rc; }
+    stop_app || { app_rc=$?; [ "$stop_rc" -ne 0 ] || stop_rc=$app_rc; }
     if [ "$stop_rc" -ne 0 ]; then
       echo "run_app.sh: stop was incomplete (rc=$stop_rc)." >&2
       exit "$stop_rc"
     fi
+    [ -z "${SMOKE_MARKER:-}" ] || rm -f "$SMOKE_MARKER"
     echo "stopped"
     ;;
   start|restart)
@@ -625,6 +1089,10 @@ case "$ACTION" in
 
     IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE")
     [ -n "$IMAGE_ID" ] || { echo "run_app.sh: could not resolve image ID for $IMAGE" >&2; exit 2; }
+    if [ -n "${EXPECTED_IMAGE_ID:-}" ] && [ "$IMAGE_ID" != "$EXPECTED_IMAGE_ID" ]; then
+      echo "run_app.sh: selected image does not match onboarded immutable image identity; leaving current run untouched." >&2
+      exit 2
+    fi
     # Launch by immutable image ID so a concurrent tag update cannot make the recorded ID a lie.
     RUN_IMAGE="$IMAGE_ID"
     if [ -n "$DISTRIBUTED" ]; then
@@ -645,6 +1113,11 @@ case "$ACTION" in
       echo "run_app.sh: failed to compute a valid SHA-256 for $BINARY_HOST" >&2
       exit 2
     }
+    if [ -n "${EXPECTED_BINARY_SHA256:-}" ] \
+       && [ "$BINARY_SHA256" != "$EXPECTED_BINARY_SHA256" ]; then
+      echo "run_app.sh: application binary does not match current readiness; leaving current run untouched." >&2
+      exit 2
+    fi
     # Deployment is intentionally not a Git checkout. labctl stages this envelope alongside the
     # files and verifies it before the atomic swap; consume that exact source-of-truth instead of
     # guessing from an absent .git directory. Environment values remain an explicit escape hatch
@@ -673,6 +1146,19 @@ case "$ACTION" in
       echo "run_app.sh: verified CONTENT_MANIFEST_SHA256 is missing from $PROVENANCE_FILE" >&2
       exit 2
     }
+    if [ -n "${EXPECTED_CONTENT_MANIFEST_SHA256:-}" ] \
+       && [ "$CONTENT_MANIFEST_SHA256" != "$EXPECTED_CONTENT_MANIFEST_SHA256" ]; then
+      echo "run_app.sh: deployment manifest does not match current readiness; leaving current run untouched." >&2
+      exit 2
+    fi
+    if [ -n "${EXPECTED_GIT_REVISION:-}" ] && [ "$GIT_REVISION" != "$EXPECTED_GIT_REVISION" ]; then
+      echo "run_app.sh: deployment revision does not match current readiness; leaving current run untouched." >&2
+      exit 2
+    fi
+    if [ -n "${EXPECTED_GIT_DIRTY:-}" ] && [ "$GIT_DIRTY" != "$EXPECTED_GIT_DIRTY" ]; then
+      echo "run_app.sh: deployment dirty state does not match current readiness; leaving current run untouched." >&2
+      exit 2
+    fi
     # Record model identity independently from the engine path. An arbitrary filename is not a
     # scientific identity, and both approved models can be built for every target architecture.
     # The catalog default is BASE. A caller overriding ENGINE must also identify the model, so a
@@ -717,6 +1203,11 @@ case "$ACTION" in
         echo "run_app.sh: failed to compute a valid SHA-256 for $EFFECTIVE_ENGINE" >&2
         exit 2
       }
+      if [ -n "${EXPECTED_ENGINE_SHA256:-}" ] \
+         && [ "$ENGINE_SHA256" != "$EXPECTED_ENGINE_SHA256" ]; then
+        echo "run_app.sh: AI engine does not match current readiness; leaving current run untouched." >&2
+        exit 2
+      fi
     fi
 
     # Viewer capability is part of the requested graph, not an optional cosmetic afterthought.
@@ -874,10 +1365,54 @@ case "$ACTION" in
       --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
       --host-id "$HOST_ID" "$@"
 
+    preflight_clock_service
+    expected_clock_service_state="$CLOCK_SERVICE_STATE"
+
+    # These are the first start-path filesystem mutations. Keep them after every immutable
+    # artifact and final argv preflight so a stale readiness identity leaves the target byte-for-
+    # byte untouched.
+    mkdir -p "$HOME_DIR/results"
+
     stop_app
     # From this point onward the previous application has been stopped. Any launch failure must
     # leave neither a partial graph nor an untracked lab-owned MPS daemon behind.
-    trap cleanup_failed_launch ERR
+    trap cleanup_failed_launch ERR EXIT
+    # Establish the evidence boundary only after the old graph is fully stopped. This prevents
+    # final records emitted during teardown from being attributed to the new smoke run; arming
+    # cleanup first also ensures a marker-creation failure cannot strand post-stop state.
+    [ -z "${SMOKE_MARKER:-}" ] || touch "$SMOKE_MARKER"
+    # A RemainAfterExit oneshot can stay active after a driver reset. Freshly restart it for every
+    # launch; the fail-closed lock script removes stale evidence before applying exact profiles.
+    preflight_clock_service
+    [ "$CLOCK_SERVICE_STATE" = "$expected_clock_service_state" ] || {
+      echo "run_app.sh: clock service state changed after preflight; refusing restart." >&2
+      exit 2
+    }
+    case "$CLOCK_SERVICE_STATE" in
+      enabled|enabled-runtime)
+        clock_restart_started=$(date +%s)
+        sudo -n systemctl restart determinism-clocks.service
+        systemctl is-active --quiet determinism-clocks.service
+        [ "$(systemctl show determinism-clocks.service -p ExecMainStatus --value)" = 0 ]
+        clock_evidence=/run/determinism-lab/clock-lock-v1.tsv
+        [ -s "$clock_evidence" ] \
+          && [ "$(sudo -n stat -Lc '%u:%g:%a' "$clock_evidence" 2>/dev/null)" = 0:0:644 ] \
+          && current_boot=$(cat /proc/sys/kernel/random/boot_id) \
+          && awk -F '\t' -v boot="$current_boot" -v since="$clock_restart_started" \
+             -v backend="$EXPECTED_CLOCK_BACKEND" -v index="$EXPECTED_CLOCK_INDEX" \
+             -v uuid="$EXPECTED_CLOCK_UUID" -v profile="$EXPECTED_CLOCK_PROFILE" \
+             -v sm="$EXPECTED_CLOCK_SM_MHZ" -v mem="$EXPECTED_CLOCK_MEM_MHZ" '
+               $1 == "v1" && $2 == boot && $3 == backend && $4 == index \
+                 && $5 == uuid && $7 == profile && $8 == sm && $9 == mem \
+                 && $10 ~ /^[0-9]+$/ && $10 >= since { valid += 1 }
+               END { exit(valid == 1 ? 0 : 1) }
+             ' "$clock_evidence" || {
+          echo "run_app.sh: clock service produced no unique fresh row for the selected GPU" >&2
+          exit 2
+        }
+        ;;
+      not-found|disabled|masked) ;;
+    esac
     rotate_log
     # The AI stream has a fixed name and would otherwise survive into the next run, where the
     # dashboard would replay it as if it were live. Clear it on every launch.
@@ -934,7 +1469,7 @@ case "$ACTION" in
           fi
           [ -n "$VIZ_XAUTH" ] || VIZ_XAUTH="/run/user/$UID/gdm/Xauthority"
           DISPLAY="$VIZ_DISPLAY" XAUTHORITY="$VIZ_XAUTH" \
-            sudo -E xhost +si:localuser:root >/dev/null 2>&1 || true
+            sudo -n -E xhost +si:localuser:root >/dev/null 2>&1 || true
           X11_ARGS=(
             -v /tmp/.X11-unix:/tmp/.X11-unix
             -v "$VIZ_XAUTH":/tmp/xauth:ro
@@ -1078,8 +1613,10 @@ case "$ACTION" in
       # verify any unit. This ordering is load-bearing for exact-N finite synthetic smoke: at
       # 60 fps a 60-frame critical producer can finish in one second, less than the launcher's
       # two-second immediate-failure observation window.
-      sudo systemd-run --unit="$UNIT_CRIT" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
-        docker run --rm --name "$UNIT_CRIT" "${DIST_DOCKER[@]}" "$RUN_IMAGE" \
+      sudo -n systemd-run --unit="$UNIT_CRIT" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
+        "${SYSTEMD_OWNER_PROPS[@]}" \
+        docker run --rm --name "$UNIT_CRIT" "${DOCKER_OWNER_ARGS[@]}" \
+          "${DIST_DOCKER[@]}" "$RUN_IMAGE" \
           "$DIST_BIN" --role critical --ucxx-port "$UCXX_PORT" \
           --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
           --host-id "$HOST_ID" "$@"
@@ -1091,7 +1628,8 @@ case "$ACTION" in
       # processes that could otherwise launch an old role minutes after a stop/restart.
       if [ -n "${WANT_LOAD:-}" ]; then
         launch_after_loopback_port "$UNIT_AI" "$UCXX_PORT" 180 \
-          docker run --rm --name "$UNIT_AI" "${DIST_DOCKER[@]}" "$RUN_IMAGE" \
+          docker run --rm --name "$UNIT_AI" "${DOCKER_OWNER_ARGS[@]}" \
+            "${DIST_DOCKER[@]}" "$RUN_IMAGE" \
             "$DIST_BIN" --role ai --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
             "${APP_FLAGS[@]}" \
             --ai-metrics-file "/work/results/ai_host${HOST_ID}.bin" \
@@ -1103,7 +1641,8 @@ case "$ACTION" in
       # producers do not (they are headless), so DIST_DOCKER + X11_ARGS.
       if [ -n "${WANT_CAM:-}" ]; then
         launch_after_loopback_port "$UNIT_CAM" $((UCXX_PORT + 1)) 180 \
-          docker run --rm --name "$UNIT_CAM" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
+          docker run --rm --name "$UNIT_CAM" "${DOCKER_OWNER_ARGS[@]}" \
+            "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
             "$RUN_IMAGE" \
             "$DIST_BIN" --role camviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
             "${MPS_PROVENANCE_FLAGS[@]}" \
@@ -1116,7 +1655,8 @@ case "$ACTION" in
         # open-coded loop this replaces only `break`ed, so after giving up it went on to launch a
         # viewer that could not possibly connect.
         launch_after_loopback_port "$UNIT_DEPTH" $((UCXX_PORT + 2)) 240 \
-          docker run --rm --name "$UNIT_DEPTH" "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
+          docker run --rm --name "$UNIT_DEPTH" "${DOCKER_OWNER_ARGS[@]}" \
+            "${DIST_DOCKER[@]}" "${X11_ARGS[@]}" \
             "$RUN_IMAGE" \
             "$DIST_BIN" --role depthviz --ucxx-host 127.0.0.1 --ucxx-port "$UCXX_PORT" \
             "${MPS_PROVENANCE_FLAGS[@]}" \
@@ -1128,14 +1668,16 @@ case "$ACTION" in
       for requested_unit in "${REQUESTED_ROLE_UNITS[@]}"; do
         verify_unit_started "$requested_unit"
       done
-      trap - ERR
+      trap - ERR EXIT
       echo "started distributed (host_id=$HOST_ID gpu=$GPU_DESC frames=$FRAMES flags=$* load=${WANT_LOAD:-0} cam=${WANT_CAM:-0} depth=${WANT_DEPTH:-0})"
       exit 0
     fi
 
     # ---------------- single-process topology (default) ----------------
-    sudo systemd-run --unit="$UNIT" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
-      docker run --rm --name "$UNIT" --net host --gpus all --runtime=nvidia --privileged \
+    sudo -n systemd-run --unit="$UNIT" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
+      "${SYSTEMD_OWNER_PROPS[@]}" \
+      docker run --rm --name "$UNIT" "${DOCKER_OWNER_ARGS[@]}" \
+        --net host --gpus all --runtime=nvidia --privileged \
         --ulimit stack=33554432 \
         -v /dev:/dev -v /sys/devices:/sys/devices -v /sys/bus/pci/devices:/sys/bus/pci/devices \
         -v /sys/kernel/mm/hugepages:/sys/kernel/mm/hugepages -v "$HOME_DIR":/work \
@@ -1147,7 +1689,7 @@ case "$ACTION" in
         --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
         --host-id "$HOST_ID" "$@"
     verify_unit_started "$UNIT"
-    trap - ERR
+    trap - ERR EXIT
     echo "started (host_id=$HOST_ID gpu=$GPU frames=$FRAMES flags=$*)"
     ;;
   *)

@@ -28,6 +28,14 @@ from .request_schema import (
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
+class _DashboardHTTPError(LabctlError):
+    """HTTP failure whose status can drive narrowly scoped compatibility behavior."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
 def validate_benchmark_registration(repeats: int, samples: int) -> tuple[int, int]:
     """Return one registration contract shared by preview and dashboard submission."""
     try:
@@ -52,9 +60,9 @@ class DashboardClient:
             raise LabctlError("dashboard URL must not contain user information")
         if parsed.fragment or parsed.query or parsed.path not in {"", "/"}:
             raise LabctlError("dashboard URL must be a loopback origin without path/query/fragment")
-        if (parsed.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}:
+        if (parsed.hostname or "").lower() not in {"localhost", "127.0.0.1"}:
             raise LabctlError(
-                "dashboard URL must use localhost, 127.0.0.1, or ::1 so session tokens stay local"
+                "dashboard URL must use localhost or 127.0.0.1 so session tokens stay local"
             )
         if port is not None and not 1 <= port <= 65535:
             raise LabctlError("dashboard URL port must be between 1 and 65535")
@@ -129,7 +137,9 @@ class DashboardClient:
                 return body, response.headers.get_content_type()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:1000]
-            raise LabctlError(f"dashboard API {path} returned HTTP {exc.code}: {detail}") from exc
+            raise _DashboardHTTPError(
+                f"dashboard API {path} returned HTTP {exc.code}: {detail}", exc.code
+            ) from exc
         except OSError as exc:
             raise LabctlError(
                 f"cannot reach dashboard at {self.base_url}: {exc}; run `labctl dashboard` first"
@@ -253,9 +263,27 @@ class DashboardClient:
         return destination
 
     def export_bundle(self, destination: pathlib.Path, host_id: int | None = None) -> pathlib.Path:
+        payload: dict[str, Any] = {"fmt": "bundle"}
+        if host_id is not None:
+            payload["host_id"] = host_id
+        try:
+            body, ctype = self.request("POST", "/benchmark/export", payload)
+        except _DashboardHTTPError as exc:
+            # Compatibility is intentionally limited to servers that do not implement the
+            # authenticated export route. Authorization, validation and size failures must never
+            # be downgraded to the legacy unauthenticated GET behavior.
+            if exc.status not in {404, 405}:
+                raise
+        else:
+            if not (body.startswith(b"PK\x03\x04") or ctype in {
+                "application/zip", "application/x-zip-compressed"
+            }):
+                raise LabctlError("dashboard bundle export did not return a ZIP archive")
+            return self._write_verified_bundle(destination, body)
+
         query = "" if host_id is None else f"&host_id={host_id}"
-        # Prefer the provenance-complete route.  A legacy server interprets fmt=bundle as CSV;
-        # content type and ZIP magic prevent that response from being mistaken for a bundle.
+        # Old local-only dashboards interpreted fmt=bundle as CSV. Content type and ZIP magic
+        # prevent that response from being mistaken for a provenance-complete bundle.
         for path in (
             f"/benchmark/export?fmt=bundle{query}",
             f"/benchmark/export?format=bundle{query}",

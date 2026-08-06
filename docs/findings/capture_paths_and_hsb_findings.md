@@ -3,6 +3,11 @@
 Written 2026-07-27. Covers the ingest (capture) work: which front-end each machine can build and
 actually run, what was wrong before, and the open questions for the sensor-bridge team.
 
+> **Current implementation note (2026-08-06):** the release-critical applications now select a
+> shared `CaptureSource` factory at runtime and fail closed when the deployed image/binary cannot
+> realize the requested source/transport. The inventory below is dated bench evidence, not the
+> current support matrix or a claim that one receiver is still compiled into each application.
+
 ## Validated capture paths
 
 "Built" = the receiver is linked into the binary on that host. "Runs" = frames measured
@@ -23,12 +28,13 @@ end-to-end through the dashboard. Verified from the binaries (`nm -C`), not from
 | | UDP sockets | yes (capture lib) | not exercised | |
 | | CoE | **no** | – | image has only `linux_coe_receiver` |
 
-Two things worth reading twice:
+Two things from that investigation remain worth reading, with the historical/current boundary
+made explicit:
 
-**The apps still bind ONE receiver at compile time.** `critical_under_load` picks its receiver
-with `#ifdef HAVE_ROCE`, so the T7000 binary contains RoCE *and no sockets path at all*
-(`linux=0`). The new `capture` library is what makes this a runtime choice — it builds every
-receiver the image supports:
+**The removed legacy app bound one receiver at compile time.** At the time,
+`critical_under_load` selected its receiver with `#ifdef HAVE_ROCE`, so its T7000 binary contained
+RoCE and no sockets path (`linux=0`). The shared `capture` library demonstrated the required
+runtime model by building every receiver the image supported:
 
 | host | capture lib contains |
 |---|---|
@@ -36,8 +42,9 @@ receiver the image supports:
 | Mini | **coe** + sockets + v4l2 |
 | Spark | roce + sockets + v4l2 |
 
-**Availability is a build question, selection is a runtime one.** Conflating them is what made
-the Spark permanently "not RoCE-capable" (below) and what a compile-time `#ifdef` cannot express.
+**Availability is a build question; selection is a runtime one.** The current `CaptureSource`
+factory preserves that distinction. Conflating them is what made the Spark appear permanently
+“not RoCE-capable” below and what a compile-time `#ifdef` could not express.
 
 ## CoE, properly tested at last (2026-07-29)
 
@@ -198,7 +205,7 @@ RuntimeError: CoE capture failed (error = 5)
 - IGX Thor Mini, kernel `6.8.0-1019-nvidia-tegra-rt`, `tegra_capture_coe` loaded,
   `/dev/coe-chan-0` present
 - HSB link on `mgbe0_0`, `192.168.0.102 <-> 192.168.0.2`, HSB MAC `00:00:5e:00:53:01`,
-  serial `10105f4343534c`
+  device serial redacted before field-team publication
 - hololink 2.7.0, Holoscan 4.4.0
 - **The same bridge, same cable, streams fine over UDP with `LinuxReceiverOp`** — so the link,
   the camera and PTP are all healthy. Only CoE produces nothing.

@@ -1402,10 +1402,10 @@ case "$ACTION" in
           && [ "$(sudo -n stat -Lc '%u:%g:%a' "$clock_evidence" 2>/dev/null)" = 0:0:644 ] \
           && current_boot=$(cat /proc/sys/kernel/random/boot_id) \
           && awk -F '\t' -v boot="$current_boot" -v since="$clock_restart_started" \
-             -v backend="$EXPECTED_CLOCK_BACKEND" -v index="$EXPECTED_CLOCK_INDEX" \
+             -v backend="$EXPECTED_CLOCK_BACKEND" -v gpu_index="$EXPECTED_CLOCK_INDEX" \
              -v uuid="$EXPECTED_CLOCK_UUID" -v profile="$EXPECTED_CLOCK_PROFILE" \
              -v sm="$EXPECTED_CLOCK_SM_MHZ" -v mem="$EXPECTED_CLOCK_MEM_MHZ" '
-               $1 == "v1" && $2 == boot && $3 == backend && $4 == index \
+               $1 == "v1" && $2 == boot && $3 == backend && $4 == gpu_index \
                  && $5 == uuid && $7 == profile && $8 == sm && $9 == mem \
                  && $10 ~ /^[0-9]+$/ && $10 >= since { valid += 1 }
                END { exit(valid == 1 ? 0 : 1) }

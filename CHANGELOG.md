@@ -6,6 +6,7 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 
 - Treat the optional DMI product UUID as non-fatal when binding launches to target hardware, so
   Arm devices without that sysfs field reach the explicit fingerprint check under `pipefail`.
+- Avoid awk's reserved `index` built-in name in the launch-time clock attestation filter.
 
 ### Added
 

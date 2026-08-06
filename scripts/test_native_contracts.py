@@ -694,6 +694,26 @@ def test_launcher_early_validation() -> None:
             "a missing mandatory machine-id bypassed the explicit fail-closed diagnostic",
         )
 
+    # `index` is an awk built-in and GNU awk refuses it as a -v variable name.  Exercise the
+    # portable spelling used by the target clock-attestation filter.
+    awk_clock_filter = subprocess.run(
+        [
+            "awk",
+            "-F",
+            "\t",
+            "-v",
+            "gpu_index=1",
+            "$4 == gpu_index { found += 1 } END { exit(found == 1 ? 0 : 1) }",
+        ],
+        input="v1\tboot\tnvidia-smi\t1\n",
+        text=True,
+        capture_output=True,
+    )
+    require(
+        awk_clock_filter.returncode == 0,
+        f"portable awk clock-index filter failed: {awk_clock_filter.stderr}",
+    )
+
     for protected in (
         ["--source", "roce"],
         ["--device-uuid=00000000-0000-0000-0000-000000000000"],
@@ -904,6 +924,11 @@ def test_static_fail_closed_contracts() -> None:
             and "product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null "
                 "|| true; }" in launcher,
             "optional hardware identity reads can abort silently under pipefail")
+    require('-v backend="$EXPECTED_CLOCK_BACKEND" -v gpu_index="$EXPECTED_CLOCK_INDEX"'
+            in launcher
+            and '$4 == gpu_index' in launcher
+            and '-v index="$EXPECTED_CLOCK_INDEX"' not in launcher,
+            "clock attestation uses an awk built-in name as a variable")
     stop_app = launcher[launcher.index("stop_app() {"):launcher.index("verify_unit_started() {")]
     require('systemctl show "$u" -p ActiveState --value' in stop_app
             and 'docker container ls -a --filter "name=^/${u}$"' in stop_app

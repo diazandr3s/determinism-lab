@@ -73,14 +73,14 @@ Receives messages through a configured UcxxEndpoint. This operator listens for i
 
 ## Use Cases
 
-- Distributing Holoscan pipelines across multiple nodes
+- Connecting Holoscan roles within one trusted host (the supported Determinism Lab topology)
 - Separating sensor acquisition from processing workloads
 - Building multi-GPU processing pipelines with inter-node communication
 - Creating scalable, distributed AI inference pipelines
 
 ## Requirements
 
-- **Holoscan SDK**: Version 3.9.0 or higher
+- **Holoscan SDK**: Version 4.4.0, matching the pinned `hololink-demo:2.7.0` field image
 - **UCXX Library**: UCX C++ bindings
 - **Platforms**: x86_64, aarch64
 - **Dependencies**: UCX (Unified Communication X) framework
@@ -91,7 +91,7 @@ Receives messages through a configured UcxxEndpoint. This operator listens for i
 // Create endpoint resource (server mode)
 auto endpoint = make_resource<UcxxEndpoint>(
   "ucxx_endpoint",
-  Arg("hostname", "0.0.0.0"),
+  Arg("hostname", "127.0.0.1"),
   Arg("port", 12345),
   Arg("listen", true)
 );
@@ -111,6 +111,10 @@ auto receiver = make_operator<UcxxReceiverOp>(
   Arg("buffer_size", 1024 * 1024)  // 1MB buffer
 );
 ```
+
+The generic endpoint can be configured for multi-node UCXX applications, but that is outside this
+lab's reviewed security and measurement boundary. Determinism Lab listeners bind to loopback and
+must not be changed to `0.0.0.0` without a separate authentication, encryption, and timing review.
 
 ## Notes
 

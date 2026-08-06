@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "lock_id": "determinism-lab-engine-build-2026-08-06",
+  "container": {
+    "tag": "hololink-demo:2.7.0",
+    "source_submodule": "external/hololink",
+    "source_revision": "1df133d4c78a6921249be4b147d65554aa8efa68"
+  },
+  "repositories": {
+    "depth_anything_v2": {
+      "url": "https://github.com/DepthAnything/Depth-Anything-V2.git",
+      "revision": "a561b849ebae10a6f5ef49e26c83cbbcd36c71bf"
+    },
+    "depth_anything_v2_tensorrt": {
+      "url": "https://github.com/spacewalk01/depth-anything-tensorrt.git",
+      "revision": "a5715a72b4ea3320795499a9e0740ff6fe16a180"
+    },
+    "depth_anything_v3_onnx": {
+      "url": "https://github.com/devin-lai/Depth-Anything-3-Onnx.git",
+      "revision": "9d75a0527225a0cad939af3e72dd5c24978d2723"
+    },
+    "holoscan_sdk": {
+      "url": "https://github.com/nvidia-holoscan/holoscan-sdk.git",
+      "revision": "e64af8f270896599ec4c7e53a25acef12dbb3934",
+      "artifact": "scripts/graph_surgeon.py"
+    }
+  },
+  "models": {
+    "depth_anything_v2_vits": {
+      "repository": "depth-anything/Depth-Anything-V2-Small",
+      "revision": "03876f8651c73a60fe4c2c48294e09fcb6838fcf",
+      "file": "depth_anything_v2_vits.pth",
+      "sha256": "715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378"
+    },
+    "DA3-SMALL": {
+      "repository": "depth-anything/DA3-SMALL",
+      "revision": "e08cab65ca0ec38e7826075418411ab90cab4da3"
+    },
+    "DA3-BASE": {
+      "repository": "depth-anything/DA3-BASE",
+      "revision": "f4a6c9b3c95e41c82048423d3493a81ec3fa810e"
+    }
+  },
+  "python_constraints": "scripts/engine-python-constraints.txt"
+}

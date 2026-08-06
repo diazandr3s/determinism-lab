@@ -1,0 +1,38 @@
+# Changelog
+
+All notable internal field releases are recorded here. Dates use ISO 8601.
+
+## Unreleased
+
+### Added
+
+- Cross-platform, standard-library `labctl` lifecycle with dry-run/approval boundaries.
+- Complete checksummed tar-over-OpenSSH deployment and clean-device readiness reports.
+- Immutable device identity, component readiness, effective run provenance, and result bundles.
+- Versioned application/source/workload/metric catalog and offline vendored chart assets.
+- Agent-neutral canonical skills with checked Claude discovery adapters.
+- Windows/macOS/Linux controller CI and field release documentation.
+- Reviewed catalog-owned platform build profiles and host-runnable native/engine contract gates.
+
+### Changed
+
+- HSB → V4L2 → synthetic is the explicit source-priority contract.
+- Both single-process and distributed UCXX topologies are mandatory smoke/release gates.
+- Deadline budget derives from effective source FPS.
+- `setup_complete` and host ID are compatibility fields, not readiness or historical identity.
+- Operational/platform readiness is distinct from per-metric source timing qualification.
+- HSB `t1 - t0` is labeled an experimental timestamp observation; same-clock `tm - t0` is the
+  comparison-grade sensor-readout metric.
+
+### Fixed
+
+- Distributed requested/effective configuration drift, simulated chunk propagation, and sidecars.
+- Wire v3 parser agreement, invalid record rejection, quiet-capture lifecycle, and atomic state.
+- Native Windows path/subprocess portability and browser runtime CDN dependency.
+- Stale agent deployment sequence, service names, UI button names, and documentation references.
+- Fail-open USB node discovery and stale standalone lifecycle identities used by later smoke runs.
+
+## 0.1.0 - 2026-08-06
+
+- First field-readiness baseline. This tag is reserved for the release commit after every gate in
+  `docs/release-checklist.md` passes; the changelog entry does not by itself declare a release.

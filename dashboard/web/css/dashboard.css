@@ -6,10 +6,10 @@
   :root {
     --bg: #0d1117; --panel: #161b22; --edge: #30363d; --text: #e6edf3;
     --muted: #8b949e; --p99: #f778ba; --ok: #3fb950;
-    /* One colour per pipeline stage, used identically in the diagram, the charts and the text:
-       blue = critical compute, yellow = photon->memory (transport), red = AI workload. */
-    --crit: #58a6ff;   /* critical compute  */
-    --tran: #d29922;   /* photon -> memory */
+    /* One colour per pipeline stage, used identically in the diagram, charts and text:
+       blue = critical host path, yellow = source observations/readout, red = accepted AI work. */
+    --crit: #58a6ff;   /* critical host path */
+    --tran: #d29922;   /* source timestamp -> memory */
     --load: #f85149;   /* AI workload    */
   }
   * { box-sizing: border-box; }
@@ -258,7 +258,7 @@
   .measured { border-top: 1px solid var(--edge); padding: 9px 2px 2px; margin: 2px 0 8px;
               font-size: 12px; color: var(--text); }
   .measured b { color: var(--crit); font-weight: 650; }
-  .measured.m-t b { color: var(--tran); }   /* photon->memory caption keys off the same yellow */
+  .measured.m-t b { color: var(--tran); }
   .measured span { color: var(--muted); }
   .flow svg { width: 100%; height: auto; display: block; }
   .flow .node { fill: #0b0f14; stroke-width: 1.5; }
@@ -274,16 +274,14 @@
   .flow .sub { fill: var(--muted); font-family: -apple-system, sans-serif; font-size: 7.5px; }
   .flow .n-shared { stroke: var(--tran); }   /* sensor -> memory stage */
   .flow .n-critical { stroke: var(--crit); }
-  /* Frame preparation gets its own colour, matching the Frame Preparation measurement row.
-     It used to be drawn as critical compute, which is exactly the mislabelling the four-row
-     split was meant to fix. */
+  /* The preparation-enqueue hand-off gets its own colour, matching its diagnostic row. */
   .flow .n-prep { stroke: #3fb950; }
   .flow .n-load-on { stroke: var(--load); }
   .flow .n-load-off { stroke: #373e47; }
   .flow .n-cam-on { stroke: #39c5cf; }
   .flow .n-depth-on { stroke: #a371f7; }
   .flow .n-load-off + .label, .flow .load-off-txt { fill: #6e7681; }
-  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }   /* photon->memory stage */
+  .flow .edge { stroke: var(--tran); stroke-width: 1.5; fill: none; }
   .flow .edge-prep { stroke: #3fb950; }
   .flow .edge-crit { stroke: #2b6cb0; }
   .flow .edge-load-on { stroke: #a02622; }
@@ -460,6 +458,9 @@
      and it must not read as a third number to compare. */
   .attempt { color: #d9a441; font-weight: 700; font-size: 10px; }
   td.capturing { color: #d9a441; font-style: italic; animation: cappulse 1.4s ease-in-out infinite; }
+  .mqual { display: block; margin-top: 2px; color: #d9a441; font-size: 8px;
+           font-weight: 700; letter-spacing: .06em; }
+  td.mq-invalid .mqual { color: var(--bad); }
   @keyframes cappulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   /* Kept for the results table, whose Label column is still prose among numbers. */
   table.res th.cfgcol, table.res td.cfgcol { text-align: left; }
@@ -519,7 +520,7 @@
   .rflag { font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 999px;
            border: 1px solid var(--tran); color: var(--tran); margin-left: 6px; }
   .rflag.bad { border-color: #f85149; color: #f85149; }
-  /* Clock drift, in the Photon->Memory row header. The pill is the same component as the GPU
+  /* Clock evidence, in the Source Timestamp->Memory row header. The pill is the same component as the GPU
      chips, scaled down: it sits inside an h3 between the yellow title and the grey subtitle, so
      it has to read as an inline badge rather than as a header-strip chip. */
   .driftpill { margin: 0 8px; }
@@ -583,7 +584,7 @@
   canvas.hist { width: 100%; height: 200px; background: #0b0f14; border: 1px solid var(--edge);
                 border-radius: 6px; }
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
-  /* Measurement TABS: four spans, one visible at a time. Four stacked rows made the pane too
+  /* Measurement TABS: catalogued spans, one visible at a time. Stacked rows made the pane too
      tall to read; tabs keep every measurement one click away without scrolling. */
   /* Any uncaught JS error is shown ON THE PAGE. A silent console error is indistinguishable
      from "the button does nothing", which has already cost several debugging rounds. */
@@ -597,32 +598,22 @@
           font-family: inherit; letter-spacing: .01em; display: flex; align-items: center; gap: 6px; }
   .mtab:hover { border-color: #30363d; color: #c9d1d9; }
   .mtab.on { background: #161b22; color: #e6edf3; }
-  .mtab.on.mt-c { border-color: var(--crit); }
-  .mtab.on.mt-p { border-color: #3fb950; }
-  .mtab.on.mt-t { border-color: var(--tran); }
-  .mtab.on.mt-a { border-color: var(--load); }
+  .mtab.on { border-color: var(--measure-color, #8b949e); }
   /* Pushed to the far end of the tab strip: it belongs to the charts, not to the tab choice. */
   .ylock { margin-left: auto; display: flex; align-items: center; gap: 5px;
            font-size: 11px; color: var(--muted); cursor: pointer; }
   .ylock:hover { color: var(--text); }
-  .mtab .mdot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .55; }
-  .mtab.mt-c .mdot { background: var(--crit); }
-  .mtab.mt-p .mdot { background: #3fb950; }
-  .mtab.mt-t .mdot { background: var(--tran); }
-  .mtab.mt-a .mdot { background: var(--load); }
+  .mtab .mdot { width: 7px; height: 7px; border-radius: 50%;
+                background: var(--measure-color, currentColor); opacity: .55; }
   .mtab.dim .mdot { background: #6e7681; }
   /* Only the selected measurement is rendered. */
   .mrow { display: none; }
   .mrow.mshow { display: block; }
-  /* Two stacked measurement rows per device: photon->memory (transport) and critical compute. */
+  /* Descriptor-backed measurement rows per device. */
   .mrow { border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 10px; }
   .mrow:first-of-type { border-top: none; margin-top: 4px; }
   .rowtitle { margin: 0 0 2px; font-size: 13px; font-weight: 700; letter-spacing: .01em;
               display: flex; align-items: baseline; gap: 8px; }
-  .rowtitle.t { color: var(--tran); }   /* photon->memory accent */
-  .rowtitle.c { color: var(--crit); }  /* critical compute accent (blue) */
-  .rowtitle.p { color: #3fb950; }      /* frame preparation accent (green) */
-  .rowtitle.a { color: var(--load); }  /* AI workload accent (red, matches the AI path) */
   .rowtitle .rowsub { font-size: 11px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
   .mrow .measured { border-top: none; padding-top: 0; margin: 2px 0 8px; }
   .unavail { display: none; color: var(--muted); font-size: 12px; font-style: italic;

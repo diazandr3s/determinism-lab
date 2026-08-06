@@ -6,16 +6,18 @@
  *   t0 = timestamp_s/timestamp_ns  (PTP time at the FPGA, frame start; from app
  *        metadata set by RoceReceiverOp). NOTE: absolute FPGA-vs-host offset is
  *        bench-unreliable (bitstream skew) — the demo uses compute-path jitter.
- *   t1 = received_s/received_ns    (host receive of end-of-frame; app metadata)
- *   t2 = clock_gettime(CLOCK_REALTIME) here, after the ROI result is on the host.
+ *   t1 = received_s/received_ns    (repository ArrivalStampOp immediately post receiver)
+ *        plus received_monotonic_ns, its paired host monotonic anchor
+ *   tf/t2 = CLOCK_MONOTONIC points projected as t1_realtime + monotonic_delta. Existing wire
+ *           subtraction remains valid, but wall-clock steps cannot alter host-only durations.
  *
  * Hot path (compute): reads metadata, one D2H copy + stream sync, pushes a fixed
  * record into a lock-free SPSC ring. NO allocation, NO file I/O on this path.
  * A separate writer thread (NOT on the isolated cores) drains the ring and
- * appends fixed 40-byte MetricsRecord (metrics_wire.hpp) to a per-run file on the
- * devkit. The Mac-side dashboard PULLS that file over SSH (`tail -f`) and does all
+ * appends fixed 64-byte MetricsRecord (metrics_wire.hpp) to a per-run file on the
+ * devkit. The controller dashboard PULLS that file over SSH (`tail -f`) and does all
  * aggregation/rendering — nothing but cheap appends run on the measured host.
- * (Push-to-Mac isn't possible: devkits can't route back over the VPN.)
+ * (Pulling also avoids requiring devices to route back through a VPN or firewall.)
  *
  * Also keeps the stdout per-frame line + shutdown stats summary for headless use.
  */
@@ -30,8 +32,6 @@
 #include <vector>
 
 #include <holoscan/holoscan.hpp>
-
-#include "operators/ai_benchmark/ai_benchmark.hpp"
 
 #include "common/metrics_wire.hpp"
 
@@ -65,9 +65,6 @@ private:
     holoscan::Parameter<int64_t> record_capacity_;
     holoscan::Parameter<int64_t> print_every_;
     holoscan::Parameter<std::string> metrics_file_;
-    // Optional: shared channel carrying the AI branch's latest latency. Read directly rather
-    // than via metadata, because the AI branch runs with metadata disabled by design.
-    holoscan::Parameter<std::shared_ptr<AiLatencyChannel>> ai_channel_; // per-run .bin path (empty => no stream)
     // When true (default): block on cudaStreamSynchronize so t2 = "ROI result resident on host".
     // When false: skip the sync and stamp t2 right after launching the D2H copy = "critical op
     // finished dispatching" (tighter, but the GPU result isn't guaranteed landed). A/B knob for
@@ -79,6 +76,7 @@ private:
     float* pinned_roi_mean_ = nullptr;
     int64_t frame_count_ = 0;
     int64_t missing_timestamp_count_ = 0;
+    int64_t invalid_metadata_count_ = 0;
     bool summary_printed_ = false;
 
     // lock-free SPSC ring (producer = compute thread, consumer = publisher thread)
@@ -91,6 +89,7 @@ private:
     // writer
     std::thread writer_;
     std::atomic<bool> running_ { false };
+    std::atomic<bool> write_failed_ { false };
     std::FILE* file_ = nullptr;
     bool write_enabled_ = false;
 };

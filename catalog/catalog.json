@@ -1,0 +1,346 @@
+{
+  "schema_version": 1,
+  "catalog_id": "determinism-lab-v1",
+  "default_application_id": "critical-path",
+  "applications": [
+    {
+      "id": "critical-path",
+      "label": "Critical Path",
+      "topology": "single-process",
+      "runner_adapter": "systemd-container",
+      "binary": "critical_path",
+      "roles": ["critical", "ai", "camera-viewer", "depth-viewer"],
+      "source_ids": ["hsb", "v4l2", "synthetic"],
+      "workload_ids": ["off", "roi", "nbody", "depth-anything-v3"],
+      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload", "frames_dropped", "deadline_misses", "invalid_records"],
+      "required_capabilities": ["nvidia-gpu", "holoscan-sdk"],
+      "smoke_scenarios": ["synthetic-baseline", "synthetic-ai-load"]
+    },
+    {
+      "id": "critical-path-distributed",
+      "label": "Critical Path (Distributed UCXX)",
+      "topology": "distributed",
+      "runner_adapter": "systemd-container-roles",
+      "binary": "critical_path_distributed",
+      "roles": ["critical", "ai", "camviz", "depthviz"],
+      "source_ids": ["hsb", "v4l2", "synthetic"],
+      "workload_ids": ["off", "roi", "nbody", "depth-anything-v3"],
+      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload", "frames_dropped", "deadline_misses", "invalid_records"],
+      "required_capabilities": ["nvidia-gpu", "holoscan-sdk", "ucxx"],
+      "smoke_scenarios": ["synthetic-baseline", "synthetic-ai-load"]
+    }
+  ],
+  "sources": [
+    {
+      "id": "hsb",
+      "label": "Holoscan Sensor Bridge",
+      "factory_id": "hsb",
+      "probe_adapter": "hololink-enumeration",
+      "priority": 10,
+      "transports": ["auto", "roce", "sockets", "coe"],
+      "required_capabilities": ["hololink"],
+      "settings": [
+        {"id": "transport", "type": "enum", "default": "auto"},
+        {"id": "digital_gain", "type": "integer", "default": 4}
+      ]
+    },
+    {
+      "id": "v4l2",
+      "label": "USB / V4L2 Camera",
+      "factory_id": "v4l2",
+      "probe_adapter": "v4l2-formats",
+      "priority": 20,
+      "transports": ["v4l2"],
+      "required_capabilities": ["v4l2"],
+      "settings": [
+        {"id": "device", "type": "string", "default": "/dev/video0"},
+        {"id": "width", "type": "integer", "default": 1920},
+        {"id": "height", "type": "integer", "default": 1080},
+        {"id": "format", "type": "enum", "default": "MJPG"},
+        {"id": "fps", "type": "number", "default": 30.0}
+      ]
+    },
+    {
+      "id": "synthetic",
+      "label": "Synthetic Frames",
+      "factory_id": "sim",
+      "probe_adapter": "always-available",
+      "priority": 30,
+      "transports": ["memory", "pcie", "udp", "tcp"],
+      "required_capabilities": ["nvidia-gpu"],
+      "settings": [
+        {"id": "transport", "type": "enum", "default": "memory"},
+        {"id": "width", "type": "integer", "default": 1920},
+        {"id": "height", "type": "integer", "default": 1080},
+        {"id": "fps", "type": "number", "default": 60.0},
+        {"id": "chunk", "type": "integer", "default": 8192}
+      ]
+    }
+  ],
+  "workloads": [
+    {"id": "off", "label": "Off", "kind": "critical-kernel"},
+    {"id": "roi", "label": "ROI Mean (light)", "kind": "critical-kernel"},
+    {
+      "id": "nbody",
+      "label": "N-Body (tunable)",
+      "kind": "critical-kernel",
+      "settings": [{"id": "bodies", "type": "integer", "minimum": 16384, "maximum": 262144, "step": 16384, "default": 65536}]
+    },
+    {
+      "id": "depth-anything-v3",
+      "label": "Depth Anything V3",
+      "kind": "gpu-antagonist",
+      "models": [
+        {"id": "DA3-SMALL", "label": "DA3 SMALL · 80M"},
+        {"id": "DA3-BASE", "label": "DA3 BASE · 120M"}
+      ],
+      "default_model_id": "DA3-BASE",
+      "input_sizes": [294, 504, 714, 1008, 1400],
+      "input_multiple": 14,
+      "minimum_input_size": 294,
+      "maximum_input_size": 1400
+    }
+  ],
+  "metrics": [
+    {
+      "id": "photon_to_memory",
+      "wire_id": 1,
+      "label": "Source Timestamp → Memory",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "source-to-host",
+      "state_field": "transport",
+      "ui_key": "t",
+      "ui_color": "#d29922",
+      "ui_subtitle": "source timestamp → post-receiver observation",
+      "chart_label": "source timestamp→memory observation (ms)",
+      "availability_field": "transport_available",
+      "unavailable_reason": "This source provides no source-side timestamp, so no source-to-memory observation is available.",
+      "observation_semantics": "t1_ns - t0_ns is a timestamp observation; it is an elapsed-time latency only when the source policy establishes compatible clocks and event semantics.",
+      "source_qualification": {
+        "hsb": {
+          "status": "experimental",
+          "interpretation": "cross-clock-timestamp-observation",
+          "reason": "HSB t0 and host t1 cross clock domains, and the receiver event represented by t1 is not yet sufficiently established for absolute latency. PTP lock bounds clock alignment but does not resolve event semantics or promote this observation to comparison-grade latency."
+        },
+        "v4l2": {
+          "status": "unavailable",
+          "interpretation": "unavailable",
+          "reason": "The V4L2 path has no source-side t0 timestamp."
+        },
+        "synthetic": {
+          "status": "comparison-grade",
+          "interpretation": "same-anchor-elapsed-time",
+          "reason": "Synthetic t0 and tm are monotonic durations projected onto the same host realtime anchor used by t1."
+        }
+      },
+      "source_validity": {
+        "hsb": {
+          "required_timestamps": ["t0_ns", "tm_ns", "t1_ns"],
+          "coherence_rule": "t0_ns <= tm_ns; t1_ns is required, but no ordering against the FPGA-clock timestamps is asserted",
+          "invalid_diagnostics": ["negative_sensor_readout", "missing_split_timestamp"],
+          "informational_diagnostics": ["cross_clock_source_after_receiver", "cross_clock_metadata_after_receiver"]
+        },
+        "v4l2": {
+          "required_timestamps": [],
+          "coherence_rule": "unavailable",
+          "invalid_diagnostics": []
+        },
+        "synthetic": {
+          "required_timestamps": ["t0_ns", "t1_ns"],
+          "coherence_rule": "t0_ns <= t1_ns; tm_ns is optional diagnostic decomposition",
+          "invalid_diagnostics": ["negative_source_to_memory", "negative_post_receiver_segment", "negative_sensor_readout"]
+        }
+      },
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "ui_group": "pipeline"
+    },
+    {
+      "id": "sensor_readout",
+      "wire_id": 8,
+      "label": "Sensor Readout",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "source",
+      "state_field": "readout",
+      "ui_key": "r",
+      "ui_color": "#e3b341",
+      "ui_subtitle": "HSB frame timestamp → payload timestamp",
+      "chart_label": "sensor readout (ms)",
+      "availability_field": "readout_available",
+      "unavailable_reason": "Sensor readout requires the HSB FPGA t0 and tm timestamps from the same clock.",
+      "observation_semantics": "tm_ns - t0_ns is an HSB FPGA-clock duration and does not cross into the host clock domain.",
+      "source_qualification": {
+        "hsb": {
+          "status": "comparison-grade",
+          "interpretation": "same-clock-elapsed-time",
+          "reason": "HSB t0 and tm are ordered timestamps from the same FPGA clock."
+        },
+        "v4l2": {
+          "status": "unavailable",
+          "interpretation": "unavailable",
+          "reason": "The V4L2 path provides neither FPGA t0 nor tm."
+        },
+        "synthetic": {
+          "status": "unavailable",
+          "interpretation": "not-a-physical-sensor-readout",
+          "reason": "Synthetic producer timing is not physical sensor readout and is not reported under this metric."
+        }
+      },
+      "source_validity": {
+        "hsb": {
+          "required_timestamps": ["t0_ns", "tm_ns"],
+          "coherence_rule": "t0_ns <= tm_ns",
+          "invalid_diagnostics": ["negative_sensor_readout"]
+        },
+        "v4l2": {
+          "required_timestamps": [],
+          "coherence_rule": "unavailable",
+          "invalid_diagnostics": []
+        },
+        "synthetic": {
+          "required_timestamps": [],
+          "coherence_rule": "unavailable",
+          "invalid_diagnostics": []
+        }
+      },
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "ui_group": "pipeline"
+    },
+    {
+      "id": "critical_host_path",
+      "wire_id": 9,
+      "label": "Critical Host Path",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "host",
+      "state_field": "host_path",
+      "ui_key": "h",
+      "ui_color": "#58a6ff",
+      "ui_subtitle": "receiver observation → synchronized result",
+      "chart_label": "critical host path (ms)",
+      "observation_semantics": "t2_ns - t1_ns is the full same-host-clock path from the receiver observation to the synchronized critical result.",
+      "derived_from": ["frame_preparation", "critical_compute"],
+      "lock_scale": true,
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "deadline_role": "host_path",
+      "ui_group": "pipeline"
+    },
+    {
+      "id": "frame_preparation",
+      "wire_id": 2,
+      "label": "Receiver → Prep Enqueue",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "host",
+      "state_field": "prep",
+      "ui_key": "p",
+      "ui_color": "#3fb950",
+      "ui_subtitle": "host dispatch through asynchronous preparation enqueue",
+      "chart_label": "receiver→prep enqueue (ms)",
+      "observation_semantics": "tf_ns - t1_ns ends after asynchronous demosaic work is enqueued, not after that GPU work completes.",
+      "default_qualification": {
+        "status": "experimental",
+        "interpretation": "asynchronous-enqueue-boundary",
+        "reason": "tf is recorded after asynchronous frame-preparation enqueue rather than GPU completion, so this component cannot be interpreted as completed preparation or compared independently of the following span."
+      },
+      "diagnostic_only": true,
+      "transport_qualification": {
+        "coe": {
+          "status": "experimental",
+          "interpretation": "transport-specific-receiver-boundary",
+          "reason": "The current CoE receiver stamps t1 after CSI conversion, while RoCE and sockets stamp before a separate conversion operator. This enqueue-boundary span is not comparable across those transports until the start boundary is unified."
+        }
+      },
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "ui_group": "pipeline"
+    },
+    {
+      "id": "critical_compute",
+      "wire_id": 3,
+      "label": "Prep Enqueue → Result",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "host",
+      "state_field": "compute",
+      "ui_key": "c",
+      "ui_color": "#8b949e",
+      "ui_subtitle": "asynchronous prep completion plus critical kernel",
+      "chart_label": "prep enqueue→result (ms)",
+      "observation_semantics": "t2_ns - tf_ns includes completion of asynchronous preparation work plus the synchronized critical kernel; it is not kernel-only time.",
+      "default_qualification": {
+        "status": "experimental",
+        "interpretation": "asynchronous-composite-boundary",
+        "reason": "Asynchronous preparation may complete after tf, so this component can include both preparation completion and the critical kernel and is not independently decomposable without CUDA-event evidence."
+      },
+      "diagnostic_only": true,
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "ui_group": "pipeline"
+    },
+    {
+      "id": "ai_workload",
+      "wire_id": 4,
+      "label": "AI Accepted Work",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "host",
+      "state_field": "ai",
+      "ui_key": "a",
+      "ui_color": "#f85149",
+      "ui_subtitle": "topology-local admitted work → synchronized result",
+      "chart_label": "AI accepted work (ms)",
+      "observation_semantics": "The span covers accepted work inside the topology-local AI role; admission-drop evidence is reported separately and the endpoints differ across topologies.",
+      "topology_qualification": {
+        "distributed": {
+          "status": "experimental",
+          "interpretation": "post-ucxx-accepted-work-latency",
+          "reason": "Distributed AI timing starts after UCXX receive and does not observe upstream nonblocking-sender or in-flight network drops; it must not be compared with the single-process pre-workload boundary as end-to-end branch latency."
+        }
+      },
+      "availability_field": "ai_available",
+      "unavailable_reason": "The AI workload cannot be measured in this configuration.",
+      "empty_reason": "No Depth Anything samples yet — enable an AI workload or wait for the first frames.",
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "ui_group": "pipeline"
+    },
+    {"id": "frames_dropped", "wire_id": 5, "label": "Frames Dropped", "kind": "counter", "unit": "frames", "clock_domain": "none", "aggregations": ["sum"], "ui_group": "quality"},
+    {"id": "deadline_misses", "wire_id": 6, "label": "Deadline Misses", "kind": "counter", "unit": "frames", "clock_domain": "host", "aggregations": ["sum", "ratio"], "ui_group": "quality"},
+    {"id": "invalid_records", "wire_id": 7, "label": "Invalid Records", "kind": "counter", "unit": "records", "clock_domain": "none", "aggregations": ["sum"], "ui_group": "quality"}
+  ],
+  "platforms": [
+    {
+      "id": "igx-thor-t7000",
+      "label": "IGX Thor T7000",
+      "qualification": "qualified",
+      "build_profile": {
+        "gpu_mode": "dgpu",
+        "engine_target": "dgpu",
+        "hololink": true,
+        "cuda_arch": "120"
+      }
+    },
+    {
+      "id": "igx-thor-t5000",
+      "label": "IGX Thor T5000 (Mini)",
+      "qualification": "qualified",
+      "build_profile": {
+        "gpu_mode": "igpu",
+        "engine_target": "igpu",
+        "hololink": true,
+        "cuda_arch": "110"
+      }
+    },
+    {
+      "id": "dgx-spark",
+      "label": "DGX Spark",
+      "qualification": "qualified",
+      "build_profile": {
+        "gpu_mode": "igpu",
+        "engine_target": "gb10",
+        "hololink": false,
+        "cuda_arch": "121"
+      }
+    },
+    {"id": "unknown", "label": "Other NVIDIA Holoscan Device", "qualification": "experimental"}
+  ]
+}

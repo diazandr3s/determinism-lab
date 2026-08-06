@@ -47,7 +47,8 @@ The T7000's photon→memory drifts at **+36.6 ppm**. The Mini's free-running PHC
 
 ## What this corrects
 
-The July experiment in `ptp/FINDINGS.md` concluded **per-channel clock domains**, because stopping
+An earlier July notebook (superseded and no longer shipped) concluded **per-channel clock
+domains**, because stopping
 the Mini's `ptp4l` dropped only the Mini's channel status while the T7000's stayed locked. That is
 true of the per-channel *PTP status registers*. It is evidently **not** true of the counter that
 stamps frame metadata, which appears to be board-level and to follow one master for both ports.

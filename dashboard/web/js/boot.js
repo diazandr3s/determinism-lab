@@ -18,11 +18,12 @@ function registerExperiment(hostId) {
   if (d.rtos) ks.push("k1");
   if (d.pin) ks.push("k2");
   if (d.greenctx) ks.push("k3");
-  const config = {load: !!d.load, show_camera: !!d.cam, show_depth: !!d.depth,
+  const config = {application_id: d.application_id, load: !!d.load,
+                  show_camera: !!d.cam, show_depth: !!d.depth,
                   knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
                   kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                   critical_sms: d.critical_sms, ai_size: d.ai_size || 714,
-                  ai_model: d.ai_model || "DA3-BASE",
+                  ai_model: d.ai_model || DEFAULT_AI_MODEL,
                   // INGEST SETTINGS, captured so two points can differ by transport or capture
                   // resolution alone. Each host still STORES its own default -- capturing them
                   // here is what lets a point replay as recorded rather than as the host happens
@@ -37,6 +38,7 @@ function registerExperiment(hostId) {
                   transport: d.transport, hsb_digital_gain: d.hsb_digital_gain,
                   sim_transport: d.sim_transport,
                   sim_width: d.sim_width, sim_height: d.sim_height,
+                  sim_bytes: d.sim_bytes ?? 0, sim_fps: d.sim_fps || 60,
                   sim_chunk: d.sim_chunk,
                   video_format: d.video_format, video_width: d.video_width,
                   video_height: d.video_height, video_fps: d.video_fps,
@@ -70,37 +72,32 @@ function registerExperiment(hostId) {
    * The label comes back from the SERVER, not from `f.label` -- left blank the server generates
    * one from the config, and echoing the empty string would confirm a name that is not the row's.
    */
-  benchPost(hostId, {action: "register", config, label: f.label, repeats: 1, samples: 0})
-    .then(r => (r && r.json ? r.json() : null))
+  benchPost(hostId, {action: "register", config, label: f.label, repeats: 1, samples: 2000})
     .then(res => {
       const name = (res && res.experiment && res.experiment.label) || f.label || "experiment";
       toast(`Registered on ${hostName(hostId)}`, name + " · " + describeCfg(config),
             {label: "View in Experiments", run: () => showPage("experiments")});
+      const btn = document.getElementById(`regbtn-${hostId}`);
+      if (btn) {
+        btn.classList.add("ok");
+        btn.textContent = "Registered ✓";
+        clearTimeout(btn._t);
+        btn._t = setTimeout(() => {
+          btn.classList.remove("ok");
+          btn.textContent = "Register Experiment";
+        }, 1200);
+      }
+      const pill = document.getElementById(`regcount-${hostId}`);
+      if (pill) {
+        pill.classList.remove("bump");
+        void pill.offsetWidth;
+        pill.classList.add("bump");
+      }
+      f.label = "";
+      const el = document.getElementById(`blabel-${hostId}`);
+      if (el) el.value = "";
     })
-    .catch(() => {});
-
-  const btn = document.getElementById(`regbtn-${hostId}`);
-  if (btn) {
-    btn.classList.add("ok");
-    btn.textContent = "Registered ✓";
-    clearTimeout(btn._t);
-    btn._t = setTimeout(() => {
-      btn.classList.remove("ok");
-      btn.textContent = "Register Experiment";
-    }, 1200);
-  }
-  const pill = document.getElementById(`regcount-${hostId}`);
-  if (pill) {
-    // Re-trigger the animation on a rapid second press: without the reflow the class is already
-    // there and nothing replays, so registering twice quickly would flash once.
-    pill.classList.remove("bump");
-    void pill.offsetWidth;
-    pill.classList.add("bump");
-  }
-
-  f.label = "";
-  const el = document.getElementById(`blabel-${hostId}`);
-  if (el) el.value = "";
+    .catch(err => toast("Registration failed", err.message || String(err)));
 }
 
 function refreshBench(hostId) {
@@ -180,8 +177,8 @@ function deviceFamilyChip(hostId) {
       `This is the ARCHITECTURE, not the name you gave the machine: the SM count, the ` +
       `green-context step size, the engine build and a realistic frame budget all follow from it.` +
       (p.reported_product ? `&#10;The board reports itself as: ${p.reported_product}` : ``);
-  return `<span class="devfamchip tip${unknown ? " unknownfam" : ""}" data-tip="${tip}">` +
-    `${p.device_family}${unknown ? " ?" : ""}</span>`;
+  return `<span class="devfamchip tip${unknown ? " unknownfam" : ""}" data-tip="${esc(tip)}">` +
+    `${esc(p.device_family)}${unknown ? " ?" : ""}</span>`;
 }
 
 function gpuLoadHtml(h) {
@@ -194,7 +191,7 @@ function gpuLoadHtml(h) {
     if (g.util === undefined) return "";
     return gpuChip("GPU", g, "");
   }
-  const measured = MEASURED_GPU_INDEX[+h.__hostId] ;
+  const measured = measuredGpuIndex(+h.__hostId);
   return gpus.map(g => {
     // Short label: the marketing names are far too long for a header chip.
     const short = /thor/i.test(g.name) ? "iGPU" : /gb10/i.test(g.name) ? "GB10" : "dGPU";
@@ -203,38 +200,17 @@ function gpuLoadHtml(h) {
   }).join("") + clockChip(h.clocks);
 }
 
-// Photon→memory subtracts an FPGA timestamp from a host timestamp, so it is a latency only while
-// the two clocks agree. They are aligned once at startup and nothing keeps them aligned, and two
-// free-running crystals differ by parts per million — 1 ppm being 86 ms PER DAY of latency that is
-// not there. This bench measures 0.36–2.6 ppm, which is what made photon→memory read 330 ms while
-// the sensor bridge was behaving perfectly.
-//
-// So the honest thing to put on screen is not the span, it is the CLOCK. This pill reports the
-// measured rate difference and what it costs per day, and it lives in the Photon→Memory row's
-// header — that is the only span it can corrupt. It used to sit in the status strip beside GPU
-// utilisation and clock lock, where it read as a statement about the whole machine; frame prep,
-// critical compute and the AI branch are single-clock-domain differences and are unaffected, so
-// up there it implicated three rows it has nothing to do with. All four rows are on screen at
-// once, so nothing is hidden by moving it down.
-//
-// This replaced a "SENSOR BRIDGE IS BUFFERING — power cycle it" warning. The advice worked (a
-// power cycle re-syncs the clocks) but the explanation was wrong, and wrong explanations send
-// people hunting queues that do not exist. See docs/findings/clock_drift_not_bridge_backlog.md.
+// Source Timestamp→Memory crosses FPGA PTP and host realtime domains on HSB. This pill reports
+// clock-rate evidence only. Even perfect rate/offset evidence cannot establish the exact receiver
+// event represented by t1, so the HSB metric remains an experimental timestamp observation.
 function bridgeChip(h) {
-  if (!h.transport_available) return "";          // webcam path has no bridge timestamp
-  // The synthetic path stamps t0 and t1 from the SAME clock, so there is no rate difference to
-  // report -- the estimator would spend ten minutes converging on +0.000 ppm and then display a
-  // pill about a sensor bridge that is not attached. Say the useful thing instead.
+  if (!h.transport_available) return "";          // V4L2 has no source-side t0
   if ((h.source || "").toLowerCase() === "sim") {
     return `<span class="gpuload tip" data-tip="` +
-      `Synthetic frames: t0 and t1 are taken from the SAME clock, so photon→memory here is a ` +
-      `real elapsed time with no drift term in it.&#10;` +
-      `That is not true of any other front-end. The sensor bridge stamps t0 on the FPGA and the ` +
-      `host stamps t1, and two free-running crystals differ by parts per million — 1 ppm being ` +
-      `86 ms PER DAY of latency that is not there.&#10;` +
-      `So this path is also the control case for that argument: whatever photon→memory reads ` +
-      `here, none of it is clock error.` +
-      `"><span class="lbl">CLOCK</span> single domain</span>`;
+      `Synthetic t0 is projected from the producer's monotonic schedule onto the host realtime ` +
+      `anchor used by t1. Source Timestamp→Memory is therefore a same-anchor elapsed observation ` +
+      `with no HSB cross-clock drift term. It is not physical sensor latency.` +
+      `"><span class="lbl">CLOCK</span> same anchor</span>`;
   }
   const c = h.clock || {};
   if (!c.span_s) return "";
@@ -244,8 +220,8 @@ function bridgeChip(h) {
       `The estimate is a ratio of two endpoint timestamps, so stamp jitter j over a span T shows ` +
       `up as a rate error of j/T. At two minutes that floor is ~0.8 ppm — larger than the effect ` +
       `— so it waits for ${c.needs_s || 600} s, where the floor is ~0.13 ppm.&#10;` +
-      `${Math.round(c.span_s)} s so far. Until then, treat photon→memory as unverified and read ` +
-      `the Readout row instead — that one cannot drift.` +
+      `${Math.round(c.span_s)} s so far. This evidence does not qualify absolute latency; use ` +
+      `Sensor Readout for the same-FPGA-clock duration.` +
       `"><span class="lbl">CLOCK</span> measuring… ${Math.round(c.span_s)}/${c.needs_s || 600} s</span>`;
   }
   const ppm = c.ppm, perDay = c.ms_per_day;
@@ -254,18 +230,19 @@ function bridgeChip(h) {
   const bad = Math.abs(ppm) >= 0.05;
   const tip = bad
     ? `HOST AND BRIDGE CLOCKS ARE RUNNING AT DIFFERENT RATES: ${ppm > 0 ? "+" : ""}${ppm} ppm.&#10;` +
-      `That adds ${perDay > 0 ? "+" : ""}${perDay} ms per day to photon→memory with the bridge ` +
-      `behaving perfectly — ${Math.abs(c.drift_this_run_ms)} ms of it has accumulated during this ` +
-      `run alone.&#10;` +
-      `Photon→memory subtracts an FPGA stamp from a host stamp, so it measures elapsed time only ` +
-      `while the clocks agree. They are aligned once at startup and nothing keeps them aligned.&#10;` +
-      `Frame preparation, critical compute and the AI branch are UNAFFECTED — those are host-clock ` +
-      `differences taken in a single clock domain.&#10;` +
-      `Readout (the FPGA-only part of photon→memory) is also unaffected and is the number to ` +
-      `trust. A bridge power cycle re-syncs the clocks and resets the accumulated error.`
+      `That contributes ${perDay > 0 ? "+" : ""}${perDay} ms/day to the cross-clock t1−t0 ` +
+      `observation — ${Math.abs(c.drift_this_run_ms)} ms during this run.&#10;` +
+      `HSB Source Timestamp→Memory is experimental regardless of this value because the t1 ` +
+      `receiver event semantics are unresolved.&#10;` +
+      `Critical Host Path and its hand-off diagnostics are UNAFFECTED — those are host-clock ` +
+      `differences taken in a single clock domain. AI accepted-work timing is also local to its ` +
+      `topology, though distributed and single-process entry boundaries differ.&#10;` +
+      `Sensor Readout is also unaffected because t0 and tm share the FPGA clock.`
     : `Host and bridge clocks are tracking each other (${ppm > 0 ? "+" : ""}${ppm} ppm, ` +
       `${perDay > 0 ? "+" : ""}${perDay} ms/day).&#10;` +
-      `Photon→memory can be read as a latency while this holds. Measured over ${Math.round(c.span_s)} s.`;
+      `This is useful alignment evidence, but HSB Source Timestamp→Memory remains experimental: ` +
+      `PTP/rate agreement does not establish the t1 receiver event. Measured over ` +
+      `${Math.round(c.span_s)} s.`;
   return `<span class="gpuload tip${bad ? " clkbad" : ""}" data-tip="${tip}">` +
     `<span class="lbl">CLOCK DRIFT</span> ${ppm > 0 ? "+" : ""}${ppm} ppm` +
     (bad ? ` · ${perDay > 0 ? "+" : ""}${perDay} ms/day` : ``) + `</span>`;
@@ -319,8 +296,8 @@ function gpuChip(label, g, fullName, isMeasured) {
     `pushes this number up.&#10;` +
     `Power is shown against the board's cap as an independent read on real work done.`;
   return `<span class="gpuload tip${heavy ? " hot" : ""}${isMeasured === false ? " dimgpu" : ""}" ` +
-    `data-tip="${tip}">` +
-    `<span class="lbl">${label}</span> ${g.util}%` +
+    `data-tip="${esc(tip)}">` +
+    `<span class="lbl">${esc(label)}</span> ${Number(g.util) || 0}%` +
     (g.power === undefined ? ``
       : g.power_max === undefined ? ` · ${g.power} W`   // Tegra/GB10 expose no power cap
       : ` · ${g.power}/${g.power_max} W`) +
@@ -335,14 +312,14 @@ function gpuChip(label, g, fullName, isMeasured) {
 // warning that tells you a restart is needed stayed silent for the two settings most likely to
 // need one. A list next to the payload is checkable at a glance; a chain is not.
 const DIRTY_KEYS = [
-  "load", "cam", "depth", "distributed", "mps",
+  "load", "cam", "depth", "application_id", "distributed", "mps",
   "rtos", "pin", "greenctx", "critical_sms",
   "kernel", "bodies", "ai_size", "ai_model",
   // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
   // pane's per-tick sync) -- it is compared here because what MATTERS is whether the running
   // pipeline was started with it, and that is exactly what `applied` remembers.
   "source", "transport", "hsb_digital_gain",
-  "sim_transport", "sim_width", "sim_height", "sim_chunk",
+  "sim_transport", "sim_width", "sim_height", "sim_bytes", "sim_fps", "sim_chunk",
   "video_format", "video_width", "video_height", "video_fps",
 ];
 
@@ -361,6 +338,18 @@ function setSection(hostId, key, open) {
 // apply on Start/Restart, like every other pipeline setting.
 function setAiSize(hostId, value) {
   ui[hostId].desired.ai_size = +value;
+  refresh(hostId);
+}
+
+function setApplication(hostId, value) {
+  const app = applicationById(value);
+  if (!app) {
+    toast("Application unavailable", `Unknown catalog application: ${value}`);
+    return;
+  }
+  const d = ui[hostId].desired;
+  d.application_id = app.id;
+  d.distributed = app.topology === "distributed";
   refresh(hostId);
 }
 
@@ -444,15 +433,16 @@ function setBodies(hostId, value, commit) {
 
 // Graphics is a host-level state, not staged config: stopping gdm takes effect immediately and
 // frees the measurement GPU. Turning it off also drops the viewers (nothing to present to).
-function toggleGraphics(hostId) {
+async function toggleGraphics(hostId) {
   const h = last[hostId] || {}, u = ui[hostId];
   const enable = h.graphics_enabled === false;  // currently off -> turn back on
   if (!enable) { u.desired.cam = false; u.desired.depth = false; }
-  fetch("/control", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({host_id: hostId, action: "graphics", enabled: enable}),
-  }).catch(() => {});
+  try {
+    await apiJson("/control", {host_id: hostId, action: "graphics", enabled: enable});
+  } catch (err) {
+    toast("Graphics change failed", err.message || String(err));
+    return;
+  }
   // 20 s: the probe runs every 5 s and stopping/starting gdm is not instant, so give confirmation
   // room. If it never arrives the switch reverts on its own rather than lying about host state.
   gfxPending[hostId] = {want: enable, until: Date.now() + 20000};
@@ -460,9 +450,6 @@ function toggleGraphics(hostId) {
   refresh(hostId);
 }
 
-// A toggle flips the desired bit instantly. Depth map implies AI Workload; turning AI Workload
-// off also drops Depth map (depth comes from the AI branch). If the pipeline is already running,
-// apply live via a restart; if it's offline, just stage the choice until the user hits Start.
 // A toggle flips the desired bit ONLY — it never restarts the pipeline (uniform whether the
 // pipeline is running or not). The change is applied later via Start/Restart. Depth map implies
 // AI Workload; turning AI Workload off also drops Depth map (depth comes from the AI branch).
@@ -476,31 +463,41 @@ function toggle(hostId, which) {
   if (which === "pin")      { d.pin = !d.pin; }
   if (which === "greenctx") { d.greenctx = !d.greenctx; }
   // "igpu" is a disabled placeholder — not toggleable yet.
-  if (which === "distributed") { d.distributed = !d.distributed; }
   if (which === "mps")         { d.mps = !d.mps; }
   refresh(hostId);
 }
 
 // Apply the desired config: Start when offline, Restart when running. Sets applied = desired so
 // the config is no longer "dirty". load/cam/depth + the determinism knobs (K1+K2, Green Context)
-// are all sent; "Distributed Apps" (V2) is the only control not wired yet.
-function apply(hostId) {
+// and the selected application topology are all sent through the same validated request.
+async function apply(hostId) {
   const u = ui[hostId], h = last[hostId] || {};
   const running = ["live", "starting", "restarting"].includes(displayStatus(hostId, h));
   u.pendingStop = false;
   u.pendingStart = true; u.pendingIsRestart = running;
   u.pendingSince = Date.now(); u.runIdAtClick = h.run_id ?? null;
-  u.applied = { ...u.desired };
-  ctl(hostId, running ? "restart" : "start", u.desired);
+  refresh(hostId);
+  try {
+    await ctl(hostId, running ? "restart" : "start", u.desired);
+    u.applied = { ...u.desired };
+  } catch (err) {
+    u.pendingStart = false;
+    toast("Run failed", err.message || String(err));
+  }
   refresh(hostId);
 }
 
-function stop(hostId) {
+async function stop(hostId) {
   const u = ui[hostId];
   u.pendingStart = false;
   u.pendingStop = true; u.stopSince = Date.now();
-  ctl(hostId, "stop", u.desired);
   refresh(hostId);
+  try { await ctl(hostId, "stop", u.desired); }
+  catch (err) {
+    u.pendingStop = false;
+    toast("Stop failed", err.message || String(err));
+    refresh(hostId);
+  }
 }
 
 function ctl(hostId, action, d) {
@@ -511,16 +508,14 @@ function ctl(hostId, action, d) {
   if (d.rtos) ks.push("k1");      // RT scheduling policy
   if (d.pin) ks.push("k2");       // dedicated worker threads + core affinity
   if (d.greenctx) ks.push("k3");  // green-context SM partition
-  fetch("/control", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({host_id: hostId, action, load: !!d.load,
+  return apiJson("/control", {host_id: hostId, action, application_id: d.application_id,
+                          load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           critical_sms: d.critical_sms,
                           ai_size: d.ai_size || 714,
-                          ai_model: d.ai_model || "DA3-BASE",
+                          ai_model: d.ai_model || DEFAULT_AI_MODEL,
                           // INGEST SETTINGS. These were staged but never sent: pressing Run applied
                           // the REGISTRY's transport and capture resolution while the panel
                           // showed the staged ones, so a dial could be changed, Run pressed, and
@@ -533,10 +528,10 @@ function ctl(hostId, action, d) {
                           hsb_digital_gain: d.hsb_digital_gain,
                           sim_transport: d.sim_transport,
                           sim_width: d.sim_width, sim_height: d.sim_height,
+                          sim_bytes: d.sim_bytes ?? 0, sim_fps: d.sim_fps || 60,
                           sim_chunk: d.sim_chunk,
                           video_format: d.video_format, video_width: d.video_width,
-                          video_height: d.video_height, video_fps: d.video_fps}),
-  }).catch(() => {});
+                          video_height: d.video_height, video_fps: d.video_fps});
 }
 
 function connect() {

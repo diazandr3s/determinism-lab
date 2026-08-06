@@ -1,5 +1,11 @@
 # Green-context SM sweep — does the right split depend on the workload?
 
+> **Current interpretation note (2026-08-06):** this dated sweep recorded `tf→t2`. `tf` is an
+> asynchronous preparation-enqueue stamp, so those values include any pending preparation and are
+> not kernel-only latency. The relative sweep remains evidence about the tested combined stage and
+> the realizability of SM partitions; new comparison claims must use the qualified `t1→t2`
+> Critical Host Path metric and preserve the original workload/provenance controls.
+
 Measured 2026-07-26 on the T7000 dGPU (RTX PRO 6000, 188 SMs). Question raised by Zhijin: we
 assumed a fixed `[critical=16, load=172]` partition — shouldn't it vary with the critical workload
 (ROI vs N-body, body count) and with DA3's resolution?
@@ -9,9 +15,10 @@ assumed a fixed `[critical=16, load=172]` partition — shouldn't it vary with t
 ## Method
 
 `KNOBS=k3` with `CRITICAL_SMS` swept over 16 / 47 / 94 / 141 (load gets 188 − that), AI fixed at
-DA3-BASE @714. Each run measures the `tf → t2` span (the application kernel alone, now that frame
-preparation has its own span) plus the AI branch. ~45 s settle, then 30 samples; first 3 dropped as
-warmup.
+DA3-BASE @714. Each run measures the `tf → t2` span (an asynchronous composite diagnostic; it was
+historically described as the application kernel alone, but the current contract does not place a
+GPU-completion boundary at `tf`) plus the AI branch. ~45 s settle, then 30 samples; first 3 dropped
+as warmup.
 
 ## Results
 

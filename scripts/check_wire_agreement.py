@@ -26,8 +26,7 @@ Parses the HEADER file textually -- no compiler, no build directory, runs anywhe
 it against the Python module actually imported by the dashboard:
 
   * the version constant
-  * both struct sizes, against the C++ static_assert values
-  * the magic number
+  * the fixed record size, against the C++ static_assert
   * field COUNT and ORDER of the record, so adding a field without updating the mirror fails here
 
 Run it from anywhere:  python3 scripts/check_wire_agreement.py
@@ -41,6 +40,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HPP = ROOT / "src" / "common" / "metrics_wire.hpp"
 PY = ROOT / "dashboard" / "server" / "metrics_wire.py"
+SCRIPTS = ROOT / "scripts"
 
 
 def _load_from_source(path):
@@ -81,16 +81,10 @@ def main() -> int:
     if cpp_version != py.VERSION:
         bad |= fail(f"version: C++ says {cpp_version}, Python says {py.VERSION}")
 
-    # --- magic --------------------------------------------------------------------------------
-    m = re.search(r"kMetricsMagic\s*=\s*(0x[0-9A-Fa-f]+)", src)
-    if m and int(m.group(1), 16) != py.MAGIC:
-        bad |= fail(f"magic: C++ says {m.group(1)}, Python says {hex(py.MAGIC)}")
-
     # --- sizes, taken from the C++ static_asserts ---------------------------------------------
     # Reading the assertions rather than sizeof() is deliberate: they are the SAME statements the
     # compiler enforces, so this cannot disagree with a build that succeeded.
-    for struct_name, py_size in (("MetricsHeader", py.HEADER_SIZE),
-                                 ("MetricsRecord", py.RECORD_SIZE)):
+    for struct_name, py_size in (("MetricsRecord", py.RECORD_SIZE),):
         m = re.search(rf"static_assert\(sizeof\({struct_name}\)\s*==\s*(\d+)", src)
         if not m:
             bad |= fail(f"no static_assert on sizeof({struct_name}) to check against")
@@ -154,14 +148,29 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001 - an unimportable mirror is itself the finding
         bad |= fail(f"the mirror does not import: {type(e).__name__}: {e}")
 
+    # --- duplicate first-party decoders --------------------------------------------------------
+    # A second spelling of the format is a second ABI that will eventually drift. Scalar uses of
+    # struct (for example ROI float bit-casts) are fine; only a complete record Struct is banned.
+    duplicate_layout = re.compile(
+        r"struct\s*\.\s*Struct\s*\(\s*[rubfRUBF]*[\"']<Qq{5}\s*Qq[\"']\s*\)"
+    )
+    for path in sorted(SCRIPTS.rglob("*.py")):
+        if path == pathlib.Path(__file__).resolve():
+            continue
+        if duplicate_layout.search(path.read_text(encoding="utf-8")):
+            bad |= fail(
+                f"duplicate critical record layout in {path.relative_to(ROOT)}; "
+                "import RECORD/read_critical_records from the canonical mirror"
+            )
+
     if bad:
         print("\nThe Python mirror no longer matches the C++ that writes the records.")
         print("Fix dashboard/server/metrics_wire.py, and bump kMetricsVersion if the LAYOUT")
         print("changed -- the version is what stops a reader silently misinterpreting a run.")
         return 1
 
-    print(f"wire format agrees: v{cpp_version}, header {py.HEADER_SIZE} B, "
-          f"record {py.RECORD_SIZE} B, layout '{cpp_codes}' "
+    print(f"record-file ABI agrees: v{cpp_version}, record {py.RECORD_SIZE} B, "
+          f"layout '{cpp_codes}' "
           f"({', '.join(n for _, n in fields)})")
     return 0
 

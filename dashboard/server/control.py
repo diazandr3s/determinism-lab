@@ -11,14 +11,146 @@ dashboard's POST body is attacker-shaped by construction (it is JSON from a brow
 un-coerced field is a shell injection.
 """
 
+import math
 import re
 import subprocess
+import sys
 import time
+from dataclasses import dataclass
+from pathlib import Path
 
+import descriptor_catalog
 import platform_profile
-from platform_profile import AI_MODELS, PROFILES, greenctx_split
+from platform_profile import AI_MODELS, PROFILES, greenctx_realizable, greenctx_split
 
-DEFAULT_AI_MODEL = "DA3-BASE"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from labctl.request_schema import (  # noqa: E402
+    RUN_REQUEST_FIELDS,
+    application_contract,
+    application_support_contract,
+    canonicalize_run_request,
+    resolve_application_id,
+    validate_run_request as validate_shared_run_request,
+)
+
+DEFAULT_AI_MODEL = descriptor_catalog.default_ai_model_id()
+
+
+@dataclass(frozen=True)
+class ApplicationAdapter:
+    """Backend runner binding for one catalog ApplicationDescriptor."""
+    application_id: str
+    runner_adapter: str
+    distributed: bool
+
+
+_IMPLEMENTED_APPLICATIONS = {
+    # Adding a catalog application requires one explicit backend binding. This fail-closed seam is
+    # intentional: run_app.sh does not discover arbitrary binaries merely because a descriptor
+    # names the generic systemd runner.
+    "critical-path": ApplicationAdapter("critical-path", "systemd-container", False),
+    "critical-path-distributed": ApplicationAdapter(
+        "critical-path-distributed", "systemd-container-roles", True),
+}
+
+
+def _validated_application_adapters():
+    descriptors = {row["id"]: row
+                   for row in descriptor_catalog.canonical_catalog()["applications"]}
+    if set(descriptors) != set(_IMPLEMENTED_APPLICATIONS):
+        missing = sorted(set(descriptors) - set(_IMPLEMENTED_APPLICATIONS))
+        stale = sorted(set(_IMPLEMENTED_APPLICATIONS) - set(descriptors))
+        raise ValueError(f"application adapter/catalog mismatch; missing={missing}, stale={stale}")
+    for app_id, adapter in _IMPLEMENTED_APPLICATIONS.items():
+        descriptor = descriptors[app_id]
+        if (descriptor["runner_adapter"] != adapter.runner_adapter
+                or descriptor_catalog.application_is_distributed(app_id) != adapter.distributed):
+            raise ValueError(f"application adapter {app_id!r} conflicts with its catalog descriptor")
+    return dict(_IMPLEMENTED_APPLICATIONS)
+
+
+APPLICATION_ADAPTERS = _validated_application_adapters()
+
+_APPLICATION_DESCRIPTORS = descriptor_catalog.canonical_catalog()["applications"]
+APPLICATION_TOPOLOGIES, LEGACY_APPLICATION_IDS = application_contract(
+    _APPLICATION_DESCRIPTORS,
+    descriptor_catalog.default_application_id(),
+)
+APPLICATION_SUPPORT = application_support_contract(_APPLICATION_DESCRIPTORS)
+
+
+def resolve_application(body):
+    app_id = resolve_application_id(body, APPLICATION_TOPOLOGIES, LEGACY_APPLICATION_IDS)
+    adapter = APPLICATION_ADAPTERS.get(app_id)
+    return adapter
+
+
+def validate_run_request(body, profile):
+    return validate_shared_run_request(
+        body,
+        application_topologies=APPLICATION_TOPOLOGIES,
+        legacy_application_ids=LEGACY_APPLICATION_IDS,
+        application_support=APPLICATION_SUPPORT,
+        ai_models=AI_MODELS,
+        default_source=profile.source if profile else "roce",
+    )
+
+# OpenSSH destination grammar accepted by the controller. Configuration aliases, user@host,
+# IPv4/IPv6 literals and scoped IPv6 are supported; whitespace, control characters and shell
+# punctuation are not. Most importantly, an option-looking value can never occupy argv's host slot.
+_SSH_TARGET = re.compile(r"[A-Za-z0-9_.:@%+\-\[\]]+")
+_REMOTE_PATH = re.compile(r"[A-Za-z0-9_./~+\-]{1,512}")
+
+# Command-local OpenSSH settings supplied to ``labctl dashboard``. Keep one argv builder for
+# every dashboard subprocess; otherwise onboarding can succeed through an alternate config/key/
+# port/jump host while the UI silently falls back to bare ``ssh`` and reports the same target
+# unreachable. Values are argv elements, never shell text.
+_SSH_BASE = ["ssh"]
+
+
+def validate_ssh_target(alias):
+    value = str(alias or "")
+    if (not value or value.startswith("-") or len(value) > 255
+            or not _SSH_TARGET.fullmatch(value)):
+        raise ValueError("invalid SSH host or alias")
+    return value
+
+
+def validate_remote_path(path):
+    value = str(path or "")
+    if not _REMOTE_PATH.fullmatch(value):
+        raise ValueError("invalid remote results path")
+    return value
+
+
+def configure_ssh(*, config_file=None, identity_file=None, port=None, proxy_jump=None):
+    """Configure the process-wide OpenSSH argv used by control and collector paths."""
+    global _SSH_BASE
+    base = ["ssh"]
+    if config_file is not None:
+        base.extend(["-F", str(config_file)])
+    if identity_file is not None:
+        base.extend(["-i", str(identity_file)])
+    if port is not None:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("SSH port must be between 1 and 65535")
+        base.extend(["-p", str(port)])
+    if proxy_jump is not None:
+        base.extend(["-J", validate_ssh_target(proxy_jump)])
+    _SSH_BASE = base
+    _addr_cache.clear()
+
+
+def ssh_argv(alias, *arguments):
+    """Build the shared SSH argv after validating the destination."""
+    return [*_SSH_BASE, *arguments, validate_ssh_target(alias)]
+
+
+def _ssh(alias, *arguments):
+    """Compatibility alias for the control module's existing call sites."""
+    return ssh_argv(alias, *arguments)
 
 
 _addr_cache = {}
@@ -39,12 +171,16 @@ def resolve_address(alias):
     """
     if not alias:
         return ""
+    try:
+        alias = validate_ssh_target(alias)
+    except ValueError:
+        return ""
     if alias in _addr_cache:
         return _addr_cache[alias]
     host = alias.rsplit("@", 1)[-1]
     out = host
     try:
-        p = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True, timeout=6)
+        p = subprocess.run(_ssh(alias, "-G"), capture_output=True, text=True, timeout=6)
         for line in p.stdout.splitlines():
             if line.startswith("hostname "):
                 out = line.split(None, 1)[1].strip() or host
@@ -79,9 +215,9 @@ def ssh_probe(alias):
     )
     try:
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, cmd],
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6") + [cmd],
             capture_output=True, text=True, timeout=20)
-    except (subprocess.SubprocessError, OSError) as e:
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
     fields = {}
     for line in p.stdout.splitlines():
@@ -177,9 +313,9 @@ def ssh_probe_bridge(alias, stored_ip=""):
     import json
     try:
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, _BRIDGE_PROBE],
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6") + [_BRIDGE_PROBE],
             capture_output=True, text=True, timeout=60)
-    except (subprocess.SubprocessError, OSError) as e:
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
     fields = {}
     for line in p.stdout.splitlines():
@@ -291,9 +427,9 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
     """
     try:
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, _CAMERA_PROBE],
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6") + [_CAMERA_PROBE],
             capture_output=True, text=True, timeout=30)
-    except (subprocess.SubprocessError, OSError) as e:
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
 
     nodes, per_node, cur = [], {}, None
@@ -352,12 +488,31 @@ def launch(host_id, action, body, hosts, state, lock):
     does not depend on the collector's module-level singletons -- which is what lets the benchmark
     driver and a test drive it without starting any ssh workers.
     """
+    if type(host_id) is not int or not 1 <= host_id <= 255 or host_id not in hosts:
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "unknown or invalid host_id (expected 1..255)"}
     alias, rdir = hosts[host_id]
+    try:
+        alias = validate_ssh_target(alias)
+        rdir = validate_remote_path(rdir)
+    except ValueError as exc:
+        return {"ok": False, "action": action, "host_id": host_id, "error": str(exc)}
+    if action not in ("start", "restart", "stop"):
+        return {"ok": False, "action": action, "host_id": host_id, "error": "unknown action"}
+    profile = PROFILES.get(host_id)
+    validation_error = validate_run_request(body, profile)
+    if validation_error:
+        return {"ok": False, "action": action, "host_id": host_id, "error": validation_error}
+    body = canonicalize_run_request(body)
+    adapter = resolve_application(body)
     load = bool(body.get("load", False))
     show_camera = bool(body.get("show_camera", False))
     show_depth = bool(body.get("show_depth", False))
     if show_depth:
         load = True  # depth map comes from the Depth Anything branch
+    if action != "stop" and load and (profile is None or not profile.engines):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "AI workload requested but no engine target is ready for this device"}
     script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # ~/determinism-lab/scripts/...
     gpu = 1 if body.get("gpu") == "igpu" else 0
     # A "restart" means the FPGA is already up and PTP already converged, so skip the ~30-40 s
@@ -366,7 +521,13 @@ def launch(host_id, action, body, hosts, state, lock):
     # Determinism knobs -> run_app KNOBS -> --knobs. Sanitize to the known knob tokens (this
     # string is interpolated into the ssh command, so never forward raw client input).
     knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
-                     if k in ("k1", "k2", "k3", "k4"))
+                     if k in ("k1", "k2", "k3"))
+    if "k1" in knobs.split(","):
+        with lock:
+            rt_kernel = state[host_id].get("rt_kernel")
+        if rt_kernel is not True:
+            return {"ok": False, "action": action, "host_id": host_id,
+                    "error": "K1 requires a probed PREEMPT_RT kernel"}
     # Critical kernel selection + its tuning dial.
     kernel = str(body.get("kernel", "roi"))
     if kernel not in ("off", "roi", "nbody"):
@@ -381,22 +542,22 @@ def launch(host_id, action, body, hosts, state, lock):
         ai_size = int(body.get("ai_size", 714))
     except (TypeError, ValueError):
         ai_size = 714
-    if ai_size % 14 or not (98 <= ai_size <= 1400):
+    if ai_size % 14 or not (294 <= ai_size <= 1400):
         ai_size = 714
     # Topology: 1 = the critical_path_distributed two-process build (critical + ai joined by
     # UCXX), empty = the single-process critical_path build. Coerced to a literal so nothing from
     # the client reaches the ssh command line.
-    distributed = "1" if body.get("distributed") else ""
+    distributed = "1" if adapter.distributed else ""
     # MPS is host-level state (like gdm) but restart-gated, because clients bind to the MPS
     # server when their CUDA context is created -- the daemon must be up before the app starts.
     mps = "1" if body.get("mps") else ""
-    profile = PROFILES.get(host_id)
     hsb_env = ""
     if profile and profile.hsb_ip is not None:
         hsb_env = f" HOLOLINK_IP={profile.hsb_ip} EXPANDER={profile.expander}"
-    # Model choice, coerced to a known value so nothing from the client reaches the ssh
-    # command line. Falls back to the default rather than erroring: an unknown model should
-    # start something sensible, not refuse to run.
+    # Model choice is explicit even when ENGINE points at a custom filename: the native sidecar
+    # records scientific model identity independently from the file path. Request validation has
+    # already rejected values outside the catalog, and the fallback covers older clients that do
+    # not yet send the catalog default.
     ai_model = str(body.get("ai_model", "") or DEFAULT_AI_MODEL)
     if ai_model not in AI_MODELS:
         ai_model = DEFAULT_AI_MODEL
@@ -415,7 +576,7 @@ def launch(host_id, action, body, hosts, state, lock):
     # Truly per-machine cabling (device node, bridge address, I2C expander) is deliberately NOT
     # overridable here. Those describe the physical wiring, and letting a stale saved experiment
     # dictate them would mean replaying a run against hardware that has since moved.
-    def setting(key, fallback, allowed=None, lo=None, hi=None):
+    def setting(key, fallback, allowed=None, lo=None, hi=None, number=False):
         v = body.get(key, None)
         if v is None or v == "":
             return fallback
@@ -424,10 +585,13 @@ def launch(host_id, action, body, hosts, state, lock):
         if lo is None:
             return v          # a free string (validated by the caller's own regex)
         try:
-            v = int(v)
+            v = float(v) if number else int(v)
         except (TypeError, ValueError):
             return fallback
-        return max(lo, min(hi, v))
+        if number and not math.isfinite(v):
+            return fallback
+        v = max(lo, min(hi, v))
+        return int(v) if number and v.is_integer() else v
 
     # WHICH FRONT-END. Captured by an experiment like every other ingest setting, and this is the
     # one where getting it wrong is silent rather than loud.
@@ -456,7 +620,7 @@ def launch(host_id, action, body, hosts, state, lock):
             f" VIDEO_WIDTH={setting('video_width', profile.video_width, lo=32, hi=7680)}"
             f" VIDEO_HEIGHT={setting('video_height', profile.video_height, lo=32, hi=4320)}"
             f" VIDEO_FORMAT={fmt}"
-            f" VIDEO_FPS={setting('video_fps', profile.video_fps, lo=1, hi=480)}")
+            f" VIDEO_FPS={setting('video_fps', profile.video_fps, lo=1, hi=480, number=True)}")
     # Synthetic front-end: the UI may override the transport and the payload size per run, because
     # those are the two things anyone using this source actually wants to sweep. Everything else
     # comes from the registry. Both are coerced to literals -- this string is interpolated into an
@@ -476,7 +640,12 @@ def launch(host_id, action, body, hosts, state, lock):
         # SENSOR IMAGE CONTROLS. Staged and captured like the transport beside them, so two points
         # can differ by gain alone -- and so a registered experiment records the gain it ran at
         # rather than inheriting whatever the room needs today.
-        dg = setting("digital_gain", profile.hsb_digital_gain, lo=0, hi=255)
+        requested_gain = body.get("digital_gain", body.get("hsb_digital_gain"))
+        try:
+            dg = (setting("digital_gain", profile.hsb_digital_gain, lo=0, hi=255)
+                  if requested_gain is None else max(0, min(255, int(requested_gain))))
+        except (TypeError, ValueError):
+            dg = profile.hsb_digital_gain
         hsb_transport_env += f" DIGITAL_GAIN={dg}"
         for key, attr, env in (("exposure", "hsb_exposure", "EXPOSURE"),
                                ("analog_gain", "hsb_analog_gain", "ANALOG_GAIN")):
@@ -491,7 +660,9 @@ def launch(host_id, action, body, hosts, state, lock):
         sim_transport = setting("sim_transport", profile.sim_transport,
                              allowed=("memory", "pcie", "udp", "tcp"))
         try:
-            sim_bytes = int(body.get("sim_bytes") or profile.sim_bytes)
+            requested_sim_bytes = body.get("sim_bytes")
+            sim_bytes = int(profile.sim_bytes if requested_sim_bytes in (None, "")
+                            else requested_sim_bytes)
         except (TypeError, ValueError):
             sim_bytes = 0
         # Floor at one 64x64 frame, ceiling at 256 MB. The ceiling is not arbitrary politeness:
@@ -501,20 +672,26 @@ def launch(host_id, action, body, hosts, state, lock):
         sim_env = (f" SIM_TRANSPORT={sim_transport}"
                    f" SIM_WIDTH={setting('sim_width', profile.sim_width, lo=64, hi=16384)}"
                    f" SIM_HEIGHT={setting('sim_height', profile.sim_height, lo=64, hi=16384)}"
-                   f" SIM_FPS={int(profile.sim_fps)}"
+                   f" SIM_FPS={setting('sim_fps', profile.sim_fps, lo=1, hi=1000, number=True)}"
                    # 0 is meaningful here (send the whole frame in one piece), so the floor is 0
                    # rather than 1. The ceiling is the largest a single UDP datagram can carry.
-                   f" SIM_CHUNK={setting('sim_chunk', profile.sim_chunk, lo=0, hi=65507)}")
+                   f" SIM_CHUNK={setting('sim_chunk', profile.sim_chunk, lo=0, hi=65467)}")
         if sim_bytes:
             sim_env += f" SIM_BYTES={sim_bytes}"
-    env = (f"SOURCE={source} HOST_ID={host_id} GPU={gpu} "
+    device_uuid = profile.device_uuid if profile else ""
+    env = (f"SOURCE={source} HOST_ID={host_id} DEVICE_UUID={device_uuid} "
+           f"APPLICATION_ID={adapter.application_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
-           f"AI_SIZE={ai_size} DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env \
+           f"AI_SIZE={ai_size} AI_MODEL={ai_model} "
+           f"DISTRIBUTED={distributed} MPS={mps}") + hsb_env + engine_env \
         + video_env + sim_env + hsb_transport_env
     # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
     # per-host default. Clamped server-side too -- an unrealizable split does not fail
     # politely, it dies at graph activation.
     split = greenctx_split(host_id)
+    if "k3" in knobs.split(",") and not split:
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "K3 is unavailable on this unqualified device"}
     if split:
         crit_sms, load_sms = split
         total = crit_sms + load_sms
@@ -525,23 +702,57 @@ def launch(host_id, action, body, hosts, state, lock):
         except (TypeError, ValueError):
             req = 0
         if 0 < req < total:
+            if not greenctx_realizable(host_id, req):
+                return {"ok": False, "action": action, "host_id": host_id,
+                        "error": f"K3 split {req}/{total - req} is not probe-validated"}
             crit_sms, load_sms = req, total - req
         env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
-    with lock:
-        state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
-        if action != "stop":
-            state[host_id]["distributed"] = bool(distributed)
-            state[host_id]["mps"] = bool(mps)
-            state[host_id]["ai_model"] = ai_model
     if action == "stop":
         cmd = f"{env} bash {script} stop"
     else:
         flags = " ".join(f for f, on in [("--load", load), ("--show-camera", show_camera),
                                          ("--show-depth", show_depth)] if on)
         cmd = f"{env} bash {script} start {flags}"
-    # fire-and-forget; the dashboard will pick up the new run file automatically
-    subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def mark_accepted():
+        with lock:
+            state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
+            if action != "stop":
+                state[host_id]["distributed"] = bool(distributed)
+                state[host_id]["application_id"] = adapter.application_id
+                state[host_id]["runner_adapter"] = adapter.runner_adapter
+                state[host_id]["mps"] = bool(mps)
+                state[host_id]["ai_model"] = ai_model
+    # Wait only for the launcher command to be accepted. `systemd-run` returns after creating the
+    # remote unit; application readiness is still confirmed from a new effective sidecar/record.
+    # This closes the old blind spot where ssh, sudo, Docker, or argument validation failed and the
+    # endpoint nevertheless returned {ok:true}.
+    try:
+        proc = subprocess.Popen(
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [cmd],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if hasattr(proc, "communicate"):
+            stdout, stderr = proc.communicate(timeout=45)
+            rc = int(getattr(proc, "returncode", 0) or 0)
+            if rc:
+                return {"ok": False, "action": action, "host_id": host_id, "returncode": rc,
+                        "error": (stderr or stdout or "remote launcher failed").strip()[-4000:]}
+            mark_accepted()
+            return {"ok": True, "accepted": True, "action": action, "host_id": host_id,
+                    "output": (stdout or "").strip()[-2000:]}
+        # A very small compatibility seam for injected test doubles.
+        mark_accepted()
+        return {"ok": True, "accepted": True, "action": action, "host_id": host_id}
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "remote launcher did not return within 45 seconds"}
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": f"{type(exc).__name__}: {exc}"}
 
 
 # The app's plain-text log on the device, written by run_app.sh via the unit's StandardOutput.
@@ -576,8 +787,8 @@ def ssh_logs(alias, lines=200, host_id=1):
            f"else echo '(no log yet: this host has not been started since the launcher began "
            f"writing one, or its results directory was cleared)'; fi")
     try:
-        p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias, cmd],
+        p = subprocess.run(_ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [cmd],
                            capture_output=True, text=True, timeout=25)
-    except (subprocess.SubprocessError, OSError) as e:
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         return f"({type(e).__name__} reading the log: {e})"
     return (p.stdout or "").strip() or "(empty)"

@@ -1,0 +1,295 @@
+"""Single compatibility adapter for dashboard HTTP APIs."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import pathlib
+import re
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, timezone
+from typing import Any
+
+from .errors import LabctlError
+from .request_schema import (
+    BENCHMARK_REPEATS_RANGE,
+    BENCHMARK_SAMPLES_RANGE,
+    validate_benchmark_counts,
+    validate_benchmark_label,
+)
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def validate_benchmark_registration(repeats: int, samples: int) -> tuple[int, int]:
+    """Return one registration contract shared by preview and dashboard submission."""
+    try:
+        return validate_benchmark_counts(repeats, samples)
+    except ValueError as exc:
+        raise LabctlError(str(exc)) from exc
+
+
+class DashboardClient:
+    """Talk to both the legacy local API and token-protected field-ready servers."""
+
+    def __init__(self, base_url: str, token: str | None = None, timeout: int = 15):
+        self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlparse(self.base_url)
+        if parsed.scheme != "http" or not parsed.netloc:
+            raise LabctlError("dashboard URL must be an HTTP loopback origin")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise LabctlError(f"dashboard URL has an invalid port: {exc}") from exc
+        if parsed.username is not None or parsed.password is not None:
+            raise LabctlError("dashboard URL must not contain user information")
+        if parsed.fragment or parsed.query or parsed.path not in {"", "/"}:
+            raise LabctlError("dashboard URL must be a loopback origin without path/query/fragment")
+        if (parsed.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}:
+            raise LabctlError(
+                "dashboard URL must use localhost, 127.0.0.1, or ::1 so session tokens stay local"
+            )
+        if port is not None and not 1 <= port <= 65535:
+            raise LabctlError("dashboard URL port must be between 1 and 65535")
+        self.token = token
+        self.timeout = timeout
+        self._bootstrapped = token is not None
+
+    def _bootstrap(self) -> None:
+        if self._bootstrapped:
+            return
+        self._bootstrapped = True
+        # New servers may expose a JSON bootstrap route.  Older ones return 404, in which case
+        # inspect the page for a meta token; legacy servers need neither.
+        for path in ("/api/session", "/"):
+            try:
+                req = urllib.request.Request(self.base_url + path)
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    body = response.read(1_000_000)
+                    header_token = response.headers.get("X-Determinism-Lab-Token")
+                    if header_token:
+                        self.token = header_token
+                        return
+                    ctype = response.headers.get_content_type()
+                    if ctype == "application/json":
+                        payload = json.loads(body or b"{}")
+                        candidate = payload.get("token") or payload.get("session_token")
+                        if candidate:
+                            self.token = str(candidate)
+                            return
+                    text = body.decode("utf-8", "replace")
+                    match = re.search(
+                        r'<meta\s+name=["\'](?:determinism-token|determinism-lab-token|csrf-token)["\']\s+'
+                        r'content=["\']([^"\']+)',
+                        text,
+                        re.IGNORECASE,
+                    )
+                    if match:
+                        self.token = match.group(1)
+                        return
+            except (OSError, urllib.error.HTTPError, json.JSONDecodeError):
+                continue
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        accepted: tuple[int, ...] = (200,),
+    ) -> tuple[bytes, str]:
+        if method != "GET":
+            self._bootstrap()
+        data = None if payload is None else json.dumps(payload).encode()
+        headers = {"Accept": "application/json, application/zip, text/csv"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Origin"] = self.base_url
+        if self.token:
+            headers["X-Determinism-Token"] = self.token
+            # Sent during the migration window for older field branches. The canonical header is
+            # X-Determinism-Token; these can be removed after those branches are retired.
+            headers["X-Determinism-Lab-Token"] = self.token
+            headers["X-CSRF-Token"] = self.token
+        request = urllib.request.Request(
+            self.base_url + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = response.read()
+                if response.status not in accepted:
+                    raise LabctlError(f"dashboard returned HTTP {response.status}")
+                return body, response.headers.get_content_type()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:1000]
+            raise LabctlError(f"dashboard API {path} returned HTTP {exc.code}: {detail}") from exc
+        except OSError as exc:
+            raise LabctlError(
+                f"cannot reach dashboard at {self.base_url}: {exc}; run `labctl dashboard` first"
+            ) from exc
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        body, _ = self.request("POST", path, payload)
+        try:
+            result = json.loads(body or b"{}")
+        except json.JSONDecodeError as exc:
+            raise LabctlError(f"dashboard returned invalid JSON from {path}") from exc
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise LabctlError(str(result.get("error") or "dashboard operation failed"))
+        return result
+
+    def benchmark_register(
+        self, host_id: int, config: dict[str, Any], label: str, repeats: int, samples: int
+    ) -> dict[str, Any]:
+        repeats, samples = validate_benchmark_registration(repeats, samples)
+        try:
+            label = validate_benchmark_label(label)
+        except ValueError as exc:
+            raise LabctlError(str(exc)) from exc
+        return self.post_json("/benchmark", {
+            "action": "register",
+            "host_id": host_id,
+            "config": config,
+            "label": label,
+            "repeats": repeats,
+            "samples": samples,
+        })
+
+    def benchmark_run(self, host_id: int | None, experiment_ids: list[int] | None) -> dict[str, Any]:
+        if host_id is not None and experiment_ids is not None:
+            raise LabctlError(
+                "the dashboard API cannot safely combine a host filter with experiment IDs; "
+                "use either --host or --experiment-id, not both"
+            )
+        if host_id is None:
+            payload: dict[str, Any] = {"action": "run_all"}
+            if experiment_ids is not None:
+                payload["exp_ids"] = experiment_ids
+        else:
+            payload = {"action": "run", "host_id": host_id}
+        return self.post_json("/benchmark", payload)
+
+    @staticmethod
+    def _verify_bundle(body: bytes) -> None:
+        try:
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                infos = archive.infolist()
+                if not infos or len(infos) > 100_000:
+                    raise LabctlError("result bundle has an invalid entry count")
+                names = [info.filename for info in infos]
+                if len(names) != len(set(names)):
+                    raise LabctlError("result bundle contains duplicate paths")
+                for info in infos:
+                    path = pathlib.PurePosixPath(info.filename)
+                    if (not info.filename or "\\" in info.filename or path.is_absolute()
+                            or ".." in path.parts):
+                        raise LabctlError(f"result bundle contains unsafe path {info.filename!r}")
+                required = {"manifest.json", "SHA256SUMS"}
+                missing = sorted(required - set(names))
+                if missing:
+                    raise LabctlError("result bundle is missing " + ", ".join(missing))
+                corrupt = archive.testzip()
+                if corrupt:
+                    raise LabctlError(f"result bundle has corrupt ZIP data in {corrupt}")
+                try:
+                    manifest = json.loads(archive.read("manifest.json"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise LabctlError(f"result bundle manifest is invalid: {exc}") from exc
+                if not isinstance(manifest, dict) or manifest.get("schema") != (
+                    "determinism-lab/result-bundle/v1"
+                ):
+                    raise LabctlError("result bundle manifest schema is unsupported")
+                try:
+                    checksum_lines = archive.read("SHA256SUMS").decode("utf-8").splitlines()
+                except UnicodeDecodeError as exc:
+                    raise LabctlError("result bundle SHA256SUMS is not UTF-8") from exc
+                declared: dict[str, str] = {}
+                for line in checksum_lines:
+                    digest, separator, name = line.partition("  ")
+                    if (not separator or not _SHA256_RE.fullmatch(digest)
+                            or name not in names or name == "SHA256SUMS" or name in declared):
+                        raise LabctlError(f"result bundle has invalid checksum line {line!r}")
+                    declared[name] = digest
+                expected_names = set(names) - {"SHA256SUMS"}
+                if set(declared) != expected_names:
+                    absent = sorted(expected_names - set(declared))
+                    raise LabctlError(
+                        "result bundle checksums do not cover every entry"
+                        + (": " + ", ".join(absent[:5]) if absent else "")
+                    )
+                for name, expected in declared.items():
+                    actual = hashlib.sha256(archive.read(name)).hexdigest()
+                    if actual != expected:
+                        raise LabctlError(
+                            f"result bundle checksum mismatch for {name}: "
+                            f"expected {expected}, got {actual}"
+                        )
+        except zipfile.BadZipFile as exc:
+            raise LabctlError(f"result bundle is not a valid ZIP: {exc}") from exc
+
+    @classmethod
+    def _write_verified_bundle(cls, destination: pathlib.Path, body: bytes) -> pathlib.Path:
+        cls._verify_bundle(body)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+        )
+        tmp = pathlib.Path(raw)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, destination)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return destination
+
+    def export_bundle(self, destination: pathlib.Path, host_id: int | None = None) -> pathlib.Path:
+        query = "" if host_id is None else f"&host_id={host_id}"
+        # Prefer the provenance-complete route.  A legacy server interprets fmt=bundle as CSV;
+        # content type and ZIP magic prevent that response from being mistaken for a bundle.
+        for path in (
+            f"/benchmark/export?fmt=bundle{query}",
+            f"/benchmark/export?format=bundle{query}",
+        ):
+            try:
+                body, ctype = self.request("GET", path)
+            except LabctlError:
+                continue
+            if body.startswith(b"PK\x03\x04") or ctype in {"application/zip", "application/x-zip-compressed"}:
+                return self._write_verified_bundle(destination, body)
+
+        json_path = "/benchmark/export?fmt=json"
+        if host_id is not None:
+            json_path += f"&host_id={host_id}"
+        body, _ = self.request("GET", json_path)
+        try:
+            results = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise LabctlError("legacy benchmark export was not valid JSON") from exc
+        summary = (json.dumps(results, indent=2, sort_keys=True) + "\n").encode()
+        manifest = (json.dumps({
+            "schema": "determinism-lab/result-bundle/v1",
+            "verification": "legacy_unverified",
+            "reason": "dashboard did not expose an effective-manifest bundle",
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "host_id": host_id,
+        }, indent=2, sort_keys=True) + "\n").encode()
+        sums = (
+            f"{hashlib.sha256(manifest).hexdigest()}  manifest.json\n"
+            f"{hashlib.sha256(summary).hexdigest()}  summary.json\n"
+        ).encode()
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json", manifest)
+            archive.writestr("summary.json", summary)
+            archive.writestr("SHA256SUMS", sums)
+        return self._write_verified_bundle(destination, output.getvalue())

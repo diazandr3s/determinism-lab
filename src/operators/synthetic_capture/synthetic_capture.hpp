@@ -12,14 +12,15 @@
  *
  * WHAT MAKES IT MORE THAN A STAND-IN
  * ----------------------------------
- * Every stamp is taken from ONE clock (host CLOCK_REALTIME). On the sensor-bridge path t0 and tm
+ * Every source stamp is taken from ONE clock (host CLOCK_MONOTONIC). ArrivalStampOp later projects
+ * t0/tm onto its t1 realtime anchor solely for wire compatibility. On the sensor-bridge path t0/tm
  * come from the FPGA and t1 from the host, so photon->memory is elapsed time PLUS however far two
  * free-running crystals have drifted -- 0.36-2.6 ppm on this bench, which is what made that span
  * read 330 ms with the bridge behaving perfectly. Here:
  *
  *     tm - t0    generation ("readout")     drift-free
  *     t1 - tm    transport                  drift-free
- *     t1 - t0    photon -> memory           drift-free   <- true on no other front-end
+ *     t1 - t0    scheduled source -> observation  drift-free
  *
  * So this path is also the control case for the drift argument, on a machine that HAS a bridge.
  *
@@ -124,6 +125,10 @@ private:
     // TCP is a stream, so this is a write size rather than a message boundary; the receiver
     // reassembles by length either way.
     holoscan::Parameter<int64_t> chunk_bytes_;
+    // Owns each output buffer for exactly as long as its emitted entity remains alive. A bounded
+    // BlockMemoryPool makes backlog explicit: allocation failure aborts the run rather than
+    // silently cycling onto memory that a downstream entity still references.
+    holoscan::Parameter<std::shared_ptr<holoscan::Allocator>> allocator_;
     // Optional (K3): binds the fill kernel to a green-context SM partition, like every other
     // operator on the critical branch. Without it the source would be the one part of the measured
     // path K3 did not reach.
@@ -146,12 +151,6 @@ private:
     // in start(), which has no ExecutionContext.
     cudaStream_t stream_ = nullptr;
 
-    // Device ring, so a frame still in flight downstream is never overwritten (same reason
-    // RoiReduceOp and NBodyOp keep one).
-    static constexpr int kRingSize = 8;
-    uint8_t* device_ring_[kRingSize] = {};
-    int ring_index_ = 0;
-
     // Pinned staging for every transport that goes through host memory. Pinned, not pageable:
     // a pageable H2D copy is staged through a driver bounce buffer, and its cost would be an
     // artefact of that rather than of the transport under test.
@@ -169,6 +168,8 @@ private:
     std::thread sender_;
     std::atomic<bool> stop_ { false };
     std::vector<uint8_t> send_buffer_;
+    bool have_last_received_frame_ = false;
+    uint64_t last_received_frame_ = 0;
 
     void open_sockets();
     void close_sockets();

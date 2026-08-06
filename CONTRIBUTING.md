@@ -1,0 +1,25 @@
+# Contributing
+
+This repository is under authenticated internal development and has no public-source license.
+Contribution access does not grant redistribution rights.
+
+## Change workflow
+
+1. Create a topic branch or worktree; do not develop on the protected main branch.
+2. Keep unrelated local changes intact and never commit registries, results, models, engines,
+   credentials, addresses, aliases, or serials.
+3. Update the descriptor catalog and effective-manifest contract with behavior changes.
+4. Add tests at the lowest interface plus the relevant cross-platform/topology contract tests.
+5. Run the controller checks from `README.md` and the applicable C++/hardware gates from
+   `docs/release-checklist.md`.
+6. Update canonical `agent/skills/`, then run `<python> agent/sync_skills.py --check` (`py -3` on
+   Windows, `python3` on macOS/Linux; Python 3.11+); never edit an
+   adapter procedure independently.
+7. Update `CHANGELOG.md`, support matrix, findings status, and third-party inventory when affected.
+
+Changes that can alter measured numbers require evidence from both topologies and review by the
+measurement and software owner roles in `OWNERSHIP.md`. New platform profiles remain experimental
+until a hardware release gate establishes their facts.
+
+Do not run tests that mutate shared hardware without the device owner's approval. Controller unit,
+syntax, catalog, link, skill, and mocked-SSH tests are safe by default.

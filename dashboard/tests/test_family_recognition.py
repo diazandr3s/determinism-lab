@@ -95,4 +95,7 @@ print("ok  an unrecognised host onboards, with its own name and no borrowed capa
 
 print("\nall family-recognition checks passed" if not bad
       else "\nfamily-recognition checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("family-recognition checks failed")

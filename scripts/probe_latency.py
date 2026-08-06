@@ -1,103 +1,136 @@
 #!/usr/bin/env python3
-"""True end-to-end latency, measured from the PIXELS rather than from any timestamp.
+"""Estimate a physical gain-step response bound from one finished HSB run.
 
-Every explanation for the growing photon→memory reading comes down to one question that timestamps
-cannot answer, because a timestamp is exactly the thing under suspicion:
+``--latency-probe`` records the host time of a sensor gain write, while each critical record packs
+the observed ROI mean.  The delay until a clear image change is a useful independent, same-host-
+clock *response bound*.  It is not exact photon-to-memory latency: sensor register actuation,
+exposure scheduling, scene/noise thresholding, receiver observation, and transport are all inside
+the bound.  Its intended use is to distinguish gross multi-frame buffering from a prompt physical
+response, not to publish a precise latency number.
 
-    are the frames actually late, or is only the label on them late?
-
-So change something real at the sensor at a known host time, and find which frame the change
-arrives in. `--latency-probe` steps the digital gain; `roi_mean` (already recorded per frame) moves
-when it lands. The delay between the write and that frame is the honest answer:
-
-    ~1-3 frames  (under ~50 ms)  -> frames are ON TIME; the timestamps are wrong
-    ~40 frames   (~700 ms)       -> frames really ARE that late; something is buffering
-
-A 40x separation needs no statistics. This is the hand-wave test, automated.
-
-    ./probe_latency.py <run.bin> <probe_host<N>.csv>
+Usage: ``probe_latency.py <run.bin> <probe_host<N>.csv>``.  The run's adjacent JSON sidecar is
+mandatory and must identify a current HSB artifact.
 """
 
+from __future__ import annotations
+
 import csv
+import math
 import struct
 import sys
 
-REC = struct.Struct("<Qqqqqq Qq")   # v3: frame, t0, t1, tf, t2, ai, aux, tm
+from run_artifact import ArtifactError, load_sidecar, read_critical_records
 
 
-def load_run(path):
-    raw = open(path, "rb").read()
-    out = []
-    for i in range(len(raw) // REC.size):
-        frame, t0, t1, tf, t2, ai, aux, tm = REC.unpack_from(raw, i * REC.size)
-        # roi_mean is the low 32 bits of aux, stored as float bits.
+def load_run(path: str) -> tuple[list[tuple[int, int, float]], dict]:
+    sidecar = load_sidecar(path)
+    if sidecar["effective_source"] != "hsb":
+        raise ArtifactError(
+            f"gain-step response requires HSB evidence, got {sidecar['effective_source']!r}"
+        )
+    records = read_critical_records(path)
+    output = []
+    for frame, _t0, t1, _tf, _t2, _ai, aux, _tm in records:
+        # roi_mean is the low 32 bits of aux, stored as IEEE-754 float bits.  ``struct`` remains
+        # here only for that scalar bit-cast; the record layout comes exclusively from metrics_wire.
         roi = struct.unpack("<f", struct.pack("<I", aux & 0xFFFFFFFF))[0]
-        out.append((t1, frame, roi))
-    return sorted(out)
+        if not math.isfinite(roi):
+            raise ArtifactError(f"non-finite ROI mean in frame {frame}")
+        output.append((t1, frame, roi))
+    output.sort()
+    return output, sidecar
 
 
-def main(run_path, probe_path):
-    run = load_run(run_path)
-    steps = []
-    with open(probe_path) as fh:
-        for r in csv.DictReader(fh):
-            try:
-                steps.append((int(r["host_unix_ns"]), int(r["gain"])))
-            except (KeyError, ValueError):
-                continue
+def load_steps(path: str) -> list[tuple[int, int]]:
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            required = {"host_unix_ns", "gain"}
+            if not reader.fieldnames or not required.issubset(reader.fieldnames):
+                raise ArtifactError(
+                    f"probe CSV must contain {', '.join(sorted(required))}: {path}"
+                )
+            steps = []
+            for line, record in enumerate(reader, 2):
+                try:
+                    steps.append((int(record["host_unix_ns"]), int(record["gain"])))
+                except (TypeError, ValueError) as exc:
+                    raise ArtifactError(f"invalid probe CSV row {line}: {path}") from exc
+    except ArtifactError:
+        raise
+    except OSError as exc:
+        raise ArtifactError(f"cannot read probe CSV {path}: {exc}") from exc
+    steps.sort()
+    if any(current[0] <= previous[0] for previous, current in zip(steps, steps[1:])):
+        raise ArtifactError("probe CSV host timestamps are duplicate or non-increasing")
+    return steps
+
+
+def main(run_path: str, probe_path: str) -> int:
+    try:
+        run, sidecar = load_run(run_path)
+        steps = load_steps(probe_path)
+    except ArtifactError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if not run or not steps:
-        print("need a v3 run file and a non-empty probe csv")
+        print("need a non-empty HSB run and non-empty probe CSV", file=sys.stderr)
         return 1
 
-    print(f"{'gain step at':>20s} | {'delay to change':>15s} | {'frames':>7s} | roi before -> after")
+    try:
+        fps = float(sidecar["fps"])
+    except (KeyError, TypeError, ValueError) as exc:
+        print("sidecar has no numeric fps for frame-equivalent reporting", file=sys.stderr)
+        return 1
+    if not math.isfinite(fps) or fps <= 0:
+        print(f"sidecar has invalid fps {fps!r}", file=sys.stderr)
+        return 1
+
+    print(f"{'gain step':>20s} | {'response bound':>15s} | {'frames':>7s} | roi before -> after")
     print("-" * 78)
     results = []
-    for t_w, gain in steps:
-        before = [r for r in run if r[0] < t_w][-30:]
-        after = [r for r in run if r[0] >= t_w][:200]
+    for write_time, gain in steps:
+        before = [record for record in run if record[0] < write_time][-30:]
+        after = [record for record in run if record[0] >= write_time][:200]
         if len(before) < 5 or len(after) < 20:
             continue
-        base = sorted(x[2] for x in before)[len(before) // 2]
-        # The step must clear ordinary scene noise, so require a change several times the
-        # pre-step spread rather than any change at all.
-        spread = max(abs(x[2] - base) for x in before) or 1.0
-        hit = next((r for r in after if abs(r[2] - base) > max(5 * spread, 0.02 * abs(base))), None)
+        base = sorted(record[2] for record in before)[len(before) // 2]
+        spread = max(abs(record[2] - base) for record in before) or 1.0
+        threshold = max(5 * spread, 0.02 * max(abs(base), 1.0))
+        hit = next((record for record in after if abs(record[2] - base) > threshold), None)
         if hit is None:
             print(f"{gain:>20d} | {'no change seen':>15s} |         | base {base:.1f}")
             continue
-        delay_ms = (hit[0] - t_w) / 1e6
-        frames = delay_ms / (1000 / 60)
+        delay_ms = (hit[0] - write_time) / 1e6
+        frame_equivalent = delay_ms * fps / 1000
         results.append(delay_ms)
-        print(f"{'gain -> ' + str(gain):>20s} | {delay_ms:12.1f} ms | {frames:7.1f} | "
-              f"{base:.1f} -> {hit[2]:.1f}")
+        print(f"{'gain -> ' + str(gain):>20s} | {delay_ms:12.1f} ms | "
+              f"{frame_equivalent:7.1f} | {base:.1f} -> {hit[2]:.1f}")
 
     if not results:
-        print("\nNo gain steps were detected in the pixel data. Either the probe is not running,")
-        print("or the gain register write is not changing the image (try a wider gain step).")
+        print("\nNo gain steps were detected in the pixel data. The probe may not be running,")
+        print("the register write may not change the image, or the detection threshold may be")
+        print("too strict. This run provides no physical-response bound.")
         return 1
 
-    med = sorted(results)[len(results) // 2]
+    median_ms = sorted(results)[len(results) // 2]
     print()
-    print(f"median delay from gain write to the change appearing: {med:.1f} ms "
-          f"({med / (1000/60):.1f} frames)")
+    print(f"median gain-write to detected-image-change bound: {median_ms:.1f} ms "
+          f"({median_ms * fps / 1000:.1f} frame periods at {fps:g} fps)")
     print()
-    if med < 120:
-        print("VERDICT: THE FRAMES ARE ON TIME.")
-        print("         A real change at the sensor reaches host memory within a couple of frames,")
-        print("         so nothing is buffering hundreds of milliseconds of video. The large and")
-        print("         growing photon->memory reading is therefore a TIMESTAMP artefact -- the")
-        print("         frame-timestamp counter is not disciplined by the PTP servo.")
+    if median_ms < max(120.0, 8 * 1000.0 / fps):
+        print("INTERPRETATION: a prompt physical response was observed; gross hundreds-of-")
+        print("milliseconds buffering is inconsistent with these detected steps.")
     else:
-        print("VERDICT: THE FRAMES REALLY ARE LATE.")
-        print("         A real change at the sensor takes that long to reach host memory, so video")
-        print("         genuinely is being buffered somewhere. The timestamps are honest, and the")
-        print("         memory to hold it has to exist -- look for DRAM on the carrier board and")
-        print("         for queue depth in the receive path.")
+        print("INTERPRETATION: the physical response bound is large enough to warrant a")
+        print("buffering/actuation investigation. It does not locate the delay by itself.")
+    print("This bound includes sensor actuation, exposure timing, detection threshold, transport,")
+    print("and receiver observation. Do not report it as exact photon-to-memory latency.")
     return 0
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         print(__doc__)
-        sys.exit(2)
-    sys.exit(main(sys.argv[1], sys.argv[2]))
+        raise SystemExit(2)
+    raise SystemExit(main(sys.argv[1], sys.argv[2]))

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Track photon→memory (t1−t0) over hours or days, to characterise the sensor bridge's latency creep.
+"""Track the HSB cross-clock t1−t0 observation over hours or days.
 
-The bridge accumulates delivery latency slowly: after days of uptime it reached ~330 ms, and a
-power cycle returned it to ~10 ms. That is a rate, and a rate cannot be read off two points taken a
-day apart — you need the curve. This samples it.
+Historical runs showed this observation growing to hundreds of milliseconds. That can reflect
+clock offset/rate, receiver-event semantics, or real delivery movement; it is not qualified
+physical latency. A rate cannot be read off two points a day apart, so this samples the curve.
 
 Deliberately passive. It reads the metrics file the running app is already writing and computes the
 span itself; it never restarts anything, because a restart is one of the things under test and
@@ -19,8 +19,11 @@ Leave it running. Ctrl-C is safe; the CSV is flushed every sample.
 """
 
 import argparse
+import base64
 import csv
+import json
 import pathlib
+import shlex
 import statistics
 import subprocess
 import sys
@@ -33,7 +36,9 @@ import time
 # and returns numbers that look plausible, which is how this same mistake produced a convincing
 # fictional "plateau" in an earlier soak run.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
-from metrics_wire import RECORD as REC  # noqa: E402
+from run_artifact import (  # noqa: E402
+    ArtifactError, RECORD_SIZE, decode_critical_records, validate_sidecar,
+)
 
 
 LOCAL = False
@@ -68,12 +73,32 @@ def file_size(host, path):
 
 def tail_records(host, path, n):
     """Last n records of the run file, read over ssh as base64 so the binary survives the pipe."""
-    nbytes = n * REC.size
-    out = ssh(host, f"tail -c {nbytes} {path} | base64 -w0")
-    import base64
-    raw = base64.b64decode(out.stdout.decode().strip() or "")
-    usable = len(raw) // REC.size * REC.size
-    return [REC.unpack_from(raw, i) for i in range(0, usable, REC.size)]
+    nbytes = n * RECORD_SIZE
+    quoted = shlex.quote(path)
+    out = ssh(host, f"tail -c {nbytes} {quoted} | base64 | tr -d '\\n'")
+    if out.returncode:
+        raise ArtifactError(f"could not read {path}: {out.stderr.decode('utf-8', 'replace')}")
+    raw = base64.b64decode(out.stdout.decode().strip() or "", validate=True)
+    return decode_critical_records(raw, location=f"{host}:{path} tail")
+
+
+def read_hsb_sidecar(host, path):
+    sidecar_path = path[:-4] + ".json"
+    out = ssh(host, f"base64 {shlex.quote(sidecar_path)} | tr -d '\\n'")
+    if out.returncode:
+        raise ArtifactError(f"could not read sidecar {sidecar_path}")
+    try:
+        value = json.loads(base64.b64decode(out.stdout, validate=True))
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ArtifactError(f"invalid sidecar {sidecar_path}: {exc}") from exc
+    value = validate_sidecar(
+        value, pathlib.PurePosixPath(path).stem, location=f"{host}:{sidecar_path}"
+    )
+    if value["effective_source"] != "hsb":
+        raise ArtifactError(
+            f"transport soak requires HSB evidence, got {value['effective_source']!r}"
+        )
+    return value
 
 
 def summarize(vals):
@@ -109,9 +134,11 @@ def main():
     t_start = time.time()
     last_run = None
     last_path = None
+    validated_path = None
     last_size = None
     print(f"sampling {args.host} every {args.interval:.0f}s -> {args.out}   (Ctrl-C to stop)")
-    print(f"{'elapsed':>9s} | {'p50 ms':>8s} | {'p99 ms':>8s} | {'max ms':>8s} | {'std':>6s} | run")
+    print("t1-t0 is an EXPERIMENTAL cross-clock observation, not qualified delivery latency.")
+    print(f"{'elapsed':>9s} | {'obs p50':>8s} | {'obs p99':>8s} | {'obs max':>8s} | {'std':>6s} | run")
     while True:
         try:
             path = newest_run(args.host, args.host_id)
@@ -133,9 +160,12 @@ def main():
                 continue
             last_size = size
             last_path = path
+            if path != validated_path:
+                read_hsb_sidecar(args.host, path)
+                validated_path = path
             recs = tail_records(args.host, path, args.samples)
-            # t0 == 0 means this front-end has no bridge timestamp (webcam path); nothing to track.
-            vals = [(r[2] - r[1]) / 1e6 for r in recs if r[1] > 0 and r[2] > r[1]]
+            # Cross-clock ordering is not asserted; retain negative differences as evidence.
+            vals = [(r[2] - r[1]) / 1e6 for r in recs if r[1] > 0 and r[2] > 0]
             if not vals:
                 print("  (no bridge-timestamped records)")
                 time.sleep(args.interval)

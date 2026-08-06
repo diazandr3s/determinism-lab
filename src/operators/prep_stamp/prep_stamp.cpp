@@ -1,7 +1,8 @@
 #include "prep_stamp.hpp"
 
-#include <ctime>
 #include <stdexcept>
+
+#include "common/timestamp_contract.hpp"
 
 namespace determinism_lab {
 
@@ -20,24 +21,27 @@ void PrepStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputCont
         throw std::runtime_error("PrepStampOp: no input message received");
     }
 
-    // Same CLOCK_REALTIME domain as t1 (ArrivalStampOp / RoceReceiverOp) and t2
-    // (InstrumentationOp), so both spans are single-clock differences.
+    // Host duration stamps are CLOCK_MONOTONIC. InstrumentationOp projects this point onto t1's
+    // realtime anchor only when serializing tf, so an NTP/PTP wall-clock step cannot change either
+    // host-only span.
     //
     // NOTE this is a HOST timestamp taken when the entity reaches this operator. The demosaic
     // kernel upstream is asynchronous, so tf marks "prep work has been ENQUEUED and the frame
     // handed on", not "prep has finished on the GPU". That is consistent with how t2 is taken
-    // (InstrumentationOp does an explicit stream sync before stamping), so tf->t2 still bounds
-    // the critical kernel; the caveat is that a slow demosaic shows up in tf->t2 rather than
-    // t1->tf. Making prep exact would need a stream sync here, which would itself perturb the
-    // pipeline -- deliberately not done.
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-
+    // (InstrumentationOp does an explicit stream sync before stamping), so a slow demosaic can
+    // appear in tf->t2. Neither component is completed-preparation or kernel-only evidence.
+    // Making the split exact would need CUDA events (or a perturbing sync) here; deliberately not
+    // done. The full t1->t2 host path remains the comparison/deadline measurement.
     auto meta = metadata();
-    if (meta) {
-        meta->set("prepared_s", static_cast<int64_t>(now.tv_sec));
-        meta->set("prepared_ns", static_cast<int64_t>(now.tv_nsec));
+    if (!meta) {
+        throw std::runtime_error("PrepStampOp: metadata dictionary is unavailable");
     }
+    const int64_t arrival_ns = meta->get<int64_t>(kArrivalMonotonicMetadata, 0);
+    const int64_t prepared_ns = read_clock_ns(CLOCK_MONOTONIC, "PrepStampOp");
+    if (arrival_ns <= 0 || prepared_ns < arrival_ns) {
+        throw std::runtime_error("PrepStampOp: missing or inconsistent arrival monotonic anchor");
+    }
+    meta->set(kPreparedMonotonicMetadata, prepared_ns);
 
     op_output.emit(maybe_message.value(), "output");
 }

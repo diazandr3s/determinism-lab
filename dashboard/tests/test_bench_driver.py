@@ -12,6 +12,8 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
 import bench as B
 
+_ORIGINAL_TIMING = (B.SETTLE_SECONDS, B.CAPTURE_TIMEOUT,
+                    B.LAUNCH_TIMEOUT_COLD, B.LAUNCH_TIMEOUT_WARM)
 B.SETTLE_SECONDS = 0.0
 B.CAPTURE_TIMEOUT = 3.0
 B.LAUNCH_TIMEOUT_COLD = 2.0
@@ -396,7 +398,6 @@ while b8.run["active"] and time.time() < deadline:
 assert not b8.run["active"], "quiet run never finished: %r" % (b8.run,)
 
 assert quiet_events[0] == ("begin", 1) and ("end", 1) in quiet_events, quiet_events
-assert quiet_events.count("begin") == quiet_events.count("end") or True
 begins = [e for e in quiet_events if e[0] == "begin"]
 ends = [e for e in quiet_events if e[0] == "end"]
 assert len(begins) == len(ends), "every suspend must be matched by a resume: %r" % (quiet_events,)
@@ -409,8 +410,9 @@ assert r["spans"]["compute"]["n"] == 100, \
 assert abs(r["spans"]["compute"]["p50"] - 0.7) < 0.01, r["spans"]["compute"]
 assert abs(r["spans"]["prep"]["p50"] - 0.4) < 0.01, r["spans"]["prep"]
 assert abs(r["spans"]["transport"]["p50"] - 0.2) < 0.01, r["spans"]["transport"]
+assert r["seconds"] == 0.1, "quiet capture duration must come from the record window: %r" % r
 assert not r.get("aborted"), r
-print("ok  spans are computed from the run file, matching the live path's arithmetic")
+print("ok  spans and duration are computed from the run file, matching the live path")
 
 # An unreadable file is an aborted point with a reason, not a hang or a silent zero.
 b9 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "quiet2"), host_name=lambda hid: "h",
@@ -424,4 +426,5 @@ assert b9.results[-1].get("aborted"), b9.results[-1]
 assert "could not be read" in b9.results[-1]["aborted"], b9.results[-1]["aborted"]
 print("ok  an unreadable run file is a reported failure, not a silent empty result")
 
+B.SETTLE_SECONDS, B.CAPTURE_TIMEOUT, B.LAUNCH_TIMEOUT_COLD, B.LAUNCH_TIMEOUT_WARM = _ORIGINAL_TIMING
 print("\nall bench driver checks passed")

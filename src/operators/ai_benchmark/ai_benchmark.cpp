@@ -3,41 +3,53 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <stdexcept>
+#include <string>
 
 #include <cuda_runtime.h>
 
+#include "common/timestamp_contract.hpp"
+
 namespace determinism_lab {
 namespace {
-constexpr int64_t kNsPerSecond = 1000000000LL;
-
-int64_t now_ns()
+int64_t monotonic_now_ns()
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return int64_t(ts.tv_sec) * kNsPerSecond + int64_t(ts.tv_nsec);
+    return read_clock_ns(CLOCK_MONOTONIC, "AI benchmark");
+}
+
+void cuda_check(cudaError_t result, const char* operation)
+{
+    if (result != cudaSuccess) {
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(result));
+    }
 }
 } // namespace
 
-void AiLatencyChannel::push_entry(int64_t ns)
+bool AiLatencyChannel::try_push_entry(int64_t ns)
 {
-    const uint64_t head = head_.load(std::memory_order_relaxed);
-    const uint64_t tail = tail_.load(std::memory_order_acquire);
-    if (head - tail >= kRingSize) {
-        return; // consumer has fallen far behind; drop rather than block the AI branch
+    std::lock_guard<std::mutex> guard(mutex_);
+    uint8_t expected = 0;
+    if (!state_.compare_exchange_strong(
+            expected, uint8_t { 1 }, std::memory_order_acquire, std::memory_order_relaxed)) {
+        admission_drops_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
-    ring_[head & (kRingSize - 1)] = ns;
-    head_.store(head + 1, std::memory_order_release);
+    const uint64_t frame_idx = accepted_.fetch_add(1, std::memory_order_relaxed);
+    slot_ = { frame_idx, ns };
+    state_.store(uint8_t { 2 }, std::memory_order_release);
+    return true;
 }
 
-int64_t AiLatencyChannel::pop_entry()
+bool AiLatencyChannel::pop_entry(AiFrameStamp& out)
 {
-    const uint64_t tail = tail_.load(std::memory_order_relaxed);
-    if (tail == head_.load(std::memory_order_acquire)) {
-        return 0;
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (state_.load(std::memory_order_acquire) != 2) {
+        return false;
     }
-    const int64_t v = ring_[tail & (kRingSize - 1)];
-    tail_.store(tail + 1, std::memory_order_release);
-    return v;
+    out = slot_;
+    out.cumulative_drops = admission_drops_.load(std::memory_order_relaxed);
+    state_.store(uint8_t { 0 }, std::memory_order_release);
+    return true;
 }
 
 void AiStampOp::setup(holoscan::OperatorSpec& spec)
@@ -54,8 +66,19 @@ void AiStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputContex
     if (!msg) {
         return;
     }
-    if (channel_.has_value() && channel_.get()) {
-        channel_.get()->push_entry(now_ns());
+    if (!channel_.has_value() || !channel_.get()) {
+        throw std::runtime_error("AiStampOp: latency channel is unavailable");
+    }
+    if (!channel_.get()->try_push_entry(monotonic_now_ns())) {
+        // Drop BEFORE inference. Emitting without a timestamp reservation would shift the FIFO
+        // and attach an earlier frame's timestamp to this result, which is worse than no sample.
+        const uint64_t drops = channel_.get()->admission_drops();
+        if (drops <= 5 || (drops % 300) == 0) {
+            HOLOSCAN_LOG_WARN(
+                "AI admission: dropped frame {} while the previous inference was outstanding",
+                drops);
+        }
+        return;
     }
     op_output.emit(msg.value(), "output");
 }
@@ -71,7 +94,7 @@ void AiBenchmarkOp::setup(holoscan::OperatorSpec& spec)
     spec.param(print_every_, "print_every", "Print every", "Frames between summaries",
         int64_t { 300 });
     spec.param(metrics_file_, "metrics_file", "MetricsFile",
-        "Own .bin stream, used when the AI branch runs in its own process (empty = disabled)",
+        "Independent AI-only .bin stream (empty = disabled)",
         std::string {});
 }
 
@@ -80,8 +103,8 @@ void AiBenchmarkOp::start()
     if (!metrics_file_.get().empty()) {
         file_ = std::fopen(metrics_file_.get().c_str(), "wb");
         if (file_ == nullptr) {
-            std::fprintf(stderr, "AiBenchmarkOp: cannot open %s; AI metrics stream disabled\n",
-                metrics_file_.get().c_str());
+            throw std::runtime_error(
+                "AiBenchmarkOp: cannot open requested metrics file " + metrics_file_.get());
         }
     }
     pending_.reserve(64);
@@ -91,9 +114,14 @@ void AiBenchmarkOp::stop()
 {
     if (file_ != nullptr) {
         if (!pending_.empty()) {
-            std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_);
+            if (std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_)
+                != pending_.size()) {
+                std::fprintf(stderr, "AiBenchmarkOp: final metrics write failed\n");
+            }
         }
-        std::fflush(file_);
+        if (std::fflush(file_) != 0) {
+            std::fprintf(stderr, "AiBenchmarkOp: final metrics flush failed\n");
+        }
         std::fclose(file_);
         file_ = nullptr;
     }
@@ -111,39 +139,48 @@ void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
     // actually ready, matching how InstrumentationOp stamps t2 for the critical path -- otherwise
     // the two numbers would not be comparable.
     const cudaStream_t stream = op_input.receive_cuda_stream("input");
-    cudaStreamSynchronize(stream);
+    cuda_check(cudaStreamSynchronize(stream), "AiBenchmarkOp cudaStreamSynchronize");
 
-    const int64_t entry_ns = channel_.has_value() && channel_.get()
-        ? channel_.get()->pop_entry()
-        : 0;
-    if (entry_ns == 0) {
-        return; // unpaired frame (ring overflow upstream); skip rather than report a bogus delta
+    AiFrameStamp stamp;
+    if (!channel_.has_value() || !channel_.get() || !channel_.get()->pop_entry(stamp)
+        || stamp.entry_ns <= 0) {
+        // A completion without a reservation is never coerced into a sample. This should be
+        // unreachable in the linear graph, but fail closed if a future graph change violates it.
+        throw std::runtime_error(
+            "AiBenchmarkOp: inference completion has no matching entry stamp");
     }
-    const int64_t latency_ns = now_ns() - entry_ns;
-    if (channel_.has_value() && channel_.get()) {
-        channel_.get()->set_latency(latency_ns);
+    const int64_t exit_ns = monotonic_now_ns();
+    if (exit_ns < stamp.entry_ns) {
+        throw std::runtime_error("AiBenchmarkOp: inconsistent monotonic entry/exit timestamps");
     }
+    const int64_t latency_ns = exit_ns - stamp.entry_ns;
 
     samples_.push_back(double(latency_ns) / 1e3);
     frames_++;
 
-    // Same 56-byte record as the critical stream so the dashboard parses both with one struct.
+    // Same 64-byte record as the critical stream so the dashboard parses both with one struct.
     // Only frame_idx and ai_ns are meaningful here; the t0/t1/tf/t2 fields belong to the
     // critical path, which this process does not observe, so they stay 0 rather than being
     // filled with something that looks like a measurement.
     if (file_ != nullptr) {
         MetricsRecord r {};
-        r.frame_idx = static_cast<uint64_t>(frames_);
+        r.frame_idx = stamp.frame_idx;
         r.ai_ns = latency_ns;
+        // AI sample indices stay contiguous for the wire/evidence contract. Admission pressure is
+        // still durable: aux carries the cumulative count of source frames intentionally skipped
+        // while the previous soft-real-time inference was outstanding.
+        r.aux = stamp.cumulative_drops;
         pending_.push_back(r);
         // Write every frame. This was batched 30-deep to avoid a syscall per frame, which sounded
         // frugal and was actually the wrong trade: at 60 fps it flushed only every ~0.5 s, so the
         // dashboard's AI chart advanced 6x more slowly than every other chart (61 updates per 30 s
-        // against 358). One 56-byte fwrite per frame is nothing next to the ~8 ms of inference
+        // against 358). One 64-byte fwrite per frame is nothing next to the ~8 ms of inference
         // this branch already does, and the branch is soft real-time by design anyway.
         if (!pending_.empty()) {
-            std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_);
-            std::fflush(file_);
+            if (std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_)
+                != pending_.size() || std::fflush(file_) != 0) {
+                throw std::runtime_error("AiBenchmarkOp: metrics write failed; run is incomplete");
+            }
             pending_.clear();
         }
     }

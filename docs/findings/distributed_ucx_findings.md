@@ -1,5 +1,9 @@
 # Distributed (UCX) app — first run, 2026-07-26
 
+> **Status: historical/superseded.** The 86× result below applies to the removed Holoscan-fragment
+> AppDriver experiment, not the supported `critical_path_distributed` UCXX process topology. Both
+> current topologies are release-critical and must pass smoke tests.
+
 > ## THE CODE IS GONE (2026-07-29)
 >
 > `src/apps/critical_distributed` has been deleted. It was kept "for reference" for three days
@@ -119,7 +123,9 @@ tried. It is also the second IGX-Thor-specific Holoscan limitation this project 
 
 # Why UCXX should not have this problem (assessment, 2026-07-26)
 
-Read from the holohub sources (`operators/ucxx_send_receive/README.md`, `ucxx_endpoint.cpp`).
+Read from the vendored holohub sources
+([`external/operators/ucxx_send_receive/README.md`](../../external/operators/ucxx_send_receive/README.md)
+and `external/operators/ucxx_send_receive/ucxx_endpoint.cpp`).
 
 | | Holoscan fragments (what was measured above) | UCXX operators (what was asked for) |
 |---|---|---|

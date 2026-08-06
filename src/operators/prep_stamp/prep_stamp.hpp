@@ -1,15 +1,17 @@
 /*
- * PrepStampOp -- stamps tf, the boundary between frame PREPARATION and critical COMPUTE.
+ * PrepStampOp -- stamps tf's CLOCK_MONOTONIC source point after frame-preparation work has been
+ * enqueued. InstrumentationOp later encodes it relative to t1's realtime anchor for wire
+ * compatibility; duration arithmetic never uses CLOCK_REALTIME.
  *
- * Sits between the ingestion chain (CSI unpack + demosaic) and the application kernel, so the
- * measured path decomposes into two host-clock spans instead of one:
+ * The preceding demosaic may execute asynchronously on CUDA. Therefore tf is an enqueue/handoff
+ * boundary, not proof that frame preparation has completed, and the two diagnostic components do
+ * not form an independently comparable preparation/kernel decomposition:
  *
- *   t1 -> tf   frame preparation : unpack + demosaic. Ingestion work every camera application
- *                                  pays and nobody chooses. Not application logic.
- *   tf -> t2   critical compute  : the application kernel. What the determinism story is about.
+ *   t1 -> tf   receiver observation through asynchronous preparation enqueue
+ *   tf -> t2   asynchronous preparation completion plus critical kernel and readback
  *
- * Before this existed, CsiToBayer ran inside t1->t2, so "critical compute" silently included
- * ingestion work and the headline number meant something other than its name.
+ * The comparison-grade host latency is the complete t1 -> t2 path. CUDA-event evidence would be
+ * required before either component could be called completed preparation or kernel-only time.
  */
 
 #ifndef DETERMINISM_LAB_OPERATORS_PREP_STAMP_HPP

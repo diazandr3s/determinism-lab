@@ -48,8 +48,8 @@ struct BridgeOptions {
     int expander_configuration = 1;
     int camera_mode = 0;
 
-    // Warm restart: skip the FPGA reset and the PTP wait, on the assumption the clock is still
-    // converged from a previous run. Saves ~40 s and is what the dashboard's restart uses.
+    // Warm restart: skip the FPGA reset/full convergence wait, then perform a fast multi-sample
+    // lock check. Saves the cold reset time without assuming the previous lock survived.
     bool skip_reset = false;
 
     // Sensor test pattern, or negative for "off" (a real image).
@@ -97,6 +97,9 @@ public:
     // For the PTP monitor and the latency probe, which hold onto these past bring-up.
     std::shared_ptr<hololink::sensors::NativeImx274Sensor> camera_shared() const;
     std::shared_ptr<hololink::Hololink> hololink() const;
+    bool ptp_locked() const;
+    bool warm_start() const;
+    int32_t ptp_offset_ns() const;
 
     // Idempotent; also called by the destructor. Explicit so a caller can stop the bridge at a
     // chosen point after run() returns rather than at end of scope.

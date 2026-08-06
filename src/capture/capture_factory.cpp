@@ -65,7 +65,7 @@ std::unique_ptr<CaptureSource> make_capture_source(const CaptureConfig& cfg)
     // "auto" means: the best HSB transport this machine can actually use right now.
     std::string transport = want;
     if (transport.empty() || transport == "auto") {
-        transport = hsb_probe_transport();
+        transport = hsb_probe_transport(cfg.ibv_name, cfg.ibv_port);
     }
     if (transport == "v4l2") {
         return std::make_unique<V4l2Source>(cfg);
@@ -73,6 +73,11 @@ std::unique_ptr<CaptureSource> make_capture_source(const CaptureConfig& cfg)
     if (!hsb_transport_built(transport)) {
         throw std::runtime_error("transport '" + transport
             + "' is not in this build; available: " + available_transports());
+    }
+    if (transport == "roce" && !hsb_rdma_port_active(cfg.ibv_name, cfg.ibv_port)) {
+        throw std::runtime_error("RoCE device '" + cfg.ibv_name + "' port "
+            + std::to_string(cfg.ibv_port)
+            + " is not an active Ethernet link; use --transport sockets or fix the link");
     }
     return std::make_unique<HsbSource>(cfg, transport);
 #else

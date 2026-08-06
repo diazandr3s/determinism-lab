@@ -1,7 +1,8 @@
 #include "arrival_stamp.hpp"
 
-#include <ctime>
 #include <stdexcept>
+
+#include "common/timestamp_contract.hpp"
 
 namespace determinism_lab {
 
@@ -20,20 +21,59 @@ void ArrivalStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputC
         throw std::runtime_error("ArrivalStampOp: no input message received");
     }
 
-    // t1 = host receive time, in the same CLOCK_REALTIME domain the Benchmark op
-    // uses for t2, so t2 - t1 is a clean single-clock compute-path latency.
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    const int64_t received_s = static_cast<int64_t>(now.tv_sec);
-    const int64_t received_ns = static_cast<int64_t>(now.tv_nsec);
-
-    // Publish t1 (and a frame index) into the metadata dictionary, mirroring the
-    // keys RoceReceiverOp uses on the HSB path so InstrumentationOp reads them
-    // uniformly. t0 (sensor PTP) has no meaning for a USB webcam, so it is left 0.
     auto meta = metadata();
-    if (meta) {
-        meta->set("received_s", received_s);
-        meta->set("received_ns", received_ns);
+    if (!meta) {
+        throw std::runtime_error("ArrivalStampOp: metadata dictionary is unavailable");
+    }
+
+    // Read MONOTONIC first and REALTIME immediately afterward. They form one anchor pair: t1 is
+    // serialized as epoch time for compatibility with FPGA PTP stamps, while all host durations
+    // use the monotonic half. A wall-clock step after this point cannot change t1->tf or tf->t2.
+    const int64_t received_monotonic_ns = read_clock_ns(CLOCK_MONOTONIC, "ArrivalStampOp");
+    const int64_t received_realtime_ns = read_clock_ns(CLOCK_REALTIME, "ArrivalStampOp");
+    int64_t received_s = 0;
+    int64_t received_ns = 0;
+    set_epoch_parts(received_realtime_ns, received_s, received_ns);
+
+    meta->set("received_s", received_s);
+    meta->set("received_ns", received_ns);
+    meta->set(kArrivalMonotonicMetadata, received_monotonic_ns);
+
+    // Synthetic t0/tm originate in CLOCK_MONOTONIC so pacing and transport spans survive NTP/PTP
+    // wall-clock adjustments. Project them onto this exact t1 realtime anchor before publishing
+    // the legacy wire fields; their differences remain purely monotonic.
+    const int64_t synthetic_t0
+        = meta->get<int64_t>(kSyntheticT0MonotonicMetadata, 0);
+    const int64_t synthetic_tm
+        = meta->get<int64_t>(kSyntheticTmMonotonicMetadata, 0);
+    if ((synthetic_t0 == 0) != (synthetic_tm == 0)) {
+        throw std::runtime_error("ArrivalStampOp: incomplete synthetic monotonic timestamps");
+    }
+    if (synthetic_t0 != 0) {
+        if (synthetic_t0 > synthetic_tm || synthetic_tm > received_monotonic_ns) {
+            throw std::runtime_error("ArrivalStampOp: inconsistent synthetic monotonic ordering");
+        }
+        int64_t projected_t0 = 0;
+        int64_t projected_tm = 0;
+        if (!project_monotonic_to_realtime(received_realtime_ns, received_monotonic_ns,
+                synthetic_t0, projected_t0)
+            || !project_monotonic_to_realtime(received_realtime_ns, received_monotonic_ns,
+                synthetic_tm, projected_tm)) {
+            throw std::runtime_error("ArrivalStampOp: synthetic timestamp projection overflow");
+        }
+        int64_t seconds = 0;
+        int64_t nanoseconds = 0;
+        set_epoch_parts(projected_t0, seconds, nanoseconds);
+        meta->set("timestamp_s", seconds);
+        meta->set("timestamp_ns", nanoseconds);
+        set_epoch_parts(projected_tm, seconds, nanoseconds);
+        meta->set("metadata_s", seconds);
+        meta->set("metadata_ns", nanoseconds);
+    }
+
+    // Preserve a source-provided frame identity (HSB and synthetic). V4L2 does not provide one,
+    // so only that path uses this local counter.
+    if (meta->get<int64_t>("frame_number", -1) < 0) {
         meta->set("frame_number", frame_count_);
     }
     frame_count_++;

@@ -6,8 +6,8 @@ Three things have to line up and none of them raises when they do not:
      a bad value reaching run_app.sh as SOURCE=<garbage> falls through to the sensor-bridge
      branch, i.e. the host tries to bring up a bridge that is not attached
   2. control.launch must put SIM_* on the ssh command line, and only for a sim host
-  3. the payload size a browser can post has to be clamped, because the generator pins a host
-     buffer of that size and an unbounded value is an OOM kill on the device
+  3. the payload size a browser can post has to be rejected outside its safe range, because the
+     generator pins a host buffer and a silent clamp makes requested/effective configuration lie
 
 No device is touched: the registry is redirected to a temp file and the ssh call is stubbed.
 """
@@ -65,15 +65,12 @@ hosts({"op": "update", "host_id": 1, "sim_transport": "carrier-pigeon"})
 check(pp.PROFILES[1].sim_transport == "memory", "an invalid transport must leave the stored one")
 print("ok  nonsense is rejected without losing the stored value")
 
-# --- 2. the payload size is clamped -------------------------------------------------------------
-hosts({"op": "update", "host_id": 1, "sim_bytes": 10 ** 12})
-check(pp.PROFILES[1].sim_bytes == 268435456,
-      f"sim_bytes not clamped: {pp.PROFILES[1].sim_bytes}")
-hosts({"op": "update", "host_id": 1, "sim_bytes": -5})
-check(pp.PROFILES[1].sim_bytes == 0, "a negative payload size should clamp to 0, not persist")
-hosts({"op": "update", "host_id": 1, "sim_bytes": "not a number"})
-check(pp.PROFILES[1].sim_bytes == 0, "a non-numeric size must leave the stored value alone")
-print("ok  the payload size is clamped and survives garbage")
+# --- 2. unsafe payload sizes are rejected rather than silently changed --------------------------
+for bad_size in (10 ** 12, -5, "not a number"):
+    code, out = hosts({"op": "update", "host_id": 1, "sim_bytes": bad_size})
+    check(code == 400 and not out.get("ok"), f"unsafe sim_bytes must be rejected: {bad_size!r}")
+    check(pp.PROFILES[1].sim_bytes == 0, "a rejected payload size must leave the stored value alone")
+print("ok  unsafe payload sizes are rejected without changing the stored value")
 
 # --- 3. the launcher gets SIM_*, and only where it means something -----------------------------
 sent = []
@@ -124,15 +121,15 @@ print("ok  a sim host launches with its transport and payload size")
 control.launch(1, "start", {"sim_transport": "tcp"},
                {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
 check("SIM_TRANSPORT=tcp" in sent[-1][-1], f"per-run transport override ignored: {sent[-1][-1]}")
-# A bad staged value falls back to the HOST'S REGISTERED transport, not to a hardcoded default:
-# the registry is what this machine is configured to do, and silently switching it to something
-# else would be a second wrong answer on top of the first.
+# A bad staged value is rejected. Falling back would make the sidecar/config column disagree with
+# what ran, which is worse than a visible launch error.
 hosts({"op": "update", "host_id": 1, "sim_transport": "pcie"})
-control.launch(1, "start", {"sim_transport": "smoke-signals"},
-               {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
-check("SIM_TRANSPORT=pcie" in sent[-1][-1],
-      f"a bad per-run transport must fall back to the registered one: {sent[-1][-1]}")
-print("ok  a per-run transport override applies, and nonsense falls back")
+before = len(sent)
+outcome = control.launch(1, "start", {"sim_transport": "smoke-signals"},
+                         {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
+check(not outcome["ok"] and len(sent) == before,
+      f"a bad per-run transport must fail before SSH: {outcome}")
+print("ok  a per-run transport override applies, and nonsense is rejected")
 
 # A host with a real front-end must carry no SIM_* at all -- an unused env var here is a claim
 # that this machine is being simulated, which is exactly the thing that must never be ambiguous.
@@ -150,4 +147,7 @@ check(len(entries) == 1 and entries[0].sim_transport == "memory" and entries[0].
 print("ok  a registry written before sim existed still loads")
 
 print("\nall sim host-config checks passed" if not bad else "\nsim host-config checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("sim host-config checks failed")

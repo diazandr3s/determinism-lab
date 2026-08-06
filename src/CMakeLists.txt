@@ -11,9 +11,15 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 if(NOT CMAKE_CUDA_ARCHITECTURES)
-  # 110 = Thor iGPU, 120 = RTX PRO 6000 (Blackwell) dGPU, 121 = DGX Spark GB10
-  set(CMAKE_CUDA_ARCHITECTURES "110;120")
+  # Field builds run on the target with its GPU exposed to the container. Compile for that live
+  # device instead of maintaining an architecture list that already omitted GB10 (sm_121).
+  # `native` also fails explicitly when the installed CUDA compiler cannot target the detected
+  # GPU; silently producing a binary without the target's cubin is never shippable.
+  # Known field targets today: Thor sm_110, RTX PRO 6000 sm_120, GB10 sm_121.
+  set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING
+      "CUDA architectures (defaults to the GPU visible on this field target)")
 endif()
+message(STATUS "Determinism Lab CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
 # hololink (HSB/RoCE + IMX274) is the T7000/Mini front-end. The DGX Spark uses a
 # USB webcam via Holoscan's V4L2 op and has no hololink stack, so make it optional:

@@ -19,7 +19,7 @@
 //
 // Rows appear the moment something is registered and fill in as the driver reaches them, so the
 // same table answers "what have I queued" and "what did it measure" -- which are the same
-// question a few minutes apart. Columns are the four spans; the metric shown across all of them
+// question a few minutes apart. Columns are the catalogued metrics; the statistic shown across them
 // is one choice (p50 / p99 / std / max), because comparing p50 on one row against p99 on another
 // is the mistake this page exists to prevent.
 // "<device> · <label>", resolved against the registry every repaint.
@@ -127,12 +127,8 @@ function benchRunSelected() {
   const live = new Set(currentExpKeys());
   const ids = [...selectedExps].filter(k => live.has(k)).map(k => +k.split(":")[1]);
   if (!ids.length) return;
-  fetch("/benchmark", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({action: "run_all", exp_ids: ids}),
-  }).then(r => r.json()).then(res => {
-    if (res && res.ok === false) alert(res.error || "could not start");
-  }).catch(() => {});
+  apiJson("/benchmark", {action: "run_all", exp_ids: ids})
+    .catch(err => alert(err.message || "could not start"));
 }
 
 // Force the next renderExperiments() to redraw. The repaint key exists to stop a 15 Hz stream
@@ -305,8 +301,14 @@ function describeCfg(c) {
   // would have been guessing. Now the row can state which path it measured, which is the whole
   // reason transport is sweepable.
   if (c.source === "sim") {
+    const payloadBytes = c.sim_bytes > 0 ? c.sim_bytes
+      : (c.sim_width && c.sim_height ? c.sim_width * c.sim_height * 4 : null);
     bits.push(`sim ${c.sim_transport || "memory"}` +
-              (c.sim_width ? ` ${c.sim_width}×${c.sim_height}` : ``));
+              (c.sim_width ? ` ${c.sim_width}×${c.sim_height}` : ``) +
+              (c.sim_fps ? `@${c.sim_fps}` : ``) +
+              (payloadBytes != null ? ` · payload ${payloadBytes} B` : ``) +
+              (c.sim_chunk != null && ["udp", "tcp"].includes(c.sim_transport)
+                ? ` · chunk ${c.sim_chunk} B` : ``));
   } else if (c.source === "v4l2") {
     bits.push(`usb ${c.video_format || "MJPG"}` +
               (c.video_width ? ` ${c.video_width}×${c.video_height}@${c.video_fps}` : ``));
@@ -317,40 +319,96 @@ function describeCfg(c) {
     // It also is not really a value: auto resolves on the device to roce or sockets depending on
     // whether an RDMA device is present, so two `auto` rows on different machines can be two
     // different transports. Saying so is the honest version.
-    bits.push(`hsb ${c.transport || "auto"}`);
+    bits.push(`hsb ${c.transport || "auto"}` +
+              (c.hsb_digital_gain != null || c.digital_gain != null
+                ? ` · digital gain ${c.hsb_digital_gain ?? c.digital_gain}` : ``) +
+              (c.exposure != null ? ` · exposure ${c.exposure}` : ``) +
+              (c.analog_gain != null ? ` · analog gain ${c.analog_gain}` : ``));
   }
   bits.push(c.kernel === "nbody" ? `nbody ${fmtK(c.bodies || 0)}`
           : c.kernel === "off" ? "no kernel" : "roi");
   // The AI antagonist, stated either way. "no AI" is not a default worth hiding -- it is half of
   // the comparison this lab exists to make, and a blank where it should be reads as "unknown".
-  bits.push(c.load ? `${(c.ai_model || "AI").replace("DA3-", "")}@${c.ai_size}` : "no AI");
+  const aiEnabled = !!(c.load || c.show_depth || c.depth);
+  bits.push(aiEnabled ? `${(c.ai_model || "AI").replace("DA3-", "")}@${c.ai_size}` : "no AI");
 
   // KNOBS SPELLED OUT, never "K1+K2".
   //
   // This column is now the only description of a point, and it is what gets read aloud, pasted
   // into a report and compared against a row someone else produced. "K1,K2" means nothing without
   // our spec, and these are the same words printed on the buttons that set them -- so a row can be
-  // traced back to the control that produced it without a decoder ring. Matches describe() in
-  // bench.py, deliberately: the two must not drift.
+  // traced back to the control that produced it without a decoder ring.
   //
-  // Read from the BOOLEANS, not from the `knobs` string. Both are captured, but the string is the
-  // launcher's wire format ("k1,k2") while the booleans are what the buttons set -- and a config
-  // registered before the string existed still has the booleans.
+  // Canonical agent requests carry `knobs`; browser booleans are a legacy presentation fallback.
+  // New registrations validate that both forms agree, so the one human description can never say
+  // "no knobs" while the launcher runs K3.
+  const canonicalKnobs = typeof c.knobs === "string"
+    ? new Set(c.knobs.split(",").filter(Boolean)) : null;
+  const knobOn = (token, legacy) => canonicalKnobs ? canonicalKnobs.has(token) : !!legacy;
   const knobs = [];
-  if (c.rtos) knobs.push("RT Scheduler");
-  if (c.pin) knobs.push("Pinned Cores");
-  if (c.greenctx) knobs.push(c.critical_sms ? `Green Context ${c.critical_sms} SM` : "Green Context");
+  if (knobOn("k1", c.rtos)) knobs.push("RT Scheduler");
+  if (knobOn("k2", c.pin)) knobs.push("Pinned Cores");
+  if (knobOn("k3", c.greenctx)) {
+    knobs.push(c.critical_sms ? `Green Context ${c.critical_sms} SM` : "Green Context");
+  }
   bits.push(knobs.length ? knobs.join(" + ") : "no knobs");
 
   // Topology and the two viewers. Named only when ON: these are genuinely off in almost every
   // row, and a column that ends "· single process · no MPS · no viewers" every time buries the
   // three or four bits that actually differ between two points.
-  if (c.distributed) bits.push("distributed");
+  const app = applicationById(c.application_id) || applicationForTopology(!!c.distributed);
+  if (app) bits.push(app.topology === "distributed" ? `distributed: ${app.label}` : app.label);
+  else if (c.distributed) bits.push("distributed");
   if (c.mps) bits.push("MPS");
-  if (c.show_camera && c.show_depth) bits.push("camera + depth view");
-  else if (c.show_camera) bits.push("camera view");
-  else if (c.show_depth) bits.push("depth view");
+  const camera = "show_camera" in c ? !!c.show_camera : !!c.cam;
+  const depth = "show_depth" in c ? !!c.show_depth : !!c.depth;
+  if (camera && depth) bits.push("camera + depth view");
+  else if (camera) bits.push("camera view");
+  else if (depth) bits.push("depth view");
   return bits.join(" · ");
+}
+
+// Result tooltips describe what the verified sidecar says actually ran. Queue rows have no
+// effective manifest yet and remain requested descriptions. This matters most for HSB `auto`,
+// which can resolve to RoCE on one device and sockets on another while the saved request is the
+// same string.
+function resultDescriptionConfig(result) {
+  const requested = Object.assign({}, result.config || {});
+  const e = result.effective_config || {};
+  if (!e.effective_source) return requested;
+  const source = {hsb: "roce", v4l2: "v4l2", sim: "sim"}[e.effective_source];
+  Object.assign(requested, {
+    source: source || requested.source,
+    application_id: e.application_id || requested.application_id,
+    distributed: e.topology ? e.topology === "distributed" : requested.distributed,
+    kernel: e.kernel ?? requested.kernel,
+    bodies: e.bodies ?? requested.bodies,
+    load: e.load ?? requested.load,
+    show_camera: e.show_camera ?? requested.show_camera,
+    show_depth: e.show_depth ?? requested.show_depth,
+    ai_model: e.ai_model || requested.ai_model,
+    ai_size: e.ai_input_size ?? requested.ai_size,
+    mps: e.cuda_mps_active ?? requested.mps,
+    critical_sms: e.critical_sms > 0 ? e.critical_sms : requested.critical_sms,
+    knobs: Number.isInteger(e.knobs_effective)
+      ? [["k1", 2], ["k2", 4], ["k3", 8]].filter(([, bit]) => e.knobs_effective & bit)
+          .map(([name]) => name).join(",")
+      : requested.knobs,
+  });
+  if (source === "roce") {
+    Object.assign(requested, {transport: e.transport, hsb_digital_gain: e.digital_gain,
+                              exposure: e.exposure, analog_gain: e.analog_gain});
+  } else if (source === "v4l2") {
+    Object.assign(requested, {video_format: e.video_format, video_width: e.width,
+                              video_height: e.height, video_fps: e.fps});
+  } else if (source === "sim") {
+    const achievedBytes = Number.isFinite(e.width) && Number.isFinite(e.height)
+      ? e.width * e.height * 4 : requested.sim_bytes;
+    Object.assign(requested, {sim_transport: e.sim_transport, sim_width: e.width,
+                              sim_height: e.height, sim_bytes: achievedBytes,
+                              sim_fps: e.fps, sim_chunk: e.sim_chunk});
+  }
+  return requested;
 }
 
 // Editing a registered point. Only the three fields that do not change WHAT is measured; the
@@ -520,7 +578,7 @@ function renderExperiments(hosts) {
     ? (s.max != null && s.min != null ? s.max - s.min : null)
     : s[M]);
 
-  const cell = (r, span) => {
+  const cell = (r, metric) => {
     // THREE DISTINCT STATES, and the table must not blur them:
     //   capturing   this cell is being filled right now
     //   n/a         no number, and none is coming -- either not run yet, or this machine cannot
@@ -529,10 +587,19 @@ function renderExperiments(hosts) {
     if (!r.res) {
       return running(r) ? `<td class="capturing">capturing…</td>` : `<td class="na">n/a</td>`;
     }
-    const s = (r.res.spans || {})[span];
-    if (!s) return `<td class="na">n/a</td>`;
+    const q = (r.res.metric_qualifications || {})[metric.metricId] || {};
+    const reasons = (q.reasons || []).join("\n");
+    if (q.status === "unavailable") {
+      return `<td class="na" title="${esc(reasons || metric.unavailableReason)}">n/a</td>`;
+    }
+    const s = (r.res.spans || {})[metric.field];
+    if (!s) return `<td class="na" title="${esc(reasons)}">n/a</td>`;
     const v = statOf(s);
-    return `<td>${v != null ? v.toFixed(2) : "n/a"}</td>`;
+    const marker = q.status === "experimental" ? "EXP"
+                 : q.status === "invalid" ? "INVALID" : "";
+    return `<td class="mq-${esc(q.status || "unknown")}" title="${esc(reasons)}">` +
+      `${v != null ? v.toFixed(2) : "n/a"}` +
+      (marker ? `<span class="mqual">${marker}</span>` : ``) + `</td>`;
   };
   const statusOf = (r) => {
     // A row that aborted, fell short of its sample target, or was taken on an unlocked GPU is not
@@ -541,19 +608,37 @@ function renderExperiments(hosts) {
     //
     // The rest of the provenance -- sample count, dropped frames, share over budget, when -- hangs
     // off the "done" pill as a tooltip instead of its own columns. Those numbers say whether the
-    // row can be TRUSTED, which is a question you ask about one row at a time; the four spans are
+    // row can be TRUSTED, which is a question you ask about one row at a time; the metrics are
     // what you compare DOWN a column, and giving both equal width would bury the comparison.
     if (r.res) {
       const g = (r.res.spans || {}).compute || {};
+      const aiDrops = r.res.ai_admission_drops;
+      const aiAttempts = r.res.ai_input_attempts;
+      const aiDropPct = r.res.ai_admission_drop_pct;
+      const aiAdmission = aiDrops == null ? ""
+        : `\nAI admission: ${aiDrops} dropped of ${aiAttempts ?? "?"} inputs` +
+          `${aiDropPct == null ? "" : ` (${aiDropPct}%)`}` +
+          `; ${r.res.ai_admission_window || "boundary unknown"}`;
       const why =
         `n = ${g.n ?? 0} of ${r.res.samples_target ?? "?"} samples\n` +
         `dropped: ${r.res.gaps ?? 0} frames\n` +
         `over budget: ${r.res.deadline_miss_pct == null ? "n/a"
           : r.res.deadline_miss_pct + "% of " + (r.res.budget_ms ?? 16.67) + " ms"}\n` +
-        `measured: ${r.res.at || "?"}`;
-      return (r.res.aborted
-                ? `<span class="rflag bad" title="${esc(r.res.aborted)}">ABORTED</span>`
-                : `<span class="okpill" title="${esc(why)}">done</span>`) +
+        `measured: ${r.res.at || "?"}` + aiAdmission;
+      const qualification = r.res.qualification || (r.res.aborted ? "invalid" : "experimental");
+      const qualificationReasons = (r.res.qualification_reasons || []).join("\n");
+      const qualificationTip = `${why}\n${qualificationReasons}`;
+      const pill = qualification === "comparison-grade"
+        ? `<span class="okpill" title="${esc(qualificationTip)}">comparison</span>`
+        : qualification === "invalid"
+        ? `<span class="rflag bad" title="${esc(qualificationTip)}">INVALID</span>`
+        : `<span class="rflag" title="${esc(qualificationTip)}">EXPERIMENTAL</span>`;
+      return pill +
+        (aiDrops > 0
+          ? `<span class="rflag" title="${esc(
+              `${aiDrops} AI inputs were intentionally rejected while inference was busy; ` +
+              `${r.res.ai_acceptance_pct ?? "?"}% were accepted in the exact counter window.`
+            )}">AI DROP</span>` : ``) +
         (r.res.short && !r.res.aborted
           ? `<span class="rflag" title="The capture stopped before reaching its sample target — ` +
             `usually the pipeline dropping frames because it is over budget.">SHORT</span>` : ``) +
@@ -606,10 +691,8 @@ function renderExperiments(hosts) {
         <th title="When this row was captured. The queue survives a dashboard restart and a point
 can be re-run days later, so 'which of these two numbers is the newer one' is not answerable from
 the rest of the row.">Measured</th>
-        <th title="sensor readout + transport; unavailable on webcam hosts">Photon→Memory<br><span class="unit">${M} ms</span></th>
-        <th title="CSI unpack + demosaic">Frame Prep<br><span class="unit">${M} ms</span></th>
-        <th title="the application kernel">Critical Compute<br><span class="unit">${M} ms</span></th>
-        <th title="Depth Anything, end to end">AI Workload<br><span class="unit">${M} ms</span></th>
+        ${MEASURES.map(metric => `<th title="${esc(metric.subtitle)}">${esc(metric.label)}` +
+          `<br><span class="unit">${M} ms</span></th>`).join("")}
         <th>Status</th>
       </tr></thead><tbody>` +
       rows.map(r =>
@@ -628,7 +711,7 @@ the rest of the row.">Measured</th>
         // A row whose experiment has since been unregistered still gets a tooltip, because the
         // config travels with the result rather than being looked up in the queue.
         `<td class="lbl" title="${esc(hostName(r.hid))} — ` +
-        `${esc(describeCfg((r.res || r.exp).config || {}))}">` +
+        `${esc(describeCfg(r.res ? resultDescriptionConfig(r.res) : (r.exp.config || {})))}">` +
         `${esc(expLabel(r.hid, r.exp.label, r.exp.seq))}</td>` +
         // "2/3" normally; "2/3 ·2" once the same repeat has been captured more than once. The
         // marker appears only when there IS more than one, so the common table stays quiet and the
@@ -643,7 +726,7 @@ the rest of the row.">Measured</th>
         // the same vocabulary its span cells use, so the line reads consistently across.
         `<td class="na regwhen">${r.res ? esc(r.res.at || "—")
                                         : (running(r) ? "capturing…" : "n/a")}</td>` +
-        cell(r, "transport") + cell(r, "prep") + cell(r, "compute") + cell(r, "ai") +
+        MEASURES.map(metric => cell(r, metric)).join("") +
         `<td>${statusOf(r)}</td>` +
         `</tr>`).join("") +
       `</tbody></table></div>
@@ -658,8 +741,7 @@ the rest of the row.">Measured</th>
 // two machines measuring at once would contend for nothing shared, but the operator's attention
 // is shared, and a sequential run is the one whose progress bar means something.
 function benchRunAll(action) {
-  fetch("/benchmark", {method: "POST", headers: {"Content-Type": "application/json"},
-                       body: JSON.stringify({action})}).catch(() => {});
+  apiJson("/benchmark", {action}).catch(err => alert(err.message || "benchmark action failed"));
 }
 
 // Results are also written to results/benchmarks/ on this machine, so clearing here loses the
@@ -689,28 +771,30 @@ function mkTab(hostId) {
   // to be replaceable: the tab is built on first sight of a host, before its profile has arrived,
   // and the name is editable afterwards. A label written once would read "host 3" forever.
   t.innerHTML = `<span class="tdot offline" id="tab-dot-${hostId}"></span>` +
-    `<span class="tname" id="tab-name-${hostId}">${hostName(hostId)}</span>`;
+    `<span class="tname" id="tab-name-${hostId}">${esc(hostName(hostId))}</span>`;
   t.onclick = () => setActive(hostId);
   document.getElementById("tabs").appendChild(t);
   tabs[hostId] = t;
 }
 
-// Resize both plots to their live container width and repaint both hists. uPlot needs an
+// Resize every descriptor-backed plot to its live container width and repaint its histogram. uPlot needs an
 // explicit pixel width (it won't follow the container), and the hist canvas only recomputes
 // its backing size when drawn — so both must be re-fit on tab-switch and on window resize.
 // Only the visible pane has non-zero container widths, so we only fit the active host.
 function fitPane(hostId) {
   const p = panes[hostId], h = last[hostId];
   if (!p) return;
-  for (const [key, plot] of [["t", p.plotT], ["c", p.plotC], ["p", p.plotP], ["a", p.plotA]]) {
-    const cont = document.getElementById(`chart-${key}-${hostId}`);
+  for (const metric of MEASURES) {
+    const plot = p.plots[metric.key];
+    const cont = document.getElementById(`chart-${metric.key}-${hostId}`);
     if (cont && cont.clientWidth > 0) plot.setSize({width: cont.clientWidth, height: plot.height});
   }
   if (h) {
-    drawHist(p.histT, h.chart_transport || [], (h.stats_transport || {}).p99 || 0, "#d29922");
-    drawHist(p.histC, h.chart_compute || [], (h.stats_compute || {}).p99 || 0, "#58a6ff");
-    drawHist(p.histP, h.chart_prep || [], (h.stats_prep || {}).p99 || 0, "#3fb950");
-    drawHist(p.histA, h.chart_ai || [], (h.stats_ai || {}).p99 || 0, "#f85149");
+    for (const metric of MEASURES) {
+      const stats = h[`stats_${metric.field}`] ||
+        (metric.metricId === "critical_compute" ? h.stats : {}) || {};
+      drawHist(p.hists[metric.key], h[`chart_${metric.field}`] || [], stats.p99 || 0, metric.color);
+    }
   }
 }
 
@@ -735,7 +819,7 @@ function renderMeasureTabs(hostId, avail) {
   bar.innerHTML = MEASURES.map(m => {
     const off = avail[m.key] ? " dim" : "";
     const on = m.key === activeMeasure ? " on" : "";
-    return `<button class="mtab mt-${m.key}${on}${off}" onclick="setMeasure('${m.key}')" ` +
+    return `<button class="mtab${on}${off}" style="--measure-color:${m.color}" onclick="setMeasure('${m.key}')" ` +
            `title="${off ? avail[m.key].replace(/"/g, "&quot;") : m.label}">` +
            `<span class="mdot"></span>${m.label}</button>`;
   }).join("") +
@@ -746,16 +830,15 @@ function renderMeasureTabs(hostId, avail) {
     // on than any other control on the page.
     //
     // Labelled for what it ACTUALLY does. It was "lock scale (fixed across tabs, for comparison)",
-    // which claims more than the code delivers: only the critical-compute chart is passed this
-    // flag, the other three auto-scale unconditionally (photon->memory especially, where a
-    // sensor-bridge run dwarfs everything else). It earns its place on the compute chart, which is
+    // which claims more than the code delivers: only the descriptor-marked critical-host-path
+    // chart is passed this flag; every other metric auto-scales. It earns its place there, which is
     // the one you flip between devices to compare -- an axis that rescales on every switch makes
     // two machines look alike when they are not.
-    `<label class="ylock tip" data-tip="Freezes the CRITICAL COMPUTE chart's y-axis so switching ` +
+    `<label class="ylock tip" data-tip="Freezes the CRITICAL HOST PATH chart's y-axis so switching ` +
     `between devices does not rescale it -- otherwise two machines with very different latencies ` +
-    `draw identical-looking curves.&#10;The other three charts always auto-scale.">` +
+    `draw identical-looking curves.&#10;The other metric charts always auto-scale.">` +
     `<input type="checkbox" id="lockY-${hostId}" ${lockY ? "checked" : ""} ` +
-    `onchange="setLockY(this.checked)"> lock compute y-axis</label>`;
+    `onchange="setLockY(this.checked)"> lock host-path y-axis</label>`;
   applyMeasure(hostId);
 }
 
@@ -805,32 +888,21 @@ function setMeasure(key) {
 function measureAvailability(h) {
   // A tab is dimmed only when the measurement CANNOT exist on this machine/topology -- not when
   // it merely has no data yet. Keying this off "do we have samples" made every tab except
-  // Critical Compute look disabled whenever the app was stopped, which read as broken.
-  const has = (k) => ((h[`stats_${k}`] || {}).p50 !== undefined &&
-                      (h[`stats_${k}`] || {}).p50 !== null);
-  return {
-    c: null,
-    p: null,   // every current build stamps the prep boundary
-    t: h.transport_available ? null
-       : "Photon→memory latency is unavailable on this machine — the USB webcam path has no " +
-         "FPGA/PTP timestamp for the photon-to-receive interval. Only the HSB machines expose " +
-         "it — via RoCE or UDP sockets alike, since the stamp comes from the FPGA, not the " +
-         "transport.",
-    a: h.ai_available === false
-       ? "The AI workload cannot be measured in this configuration."
-       : null,
-  };
+  // Critical Host Path used to look disabled whenever the app was stopped, which read as broken.
+  return Object.fromEntries(MEASURES.map(metric => [
+    metric.key,
+    metric.availabilityField && h[metric.availabilityField] === false
+      ? metric.unavailableReason : null,
+  ]));
 }
 
 // Separate from availability: a measurement can be perfectly available and simply have no
 // samples yet (app stopped, or the workload that produces it is switched off). That is an empty
 // chart with an explanation, not a disabled tab.
 function measureEmptyReason(h, key) {
-  const st = h[`stats_${MEASURE_FIELD[key]}`] || {};
+  const metric = MEASURES.find(item => item.key === key);
+  const st = h[`stats_${MEASURE_FIELD[key]}`] ||
+    (metric && metric.metricId === "critical_compute" ? h.stats : {}) || {};
   if (st.p50 !== undefined && st.p50 !== null) return null;
-  if (key === "a") {
-    return "No Depth Anything samples yet — pick a model in AI Workload (it is OFF), or wait " +
-           "for the first frames.";
-  }
-  return "No samples yet — start the app, or wait for the first frames.";
+  return metric ? metric.emptyReason : "No samples yet — start the app, or wait for the first frames.";
 }

@@ -10,8 +10,11 @@ const html = fs.readFileSync(
 // The page's scripts, IN TAG ORDER. index.html no longer inlines them, and the order is load-
 // bearing: the files were split by line range out of one script, so top-level execution order is
 // what it always was. Concatenating them here reproduces exactly what the browser runs.
+// Vendor libraries are represented by the tiny stubs below; execute only first-party scripts.
+// This keeps the test about our integration rather than reimplementing a browser for uPlot.
 const src = [...html.matchAll(/<script src="((?!http)[^"]+)"><\/script>/g)]
-  .map(m => fs.readFileSync(path.join(WEB, m[1]), "utf8")).join("\n");
+  .map(m => m[1]).filter(name => !name.startsWith("vendor/"))
+  .map(name => fs.readFileSync(path.join(WEB, name), "utf8")).join("\n");
 
 const els = {};
 function mkEl(id) {
@@ -36,12 +39,13 @@ const ctx = {
   console, JSON, Math, Date, Object, Array, String, Number, isNaN, parseInt, parseFloat,
   setTimeout: () => 0, setInterval: () => ++_timerId, clearTimeout(){}, clearInterval(){},
   requestAnimationFrame: () => 0,
-  fetch: () => Promise.resolve({json: () => Promise.resolve({})}),
+  fetch: () => Promise.resolve({ok: true, status: 200, json: () => Promise.resolve({})}),
   EventSource: function () { this.addEventListener = () => {}; this.onmessage = null; },
   localStorage: {getItem: () => null, setItem(){}, removeItem(){}},
   confirm: () => true, alert(){}, devicePixelRatio: 1,
   location: {hash: "", href: "http://localhost/"}, history: {replaceState(){}, pushState(){}},
   navigator: {userAgent: "node"}, ResizeObserver: function () { this.observe = () => {}; },
+  uPlot: function () { return {setData(){}, setSize(){}, scales: {}}; },
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
@@ -50,6 +54,13 @@ vm.runInContext(src, ctx, {filename: "index.html"});
 const body = els["experiments-body"];
 const R = ctx.renderExperiments;
 assert(typeof R === "function", "renderExperiments not defined");
+const measureLabels = vm.runInContext(`MEASURES.map(metric => metric.label)`, ctx);
+assert.deepStrictEqual(Array.from(measureLabels), ["Source Timestamp → Memory", "Sensor Readout",
+                                                   "Critical Host Path",
+                                                   "Receiver → Prep Enqueue",
+                                                   "Prep Enqueue → Result", "AI Accepted Work"]);
+assert(ctx.readinessView({readiness: {status: "ready"}}).label === "operationally ready",
+       "setup readiness must not imply scientific qualification");
 
 // --- 1. nothing registered anywhere -----------------------------------------------------------
 R({1: {bench: {queue: [], results: [], run: null}}});
@@ -71,8 +82,8 @@ const h0 = body.innerHTML;
 // appears in button labels and tooltips.
 assert((h0.match(/<table class="res/g) || []).length === 2,
        "both tables must be drawn once a point is registered: " + h0.slice(-500));
-assert((h0.match(/class="na">n\/a/g) || []).length >= 12,
-       "3 repeats x 4 span columns of n/a: " + h0.slice(-600));
+assert((h0.match(/class="na">n\/a/g) || []).length >= 18,
+       "3 repeats x 6 descriptor-backed span columns of n/a: " + h0.slice(-600));
 assert(/>1\/3</.test(h0) && />2\/3</.test(h0) && />3\/3</.test(h0),
        "one row per outstanding repeat: " + h0.slice(-600));
 assert(/data-exp="1:5"/.test(h0), "result rows carry the link key for the hover highlight");
@@ -142,7 +153,17 @@ const res = {
   host_id: 1, experiment_id: 11, label: "baseline", repeat: 1, repeats: 2,
   at: "2026-07-30 09:00:00", samples_target: 2000, short: false, aborted: null,
   clocks: {locked: true}, gaps: 3, deadline_miss_pct: 0.1, budget_ms: 16.67,
+  ai_admission_drops: 7, ai_input_attempts: 2007, ai_admission_drop_pct: 0.35,
+  ai_acceptance_pct: 99.65, ai_admission_window: "first-accepted-post-snapshot",
   config: {kernel: "roi"},
+  qualification: "experimental", qualification_reasons: ["fixture comparison warning"],
+  metric_qualifications: {
+    photon_to_memory: {status: "unavailable", reasons: ["no source timestamp"]},
+    sensor_readout: {status: "unavailable", reasons: ["not an HSB source"]},
+    frame_preparation: {status: "comparison-grade", reasons: []},
+    critical_compute: {status: "comparison-grade", reasons: []},
+    ai_workload: {status: "comparison-grade", reasons: []},
+  },
   spans: {compute: {n: 2000, p50: 1.23, p99: 2.34, std: 0.11, max: 9.9},
           prep: {n: 2000, p50: 0.5, p99: 0.9, std: 0.05, max: 3.0},
           ai: {n: 2000, p50: 12.0, p99: 14.0, std: 0.4, max: 20.0}},
@@ -165,6 +186,13 @@ assert(/class="capturing">capturing…/.test(h),
 assert(/capturing…/.test(h), "running row should show the phase");
 assert(/Stop</.test(h) && !/Start Experiment/.test(h), "Stop replaces Start during a run");
 assert(/dropped: 3 frames/.test(h), "provenance tooltip missing");
+assert(/AI DROP/.test(h) && /7 AI inputs were intentionally rejected/.test(h),
+       "AI admission loss must be a visible row flag with its exact counter delta");
+assert(/AI admission: 7 dropped of 2007 inputs/.test(h),
+       "AI admission denominator is missing from the result tooltip");
+assert(/Source Timestamp → Memory/.test(h) && /Sensor Readout/.test(h),
+       "results headers must come from all catalog span descriptors");
+assert(/EXPERIMENTAL/.test(h), "overall result qualification must be visible");
 assert(!/regedit"[^>]*>/.test(h.split("</table>")[0].replace(/disabled/g, "")) ||
        /disabled/.test(h.split("</table>")[0]),
        "editing must be disabled while a run is active");
@@ -176,6 +204,25 @@ h = body.innerHTML;
 assert(/2\.34/.test(h) && !/1\.23/.test(h), "statistic selector did not switch to p99");
 assert(/p99 ms/.test(h), "unit row did not follow the selector");
 console.log("ok  statistic selector switches every column");
+
+const hsbRes = Object.assign({}, res, {
+  spans: Object.assign({}, res.spans, {
+    transport: {n: 2000, p50: 18.5, p99: 19.5, std: 0.2, max: 20.0},
+    readout: {n: 2000, p50: 15.8, p99: 16.1, std: 0.1, max: 16.5},
+  }),
+  metric_qualifications: Object.assign({}, res.metric_qualifications, {
+    photon_to_memory: {status: "experimental",
+      reasons: ["PTP evidence does not promote this cross-clock observation"]},
+    sensor_readout: {status: "comparison-grade", reasons: []},
+  }),
+});
+R({1: {bench: {queue: [q(11, "baseline", 1)], results: [hsbRes], run: null}}});
+h = body.innerHTML;
+assert(/mq-experimental/.test(h) && />EXP</.test(h),
+       "HSB source observation needs a per-metric experimental marker: " + h.slice(-900));
+assert(/PTP evidence does not promote/.test(h), "metric reason must be available on hover");
+assert(/16\.10/.test(h), "Sensor Readout must be a first-class results column");
+console.log("ok  metric-level qualification and HSB Sensor Readout are visible");
 
 // --- 4. a result whose experiment was unregistered still shows -----------------------------------
 R({1: {bench: {queue: [], results: [res], run: null}}});
@@ -271,7 +318,7 @@ R({1: {bench: {queue: [], results: [resFor(1, 41, "")], run: null}}});
 assert(/>Renamed Box-1</.test(body.innerHTML), "a missing seq must fall back, not print blank");
 console.log("ok  a point predating the sequence number still gets a name");
 
-// --- 6. the clock-drift pill, in the Photon->Memory row header ---------------------------------
+// --- 6. clock evidence in the Source Timestamp->Memory row header -------------------------------
 const pill = mkEl("driftpill-1"), dnote = mkEl("driftnote-1");
 const U = ctx.updateDrift;
 assert(typeof U === "function", "updateDrift not defined");
@@ -282,26 +329,29 @@ assert(pill.innerHTML === "" && dnote.innerHTML === "", "webcam host should show
 console.log("ok  no drift pill on a host with no bridge timestamp");
 
 // Still estimating.
-U(1, {transport_available: true, clock: {span_s: 120, needs_s: 600, ready: false}});
+U(1, {source: "roce", transport_available: true,
+      clock: {span_s: 120, needs_s: 600, ready: false}});
 assert(/measuring…\s*120\/600/.test(pill.innerHTML), "measuring pill missing: " + pill.innerHTML);
-assert(dnote.innerHTML === "", "no consequence to state while still measuring");
+assert(/EXPERIMENTAL cross-clock observation/.test(dnote.innerHTML),
+       "HSB qualification warning must not wait for drift convergence");
 console.log("ok  pill reports the estimator warming up");
 
 // Converged and healthy: pill only, no warning.
-U(1, {transport_available: true,
+U(1, {source: "roce", transport_available: true,
       clock: {span_s: 700, ready: true, ppm: 0.01, ms_per_day: 0.9, drift_this_run_ms: 0}});
 assert(/CLOCK DRIFT/.test(pill.innerHTML) && !/clkbad/.test(pill.innerHTML),
        "healthy clock should not be flagged: " + pill.innerHTML);
-assert(dnote.innerHTML === "", "healthy clock should state no consequence");
-console.log("ok  a healthy clock gets a pill and no warning");
+assert(/EXPERIMENTAL cross-clock observation/.test(dnote.innerHTML),
+       "good clock-rate evidence must never qualify HSB absolute latency");
+console.log("ok  healthy clock evidence does not promote HSB latency");
 
 // Drifting: pill goes amber AND the row says what it costs.
-U(1, {transport_available: true,
+U(1, {source: "roce", transport_available: true,
       clock: {span_s: 700, ready: true, ppm: 236, ms_per_day: 20390, drift_this_run_ms: 7.8}});
 assert(/clkbad/.test(pill.innerHTML), "drifting clock not flagged: " + pill.innerHTML);
 assert(/236 ppm/.test(pill.innerHTML), "ppm missing from pill");
-assert(/p50 and std are NOT usable here/.test(dnote.innerHTML), "consequence missing");
-assert(/7\.8 ms of ramp/.test(dnote.innerHTML), "ramp estimate wrong: " + dnote.innerHTML);
+assert(/EXPERIMENTAL cross-clock observation/.test(dnote.innerHTML), "consequence missing");
+assert(/7\.8 ms clock-rate ramp/.test(dnote.innerHTML), "ramp estimate wrong: " + dnote.innerHTML);
 console.log("ok  a drifting clock flags the pill and states the consequence");
 
 // The pill is NOT in the host status strip any more.
@@ -331,10 +381,14 @@ icon = BI(1, {status: "ok", ip: "203.0.113.2", mac: "00:00:5e:00:53:01", board: 
               serial: "abc", sensor_number: 0, serving: true, rate: 2.0});
 assert(/srcstate ok/.test(icon) && /203\.0\.113\.2/.test(icon), "serving state: " + icon);
 assert(/taking its clock from THIS host/.test(icon), "say what serving means");
+assert(/remains an EXPERIMENTAL cross-clock observation/.test(icon),
+       "PTP serving must not claim qualified latency");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: false});
 assert(/warn/.test(icon), "found but not the clock source is a WARNING, not a plain success");
-assert(/other port/.test(icon), "and its fix is to move the cable to the bridge's other port");
+assert(/improve clock evidence/.test(icon), "and its fix must be framed as clock evidence");
+assert(/remains experimental in either PTP state/.test(icon),
+       "PTP failure must not imply PTP success would qualify latency");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: null, ptp4l: "inactive"});
 assert(/srcstate ok/.test(icon), "a failed pmc is not a failed detection");
@@ -421,7 +475,8 @@ assert(/1920×1093/.test(rowHtml) && /8\.0 MB/.test(rowHtml),
 assert(/UDP loopback/.test(rowHtml), "...and over which transport");
 assert(/openSimCfg/.test(rowHtml), "with its own config panel, not the bridge's");
 assert(!/Detect/.test(rowHtml), "nothing to detect: there is no hardware to ask");
-assert(/no drift term/.test(rowHtml), "say the one thing this path has that no other does");
+assert(/same-anchor elapsed observation/.test(rowHtml) && /no cross-clock drift/.test(rowHtml),
+       "state the synthetic timestamp contract without calling it sensor latency");
 console.log("ok  the synthetic front-end shows what it generates, with no detection");
 
 // The mode check is the one that hides a 6x frame-rate cliff, so it must be a WARNING, not a tick.
@@ -479,7 +534,7 @@ const DIALS = {
 let sent = null;
 ctx.fetch = (url, opt) => {
   if (url === "/control") sent = JSON.parse(opt.body);
-  return Promise.resolve({json: () => Promise.resolve({})});
+  return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve({})});
 };
 ctx.ctl(1, "start", Object.assign({load: false, kernel: "roi"}, DIALS));
 assert(sent, "ctl did not POST to /control");
@@ -573,6 +628,37 @@ assert(/no knobs/.test(D2({kernel: "roi"})), "knobs off must be named too");
 // "· single process · no MPS · no viewers" on all of them buries what actually differs.
 assert(!/distributed|MPS|view/.test(D2({kernel: "roi"})), "off-by-default extras stay quiet");
 console.log("ok  Configuration carries every setting, with knobs spelled out");
+
+const agentCfg = D2({source: "sim", sim_transport: "tcp", sim_width: 1920, sim_height: 1080,
+                     sim_bytes: 8294400, sim_fps: 60, sim_chunk: 4096,
+                     kernel: "roi", load: false, show_depth: true,
+                     ai_model: "DA3-BASE", ai_size: 714, knobs: "k3", critical_sms: 47});
+for (const want of ["sim tcp 1920×1080@60", "payload 8294400 B", "chunk 4096 B",
+                    "BASE@714", "Green Context 47 SM"]) {
+  assert(agentCfg.includes(want), `canonical agent config is missing ${want}: ${agentCfg}`);
+}
+assert(!agentCfg.includes("no AI") && !agentCfg.includes("no knobs"),
+       "canonical knobs/show_depth must win over absent browser aliases: " + agentCfg);
+const gain2 = D2({source: "roce", transport: "sockets", hsb_digital_gain: 2,
+                  exposure: 200, analog_gain: 12, kernel: "roi", knobs: ""});
+const gain4 = D2({source: "roce", transport: "sockets", hsb_digital_gain: 4,
+                  exposure: 200, analog_gain: 12, kernel: "roi", knobs: ""});
+assert(gain2 !== gain4 && /digital gain 2/.test(gain2) && /exposure 200/.test(gain2),
+       "material HSB axes must distinguish otherwise-identical rows");
+console.log("ok  agent-form knobs, AI intent, payload/chunk/FPS, and HSB controls are visible");
+
+const effectiveAuto = ctx.resultDescriptionConfig({
+  config: {application_id: "critical-path", source: "roce", transport: "auto", kernel: "roi",
+           knobs: "", load: false},
+  effective_config: {application_id: "critical-path", topology: "single",
+                     effective_source: "hsb", transport: "sockets", kernel: "roi", bodies: 0,
+                     load: false, show_camera: false, show_depth: false, knobs_effective: 0,
+                     cuda_mps_active: false, critical_sms: 0, digital_gain: 4,
+                     exposure: -1, analog_gain: -1},
+});
+assert(/hsb sockets/.test(D2(effectiveAuto)) && !/hsb auto/.test(D2(effectiveAuto)),
+       "measured rows must show resolved effective transport, not the requested auto token");
+console.log("ok  result descriptions use verified effective axes");
 
 // --- 9. a source panel is a FORM: Save applies, Close discards ---------------------------------
 //

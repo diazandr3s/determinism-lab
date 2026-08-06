@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include "holoscan/holoscan.hpp"
 #include "gxf/std/tensor.hpp"
@@ -40,6 +42,14 @@ struct TensorHeader {
   uint64_t strides[Shape::kMaxRank];  // Tensor strides
 };
 #pragma pack(pop)
+
+// Validate an untrusted wire header before constructing a Shape or wrapping received memory.
+// `buffer_capacity` is the posted receive size and `expected_storage` is the allocation selected
+// by receive_on_device. On failure, `reason` contains a short diagnostic when non-null.
+bool validateTensorHeader(const TensorHeader& header,
+                          size_t buffer_capacity,
+                          MemoryStorageType expected_storage,
+                          std::string* reason = nullptr);
 
 // Build TensorHeader from tensor metadata (no data copy).
 //

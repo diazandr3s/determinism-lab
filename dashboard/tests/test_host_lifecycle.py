@@ -175,4 +175,7 @@ print("ok  the watcher follows the registry, whoever wrote it, and honours --hos
 
 
 print("\nall host-lifecycle checks passed" if not bad else "\nhost-lifecycle checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("host-lifecycle checks failed")

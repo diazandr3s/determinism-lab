@@ -8,13 +8,11 @@
  *
  * That means: DO NOT REORDER THE TAGS in index.html.
  */
-// The clock-drift pill, between the Photon→Memory row's title and its grey subtitle, plus the
+// The clock-evidence pill, between Source Timestamp→Memory and its grey subtitle, plus the
 // consequence line after that subtitle.
 //
-// Only this row: photon→memory is the one span that subtracts an FPGA stamp from a host stamp, so
-// it is the only one drift can corrupt. The other three are host-clock differences taken in a
-// single domain. It is a tab, so it is not always on screen — that is the cost of putting the
-// warning where it actually applies rather than over all four rows.
+// Only this row crosses source/host domains on HSB. Sensor Readout is same-FPGA-clock and the host
+// spans are same-host-clock, so cross-clock evidence does not qualify or invalidate those metrics.
 //
 // The pill carries the number and the full explanation on hover; the consequence line carries what
 // it means for THIS row, and only when there is something to say, because a warning that is always
@@ -31,12 +29,14 @@ function updateDrift(hostId, h) {
   if (pill.dataset.k === key) return;
   pill.dataset.k = key;
   pill.innerHTML = bridgeChip(h);
-  const bad = h.transport_available && (h.source || "").toLowerCase() !== "sim"
+  const hsb = h.transport_available && !["sim", "usb"].includes((h.source || "").toLowerCase());
+  const bad = hsb
               && c.ready && Math.abs(c.ppm) >= 0.05;
   const ramp = bad ? Math.abs(c.ppm) * 33 / 1000 : 0;    // ms across the ~33 s live window
-  note.innerHTML = bad
-    ? `<span class="driftbad">  ·  p50 and std are NOT usable here ` +
-      `(≈${ramp.toFixed(1)} ms of ramp in this window)</span>`
+  note.innerHTML = hsb
+    ? `<span class="driftbad">  ·  EXPERIMENTAL cross-clock observation; PTP does not establish ` +
+      `the t1 receiver event${bad ? ` (≈${ramp.toFixed(1)} ms clock-rate ramp in this window)` : ``}` +
+      `</span>`
     : ``;
 }
 
@@ -130,14 +130,19 @@ function sourceRow(hostId) {
   // tell you what it is generating. What it gets instead is a readout of what it WILL generate,
   // and a gear for the two dials that decide it: how much data, and what carries it.
   if (src === "sim") {
-    const sim = p.sim || {};
-    const mb = sim.bytes ? (sim.bytes / (1024 * 1024)).toFixed(1) : "?";
+    const saved = p.sim || {};
+    const d = (ui[hostId] || {}).desired || {};
+    const sim = {transport: d.sim_transport || saved.transport,
+                 width: d.sim_width || saved.width, height: d.sim_height || saved.height,
+                 fps: d.sim_fps || saved.fps};
+    const bytes = (d.sim_bytes > 0 ? d.sim_bytes : sim.width * sim.height * 4);
+    const mb = bytes ? (bytes / (1024 * 1024)).toFixed(1) : "?";
     return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
       `<span class="srcstate ok tip" data-tip="` +
         `Frames are manufactured on this machine -- no sensor, no camera, no cable.&#10;` +
         `${sim.width}×${sim.height} RGBA (${mb} MB) at ${sim.fps} fps over ${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}.&#10;` +
-        `Every timestamp comes from ONE clock here, so photon→memory is a real elapsed time with ` +
-        `no drift term -- true of no other front-end.&#10;` +
+        `The source schedule and receiver observation share one projected host anchor, so ` +
+        `Source Timestamp→Memory is a same-anchor elapsed observation with no cross-clock drift.&#10;` +
         `NOT sensor latency: there is no lens, no exposure and no readout.">◆</span>` +
       `<span class="qmeta">${sim.width}×${sim.height} · ${mb} MB · ${sim.fps} fps · ` +
         `${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}</span>` +
@@ -187,9 +192,8 @@ function sourceRow(hostId) {
  *
  * Four outcomes rather than the obvious two. "Found it" and "found it, but it is not the clock
  * source" are both successful DETECTIONS and completely different situations to be in -- the
- * second one means photon->memory on this machine is measured against another host's clock, which
- * is the fault that read 685 ms with the bridge behaving perfectly. Collapsing them into one green
- * tick would hide the more expensive of the two.
+ * second one means the source/host clock evidence is weaker. Neither state promotes the HSB
+ * source-to-memory observation to qualified latency; collapsing them still hides useful evidence.
  */
 function bridgeIcon(hostId, b) {
   const wrap = (cls, glyph, tip) =>
@@ -211,8 +215,9 @@ function bridgeIcon(hostId, b) {
     `camera ${b.sensor_number}&#10;`;
   if (b.serving === true) {
     return wrap("ok", "✓", who +
-      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests), so ` +
-      `photon→memory here is a real latency.`);
+      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests).&#10;` +
+      `This is supporting clock evidence only: HSB Source Timestamp→Memory remains an ` +
+      `EXPERIMENTAL cross-clock observation because t1 receiver semantics are unresolved.`);
   }
   if (b.serving === false) {
     return wrap("warn", "!", who +
@@ -220,8 +225,10 @@ function bridgeIcon(hostId, b) {
       `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
       `clock; everyone else measures their own arrival times against it. If no host is on that ` +
       `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
-      `Frame preparation, critical compute and the AI branch are UNAFFECTED — only photon→memory ` +
-      `is. Fix: move this host's cable to the bridge's other port.`);
+      `Critical Host Path and its two hand-off diagnostics remain same-host-clock observations; ` +
+      `Sensor Readout remains same-FPGA-clock. AI accepted-work timing is topology-local. ` +
+      `Source Timestamp→Memory remains experimental in either PTP state. ` +
+      `Fix the cabling to improve clock evidence, not to promote it to qualified latency.`);
   }
   return wrap("ok", "✓", who +
     `PTP: could not tell — pmc did not answer (ptp4l ${esc(b.ptp4l || "?")}, or no passwordless ` +
@@ -531,6 +538,7 @@ async function simSave(hostId) {
   const d = (ui[hostId] || {}).desired || {};
   const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
                               sim_width: d.sim_width, sim_height: d.sim_height,
+                              sim_bytes: 0, sim_fps: d.sim_fps || 60,
                               sim_chunk: d.sim_chunk});
   const btn = document.getElementById("cfg-save");
   if (res && res.ok === false) { alert(res.error || "could not save"); return; }

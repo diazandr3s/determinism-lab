@@ -135,4 +135,7 @@ for s in CONFIGURED:
 print("ok  configured-source and observed-receiver names are kept apart")
 
 print("\nall persistence checks passed" if not bad else "\npersistence checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("persistence checks failed")

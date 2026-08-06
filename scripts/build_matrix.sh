@@ -59,7 +59,8 @@ for entry in "${CONFIGS[@]}"; do
   # Configure and build in one container invocation: a second `docker run` would re-pull the
   # image cache and roughly double the wall clock for no benefit.
   log=$(ssh -o BatchMode=yes "${HOST}" \
-    "docker run --rm -v \$HOME/determinism-lab:/work -w /work ${IMAGE} bash -lc \
+    "docker run --rm --gpus all --runtime=nvidia -e CUDA_VISIBLE_DEVICES=0 \
+      -v \$HOME/determinism-lab:/work -w /work ${IMAGE} bash -lc \
       'mkdir -p /work/${dir} && cd /work/${dir} && cmake /work/src ${flags} && cmake --build . -j ${JOBS}'" 2>&1)
   rc=$?
 

@@ -1,73 +1,61 @@
-# Findings — what was measured, and what turned out to be true
+# Findings index
 
-Findings, not documentation. Each file records a measurement and what it settled; the code and
-its comments are where the current design is explained.
+These are dated research records, not current operational instructions. The current contracts are
+`README.md`, `catalog/catalog.json`, `docs/architecture.md`, and `labctl`. Historical names and
+commands remain inside a finding when they identify what was actually measured.
 
-> **These lived in `env/` until 2026-08-05**, mixed in with the provisioning scripts. Those are
-> now under `scripts/`, and this directory is only the evidence. Older commits and any external
-> link will say `env/<name>.md`; the file is the same one.
+Status meanings:
 
-> **Names changed on 2026-07-29.** Documents written before then say `critical_under_load` (now
-> `critical_path`) and `critical_ucxx` (now `critical_path_distributed`). They are left as
-> written: a record of a measurement should say what was actually run at the time, and silently
-> back-dating names into it would make the record less trustworthy, not more.
+- **Current:** still supports a present design or operational decision.
+- **Superseded:** evidence may be useful, but a later finding or implementation changed its
+  conclusion.
+- **Historical:** records a removed experiment or one-time bring-up; do not operate from it.
 
-**Read the "current" column first.** Several of these are superseded and say so at the top, but a
-superseded document does not stop being findable — and on the photon→memory question there are
-five, four of which reached conclusions that were wrong. Two of those opened by declaring
-themselves final. That is not a filing accident; it is what the investigation actually looked
-like, and it is worth seeing before trusting a confident-sounding header.
+## Timing and HSB clock investigation
 
-## The photon→memory saga — read this one
+| Finding | Status | Current interpretation |
+|---|---|---|
+| [ptp_two_hosts_one_bridge.md](ptp_two_hosts_one_bridge.md) | **Current** | One bridge/two masters is one PTP domain; run only a verified clock topology |
+| [two_masters_one_counter.md](two_masters_one_counter.md) | Superseded | Dead `phc2sys` was one instance of the broader shared-domain issue |
+| [ptp_locked_but_timestamps_drift.md](ptp_locked_but_timestamps_drift.md) | Superseded | Measurement was useful; original conclusion was incomplete |
+| [clock_drift_not_bridge_backlog.md](clock_drift_not_bridge_backlog.md) | Superseded | Growth rate alone cannot distinguish drift from latency |
+| [hsb_transport_power_cycle.md](hsb_transport_power_cycle.md) | Superseded | Plateau came from re-reading a stopped file |
+| [how_each_span_is_measured.md](how_each_span_is_measured.md) | Superseded | Historical diagnosis only; stamp locations and HSB absolute-latency conclusions are obsolete |
+| [ptp_topology_stage0.md](ptp_topology_stage0.md) | Historical | Early topology observations before the two-host result |
+| [dashboard_footprint_on_measured_hosts.md](dashboard_footprint_on_measured_hosts.md) | **Current** | Controller stays off measured hosts and quiet capture suppresses SSH activity |
 
-| Document | Status |
-|---|---|
-| [`ptp_two_hosts_one_bridge.md`](ptp_two_hosts_one_bridge.md) | **CURRENT.** One bridge cabled to two hosts puts both in a single PTP domain with one elected grandmaster, so a bad clock on *either* host corrupts photon→memory on *both* |
-| [`two_masters_one_counter.md`](two_masters_one_counter.md) | Superseded. The Mini's dead `phc2sys` — a real cause, and the packet capture that proved it, but only one night's instance of the general problem |
-| [`ptp_locked_but_timestamps_drift.md`](ptp_locked_but_timestamps_drift.md) | Superseded in part. The measurement (offset flat to ±29 ns while `t1−t0` moved 389 ms) is sound and was the turning point; the conclusion drawn from it was not |
-| [`clock_drift_not_bridge_backlog.md`](clock_drift_not_bridge_backlog.md) | Wrong, with a caveat added the same day. A growth *rate* cannot name a *cause* — drift and genuinely-growing latency have identical signatures |
-| [`hsb_transport_power_cycle.md`](hsb_transport_power_cycle.md) | Wrong. The "plateau" it reports was a tool re-reading a file that had stopped growing |
+The durable lesson is that `t1−t0` alone cannot prove physical latency. PTP evidence helps diagnose
+the clock relationship but does not promote the current HSB observation; comparison-grade
+end-to-end physical latency still needs established event semantics and an independent physical
+signal.
 
-The lesson that outlived all five: **`t1−t0` alone can never settle this.** What did settle it was
-a second independent signal on the same timeline (`--ptp-monitor`) and then measuring the physical
-quantity instead of the instrument (`--latency-probe` steps the sensor gain; the change lands in
-29.7 ms, ~1.8 frames, while the timestamps claimed 690 ms).
+## Capture and platform
 
-## Platform and capture
+| Finding | Status | Current interpretation |
+|---|---|---|
+| [capture_paths_and_hsb_findings.md](capture_paths_and_hsb_findings.md) | **Current** | Capability distinctions behind HSB/V4L2/synthetic adapters |
+| [hsb_stereo_and_bandwidth.md](hsb_stereo_and_bandwidth.md) | **Current** | Demo intentionally measures one camera/link, not stereo |
+| [imx274_gain_and_exposure.md](imx274_gain_and_exposure.md) | **Current** | IMX274 image-control behavior |
+| [synthetic_source_design.md](synthetic_source_design.md) | **Current** | Synthetic source boundary and single-clock semantics |
+| [synthetic_udp_capacity.md](synthetic_udp_capacity.md) | **Current** | UDP chunk/capacity evidence; effective chunk must still be manifested |
+| [igpu_graphics_separation.md](igpu_graphics_separation.md) | **Current finding** | Records GPU/graphics separation; does not authorize a system change |
 
-| Document | What it settles |
-|---|---|
-| [`capture_paths_and_hsb_findings.md`](capture_paths_and_hsb_findings.md) | Which ingest each platform uses and why; CoE remains opt-in because the bridge has never emitted a CoE frame here |
-| [`how_each_span_is_measured.md`](how_each_span_is_measured.md) | Exactly where t0/t1/tf/t2/ai are stamped, per platform. Start here before questioning any number |
-| [`igpu_graphics_separation.md`](igpu_graphics_separation.md) | iGPU/dGPU split on IGX Thor. **Nothing applied** — findings only |
-| [`gpu_clock_locks.md`](gpu_clock_locks.md) | Why clocks must be locked to a *sustainable* value before any A/B |
+## Workload, isolation, and determinism
 
-## Workload and knobs
+| Finding | Status | Current interpretation |
+|---|---|---|
+| [green_context_sm_sweep.md](green_context_sm_sweep.md) | **Current with metric caveat** | Realizable SM-split evidence; historical `tf→t2` values are asynchronous composite diagnostics |
+| [nbody_knee_sweep.md](nbody_knee_sweep.md) | **Current with metric caveat** | Relative evidence for the reviewed N-body profile; new comparisons use `t2-t1` |
+| [gpu_clock_locks.md](gpu_clock_locks.md) | **Current** | Qualified A/B results require sustainable locked clocks |
+| [distributed_ucx_findings.md](distributed_ucx_findings.md) | Historical/superseded | 86× result belongs to removed AppDriver fragments, not current UCXX roles |
 
-| Document | What it settles |
-|---|---|
-| [`green_context_sm_sweep.md`](green_context_sm_sweep.md) | Does the right SM split depend on the workload? |
-| [`nbody_knee_sweep.md`](nbody_knee_sweep.md) | There is no knee: 47 SMs serve 16k–192k bodies; 16 SMs is a ceiling costing 2×–6.5× |
-| [`distributed_ucx_findings.md`](distributed_ucx_findings.md) | Why Holoscan *fragments* were 86× worse (AppDriver disables CUDA IPC on iGPU). The code it measures has been deleted; the finding is the point |
+## Raw evidence
 
-## Data and tooling
+- `nbody_knee_sweep_data.csv`
+- `hsb_transport_soak.csv`
+- `probe_gain_steps.csv`
+- `ptp_offset_during_run.csv`
 
-The CSVs beside these documents are the raw measurements behind the sweeps — `nbody_knee_sweep_data.csv`,
-`hsb_transport_soak.csv`, `probe_gain_steps.csv`, `ptp_offset_during_run.csv`. Nothing reads them; they
-are here so a number in a table can be checked rather than taken on trust.
-
-The provisioning scripts these documents refer to live in **`scripts/`**: `check_versions.sh`,
-`inventory.sh`, `nic_setup.sh`, `install_ptp_service.sh`, and `hsb-ptp.conf` (a reference copy — the
-service script writes its own).
-
-**There is no `hosts.yaml` any more, and no example of one.** It carried management IPs,
-sensor-bridge MACs and a devkit serial into a public repo, and — the part that decided it —
-*nothing read it*. A hand-maintained inventory that no tool consults is a file that goes stale
-without anyone noticing.
-
-Machines are described in **`dashboard/server/platform_profile.py`**, which the dashboard and
-`scripts/smoke_test.py` both load. Python rather than YAML on purpose: PyYAML is not installed on
-a bare laptop, the reasoning behind each value belongs next to it as a comment, and dataclasses
-give the fields names and defaults. Nothing sensitive lives there — ssh aliases resolve through
-`~/.ssh/config`, and the capture layer reads the bridge's MAC from enumeration metadata rather
-than from configuration.
+These CSVs support the dated findings and are not runtime inputs. Device identity/cabling now lives
+in the gitignored registry with immutable UUIDs; reviewed application/source/metric/platform
+relationships live in `catalog/catalog.json` and platform-character facts remain reviewed code.

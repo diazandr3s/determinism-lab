@@ -4,7 +4,7 @@
 nor a USB camera attached — and can the frame size and the transport carrying it be dialled?
 
 **Answer: yes, and it is a small change.** One new `CaptureSource`, one new operator, one line in
-the factory. Everything downstream — the four spans, the kernels, the knobs, the charts, the
+the factory. Everything downstream — the catalogued metrics, the kernels, the knobs, the charts, the
 benchmark driver — is untouched. That is the capture-layer refactor paying for itself; the
 "how many files does a new ingest cost" number is at the bottom of this note.
 
@@ -22,7 +22,7 @@ benchmark driver — is untouched. That is the capture-layer refactor paying for
 | `frame_width/height()`, `bayer_format()`, `tee_tensor_name()` | all facts it decides |
 
 And the measurement spine reads four metadata keys, written by whichever operator produced the
-frame (`src/operators/instrumentation/instrumentation.cpp:145`):
+frame (`src/operators/instrumentation/instrumentation.cpp:167`):
 
 ```
 timestamp_s/ns   t0   frame start          ("photon")
@@ -48,7 +48,7 @@ t1 - tm    transport                  drift-free
 t1 - t0    photon -> memory           drift-free  <-- not true on any other front-end
 ```
 
-That makes the synthetic path the only one where photon→memory is a trustworthy absolute number,
+That makes the synthetic path the one where Source Timestamp→Memory is a same-anchor elapsed duration,
 which is worth having as a reference even on a machine that *does* have a sensor bridge: it is the
 control case for the drift argument.
 

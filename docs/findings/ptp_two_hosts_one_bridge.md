@@ -1,5 +1,11 @@
 # Two hosts, one bridge, one PTP domain — the whole story
 
+> **Current measurement note (2026-08-06):** the clock-topology conclusion remains useful, but
+> later instrumentation review changed the host-span interpretation. `tf` is an asynchronous
+> enqueue boundary, so its two component spans are experimental diagnostics; distributed and
+> single-process AI have different entry boundaries. Qualified determinism comparisons use the
+> complete same-clock `t2 - t1` Critical Host Path.
+
 Written 2026-07-29 02:30. **This is the authoritative document on the photon→memory saga.** It
 supersedes `hsb_transport_power_cycle.md`, `clock_drift_not_bridge_backlog.md` and parts of
 `ptp_locked_but_timestamps_drift.md` and `two_masters_one_counter.md`, all of which contain
@@ -157,7 +163,8 @@ from ~236 ppm to well under 0.1 ppm. **Do not detrend the statistics to hide it.
 
 ## What this corrects
 
-`ptp/FINDINGS.md` (July) concluded **per-channel clock domains** from an experiment on the
+An earlier July notebook (superseded and no longer shipped) concluded **per-channel clock
+domains** from an experiment on the
 per-channel PTP *status registers*. Those are per-channel. The **clock that stamps frame metadata
 is not** — it is board-level and follows whichever master wins BMCA. The July conclusion was right
 about what it measured and wrong about what it implied.
@@ -173,10 +180,10 @@ other's clock and does not know it. Zhijin's rule, and it is the correct one:
 bridge's time.** Today that is the Mini. On the T7000 it currently cannot be, because the bridge
 does not accept PTP from that port.
 
-**Everything else was never affected.** Frame preparation, critical compute and AI workload are
-differences between two host stamps in one clock domain. `readout` (`tm − t0`) is stamped entirely
-by the bridge. All four were correct throughout, in every condition above. **The determinism
-results the lab exists to produce were never in question.**
+**The host-side observations were not affected by this source/host clock error.** That does not by
+itself qualify their event boundaries: the two `tf` components are now experimental diagnostics,
+and distributed AI is topology-local. `readout` (`tm − t0`) remains entirely bridge-clock. The
+qualified determinism result is the complete same-host-clock `t2 - t1` path.
 
 ## Open, and worth taking to the sensor-bridge team
 

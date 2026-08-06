@@ -1,5 +1,11 @@
 # N-body knee sweep — where does the SM partition start to hurt? (A2)
 
+> **Current interpretation note (2026-08-06):** this dated sweep used `tf→t2`. Because `tf` marks
+> asynchronous preparation enqueue rather than completion, the recorded values are a combined
+> preparation-completion plus critical-work diagnostic, not kernel-only latency. They remain useful
+> relative evidence for the tested SM configurations; new qualified comparisons use the complete
+> `t2 - t1` Critical Host Path and immutable run provenance.
+
 Measured 2026-07-28 01:31–02:36 on the T7000 dGPU (RTX PRO 6000, 188 SMs). This closes the
 question left open by `green_context_sm_sweep.md`:
 
@@ -43,7 +49,7 @@ For contrast, the abandoned first attempt at A2 used ~17 samples and a 40 s sett
 penalties of 2.45× / 0.82× / 0.40× / 0.87× / 1.02× — non-monotonic, unrankable. The difference is
 entirely method.
 
-## Results — critical compute (tf → t2), ms
+## Historical results — asynchronous composite (tf → t2), ms
 
 p50 / p99, range over the two runs of each cell.
 

@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
+#include <utility>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -14,16 +16,12 @@
 
 #include <gxf/std/tensor.hpp>
 
+#include "common/synthetic_contract.hpp"
+#include "common/timestamp_contract.hpp"
+
 namespace determinism_lab {
 
 namespace {
-
-constexpr int64_t kNsPerSecond = 1000000000LL;
-
-// The largest payload a single UDP datagram can carry: 65535 minus the 8-byte UDP header and the
-// 20-byte IPv4 header. A hard protocol ceiling, not a choice -- so a whole-frame UDP send is
-// impossible for any frame worth measuring, and the chunk size is clamped against it at start().
-constexpr int64_t kMaxUdpPayload = 65507;
 
 // Marks a datagram as ours, so a stray packet on the port is dropped rather than parsed as a
 // frame header full of nonsense timestamps.
@@ -36,32 +34,47 @@ struct SimPacketHeader {
     uint32_t chunk_count;
     uint32_t payload_bytes;
     uint64_t frame_index;
-    int64_t t0_ns; // scheduled frame instant, host clock
-    int64_t tm_ns; // producer finished the payload, host clock
+    int64_t t0_ns; // scheduled frame instant, host CLOCK_MONOTONIC
+    int64_t tm_ns; // producer finished the payload, host CLOCK_MONOTONIC
 };
 #pragma pack(pop)
+static_assert(sizeof(SimPacketHeader) == kSimPacketHeaderBytes,
+    "synthetic contract header size must match the on-wire packet header");
 
-inline int64_t now_ns()
+bool valid_packet_header(const SimPacketHeader& h, int64_t frame_bytes, int64_t chunk_bytes,
+    uint32_t expected_chunks, uint32_t& expected_payload)
 {
-    struct timespec ts {};
-    // CLOCK_REALTIME, not MONOTONIC: t1/tf/t2 are all stamped from REALTIME elsewhere, and a span
-    // between two different clocks is not a span at all.
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * kNsPerSecond + static_cast<int64_t>(ts.tv_nsec);
+    if (h.magic != kSimPacketMagic || h.chunk_count != expected_chunks
+        || !valid_sim_packet_fields(frame_bytes, chunk_bytes, h.chunk_index, h.chunk_count,
+            h.payload_bytes, h.t0_ns, h.tm_ns)) {
+        return false;
+    }
+    const int64_t offset = static_cast<int64_t>(h.chunk_index) * chunk_bytes;
+    if (offset < 0 || offset >= frame_bytes) {
+        return false;
+    }
+    expected_payload = static_cast<uint32_t>(
+        std::min<int64_t>(chunk_bytes, frame_bytes - offset));
+    return h.payload_bytes == expected_payload;
+}
+
+inline int64_t monotonic_now_ns()
+{
+    return read_clock_ns(CLOCK_MONOTONIC, "SyntheticCaptureOp");
 }
 
 void sleep_until_ns(int64_t when_ns)
 {
-    if (when_ns <= now_ns()) {
+    if (when_ns <= monotonic_now_ns()) {
         return;
     }
     struct timespec ts {};
-    ts.tv_sec = static_cast<time_t>(when_ns / kNsPerSecond);
-    ts.tv_nsec = static_cast<long>(when_ns % kNsPerSecond);
+    ts.tv_sec = static_cast<time_t>(when_ns / kNanosecondsPerSecond);
+    ts.tv_nsec = static_cast<long>(when_ns % kNanosecondsPerSecond);
     // Absolute deadline rather than a relative sleep: a relative one accumulates every wake-up's
     // overshoot into the frame rate, so the stream would drift slower than requested and the
     // "sensor" would be running at a rate nobody asked for.
-    while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
     }
 }
 
@@ -176,6 +189,9 @@ void SyntheticCaptureOp::setup(holoscan::OperatorSpec& spec)
         "Payload per datagram/write for udp/tcp. 0 or >= frame size sends the whole frame in one "
         "piece; 1472 is the largest that fits a 1500-byte Ethernet MTU unfragmented.",
         static_cast<int64_t>(8192));
+    spec.param(allocator_, "allocator", "Allocator",
+        "Device allocator whose ownership follows each emitted entity",
+        std::shared_ptr<holoscan::Allocator> {});
     // Optional (K3): the fill kernel is on the critical branch, so it must be bindable to the
     // green-context SM partition like every other operator there. Default null => a stream from
     // the default pool, exactly as before.
@@ -190,15 +206,15 @@ void SyntheticCaptureOp::start()
         throw std::runtime_error("SyntheticCaptureOp: unknown transport '" + transport_name_.get()
             + "'; expected memory | pcie | udp | tcp");
     }
-    if (width_.get() <= 0 || height_.get() <= 0) {
-        throw std::runtime_error("SyntheticCaptureOp: width and height must be positive");
-    }
-    if (fps_.get() <= 0.0F) {
+    if (!std::isfinite(fps_.get()) || fps_.get() <= 0.0F) {
         throw std::runtime_error("SyntheticCaptureOp: fps must be positive");
     }
 
-    frame_bytes_ = static_cast<int64_t>(width_.get()) * height_.get() * 4; // RGBA8888
-    period_ns_ = static_cast<int64_t>(kNsPerSecond / static_cast<double>(fps_.get()));
+    const SyntheticGeometry geometry
+        = resolve_synthetic_geometry(width_.get(), height_.get(), 0);
+    frame_bytes_ = geometry.frame_bytes; // RGBA8888
+    period_ns_
+        = static_cast<int64_t>(kNanosecondsPerSecond / static_cast<double>(fps_.get()));
 
     // ONE PIECE is the natural meaning of both 0 and "bigger than the frame", so both resolve to
     // the frame size and the loop below then runs exactly once. Making that explicit here rather
@@ -210,21 +226,20 @@ void SyntheticCaptureOp::start()
     // what it is doing instead.
     {
         const int64_t want = chunk_bytes_.get();
-        wire_chunk_ = (want <= 0 || want > frame_bytes_) ? frame_bytes_ : want;
+        wire_chunk_ = effective_sim_chunk_bytes(transport_name_.get(), frame_bytes_, want);
         if (transport_ == SimTransport::kUdp) {
-            const int64_t max_dgram = kMaxUdpPayload - static_cast<int64_t>(sizeof(SimPacketHeader));
-            if (wire_chunk_ > max_dgram) {
+            const int64_t one_piece
+                = (want <= 0 || want >= frame_bytes_) ? frame_bytes_ : want;
+            if (wire_chunk_ < one_piece) {
                 HOLOSCAN_LOG_INFO(
                     "synthetic capture: udp chunk {} exceeds the {}-byte datagram limit; using {}",
-                    wire_chunk_, kMaxUdpPayload, max_dgram);
-                wire_chunk_ = max_dgram;
+                    one_piece, kSimMaxUdpPayload, wire_chunk_);
             }
         }
     }
 
-    for (int i = 0; i < kRingSize; ++i) {
-        cuda_check(cudaMalloc(&device_ring_[i], static_cast<size_t>(frame_bytes_)),
-            "cudaMalloc(SyntheticCaptureOp frame ring)");
+    if (!allocator_.has_value() || !allocator_.get()) {
+        throw std::runtime_error("SyntheticCaptureOp: a device allocator is required");
     }
     if (transport_ != SimTransport::kMemory) {
         // Pinned, not pageable: a pageable H2D copy is staged through a driver bounce buffer, so
@@ -244,6 +259,8 @@ void SyntheticCaptureOp::start()
     next_due_ns_ = 0;
     frame_index_ = 0;
     dropped_ = 0;
+    have_last_received_frame_ = false;
+    last_received_frame_ = 0;
     stream_ = nullptr; // re-acquired on the first tick; the pool is not live yet in start()
     HOLOSCAN_LOG_INFO("synthetic capture: {}x{} RGBA ({} bytes/frame) @{} fps over {}",
         width_.get(), height_.get(), frame_bytes_, fps_.get(), sim_transport_name(transport_));
@@ -255,12 +272,6 @@ void SyntheticCaptureOp::stop()
     close_sockets();
     if (sender_.joinable()) {
         sender_.join();
-    }
-    for (int i = 0; i < kRingSize; ++i) {
-        if (device_ring_[i]) {
-            cudaFree(device_ring_[i]);
-            device_ring_[i] = nullptr;
-        }
     }
     if (host_staging_) {
         cudaFreeHost(host_staging_);
@@ -379,19 +390,20 @@ void SyntheticCaptureOp::open_sockets()
 void SyntheticCaptureOp::close_sockets()
 {
     // Shut the read side down first so a compute() blocked in recv() returns instead of waiting
-    // for a sender that is about to stop.
-    if (recv_fd_ >= 0) {
-        ::shutdown(recv_fd_, SHUT_RDWR);
-        ::close(recv_fd_);
-        recv_fd_ = -1;
+    // for a sender that is about to stop. Move every descriptor to a local and invalidate the
+    // member BEFORE close(): a concurrent teardown can then never close a newly reused fd.
+    const int recv_fd = std::exchange(recv_fd_, -1);
+    const int send_fd = std::exchange(send_fd_, -1);
+    const int listen_fd = std::exchange(listen_fd_, -1);
+    if (recv_fd >= 0) {
+        ::shutdown(recv_fd, SHUT_RDWR);
+        ::close(recv_fd);
     }
-    if (send_fd_ >= 0) {
-        ::close(send_fd_);
-        send_fd_ = -1;
+    if (send_fd >= 0 && send_fd != recv_fd) {
+        ::close(send_fd);
     }
-    if (listen_fd_ >= 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    if (listen_fd >= 0 && listen_fd != recv_fd && listen_fd != send_fd) {
+        ::close(listen_fd);
     }
 }
 
@@ -402,10 +414,10 @@ void SyntheticCaptureOp::sender_loop()
     // while UDP chunked; the chunk size is an axis for both, so both honour it and TCP simply
     // treats it as a write size rather than a message boundary.
     const int64_t chunk = wire_chunk_;
-    const uint32_t chunk_count = static_cast<uint32_t>((frame_bytes_ + chunk - 1) / chunk);
+    const uint32_t chunk_count = sim_chunk_count(frame_bytes_, chunk);
     std::vector<uint8_t> packet(sizeof(SimPacketHeader) + static_cast<size_t>(chunk));
 
-    int64_t due = now_ns();
+    int64_t due = monotonic_now_ns();
     uint64_t index = 0;
     while (!stop_.load()) {
         const int64_t t0 = due;
@@ -414,7 +426,7 @@ void SyntheticCaptureOp::sender_loop()
             break;
         }
         fill_host_pattern(send_buffer_.data(), frame_bytes_, static_cast<uint32_t>(index));
-        const int64_t tm = now_ns();
+        const int64_t tm = monotonic_now_ns();
 
         bool ok = true;
         for (uint32_t c = 0; c < chunk_count && ok; ++c) {
@@ -448,7 +460,7 @@ void SyntheticCaptureOp::sender_loop()
 
         ++index;
         due += period_ns_;
-        const int64_t after = now_ns();
+        const int64_t after = monotonic_now_ns();
         if (due < after - period_ns_) {
             due = after; // more than a full period behind: resync rather than spiral
         }
@@ -458,6 +470,7 @@ void SyntheticCaptureOp::sender_loop()
 bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t& frame_index)
 {
     std::vector<uint8_t> packet(sizeof(SimPacketHeader) + static_cast<size_t>(wire_chunk_));
+    const uint32_t expected_chunks = sim_chunk_count(frame_bytes_, wire_chunk_);
 
     if (transport_ == SimTransport::kTcp) {
         // REASSEMBLES, like the UDP path below. It used to require one header carrying the whole
@@ -471,30 +484,58 @@ bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t&
         // Simpler than UDP because TCP is reliable and ordered: the chunks cannot arrive out of
         // order or go missing, so there is nothing to detect and no partial frame to abandon. Read
         // them in sequence until the last one lands.
-        uint32_t have = 0;
-        uint32_t want = 0;
-        do {
+        uint64_t current_frame = 0;
+        int64_t current_t0 = 0;
+        int64_t current_tm = 0;
+        int64_t received_bytes = 0;
+        for (uint32_t expected_index = 0; expected_index < expected_chunks; ++expected_index) {
             SimPacketHeader h {};
-            if (!read_exactly(recv_fd_, &h, sizeof(h)) || h.magic != kSimPacketMagic) {
-                return false;
+            if (!read_exactly(recv_fd_, &h, sizeof(h))) {
+                if (stop_.load()) {
+                    return false;
+                }
+                throw std::runtime_error(
+                    "SyntheticCaptureOp: TCP stream ended in a frame header");
+            }
+            uint32_t expected_payload = 0;
+            if (!valid_packet_header(
+                    h, frame_bytes_, wire_chunk_, expected_chunks, expected_payload)
+                || h.chunk_index != expected_index) {
+                // TCP cannot be resynchronised after trusting a corrupt length/header. Continuing
+                // would parse payload bytes as the next header and eventually emit mixed data.
+                throw std::runtime_error(
+                    "SyntheticCaptureOp: malformed or out-of-order TCP frame header");
+            }
+            if (expected_index == 0) {
+                if (have_last_received_frame_ && h.frame_index <= last_received_frame_) {
+                    throw std::runtime_error("SyntheticCaptureOp: stale TCP frame index");
+                }
+                current_frame = h.frame_index;
+                current_t0 = h.t0_ns;
+                current_tm = h.tm_ns;
+            } else if (h.frame_index != current_frame || h.t0_ns != current_t0
+                || h.tm_ns != current_tm) {
+                throw std::runtime_error(
+                    "SyntheticCaptureOp: TCP chunks disagree on frame identity or timestamps");
             }
             const int64_t offset = static_cast<int64_t>(h.chunk_index) * wire_chunk_;
-            // Bounds-checked against the buffer we are about to write into, not against what the
-            // sender claims. This length arrives over a socket, and host_staging_ is a fixed
-            // frame-sized allocation.
-            if (offset < 0 || h.payload_bytes > wire_chunk_
-                || offset + static_cast<int64_t>(h.payload_bytes) > frame_bytes_) {
-                return false;
-            }
             if (!read_exactly(recv_fd_, host_staging_ + offset, h.payload_bytes)) {
-                return false;
+                if (stop_.load()) {
+                    return false;
+                }
+                throw std::runtime_error(
+                    "SyntheticCaptureOp: TCP stream ended in a frame payload");
             }
-            t0_ns = h.t0_ns;
-            tm_ns = h.tm_ns;
-            frame_index = h.frame_index;
-            want = h.chunk_count;
-            ++have;
-        } while (have < want);
+            received_bytes += h.payload_bytes;
+        }
+        if (received_bytes != frame_bytes_) {
+            throw std::runtime_error("SyntheticCaptureOp: incomplete TCP frame");
+        }
+        t0_ns = current_t0;
+        tm_ns = current_tm;
+        frame_index = current_frame;
+        last_received_frame_ = current_frame;
+        have_last_received_frame_ = true;
         return true;
     }
 
@@ -503,10 +544,15 @@ bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t&
     // together, which is the same rule the run_id guard applies to benchmark captures.
     uint64_t current = 0;
     uint32_t have = 0;
-    uint32_t want = 0;
     bool started = false;
+    int64_t current_t0 = 0;
+    int64_t current_tm = 0;
+    int64_t received_bytes = 0;
+    std::vector<bool> seen(expected_chunks, false);
     while (true) {
-        const ssize_t got = ::recv(recv_fd_, packet.data(), packet.size(), 0);
+        // MSG_TRUNC returns the real datagram size even when it exceeds our buffer. Without it,
+        // an oversized packet could look exactly like a valid packet truncated to wire_chunk_.
+        const ssize_t got = ::recv(recv_fd_, packet.data(), packet.size(), MSG_TRUNC);
         if (got < 0) {
             if (errno == EINTR) {
                 continue;
@@ -521,24 +567,65 @@ bool SyntheticCaptureOp::receive_frame(int64_t& t0_ns, int64_t& tm_ns, uint64_t&
         if (h.magic != kSimPacketMagic) {
             continue; // not ours
         }
+        uint32_t expected_payload = 0;
+        const bool header_valid = valid_packet_header(
+            h, frame_bytes_, wire_chunk_, expected_chunks, expected_payload);
+        const bool length_valid = got == static_cast<ssize_t>(sizeof(h) + h.payload_bytes)
+            && got <= static_cast<ssize_t>(packet.size());
+        if (!header_valid || !length_valid) {
+            if (started && h.frame_index == current) {
+                ++dropped_;
+                started = false; // never complete a frame after one of its chunks was malformed
+                have = 0;
+                received_bytes = 0;
+                std::fill(seen.begin(), seen.end(), false);
+            }
+            continue;
+        }
+        if (have_last_received_frame_ && h.frame_index <= last_received_frame_) {
+            continue; // delayed duplicate/stale datagram from a frame already emitted
+        }
         if (!started || h.frame_index != current) {
-            if (started) {
+            if (started && h.frame_index < current) {
+                continue; // stale relative to the newer frame currently being assembled
+            }
+            if (started && have != expected_chunks) {
                 ++dropped_; // the previous frame never completed
             }
             started = true;
             current = h.frame_index;
             have = 0;
-            want = h.chunk_count;
-            t0_ns = h.t0_ns;
-            tm_ns = h.tm_ns;
-            frame_index = h.frame_index;
+            received_bytes = 0;
+            current_t0 = h.t0_ns;
+            current_tm = h.tm_ns;
+            std::fill(seen.begin(), seen.end(), false);
+        } else if (h.t0_ns != current_t0 || h.tm_ns != current_tm) {
+            ++dropped_;
+            started = false; // same frame id with conflicting provenance is not recoverable
+            have = 0;
+            received_bytes = 0;
+            std::fill(seen.begin(), seen.end(), false);
+            continue;
+        }
+        if (seen[h.chunk_index]) {
+            continue; // duplicate detected; do not double-count it toward completion
         }
         const int64_t offset = static_cast<int64_t>(h.chunk_index) * wire_chunk_;
-        if (offset + h.payload_bytes <= frame_bytes_) {
-            std::memcpy(host_staging_ + offset, packet.data() + sizeof(h), h.payload_bytes);
-            ++have;
-        }
-        if (have == want) {
+        std::memcpy(host_staging_ + offset, packet.data() + sizeof(h), h.payload_bytes);
+        seen[h.chunk_index] = true;
+        ++have;
+        received_bytes += h.payload_bytes;
+        if (have == expected_chunks) {
+            if (received_bytes != frame_bytes_) {
+                ++dropped_;
+                started = false;
+                continue;
+            }
+            t0_ns = current_t0;
+            tm_ns = current_tm;
+            frame_index = current;
+            last_received_frame_ = current;
+            have_last_received_frame_ = true;
             return true;
         }
     }
@@ -568,8 +655,24 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
     }
     const cudaStream_t stream = stream_;
 
-    uint8_t* frame = device_ring_[ring_index_];
-    ring_index_ = (ring_index_ + 1) % kRingSize;
+    // Allocate through the graph resource and transfer that ownership into the tensor's release
+    // callback below. BlockMemoryPool will not hand this block out again until the final entity
+    // reference releases it. Exhaustion therefore fails closed instead of overwriting an
+    // in-flight frame, which the old modulo ring + no-op tensor deleter could do under backlog.
+    auto allocator = allocator_.get();
+    auto* raw = static_cast<nvidia::byte*>(allocator->allocate(
+        static_cast<uint64_t>(frame_bytes_), holoscan::MemoryStorageType::kDevice));
+    if (raw == nullptr) {
+        throw std::runtime_error(
+            "SyntheticCaptureOp: output pool exhausted; refusing to overwrite an in-flight frame");
+    }
+    auto owned_frame = std::shared_ptr<nvidia::byte>(raw,
+        [allocator](nvidia::byte* pointer) {
+            if (pointer != nullptr) {
+                allocator->free(pointer);
+            }
+        });
+    auto* frame = reinterpret_cast<uint8_t*>(owned_frame.get());
 
     int64_t t0_ns = 0;
     int64_t tm_ns = 0;
@@ -580,7 +683,7 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
         // t0 is the SCHEDULED instant, taken BEFORE the sleep. Stamping it after waking would hide
         // every scheduling delay inside the source and photon->memory would measure nothing.
         if (next_due_ns_ == 0) {
-            next_due_ns_ = now_ns();
+            next_due_ns_ = monotonic_now_ns();
         }
         t0_ns = next_due_ns_;
         sleep_until_ns(t0_ns);
@@ -591,18 +694,18 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
         // Generation and arrival coincide: the frame was written straight into device memory, so
         // there is no transport leg at all. That zero is the point of this mode -- it is the floor
         // the other three are measured against.
-        tm_ns = now_ns();
+        tm_ns = monotonic_now_ns();
         index = frame_index_;
         break;
     }
     case SimTransport::kPcie: {
         if (next_due_ns_ == 0) {
-            next_due_ns_ = now_ns();
+            next_due_ns_ = monotonic_now_ns();
         }
         t0_ns = next_due_ns_;
         sleep_until_ns(t0_ns);
         fill_host_pattern(host_staging_, frame_bytes_, static_cast<uint32_t>(frame_index_));
-        tm_ns = now_ns(); // readout complete: the frame exists in host memory
+        tm_ns = monotonic_now_ns(); // readout complete: the frame exists in host memory
         cuda_check(cudaMemcpyAsync(frame, host_staging_, static_cast<size_t>(frame_bytes_),
                        cudaMemcpyHostToDevice, stream),
             "cudaMemcpyAsync(synthetic H2D)");
@@ -628,7 +731,7 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
     }
     }
 
-    const int64_t t1_ns = now_ns();
+    const int64_t source_observed_ns = monotonic_now_ns();
 
     // Advance the schedule for the transports that own it here. Falling behind is left VISIBLE as
     // a growing t1 - t0 -- that is the honest signal that this machine cannot generate at the rate
@@ -636,24 +739,22 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
     // measuring its own backlog (the failure mode the HSB's egress buffer taught us to watch for).
     if (transport_ == SimTransport::kMemory || transport_ == SimTransport::kPcie) {
         next_due_ns_ += period_ns_;
-        if (next_due_ns_ < t1_ns - period_ns_) {
+        if (next_due_ns_ < source_observed_ns - period_ns_) {
             ++dropped_;
-            next_due_ns_ = t1_ns;
+            next_due_ns_ = source_observed_ns;
         }
     }
     ++frame_index_;
 
-    // The same four metadata keys every other front-end publishes, read by InstrumentationOp. The
-    // difference is that all four come from ONE clock here, which is what makes photon->memory a
-    // trustworthy absolute number on this path and on no other.
+    // Keep source timing in CLOCK_MONOTONIC until ArrivalStampOp observes this entity. That op
+    // creates one realtime/monotonic t1 anchor and projects t0/tm onto it, preserving the existing
+    // epoch wire fields without making any duration vulnerable to a wall-clock step.
     if (auto meta = metadata()) {
-        meta->set("timestamp_s", static_cast<int64_t>(t0_ns / kNsPerSecond)); // t0
-        meta->set("timestamp_ns", static_cast<int64_t>(t0_ns % kNsPerSecond));
-        meta->set("metadata_s", static_cast<int64_t>(tm_ns / kNsPerSecond)); // tm
-        meta->set("metadata_ns", static_cast<int64_t>(tm_ns % kNsPerSecond));
-        meta->set("received_s", static_cast<int64_t>(t1_ns / kNsPerSecond)); // t1
-        meta->set("received_ns", static_cast<int64_t>(t1_ns % kNsPerSecond));
+        meta->set(kSyntheticT0MonotonicMetadata, t0_ns);
+        meta->set(kSyntheticTmMonotonicMetadata, tm_ns);
         meta->set("frame_number", static_cast<int64_t>(index));
+    } else {
+        throw std::runtime_error("SyntheticCaptureOp: metadata dictionary is unavailable");
     }
 
     auto out_message = nvidia::gxf::Entity::New(context.context());
@@ -667,12 +768,13 @@ void SyntheticCaptureOp::compute(holoscan::InputContext& /*op_input*/,
     const nvidia::gxf::Shape shape { height_.get(), width_.get(), 4 };
     const auto element_type = nvidia::gxf::PrimitiveType::kUnsigned8;
     const uint64_t element_size = nvidia::gxf::PrimitiveTypeSize(element_type);
-    // wrapMemory with a no-op deleter: the ring owns these buffers and stop() frees them. A real
-    // deleter here would hand the ring's memory to GXF and free it twice.
     if (!gxf_tensor.value()->wrapMemory(shape, element_type, element_size,
             nvidia::gxf::ComputeTrivialStrides(shape, element_size),
             nvidia::gxf::MemoryStorageType::kDevice, frame,
-            [](void*) { return nvidia::gxf::Success; })) {
+            [owned_frame](void*) mutable {
+                owned_frame.reset();
+                return nvidia::gxf::Success;
+            })) {
         throw std::runtime_error("SyntheticCaptureOp: failed to wrap output memory");
     }
 

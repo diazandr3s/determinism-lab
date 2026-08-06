@@ -24,12 +24,10 @@ namespace {
      * out. Poll offset-from-master until it stays small, so t0 and the host clock genuinely share
      * a time domain before anything is measured.
      *
-     * Returns false rather than throwing on timeout: a bridge that is merely SLOW to converge
-     * still produces usable frames, and refusing to run would be a worse answer than running with
-     * a warning. A bridge with no master at all is a different case and is rejected in
-     * establish_ptp() below.
+     * Returns the final verified offset. A timeout throws: frames may still arrive without a
+     * converged clock, but cross-clock latency from those frames is not a qualified measurement.
      */
-    bool wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
+    int32_t wait_for_ptp_convergence(const std::shared_ptr<hololink::Hololink>& hololink,
         int32_t threshold_ns = 10000, int required_consecutive = 6, double timeout_s = 180.0)
     {
         const auto deadline
@@ -38,19 +36,26 @@ namespace {
         while (consecutive < required_consecutive) {
             const auto offset_ns
                 = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-            consecutive = (std::abs(offset_ns) < threshold_ns) ? consecutive + 1 : 0;
+            const int64_t magnitude = std::abs(static_cast<int64_t>(offset_ns));
+            // On this bitstream an all-zero OFM register accompanies "no master". A live servo
+            // dithers around zero; it does not return a static zero across the verification set.
+            consecutive
+                = (offset_ns != 0 && magnitude < threshold_ns) ? consecutive + 1 : 0;
             if (std::chrono::steady_clock::now() > deadline) {
-                std::cerr << "PTP offset-from-master did not converge below " << threshold_ns
-                          << " ns within " << timeout_s << " s (last: " << offset_ns
-                          << " ns); photon->memory numbers will be offset." << std::endl;
-                return false;
+                throw std::runtime_error("PTP offset-from-master did not converge below "
+                    + std::to_string(threshold_ns) + " ns within " + std::to_string(timeout_s)
+                    + " s (last: " + std::to_string(offset_ns)
+                    + " ns); refusing an unqualified cross-clock run");
+            }
+            if (consecutive == required_consecutive) {
+                return offset_ns;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
-        return true;
+        throw std::runtime_error("PTP convergence verifier reached an impossible state");
     }
 
-    void establish_ptp(const std::shared_ptr<hololink::Hololink>& hololink)
+    int32_t establish_ptp(const std::shared_ptr<hololink::Hololink>& hololink)
     {
         std::cout << "Waiting for PTP sync." << std::endl;
         if (!hololink->ptp_synchronize()) {
@@ -78,7 +83,7 @@ namespace {
             // Requiring a NON-ZERO offset costs nothing real and closes the hole.
             //
             // 100 us is far looser than the 10 us we converge to, but decisively "not garbage".
-            if (offset_ns != 0 && std::abs(offset_ns) < 100000) {
+            if (offset_ns != 0 && std::abs(static_cast<int64_t>(offset_ns)) < 100000) {
                 std::cout << "PTP_SYNC_STAT is clear, but offset-from-master is " << offset_ns
                           << " ns -- the clock is tracking; continuing." << std::endl;
             } else {
@@ -87,8 +92,20 @@ namespace {
             }
         }
         std::cout << "PTP sync messages seen; waiting for offset convergence." << std::endl;
-        wait_for_ptp_convergence(hololink);
-        std::cout << "PTP converged." << std::endl;
+        const int32_t offset_ns = wait_for_ptp_convergence(hololink);
+        std::cout << "PTP converged (start offset " << offset_ns << " ns)." << std::endl;
+        return offset_ns;
+    }
+
+    int32_t verify_warm_ptp(const std::shared_ptr<hololink::Hololink>& hololink)
+    {
+        std::cout << "Skipping FPGA reset; verifying retained PTP lock." << std::endl;
+        // Fast but not single-sample: require three sub-10-us non-zero observations. This adds
+        // about one second to a warm restart and closes the old assumption that the previous
+        // run's lock necessarily survived until this one.
+        const int32_t offset_ns = wait_for_ptp_convergence(hololink, 10000, 3, 5.0);
+        std::cout << "Warm PTP lock verified (start offset " << offset_ns << " ns)." << std::endl;
+        return offset_ns;
     }
 
 } // namespace
@@ -100,6 +117,9 @@ struct BridgeSession::Impl {
     int cuda_device_ordinal = 0;
     bool context_retained = false;
     bool stopped = false;
+    bool ptp_locked = false;
+    bool warm_start = false;
+    int32_t ptp_offset_ns = 0;
 
     hololink::Metadata channel_metadata;
     std::unique_ptr<hololink::DataChannel> channel;
@@ -137,6 +157,12 @@ std::shared_ptr<hololink::Hololink> BridgeSession::hololink() const
 {
     return impl_->hololink_device;
 }
+
+bool BridgeSession::ptp_locked() const { return impl_->ptp_locked; }
+
+bool BridgeSession::warm_start() const { return impl_->warm_start; }
+
+int32_t BridgeSession::ptp_offset_ns() const { return impl_->ptp_offset_ns; }
 
 void BridgeSession::stop()
 {
@@ -186,10 +212,12 @@ std::unique_ptr<BridgeSession> bring_up_bridge(const BridgeOptions& opts)
     if (!opts.skip_reset) {
         // reset() drops the PTP lock, so establishing it has to follow rather than precede.
         s.hololink_device->reset();
-        establish_ptp(s.hololink_device);
+        s.ptp_offset_ns = establish_ptp(s.hololink_device);
     } else {
-        std::cout << "Skipping reset (fast restart); assuming PTP already converged." << std::endl;
+        s.ptp_offset_ns = verify_warm_ptp(s.hololink_device);
+        s.warm_start = true;
     }
+    s.ptp_locked = true;
 
     // Sensor configuration, mirroring hololink's examples/imx274_player.cpp. set_mode() also
     // fixes get_width()/get_height()/csi_length(), which HsbSource reads when it builds the graph.

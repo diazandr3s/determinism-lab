@@ -1,11 +1,11 @@
 /*
- * ArrivalStampOp: stamps the host receive time (t1) into the frame metadata as
- * soon as a frame enters the pipeline, then passes the frame through unchanged.
+ * ArrivalStampOp: stamps the application-observed post-receiver boundary (t1) into frame metadata
+ * and passes the frame through unchanged.
  *
- * This is the V4L2/USB analogue of the HSB path's RoceReceiverOp, which records
- * a "received" timestamp in metadata. A stock Holoscan V4L2VideoCaptureOp does
- * not stamp a receive time, so this tiny pass-through op provides t1 for the
- * Benchmark (InstrumentationOp) to compute the compute-path latency t2 - t1.
+ * It is deliberately used after every receiver, including HSB. Vendor `received_*` semantics are
+ * not part of this benchmark contract; this op overwrites those keys with a timestamp whose
+ * location is visible in our graph. It also records the paired CLOCK_MONOTONIC anchor used for
+ * every host-only duration.
  *
  * Part of the Determinism Lab "critical" branch (Act 1 demo).
  */
@@ -30,6 +30,7 @@ public:
         holoscan::ExecutionContext& context) override;
 
 private:
+    // Used only when the source did not provide a stable frame number (for example V4L2).
     int64_t frame_count_ = 0;
 };
 

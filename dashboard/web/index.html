@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="determinism-token" content="__SESSION_TOKEN__" />
 <title>Determinism Lab</title>
-<link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css" />
+<link rel="stylesheet" href="vendor/uplot/uPlot.min.css" />
   <link rel="stylesheet" href="css/dashboard.css">
 </head>
 <body>
@@ -77,7 +78,8 @@
      easy to miss while looking at the control you had just set. -->
 <div id="toasts"></div>
 
-<script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
+<script src="vendor/uplot/uPlot.iife.min.js"></script>
+  <script src="js/catalog.generated.js"></script>
   <script src="js/core.js"></script>
   <script src="js/charts.js"></script>
   <script src="js/pane.js"></script>

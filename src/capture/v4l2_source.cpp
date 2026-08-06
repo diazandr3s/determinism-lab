@@ -5,10 +5,9 @@
  * Shape: V4L2VideoCaptureOp -> ArrivalStampOp (t1) -> FormatConverterOp (RGBA8888).
  *
  * There is no demosaic here and no CSI unpack: the capture op already hands back RGBA. So
- * "frame preparation" on this platform is the format conversion alone, which is genuinely
- * cheaper than the HSB path's unpack + optical-black + demosaic. That asymmetry is real and
- * worth showing rather than hiding -- it is why the Spark's prep span is ~1 ms where the HSB
- * hosts' is longer.
+ * preparation work on this platform is the format conversion alone, while HSB queues unpack,
+ * optical-black correction and demosaic. The t1->tf metric ends at asynchronous enqueue, so it
+ * exposes host hand-off differences but does not by itself measure completed GPU preparation.
  *
  * NOTE ON t1: the webcam gives no hardware timestamp, so ArrivalStampOp stamps t1 on the host
  * as the frame lands. There is no t0 at all, which is why photon->memory is legitimately

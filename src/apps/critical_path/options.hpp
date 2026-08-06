@@ -32,10 +32,12 @@ namespace determinism_lab {
 // Config for the per-run metrics file (the dashboard pulls it over SSH).
 struct MetricsConfig {
     std::string metrics_dir;  // empty => stream disabled
-    std::string metrics_file; // computed: <dir>/run_<ts>_host<N>.bin
-    int64_t host_id = 1;      // 1=t7000 2=mini 3=spark
+    std::string metrics_file; // computed: <dir>/run_<ts>_<uuid>_host<N>.bin
+    int64_t host_id = 1;      // opaque wire slot 1..255; never a physical device identity
+    std::string device_uuid;  // stable target identity supplied by the launcher
     int64_t source = 3;       // 0=usb 1=linux 2=coe 3=roce
     int64_t gpu_target = 2;   // 0=n/a 1=igpu 2=dgpu
+    std::string expected_gpu_target = "auto"; // assertion only; the live CUDA probe is recorded
     int64_t knobs = 0;        // KnobBit bitmask
     bool result_sync = true;  // block on D2H so t2=result-on-host (--no-result-sync to skip)
 };
@@ -61,11 +63,9 @@ struct WorkloadConfig {
     //   dynamic engine + false -> "Input tensor preprocessed has rank: 3, Model expects rank 4"
     //   static engine  + true  -> setInputShape "engineDims.nbDims == dims.nbDims" check fails
     //
-    // DA3 exports a dynamic graph (one engine serves every ai_input_size), so true is right for
-    // the T7000/Mini. The Spark still runs a STATIC DAv2 ViT-S engine built at a fixed 518, and
-    // when dynamic_input_dims was introduced for DA3 it silently broke that host's AI branch --
-    // the engine loaded fine and then every inference died. run_app.sh sets this next to the
-    // engine it picks, because the two choices are really one choice.
+    // DA3 exports a dynamic graph (one engine serves every ai_input_size), so true is the normal
+    // field default. A fixed-shape engine still requires --static-engine and an exactly matching
+    // input size; run_app.sh keeps those two choices together.
     bool dynamic_input_dims = true;
 };
 
@@ -131,9 +131,21 @@ struct Options {
     bool enable_load = false;
     bool show_camera = false;
     bool show_depth = false;
+    bool validate_only = false; // launcher preflight: validate without touching capture hardware
     // Depth Anything V3 SMALL: Apache-2.0, and its ONNX export is genuinely dynamic-shape, so a
     // single engine covers every --ai-input-size. (DA2 needed one static engine per size.)
     std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
+    std::string engine_sha256;
+    // Stable catalog identity. Never derive benchmark identity from a filename: operators may
+    // install engines under arbitrary paths, while results still need an exact comparable model.
+    std::string ai_model;
+    std::string git_revision = "unknown";
+    bool git_dirty = false;
+    std::string deployment_manifest_sha256;
+    std::string binary_sha256;
+    std::string image_id;
+    bool cuda_mps_requested = false;
+    bool cuda_mps_active = false;
     WorkloadConfig workload;
     MetricsConfig metrics;
 
@@ -143,8 +155,8 @@ struct Options {
     // transaction per second is exactly the kind of thing that quietly widens a tail and gets
     // blamed on something else.
     bool ptp_monitor = false;
-    // Step the sensor gain periodically and record when, so the frame the change ARRIVES in gives
-    // true end-to-end latency -- independent of every timestamp.
+    // Step the sensor gain periodically and record the host write time. The first detected pixel
+    // response gives an independent physical-response bound, not exact photon-to-memory latency.
     bool latency_probe = false;
 
     // ---- scheduler ---------------------------------------------------------------------------
@@ -152,11 +164,12 @@ struct Options {
     int scheduler_workers = 3; // EBS worker_thread_number; 1 = single-thread chain
 
     // ---- determinism knobs (Stage E), each independently toggleable at runtime ----------------
-    // k1 = RT priority + CPU core isolation, k2 = scheduler thread pinning,
-    // k3 = CUDA green context (SM partition), k4 = GPU-resident graph (bonus).
+    // k1 = RT priority, k2 = scheduler thread pinning,
+    // k3 = CUDA green context (SM partition). K4 is intentionally rejected until an
+    // implementation exists: recording an unimplemented knob as active invalidates a run.
     // Defaults for cores/SMs are the risk-spike-validated values for the T7000 dGPU
     // (188 SMs; SM partitions must be multiples of 4). run_app.sh overrides per host.
-    bool knob_k1 = false, knob_k2 = false, knob_k3 = false, knob_k4 = false;
+    bool knob_k1 = false, knob_k2 = false, knob_k3 = false;
     int critical_core = 7, load_core = 9; // isolated cores for the critical vs load workers
     int dispatcher_core = 5;              // EBS dispatcher core (must not be a worker)
     int critical_sms = 16, load_sms = 168; // green-context SM split (dGPU: [16,168])
@@ -180,9 +193,8 @@ enum class ParseOutcome {
 /*
  * Read argv into `out`, then apply the cross-checks that need the whole picture:
  *
- *   - a missing TensorRT engine DISABLES the antagonist rather than killing the app, because the
- *     critical path is the headline measurement and it needs no engine
- *   - --show-depth without --load is dropped (depth comes from the load branch)
+ *   - a missing TensorRT engine fails a requested load run instead of silently changing it
+ *   - --show-depth without --load fails (depth comes from the load branch)
  *   - --source v4l2 forces the transport, so the two flags cannot disagree
  *
  * Diagnostics go to stderr as they are found; the caller only needs the outcome.

@@ -1,5 +1,10 @@
 # The sensor bridge accumulates delivery latency, and only a power cycle clears it
 
+> **Superseded historical hypothesis.** The observed `t1−t0` change is preserved here, but that
+> cross-clock value could not establish delivery latency or bridge buffering. See the current
+> reading order in [`README.md`](README.md) and the resolved two-host clock-domain finding in
+> [`ptp_two_hosts_one_bridge.md`](ptp_two_hosts_one_bridge.md).
+
 Measured 2026-07-28. Zhijin power-cycled the bridge at **11:20** after it had been running for a
 few days. This is what was on either side of that, and what a subsequent soak did and did not
 establish.

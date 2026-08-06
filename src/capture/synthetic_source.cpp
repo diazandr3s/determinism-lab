@@ -5,21 +5,17 @@
 #include <holoscan/operators/format_converter/format_converter.hpp>
 
 #include "common/metrics_wire.hpp"
+#include "common/synthetic_contract.hpp"
+#include "operators/arrival_stamp/arrival_stamp.hpp"
 #include "operators/synthetic_capture/synthetic_capture.hpp"
 
 namespace determinism_lab {
 
 void resolve_sim_geometry(int64_t sim_bytes, int& width, int& height)
 {
-    if (sim_bytes <= 0) {
-        return; // width/height as given
-    }
-    if (width <= 0) {
-        width = 1920;
-    }
-    const int64_t row_bytes = static_cast<int64_t>(width) * 4; // RGBA8888
-    const int64_t rows = (sim_bytes + row_bytes - 1) / row_bytes;
-    height = static_cast<int>(rows > 0 ? rows : 1);
+    const SyntheticGeometry geometry = resolve_synthetic_geometry(width, height, sim_bytes);
+    width = geometry.width;
+    height = geometry.height;
 }
 
 SyntheticSource::SyntheticSource(const CaptureConfig& cfg)
@@ -47,6 +43,12 @@ CaptureGraph SyntheticSource::compose(holoscan::Application& app)
 {
     using namespace holoscan;
 
+    // One block per possible in-flight entity. Ownership is returned by the tensor deleter, not
+    // by a producer-side modulo index, so backlog cannot overwrite a frame still in use.
+    auto generator_pool = app.make_resource<BlockMemoryPool>("synthetic_output_pool",
+        1, // device memory
+        static_cast<uint64_t>(width_) * height_ * 4,
+        cfg_.pool_blocks);
     auto generator = app.make_operator<SyntheticCaptureOp>("synthetic", cfg_.condition,
         Arg("transport", cfg_.sim_transport), Arg("width", static_cast<int32_t>(width_)),
         Arg("height", static_cast<int32_t>(height_)),
@@ -59,7 +61,10 @@ CaptureGraph SyntheticSource::compose(holoscan::Application& app)
         // because that is what consumers downstream of the CONVERTER actually see.
         Arg("tensor_name", std::string("")),
         Arg("port", static_cast<int32_t>(cfg_.sim_port)),
-        Arg("chunk_bytes", static_cast<int64_t>(cfg_.sim_chunk)), cfg_.stream);
+        Arg("chunk_bytes", static_cast<int64_t>(cfg_.sim_chunk)),
+        Arg("allocator", generator_pool), cfg_.stream);
+
+    auto stamp = app.make_operator<ArrivalStampOp>("arrival_stamp");
 
     // The same RGBA8888 passthrough the webcam path uses, for the same two reasons: the critical
     // kernels need a NAMED tensor to get a TensorMap at all, and frame preparation has to be a
@@ -71,14 +76,15 @@ CaptureGraph SyntheticSource::compose(holoscan::Application& app)
         Arg("out_tensor_name", std::string("frame")),
         Arg("pool", app.make_resource<UnboundedAllocator>("sim_fc_pool")), cfg_.stream);
 
-    app.add_flow(generator, format_converter, { { "output", "source_video" } });
+    app.add_flow(generator, stamp, { { "output", "input" } });
+    app.add_flow(stamp, format_converter, { { "output", "source_video" } });
 
     HOLOSCAN_LOG_INFO("capture: {}", description());
 
     // Both attachment points coincide, as on the webcam path: there is one representation of the
     // frame here, so consumers share exactly what the critical path measures.
     return CaptureGraph { format_converter, "tensor", format_converter, "tensor",
-        { generator, format_converter } };
+        { generator, stamp, format_converter } };
 }
 
 int64_t SyntheticSource::wire_bytes() const

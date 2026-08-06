@@ -12,10 +12,41 @@
 # This script runs the exported graph under onnxruntime at several sizes and refuses to build an
 # engine for a model that does not genuinely generalise.
 #
-# Run INSIDE the container on the target host (engines are arch-specific):
-#   ssh <device> 'docker run --rm --gpus all --runtime=nvidia -v ~/determinism-lab:/work \
-#     hololink-demo:2.7.0 bash /work/scripts/build_engine_da3.sh'
+# Prefer `python -m labctl build-engines`: it resolves and passes the immutable image identity.
+# Expert direct invocation must run inside that exact target image with the measured GPU and set
+# DETERMINISM_BUILD_IMAGE_ID=sha256:<64 hex>; an image tag alone is deliberately insufficient.
 set -euo pipefail
+
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+LOCK_FILE="${REPO_ROOT}/catalog/dependency-lock.json"
+CONSTRAINTS="${REPO_ROOT}/scripts/engine-python-constraints.txt"
+DEPENDENCY_LOCK_SHA256=$(sha256sum "$LOCK_FILE" | awk '{print $1}')
+CONSTRAINTS_SHA256=$(sha256sum "$CONSTRAINTS" | awk '{print $1}')
+BUILD_IMAGE_ID="${DETERMINISM_BUILD_IMAGE_ID:-unknown}"
+if [[ ! "$BUILD_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "error: DETERMINISM_BUILD_IMAGE_ID must be the immutable sha256 image ID" >&2
+  echo "Use 'labctl build-engines' so image provenance is resolved automatically." >&2
+  exit 1
+fi
+lock_value() {
+  python3 - "$LOCK_FILE" "$1" <<'PY'
+import json, sys
+value = json.load(open(sys.argv[1], encoding="utf-8"))
+for key in sys.argv[2].split("."):
+    value = value[key]
+print(value)
+PY
+}
+clone_pinned() {
+  local url="$1" revision="$2" destination="$3"
+  git init -q "$destination"
+  git -C "$destination" remote add origin "$url"
+  git -C "$destination" fetch -q --depth 1 origin "$revision"
+  git -C "$destination" checkout -q --detach FETCH_HEAD
+  [ "$(git -C "$destination" rev-parse HEAD)" = "$revision" ] || {
+    echo "error: fetched revision does not match dependency lock" >&2; exit 1;
+  }
+}
 
 # CUDA DEVICE SELECTION IS NOT OPTIONAL HERE. On IGX Thor, CUDA enumerates ONE device per
 # process (a documented mixed-coherency restriction), and with CUDA_VISIBLE_DEVICES UNSET that
@@ -25,6 +56,10 @@ set -euo pipefail
 #     "engine plan file is generated on an incompatible device, expecting compute 12.0 got 11.0"
 # and, worse, silently benchmarks the wrong GPU.
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+if [ "$CUDA_VISIBLE_DEVICES" != "0" ]; then
+  echo "error: field build contract requires CUDA_VISIBLE_DEVICES=0; got '$CUDA_VISIBLE_DEVICES'" >&2
+  exit 1
+fi
 # NOTE: do NOT resolve this with `nvidia-smi -i`. nvidia-smi and CUDA index the GPUs
 # DIFFERENTLY on this platform (nvidia-smi 0 = Thor iGPU, CUDA 0 = dGPU), so an nvidia-smi
 # lookup reports the wrong device and reads like the build went to the iGPU when it did not.
@@ -49,39 +84,160 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg $1" >&2; exit 1 ;;
   esac
 done
+if [[ ! "$TARGET" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$ ]]; then
+  echo "error: --gpu-target must be a filesystem-safe architecture label" >&2
+  exit 1
+fi
+for value in "$MIN_RES" "$OPT_RES" "$MAX_RES"; do
+  if [[ ! "$value" =~ ^[0-9]+$ ]] || [ "$value" -lt 14 ] || [ "$value" -gt 4096 ] \
+      || [ $((value % 14)) -ne 0 ]; then
+    echo "error: engine profile sizes must be multiples of 14 between 14 and 4096" >&2
+    exit 1
+  fi
+done
+if [ "$MIN_RES" -gt "$OPT_RES" ] || [ "$OPT_RES" -gt "$MAX_RES" ]; then
+  echo "error: expected --min-res <= --opt-res <= --max-res" >&2
+  exit 1
+fi
 mkdir -p "$OUT_DIR"
-WORK=$(mktemp -d); cd "$WORK"
+WORK=$(mktemp -d)
+CANDIDATE=
+CANDIDATE_METADATA=
+PUBLISH_IN_PROGRESS=0
+PUBLISH_ENGINE=
+PUBLISH_METADATA=
+BACKUP_ENGINE=
+BACKUP_METADATA=
+rollback_publication() {
+  [ "$PUBLISH_IN_PROGRESS" -eq 1 ] || return 0
+  rm -f -- "$PUBLISH_ENGINE" "$PUBLISH_METADATA"
+  [ -z "$BACKUP_ENGINE" ] || mv -f -- "$BACKUP_ENGINE" "$PUBLISH_ENGINE"
+  [ -z "$BACKUP_METADATA" ] || mv -f -- "$BACKUP_METADATA" "$PUBLISH_METADATA"
+  PUBLISH_IN_PROGRESS=0
+  BACKUP_ENGINE=
+  BACKUP_METADATA=
+}
+cleanup() {
+  rollback_publication
+  [ -z "${CANDIDATE:-}" ] || rm -f -- "$CANDIDATE"
+  [ -z "${CANDIDATE_METADATA:-}" ] || rm -f -- "$CANDIDATE_METADATA"
+  rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+
+verify_engine_pair() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import hashlib, json, pathlib, sys
+engine, metadata, advertised_name = map(pathlib.Path, sys.argv[1:])
+try:
+    value = json.loads(metadata.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(engine.read_bytes()).hexdigest()
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(1)
+raise SystemExit(0 if (
+    engine.is_file() and engine.stat().st_size > 0
+    and value.get("schema") == "determinism-lab/engine-build/v1"
+    and value.get("engine") == advertised_name.name
+    and value.get("engine_sha256") == digest
+) else 1)
+PY
+}
+
+publish_engine_pair() {
+  local final_engine="$1" candidate_engine="$2" candidate_metadata="$3"
+  local final_metadata="${final_engine}.build.json"
+  verify_engine_pair "$candidate_engine" "$candidate_metadata" "$final_engine" || return 1
+
+  PUBLISH_ENGINE="$final_engine"
+  PUBLISH_METADATA="$final_metadata"
+  BACKUP_ENGINE=
+  BACKUP_METADATA=
+  if [ -e "$final_engine" ]; then
+    BACKUP_ENGINE="${final_engine}.previous.$$"
+    rm -f -- "$BACKUP_ENGINE"
+    ln -- "$final_engine" "$BACKUP_ENGINE" || return 1
+  fi
+  if [ -e "$final_metadata" ]; then
+    BACKUP_METADATA="${final_metadata}.previous.$$"
+    rm -f -- "$BACKUP_METADATA"
+    if ! ln -- "$final_metadata" "$BACKUP_METADATA"; then
+      rm -f -- "$BACKUP_ENGINE"
+      BACKUP_ENGINE=
+      return 1
+    fi
+  fi
+  PUBLISH_IN_PROGRESS=1
+  if ! mv -f -- "$candidate_engine" "$final_engine"; then
+    rollback_publication
+    return 1
+  fi
+  CANDIDATE=
+  if ! mv -f -- "$candidate_metadata" "$final_metadata"; then
+    rollback_publication
+    return 1
+  fi
+  CANDIDATE_METADATA=
+  if ! verify_engine_pair "$final_engine" "$final_metadata" "$final_engine"; then
+    rollback_publication
+    return 1
+  fi
+  rm -f -- "$BACKUP_ENGINE" "$BACKUP_METADATA"
+  BACKUP_ENGINE=
+  BACKUP_METADATA=
+  PUBLISH_IN_PROGRESS=0
+}
+cd "$WORK"
 
 echo "== [1/5] fetch the DA3 ONNX exporter"
-pip install -q onnxruntime 2>/dev/null || true
-git clone --depth 1 https://github.com/devin-lai/Depth-Anything-3-Onnx.git
+DA3_URL=$(lock_value repositories.depth_anything_v3_onnx.url)
+DA3_REV=$(lock_value repositories.depth_anything_v3_onnx.revision)
+HSDK_REV=$(lock_value repositories.holoscan_sdk.revision)
+clone_pinned "$DA3_URL" "$DA3_REV" Depth-Anything-3-Onnx
 cd Depth-Anything-3-Onnx
-pip install -q -r requirements.txt
+python3 -m pip install -q --constraint "$CONSTRAINTS" \
+  --report "${OUT_DIR}/engine-python-install-report.json" \
+  -r requirements.txt addict timm safetensors onnx-graphsurgeon onnxscript
 # requirements.txt misses transitive deps of the vendored depth_anything_3 package; the export
-# died on "ModuleNotFoundError: No module named 'addict'". Install them explicitly.
-pip install -q addict einops timm huggingface_hub safetensors || true
-# graph_surgeon.py needs onnx_graphsurgeon (the DA2 build installs it; this one did not).
-pip install -q onnx onnx-graphsurgeon || true
+# died on "ModuleNotFoundError: No module named 'addict'". They are explicit and constrained above.
+python3 -m pip freeze --all > "${OUT_DIR}/engine-python-freeze.txt"
 
 IFS=',' read -r -a MODEL_LIST <<< "$MODELS"
+FAILED_MODELS=()
 for M in "${MODEL_LIST[@]}"; do
+  case "$M" in
+    DA3-SMALL|DA3-BASE) ;;
+    *) echo "error: unsupported or non-field-approved model '$M'" >&2; exit 1 ;;
+  esac
   echo ""
   echo "############ ${M} ############"
   ONNX="${OUT_DIR}/da3_${M}.onnx"
 
   echo "== [2/5] export ONNX (dynamic axes are the default; opset 17)"
-  if ! python3 export_onnx.py --model "depth-anything/${M}" --process-res "${OPT_RES}" \
+  MODEL_REPO=$(lock_value "models.${M}.repository")
+  MODEL_REV=$(lock_value "models.${M}.revision")
+  HF_HOME="${HF_HOME:-${OUT_DIR}/.hf-cache}"
+  export HF_HOME
+  MODEL_DIR=$(python3 - "$MODEL_REPO" "$MODEL_REV" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+print(snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2]))
+PY
+)
+  if ! python3 export_onnx.py --model "$MODEL_DIR" --process-res "${OPT_RES}" \
        --output "${ONNX}" 2>&1 | tail -5; then
-    echo "   EXPORT FAILED for ${M}" >&2; continue
+    echo "   EXPORT FAILED for ${M}" >&2; FAILED_MODELS+=("${M}:export"); continue
   fi
-  [ -s "${ONNX}" ] || { echo "   no ONNX produced for ${M}" >&2; continue; }
+  if [ ! -s "${ONNX}" ]; then
+    echo "   no ONNX produced for ${M}" >&2; FAILED_MODELS+=("${M}:onnx"); continue
+  fi
 
   # HSDK's InferenceOp feeds tensors in Holoscan's layout; without this the model rejects the
   # FormatConverter output with "Input tensor preprocessed has rank: 3, Model expects rank 4".
   # The DA2 path always did this; the DA3 path originally skipped it.
   echo "== [2b/5] graph_surgeon for HSDK InferenceOp compatibility"
   if [ ! -f graph_surgeon.py ]; then
-    curl -sLO https://raw.githubusercontent.com/nvidia-holoscan/holoscan-sdk/refs/heads/main/scripts/graph_surgeon.py
+    curl --fail --location --retry 3 -o graph_surgeon.py \
+      "https://raw.githubusercontent.com/nvidia-holoscan/holoscan-sdk/${HSDK_REV}/scripts/graph_surgeon.py"
   fi
   python3 ./graph_surgeon.py "${ONNX}" "${ONNX}" >/dev/null
 
@@ -181,6 +337,7 @@ sys.exit(0 if ok else 1)
 VERIFY
   then
     echo "   ${M}: dynamic shapes DO NOT generalise — would need one engine per size" >&2
+    FAILED_MODELS+=("${M}:dynamic-verification")
     continue
   fi
 
@@ -203,24 +360,41 @@ print('x'.join(str(d) if isinstance(d, int)
 
   echo "== [4/5] build ONE fp16 engine with an optimization profile (${MIN_RES}/${OPT_RES}/${MAX_RES})"
   ENGINE="${OUT_DIR}/da3_${M}_${TARGET}.engine"
-  if ! trtexec --onnx="${ONNX}" --saveEngine="${ENGINE}" --fp16 --skipInference \
+  CANDIDATE="${ENGINE}.candidate.$$"
+  rm -f -- "${CANDIDATE}"
+  if ! trtexec --onnx="${ONNX}" --saveEngine="${CANDIDATE}" --fp16 --skipInference \
         --minShapes="${IN_NAME}:$(shape_for ${MIN_RES})" \
         --optShapes="${IN_NAME}:$(shape_for ${OPT_RES})" \
-        --maxShapes="${IN_NAME}:$(shape_for ${MAX_RES})" >/tmp/trt_${M}.log 2>&1; then
-    echo "   TRT BUILD FAILED — tail of log:" >&2; tail -15 /tmp/trt_${M}.log >&2; continue
+        --maxShapes="${IN_NAME}:$(shape_for ${MAX_RES})" >"${WORK}/trt_${M}.log" 2>&1; then
+    rm -f -- "${CANDIDATE}"
+    echo "   TRT BUILD FAILED — tail of log:" >&2
+    tail -15 "${WORK}/trt_${M}.log" >&2
+    FAILED_MODELS+=("${M}:tensorrt")
+    continue
   fi
-  [ -s "${ENGINE}" ] || { echo "   engine empty for ${M}" >&2; continue; }
-  echo "   engine: $(basename "${ENGINE}")  ($(du -h "${ENGINE}" | cut -f1))"
-
+  if [ ! -s "${CANDIDATE}" ]; then
+    rm -f -- "${CANDIDATE}"
+    echo "   engine empty for ${M}" >&2
+    FAILED_MODELS+=("${M}:empty-engine")
+    continue
+  fi
   echo "== [5/5] benchmark across the profile (duty cycle at 60 fps = ms / 16.7)"
   IFS=',' read -r -a BR <<< "$BENCH_RES"
+  RUNTIME_FAILED=0
   for s in "${BR[@]}"; do
     [ "$s" -lt "$MIN_RES" ] && continue
     [ "$s" -gt "$MAX_RES" ] && continue
     # This trtexec prints "GPU latency: X ms" per interval and no "median:" line -- matching on
     # "median:" silently produced FAIL for every size. Take the median of the samples instead.
-    ms=$(trtexec --loadEngine="${ENGINE}" --shapes="${IN_NAME}:$(shape_for ${s})" \
-         --iterations=50 2>&1 | grep -oE "GPU latency: [0-9.]+" | grep -oE "[0-9.]+$" \
+    RUNTIME_LOG="${WORK}/trt-runtime-${M}-${s}.log"
+    if ! trtexec --loadEngine="${CANDIDATE}" --shapes="${IN_NAME}:$(shape_for ${s})" \
+         --iterations=50 >"${RUNTIME_LOG}" 2>&1; then
+      echo "   ${s}x${s}: serialized-engine runtime validation FAILED" >&2
+      tail -15 "${RUNTIME_LOG}" >&2 || true
+      RUNTIME_FAILED=1
+      continue
+    fi
+    ms=$(grep -oE "GPU latency: [0-9.]+" "${RUNTIME_LOG}" | grep -oE "[0-9.]+$" \
          | python3 -c "
 import sys
 v = sorted(float(x) for x in sys.stdin if x.strip())
@@ -229,10 +403,74 @@ print(f'{v[len(v)//2]:.2f}' if v else '')" 2>/dev/null || true)
     printf "   %-5s : %-8s ms/inference -> ~%s%% of the 16.7 ms frame budget\n" \
            "${s}" "${ms:-FAIL}" "${duty}"
   done
+  if [ "$RUNTIME_FAILED" -ne 0 ]; then
+    rm -f -- "${CANDIDATE}"
+    CANDIDATE=
+    FAILED_MODELS+=("${M}:runtime-validation")
+    continue
+  fi
+
+  CANDIDATE_METADATA="${CANDIDATE}.build.json"
+  if ! python3 - "$CANDIDATE_METADATA" "$CANDIDATE" "$ENGINE" "$TARGET" "$M" "$DA3_REV" "$MODEL_REPO" \
+    "$MODEL_REV" "$HSDK_REV" "$MIN_RES" "$OPT_RES" "$MAX_RES" \
+    "$DEPENDENCY_LOCK_SHA256" "$CONSTRAINTS_SHA256" "$BUILD_IMAGE_ID" <<'PY'
+import datetime, hashlib, json, os, pathlib, sys
+(
+    out, engine, advertised_engine, target, model, exporter_rev, model_repo, model_rev,
+    graph_surgeon_rev, lo, opt, hi, lock_sha, constraints_sha, image_id,
+) = sys.argv[1:]
+path = pathlib.Path(engine)
+payload = {
+    "schema": "determinism-lab/engine-build/v1",
+    "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "engine": pathlib.Path(advertised_engine).name,
+    "engine_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    "gpu_target": target,
+    "model": model,
+    "profile": {"minimum": int(lo), "optimum": int(opt), "maximum": int(hi)},
+    "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+    "source_revision": exporter_rev,
+    "exporter_revision": exporter_rev,
+    "model_repository": model_repo,
+    "model_revision": model_rev,
+    "graph_surgeon_revision": graph_surgeon_rev,
+    "dependency_lock_sha256": lock_sha,
+    "constraints_sha256": constraints_sha,
+    "image_id": image_id,
+}
+destination = pathlib.Path(out)
+temporary = destination.with_name(destination.name + f".{os.getpid()}.tmp")
+temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+os.replace(temporary, destination)
+PY
+  then
+    echo "   FAILED to create candidate metadata for ${M}" >&2
+    rm -f -- "$CANDIDATE" "$CANDIDATE_METADATA"
+    CANDIDATE=
+    CANDIDATE_METADATA=
+    FAILED_MODELS+=("${M}:metadata")
+    continue
+  fi
+  if ! publish_engine_pair "$ENGINE" "$CANDIDATE" "$CANDIDATE_METADATA"; then
+    echo "   FAILED to atomically publish the verified engine for ${M}" >&2
+    rm -f -- "$CANDIDATE" "$CANDIDATE_METADATA"
+    CANDIDATE=
+    CANDIDATE_METADATA=
+    FAILED_MODELS+=("${M}:publish")
+    continue
+  fi
+  echo "   engine: $(basename "${ENGINE}")  ($(du -h "${ENGINE}" | cut -f1))"
 done
 
 echo ""
 echo "== DA3 engines built =="
 ls -la "${OUT_DIR}"/da3_*.engine 2>/dev/null || echo "   (none)"
+if [ "${#FAILED_MODELS[@]}" -ne 0 ]; then
+  printf 'error: requested engine build failed: %s\n' "${FAILED_MODELS[*]}" >&2
+  exit 1
+fi
+for M in "${MODEL_LIST[@]}"; do
+  test -s "${OUT_DIR}/da3_${M}_${TARGET}.engine"
+  test -s "${OUT_DIR}/da3_${M}_${TARGET}.engine.build.json"
+done
 echo "== DA3 EVAL DONE =="
-rm -rf "$WORK"

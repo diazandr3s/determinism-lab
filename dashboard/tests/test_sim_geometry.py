@@ -79,4 +79,7 @@ if not bad:
     print("ok  ui_dict reports the achieved geometry")
 
 print("\nall sim geometry checks passed" if not bad else "\nsim geometry checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("sim-geometry checks failed")

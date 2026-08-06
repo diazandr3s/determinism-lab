@@ -90,8 +90,11 @@ Two things that had to be got right:
 - **The clock-lock state is snapshotted before the window opens.** It is filled by the probe, which
   is suspended, so reading it at record time returned `{}` — silently dropping the UNLOCKED flag
   that says a row is not comparable. A dropped warning is worse than a missing number.
-- **The window is timed, not counted.** With nothing streaming there is no live sample count, so
-  the driver waits `samples/60 × 2 + 15 s` and reports a short capture as short rather than hanging.
+- **Historical implementation (superseded): the window was timed, not counted.** That version
+  waited `samples/60 × 2 + 15 s`, which could truncate slow/over-budget runs and was not an exact
+  fixed-N boundary. The current reader snapshots aligned critical/AI file sizes after settle,
+  waits for the next N critical records and N+1 AI records, and transfers that post-snapshot
+  window once. Its bounded timeout scales as a fixed allowance plus two nominal N/FPS windows.
 
 ### The A/B through the driver — it did not reproduce the benefit
 

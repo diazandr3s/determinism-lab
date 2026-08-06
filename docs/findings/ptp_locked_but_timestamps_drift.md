@@ -1,5 +1,12 @@
 # The PTP servo is locked to nanoseconds. The frame timestamps drift anyway.
 
+> **Superseded historical analysis.** The PTP trace and gain-step observations below remain useful,
+> but later two-host evidence established the shared PTP-domain problem documented in
+> [`ptp_two_hosts_one_bridge.md`](ptp_two_hosts_one_bridge.md). The gain step is now interpreted as
+> a host-clock physical-response bound: it can rule against gross buffering in that run, but it is
+> not exact photon-to-memory latency and does not by itself isolate sensor, exposure, transport, or
+> receiver delay. Do not quote the original all-caps verdicts below as the current metric contract.
+
 Measured 2026-07-28 on the T7000, RoCE, ROI kernel, no AI, no viewers, 32 min, 115,123 frames.
 **This supersedes both `hsb_transport_power_cycle.md` (bridge buffering) and
 `clock_drift_not_bridge_backlog.md` (host/FPGA clock drift). Both were wrong.**

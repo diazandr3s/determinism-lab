@@ -1,10 +1,36 @@
 # How each span is measured, per stage and per platform — and where it is wrong
 
+> **Status: superseded in implementation detail.** This document records the 2026-07-28
+> investigation. The stamp-location table and absolute-latency conclusions below are historical,
+> not current contracts. The repository now inserts `ArrivalStampOp` after every receiver, measures
+> host durations with `CLOCK_MONOTONIC`, projects `tf`/`t2` onto the paired `t1` epoch anchor, and
+> keeps every HSB `t1-t0` observation experimental even with PTP evidence. Use the
+> [native application contract](../../src/apps/critical_path/README.md) and
+> [catalog](../../catalog/catalog.json) for current interpretation.
+
+## Current measurement contract
+
+The current comparison and deadline metric is **Critical Host Path**, `t2 - t1`: the complete
+same-host-monotonic-clock interval from the post-receiver observation to the synchronized critical
+result. It is the value to compare across devices, applications, and determinism knobs when the
+result bundle qualifies it as comparison-grade.
+
+The `tf` stamp is taken after asynchronous frame-preparation work is enqueued; it is not a CUDA
+completion event. Consequently, `tf - t1` (Receiver → Prep Enqueue) and `t2 - tf` (Prep Enqueue →
+Result) are experimental hand-off diagnostics. The first does not prove preparation completed, and
+the second can contain pending preparation plus the critical kernel/readback. Neither is an
+independent completed-preparation or kernel-only measurement.
+
+AI timing is accepted-work evidence inside a topology-local role. The single-process boundary is
+before the local workload, while the distributed boundary is after UCXX receive and cannot account
+for upstream sender or in-flight network drops. Distributed AI is therefore experimental and must
+not be compared with single-process AI as end-to-end branch latency.
+
 Written 2026-07-28, prompted by Zhijin asking the right question: **how can photon→memory be 12–14 ms
 when the FPGA readout alone is ~16 ms?** It cannot. Chasing it found a real inconsistency, described
 at the end.
 
-## The stamps
+## The historical stamps (obsolete)
 
 Five timestamps per frame. Three come from the sensor bridge via Holoscan metadata; two are taken
 by our own operators with `clock_gettime(CLOCK_REALTIME)` on the host.
@@ -17,20 +43,23 @@ by our own operators with `clock_gettime(CLOCK_REALTIME)` on the host.
 | `tf` | our `PrepStampOp` | host `CLOCK_REALTIME` | `prepared_s/ns` |
 | `t2` | our `InstrumentationOp` | host `CLOCK_REALTIME` | taken inline |
 
-`tm` is decoded but **not** written to the wire record — it only appears in the app's periodic
-console line. That is why the inconsistency below sat unnoticed: it is invisible on the dashboard.
+At the time of this experiment `tm` was decoded but not written to the record, which is why the
+inconsistency sat unnoticed. Wire v3 now carries `tm` as its eighth 64-bit field and the dashboard
+can validate the readout/transmit split. This historical absence must not be read as the current
+wire contract.
 
-## The spans
+## The spans used in the historical investigation (obsolete names)
 
 | span | arithmetic | crosses clock domains? |
 |---|---|---|
 | Photon → memory | `t1 − t0` | **yes** — FPGA PTP vs host CLOCK_REALTIME |
-| Frame preparation | `tf − t1` | no — both host |
-| Critical compute | `t2 − tf` | no — both host |
-| AI workload | `ai_latency_ns` | no — a duration, not a difference of stamps |
+| “Frame preparation” | `tf − t1` | no — both host; actually ends at asynchronous enqueue |
+| “Critical compute” | `t2 − tf` | no — both host; includes pending preparation, not kernel-only |
+| AI workload | `ai_latency_ns` | no — topology-local accepted-work duration |
 
-Only photon→memory crosses clock domains, which is exactly why it is the one that can be wrong
-without anything looking broken.
+Only photon→memory crosses source and host clock domains. That explains the inconsistency studied
+below, but same-clock arithmetic alone does not make an asynchronous component boundary
+comparison-grade or make different AI topology endpoints equivalent.
 
 `t2` is taken after `cudaStreamSynchronize` by default, so it means *result resident on the host*
 rather than *kernel dispatched*. `--no-result-sync` stamps it right after the async copy is
@@ -45,12 +74,13 @@ launched; the two answer different questions and are not comparable.
 | `t1` | `RoceReceiverOp` stamps `received_s/ns` | `LinuxReceiverOp` stamps `received_s/ns` | our `ArrivalStampOp`, host clock |
 | Photon → memory | reported | reported | **not available**, and the dashboard says so rather than inventing one |
 | Preparation `tf−t1` | CSI unpack → optical black → demosaic | same | format-convert only (the webcam delivers RGBA) |
-| Critical / AI | identical everywhere — same operators, same stamps | | |
+| Critical host path | same `t2−t1` contract | same `t2−t1` contract | same `t2−t1` contract |
+| AI | pre-workload entry in single-process; post-UCXX entry in distributed | same topology rule | same topology rule |
 
-Preparation, critical compute and AI are measured identically on all three machines by construction:
-they are the shared spine downstream of whatever ingest produced the frame. That is what makes the
-cross-platform comparison mean something. **Photon→memory is the only span whose measurement
-differs by platform, and it is the only one in question.**
+The complete critical host path has one same-clock contract on all three machines. The two `tf`
+components use the same arithmetic but remain experimental because the boundary is asynchronous.
+AI endpoints are consistent within a topology, not across topologies. This distinction was missing
+from the original interpretation below.
 
 ## The inconsistency
 
@@ -99,8 +129,10 @@ that it is the bridge's, not the machine's.
 subtlety accounts for. The *relative* collapse from 330 ms to ~14 ms after a power cycle is real.
 What is not trustworthy is the ~14 ms baseline it fell to.
 
-**Unaffected: preparation, critical compute and AI.** Single clock domain, our own stamps, no
-cross-domain arithmetic. The headline determinism result does not depend on any of this.
+**Unaffected by the source/host clock inconsistency: the complete critical host path and local
+host-side observations.** That statement is only about clock arithmetic. The current contract
+separately marks the two `tf` components experimental and distributed AI non-comparable with the
+single-process endpoint. The headline determinism result uses `t2-t1`, not either component alone.
 
 ## Actions
 

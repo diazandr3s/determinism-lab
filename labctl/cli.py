@@ -1,0 +1,617 @@
+"""Argument parsing and public command surface for ``python -m labctl``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+from datetime import datetime, timezone
+from typing import Any
+
+from . import __version__
+from .api import DashboardClient, validate_benchmark_registration
+from .errors import HostNotFound, LabctlError, ValidationError
+from .registry import HostRegistry
+from .request_schema import (
+    BENCHMARK_DEFAULT_SAMPLES,
+    application_contract,
+    application_support_contract,
+    canonicalize_run_request,
+    validate_benchmark_label,
+    validate_run_request,
+)
+from .ssh import OpenSSH, SSHOptions
+from .util import print_payload
+from .workflow import LabWorkflow
+
+
+def _repo_default() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parents[1]
+
+
+def _add_apply(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="perform target/local mutations (without this flag the command is a dry-run)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="labctl",
+        description="Cross-platform controller for the Holoscan Determinism Lab",
+    )
+    parser.add_argument("--version", action="version", version=f"labctl {__version__}")
+    parser.add_argument("--repo", type=pathlib.Path, default=_repo_default())
+    parser.add_argument("--registry", type=pathlib.Path)
+    parser.add_argument("--dashboard-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--session-token", default=os.environ.get("DETERMINISM_LAB_SESSION_TOKEN"))
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--ssh-config", type=pathlib.Path)
+    parser.add_argument("--identity", type=pathlib.Path)
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--proxy-jump")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor", help="check controller or target prerequisites")
+    doctor_sub = doctor.add_subparsers(dest="doctor_scope", required=True)
+    doctor_sub.add_parser("controller")
+    target_doctor = doctor_sub.add_parser("target")
+    target_doctor.add_argument("host")
+
+    dashboard = sub.add_parser("dashboard", help="run the local, offline dashboard")
+    dashboard.add_argument("--http-port", type=int, default=8000)
+    dashboard.add_argument("--hosts", default="")
+
+    hosts = sub.add_parser("host", help="manage the local host registry")
+    host_sub = hosts.add_subparsers(dest="host_action", required=True)
+    host_sub.add_parser("list")
+    add = host_sub.add_parser("add")
+    add.add_argument("alias")
+    add.add_argument("--name", required=True)
+    add.add_argument("--family", default="auto")
+    add.add_argument("--source", choices=("auto", "hsb", "usb", "synthetic"), default="auto")
+    _add_apply(add)
+    remove = host_sub.add_parser("remove")
+    remove.add_argument("host")
+    _add_apply(remove)
+
+    probe = sub.add_parser("probe", help="probe HSB, then USB, then select synthetic fallback")
+    probe.add_argument("host", help="registry ID/UUID/name/alias, or an SSH target")
+    probe.add_argument("--record", action="store_true", help="record capability/source in registry")
+    _add_apply(probe)
+
+    deploy = sub.add_parser("deploy", help="stream the complete checksummed source manifest")
+    deploy.add_argument("host")
+    _add_apply(deploy)
+
+    image = sub.add_parser("build-image", help="build the target Hololink container image")
+    image.add_argument("host")
+    image.add_argument("--gpu-mode", choices=("igpu", "dgpu"), required=True)
+    image.add_argument("--cuda-arch", help="target compute capability, e.g. 110, 120, or 121")
+    image.add_argument("--allow-network", action="store_true")
+    image.add_argument("--approve-image-replace", action="store_true")
+    image.add_argument("--force", action="store_true")
+    _add_apply(image)
+
+    apps = sub.add_parser("build-apps", help="configure and build both application topologies")
+    apps.add_argument("host")
+    apps.add_argument("--jobs", type=int, default=6)
+    apps.add_argument("--hololink", choices=("auto", "on", "off"), default="auto")
+    apps.add_argument("--cuda-arch", help="explicit CMake CUDA architecture for an unknown host")
+    _add_apply(apps)
+
+    engines = sub.add_parser("build-engines", help="build both approved DA3 TensorRT engines")
+    engines.add_argument("host")
+    engines.add_argument("--gpu-target", required=True)
+    engines.add_argument("--allow-network", action="store_true")
+    engines.add_argument("--force", action="store_true")
+    _add_apply(engines)
+
+    smoke = sub.add_parser("smoke", help="test synthetic input in both topologies")
+    smoke.add_argument("host")
+    smoke.add_argument("--host-id", type=int)
+    smoke.add_argument("--device-uuid", help="required when HOST is not registered")
+    smoke.add_argument("--frames", type=int, default=180)
+    smoke.add_argument("--load", action="store_true", help="also verify the DA3 AI path")
+    smoke.add_argument("--image-id", help="immutable image ID for an unregistered target")
+    smoke.add_argument("--deployment-manifest-sha256",
+                       help="deployed CONTENT_MANIFEST_SHA256 for an unregistered target")
+    smoke.add_argument("--engine", help="verified /work/models engine path for --load")
+    smoke.add_argument("--engine-sha256", help="verified engine digest for --load")
+    smoke.add_argument("--single-binary-sha256", help="just-built single-process executable digest")
+    smoke.add_argument("--distributed-binary-sha256",
+                       help="just-built distributed executable digest")
+    _add_apply(smoke)
+
+    onboard = sub.add_parser("onboard", help="idempotently bring a registered device to readiness")
+    onboard.add_argument("host")
+    onboard.add_argument("--name", help="register this SSH target when it is not yet known")
+    onboard.add_argument("--family", default="auto")
+    onboard.add_argument("--gpu-mode", choices=("auto", "igpu", "dgpu"), default="auto")
+    onboard.add_argument("--gpu-target", help="engine filename architecture label")
+    onboard.add_argument("--hololink", choices=("auto", "on", "off"), default="auto")
+    onboard.add_argument("--cuda-arch", help="explicit CMake CUDA architecture for an unknown host")
+    onboard.add_argument("--allow-network", action="store_true")
+    onboard.add_argument("--approve-image-replace", action="store_true")
+    onboard.add_argument("--approve-sudo", action="store_true")
+    onboard.add_argument("--allow-unlocked", action="store_true")
+    onboard.add_argument("--rebuild-image", action="store_true")
+    onboard.add_argument("--rebuild-engines", action="store_true")
+    _add_apply(onboard)
+
+    benchmark = sub.add_parser("benchmark", help="route benchmark actions to the local dashboard")
+    benchmark_sub = benchmark.add_subparsers(dest="benchmark_action", required=True)
+    register = benchmark_sub.add_parser("register")
+    register.add_argument("host")
+    config_group = register.add_mutually_exclusive_group(required=True)
+    config_group.add_argument("--config", help="inline JSON object")
+    config_group.add_argument("--config-file", type=pathlib.Path)
+    register.add_argument("--label", default="")
+    register.add_argument("--repeats", type=int, default=1, help="repeat count (1..20)")
+    register.add_argument("--samples", type=int, default=BENCHMARK_DEFAULT_SAMPLES,
+                          help="fixed sample count (100..50000)")
+    _add_apply(register)
+    run = benchmark_sub.add_parser("run")
+    run_selector = run.add_mutually_exclusive_group()
+    run_selector.add_argument("--host")
+    run_selector.add_argument("--experiment-id", type=int, action="append")
+    _add_apply(run)
+    export = benchmark_sub.add_parser("export")
+    export.add_argument("--host")
+    export.add_argument("--output", type=pathlib.Path)
+    return parser
+
+
+def _resolve_or_target(registry: HostRegistry, value: str) -> tuple[str, dict[str, Any] | None]:
+    try:
+        host = registry.resolve(value)
+    except HostNotFound:
+        return value, None
+    return str(host["alias"]), host
+
+
+def _load_config(args: argparse.Namespace) -> dict[str, Any]:
+    # json.loads detects UTF-8/16/32 BOMs on bytes. That keeps PowerShell 5.1 Out-File and modern
+    # UTF-8 editors portable without accepting locale-dependent legacy encodings.
+    raw = args.config if args.config is not None else args.config_file.read_bytes()
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValidationError(f"benchmark config is not valid JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValidationError("benchmark config must be a JSON object")
+    return value
+
+
+def _validate_benchmark_config(
+    repo: pathlib.Path, config: dict[str, Any], host: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate the preview with the exact schema used by the dashboard apply path."""
+    catalog_path = repo / "catalog/catalog.json"
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        applications = catalog["applications"]
+        application_topologies, legacy_application_ids = application_contract(
+            applications, catalog["default_application_id"])
+        application_support = application_support_contract(applications)
+        ai_models = [
+            model["id"]
+            for workload in catalog["workloads"]
+            if workload.get("kind") == "gpu-antagonist"
+            for model in workload.get("models", [])
+        ]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise ValidationError(f"cannot validate benchmark config from {catalog_path}: {exc}") from exc
+    normalized = canonicalize_run_request(config)
+    error = validate_run_request(
+        normalized,
+        application_topologies=application_topologies,
+        legacy_application_ids=legacy_application_ids,
+        application_support=application_support,
+        ai_models=ai_models,
+        default_source=str(host.get("source") or "roce"),
+    )
+    if error:
+        raise ValidationError(error)
+    return normalized
+
+
+def _record_lifecycle_readiness(
+    registry: HostRegistry,
+    workflow: LabWorkflow,
+    host: dict[str, Any],
+    action: str,
+    result: dict[str, Any],
+    *,
+    load: bool = False,
+) -> dict[str, Any]:
+    """Compose successful standalone lifecycle commands into one current readiness graph."""
+    device_uuid = str(host["device_uuid"])
+    now = datetime.now(timezone.utc).isoformat()
+
+    def stale_smoke(readiness: dict[str, Any], reason: str) -> None:
+        readiness["smoke"] = {
+            "single_process": "stale", "distributed": "stale", "load": "stale",
+            "reason": reason,
+        }
+        readiness.pop("smoke_evidence", None)
+
+    def stale_applications(readiness: dict[str, Any], reason: str) -> None:
+        readiness["applications"] = {
+            "single_process": "stale", "distributed": "stale", "reason": reason,
+        }
+        readiness["distributed_built"] = False
+        readiness.pop("application_identities", None)
+
+    def stale_engines(readiness: dict[str, Any], reason: str) -> None:
+        readiness["engines"] = {
+            "DA3-SMALL": "stale", "DA3-BASE": "stale", "reason": reason,
+        }
+        readiness.pop("engine_identities", None)
+        readiness.pop("engine_paths", None)
+
+    def mark_incomplete(readiness: dict[str, Any], reason: str) -> bool:
+        readiness["status"] = "needs_setup"
+        readiness["stale_reason"] = reason
+        return False
+
+    def mutate(readiness: dict[str, Any]) -> bool | None:
+        lifecycle = dict(readiness.get("lifecycle") or {})
+        lifecycle.update({"last_action": action, "updated_at": now})
+        readiness["lifecycle"] = lifecycle
+        family = str(host.get("family") or "unknown")
+        if family in {"", "auto"}:
+            family = "unknown"
+        readiness["family"] = family
+        readiness["platform_qualification"] = workflow.platform_qualification(family)
+
+        if action == "deploy":
+            readiness["deployment"] = "ready"
+            readiness["deployment_identity"] = {
+                key: result.get(key) for key in (
+                    "manifest_sha256", "content_manifest_sha256", "git_revision", "git_dirty",
+                )
+            }
+            stale_applications(readiness, "deployment changed")
+            stale_smoke(readiness, "deployment changed")
+            return mark_incomplete(readiness, "applications and smoke must match the deployment")
+
+        if action == "build-image":
+            new_identity = dict(result.get("identity") or {})
+            old_identity = dict(readiness.get("image_identity") or {})
+            changed = result.get("status") == "built" or old_identity != new_identity
+            readiness["image"] = "ready"
+            readiness["image_identity"] = new_identity
+            readiness["image_mode"] = result.get("gpu_mode") or new_identity.get("gpu_mode")
+            readiness["cuda_arch"] = result.get("cuda_arch") or new_identity.get("cuda_arch")
+            if changed:
+                stale_applications(readiness, "container image changed")
+                stale_engines(readiness, "container image changed")
+                stale_smoke(readiness, "container image changed")
+                return mark_incomplete(
+                    readiness, "applications, engines, and smoke must match the image"
+                )
+            return None
+
+        if action == "build-apps":
+            readiness["applications"] = {
+                "single_process": "ready", "distributed": "ready",
+            }
+            readiness["distributed_built"] = True
+            readiness["application_identities"] = dict(result.get("identities") or {})
+            readiness["have_hololink"] = bool(result.get("have_hololink"))
+            readiness["cuda_arch"] = result.get("cuda_arch")
+            stale_smoke(readiness, "application binaries changed")
+            return mark_incomplete(readiness, "smoke must match the application binaries")
+
+        if action == "build-engines":
+            new_identities = dict(result.get("identities") or {})
+            old_identities = dict(readiness.get("engine_identities") or {})
+            changed = result.get("status") == "built" or old_identities != new_identities
+            target = str(result.get("gpu_target") or "")
+            readiness["engines"] = {"DA3-SMALL": "ready", "DA3-BASE": "ready"}
+            readiness["engine_identities"] = new_identities
+            readiness["engine_target"] = target
+            readiness["engine_paths"] = {
+                model: str((new_identities.get(model) or {}).get("path") or "")
+                for model in ("DA3-SMALL", "DA3-BASE")
+            }
+            if changed:
+                stale_smoke(readiness, "engine artifacts changed")
+                return mark_incomplete(readiness, "smoke must match the engine artifacts")
+            return None
+
+        if action == "smoke":
+            evidence = {
+                str(item.get("topology")): dict(item.get("evidence") or {})
+                for item in result.get("topologies", []) if isinstance(item, dict)
+            }
+            readiness["smoke"] = {
+                "single_process": "ready" if "single_process" in evidence else "missing",
+                "distributed": "ready" if "distributed" in evidence else "missing",
+                "load": bool(load),
+            }
+            readiness["smoke_evidence"] = evidence
+            source_clean = bool(evidence) and all(
+                item.get("git_dirty") is False for item in evidence.values()
+            )
+            readiness["source_clean"] = "ready" if source_clean else "dirty_experimental"
+            deployment = readiness.get("deployment_identity") or {}
+            image = readiness.get("image_identity") or {}
+            apps = readiness.get("application_identities") or {}
+            engines = readiness.get("engine_identities") or {}
+            complete = (
+                bool(deployment.get("content_manifest_sha256"))
+                and bool(image.get("image_id"))
+                and all(apps.get(key) for key in ("single_process", "distributed"))
+                and all((engines.get(model) or {}).get("engine_sha256")
+                        for model in ("DA3-SMALL", "DA3-BASE"))
+                and set(evidence) == {"single_process", "distributed"}
+                and bool(load)
+                and readiness.get("source_probe") == "ready"
+            )
+            if not complete:
+                return mark_incomplete(
+                    readiness, "full load smoke and all current lifecycle identities are required"
+                )
+            readiness.pop("stale_reason", None)
+            readiness["status"] = (
+                "ready"
+                if readiness.get("platform_qualification") == "qualified"
+                and readiness.get("clock_lock") == "ready" and source_clean
+                else "experimental"
+            )
+            return True
+
+        raise AssertionError(action)
+
+    return registry.mutate_readiness(device_uuid, mutate)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    repo = args.repo.resolve()
+    registry_path = (args.registry or repo / "dashboard/registry.json").resolve()
+    registry = HostRegistry(registry_path)
+    ssh = OpenSSH(SSHOptions(
+        config_file=args.ssh_config,
+        identity_file=args.identity,
+        port=args.port,
+        proxy_jump=args.proxy_jump,
+    ))
+    workflow = LabWorkflow(repo, ssh, registry)
+
+    def resolved_hostname(target: str) -> str:
+        return ssh.resolved_config(target).get("hostname", target)
+
+    try:
+        result: Any
+        if args.command == "benchmark" and args.benchmark_action == "register":
+            args.repeats, args.samples = validate_benchmark_registration(
+                args.repeats, args.samples)
+            args.label = validate_benchmark_label(args.label)
+        if args.command == "doctor":
+            result = (workflow.doctor_controller() if args.doctor_scope == "controller"
+                      else workflow.doctor_target(args.host))
+            print_payload(result, as_json=args.json)
+            return 0 if result["ok"] else 1
+
+        if args.command == "dashboard":
+            server = repo / "dashboard/server/server.py"
+            command = [
+                sys.executable, str(server), "--http-port", str(args.http_port),
+                "--registry", str(registry_path),
+            ]
+            if args.hosts:
+                command.extend(["--hosts", args.hosts])
+            if args.ssh_config is not None:
+                command.extend(["--ssh-config", str(args.ssh_config.resolve())])
+            if args.identity is not None:
+                command.extend(["--identity", str(args.identity.resolve())])
+            if args.port is not None:
+                command.extend(["--ssh-port", str(args.port)])
+            if args.proxy_jump is not None:
+                command.extend(["--proxy-jump", args.proxy_jump])
+            # platform_profile is imported before server.main() constructs BENCH. Seed the same
+            # resolved registry into that import-time phase as well as the explicit server arg so
+            # legacy result/queue identity migration can never consult the default registry.
+            dashboard_env = os.environ.copy()
+            dashboard_env["DETERMINISM_LAB_REGISTRY"] = str(registry_path)
+            return subprocess.run(
+                command, cwd=server.parent, check=False, env=dashboard_env
+            ).returncode
+
+        if args.command == "host":
+            if args.host_action == "list":
+                result = registry.list()
+            elif args.host_action == "add":
+                if args.apply:
+                    result = registry.add(alias=args.alias, name=args.name, family=args.family,
+                                          source=args.source,
+                                          resolve_address=resolved_hostname)
+                else:
+                    result = {"status": "dry_run", "alias": args.alias, "name": args.name,
+                              "family": args.family, "source": args.source, "applied": False}
+            else:
+                existing = registry.resolve(args.host)
+                result = registry.remove(args.host) if args.apply else {
+                    "status": "dry_run", "would_remove": existing, "applied": False}
+            print_payload(result, as_json=args.json)
+            return 0
+
+        if args.command == "probe":
+            target, host = _resolve_or_target(registry, args.host)
+            result = workflow.probe(target)
+            if args.record:
+                if host is None:
+                    raise ValidationError("--record requires a registered host")
+                if not args.apply:
+                    result["record"] = "dry_run"
+                else:
+                    result["registry"] = registry.set_probe(str(host["device_uuid"]), result)
+            print_payload(result, as_json=args.json)
+            return 0
+
+        if args.command in {"deploy", "build-image", "build-apps", "build-engines", "smoke"}:
+            target, host = _resolve_or_target(registry, args.host)
+            if args.command == "deploy":
+                result = workflow.deploy(target, apply=args.apply)
+            elif args.command == "build-image":
+                result = workflow.build_image(
+                    target, apply=args.apply, allow_network=args.allow_network,
+                    approve_replace=args.approve_image_replace, gpu_mode=args.gpu_mode,
+                    cuda_arch=workflow.image_cuda_arch(
+                        str((host or {}).get("family", "")), args.cuda_arch
+                    ),
+                    force=args.force,
+                )
+            elif args.command == "build-apps":
+                have_hololink, cuda_arch = workflow.application_build_options(
+                    str((host or {}).get("family", "")), args.hololink, args.cuda_arch
+                )
+                result = workflow.build_apps(
+                    target, apply=args.apply, jobs=args.jobs,
+                    have_hololink=have_hololink, cuda_arch=cuda_arch,
+                )
+            elif args.command == "build-engines":
+                result = workflow.build_engines(
+                    target, apply=args.apply, allow_network=args.allow_network,
+                    gpu_target=args.gpu_target, force=args.force,
+                )
+            else:
+                host_id = (args.host_id if args.host_id is not None
+                           else (int(host["host_id"]) if host else None))
+                if host_id is None:
+                    raise ValidationError("smoke needs a registered host or --host-id")
+                device_uuid = args.device_uuid or (
+                    str(host["device_uuid"]) if host else None
+                )
+                if device_uuid is None:
+                    raise ValidationError(
+                        "smoke on an unregistered target also needs --device-uuid"
+                    )
+                readiness = dict((host or {}).get("readiness") or {})
+                image_id = args.image_id or str(
+                    (readiness.get("image_identity") or {}).get("image_id") or ""
+                )
+                deployment_hash = args.deployment_manifest_sha256 or str(
+                    (readiness.get("deployment_identity") or {}).get(
+                        "content_manifest_sha256"
+                    ) or ""
+                )
+                default_engine = (readiness.get("engine_identities") or {}).get("DA3-BASE") or {}
+                default_binaries = readiness.get("application_identities") or {}
+                result = workflow.smoke(target, host_id=host_id, apply=args.apply,
+                                        device_uuid=device_uuid, frames=args.frames,
+                                        load=args.load, image_id=image_id,
+                                        deployment_manifest_sha256=deployment_hash,
+                                        engine_path=args.engine or default_engine.get("path"),
+                                        engine_sha256=(args.engine_sha256
+                                                       or default_engine.get("engine_sha256")),
+                                        binary_identities={
+                                            "single_process": (args.single_binary_sha256
+                                                               or default_binaries.get("single_process")),
+                                            "distributed": (args.distributed_binary_sha256
+                                                            or default_binaries.get("distributed")),
+                                        })
+            if host is not None and args.apply:
+                updated = _record_lifecycle_readiness(
+                    registry, workflow, host, args.command, result,
+                    load=bool(getattr(args, "load", False)),
+                )
+                result["registered_readiness"] = {
+                    "device_uuid": updated["device_uuid"],
+                    "status": (updated.get("readiness") or {}).get("status"),
+                    "last_action": ((updated.get("readiness") or {}).get("lifecycle") or {}).get(
+                        "last_action"
+                    ),
+                }
+            print_payload(result, as_json=args.json)
+            return 0
+
+        if args.command == "onboard":
+            try:
+                host = registry.resolve(args.host)
+            except HostNotFound:
+                if not args.name:
+                    raise ValidationError(
+                        "host is not registered; pass --name to register it during onboarding"
+                    )
+                if not args.apply:
+                    result = {
+                        "status": "dry_run", "would_register": args.host,
+                        "name": args.name, "family": args.family,
+                        "then": "run the full onboarding sequence", "applied": False,
+                    }
+                    print_payload(result, as_json=args.json)
+                    return 0
+                host = registry.add(
+                    alias=args.host, name=args.name, family=args.family, source="auto",
+                    resolve_address=resolved_hostname,
+                )
+            result = workflow.onboard(
+                host,
+                apply=args.apply,
+                allow_network=args.allow_network,
+                approve_image_replace=args.approve_image_replace,
+                approve_sudo=args.approve_sudo,
+                allow_unlocked=args.allow_unlocked,
+                gpu_mode=args.gpu_mode,
+                gpu_target=args.gpu_target or "auto",
+                hololink_mode=args.hololink,
+                cuda_arch=args.cuda_arch,
+                rebuild_image=args.rebuild_image,
+                rebuild_engines=args.rebuild_engines,
+            )
+            print_payload(result, as_json=args.json)
+            return 0
+
+        if args.command == "benchmark":
+            client = DashboardClient(args.dashboard_url, args.session_token)
+            if args.benchmark_action == "register":
+                host = registry.resolve(args.host)
+                config = _validate_benchmark_config(repo, _load_config(args), host)
+                if not args.apply:
+                    result = {"status": "dry_run", "host_id": host["host_id"],
+                              "config": config, "label": args.label,
+                              "repeats": args.repeats, "samples": args.samples,
+                              "applied": False}
+                else:
+                    result = client.benchmark_register(
+                        int(host["host_id"]), config, args.label,
+                        args.repeats, args.samples,
+                    )
+            elif args.benchmark_action == "run":
+                host_id = None
+                if args.host:
+                    host_id = int(registry.resolve(args.host)["host_id"])
+                if not args.apply:
+                    result = {"status": "dry_run", "host_id": host_id,
+                              "experiment_ids": args.experiment_id, "applied": False}
+                else:
+                    result = client.benchmark_run(host_id, args.experiment_id)
+            else:
+                host_id = None if not args.host else int(registry.resolve(args.host)["host_id"])
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                destination = args.output or repo / "results/exports" / f"result-bundle-{stamp}.zip"
+                result = {"bundle": str(client.export_bundle(destination, host_id))}
+            print_payload(result, as_json=args.json)
+            return 0
+        raise AssertionError(args.command)
+    except KeyboardInterrupt:
+        # Ctrl-C is the normal way to stop the foreground dashboard and long target operations.
+        # The child shares the console process group and receives the same interrupt; suppress the
+        # controller traceback while preserving the conventional interrupted exit status.
+        print("labctl: interrupted", file=sys.stderr)
+        return 130
+    except (LabctlError, OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        else:
+            print(f"labctl: {exc}", file=sys.stderr)
+        return 2

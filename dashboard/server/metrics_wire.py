@@ -1,26 +1,22 @@
-"""Determinism Lab metrics wire format — Python mirror of src/common/metrics_wire.hpp.
+"""Python mirror of the Determinism Lab fixed-record file ABI.
 
-One UDP datagram = Header (16 B) + N * Record (40 B), little-endian.
+Apps append raw 64-byte little-endian records to per-run files and the controller retrieves those
+files over SSH. Version, source, device identity, and provenance live in the adjacent JSON sidecar.
+Readers validate exact file alignment and every record before interpreting any latency value.
 """
 
 import struct
 
-MAGIC = 0x31424C44  # 'DLB1'
 VERSION = 3
-DEFAULT_PORT = 55123
 
-# <  little-endian
-# I  magic (u32)   B ver  B host_id  B source  B knobs
-# I  seq (u32)     H n_records       B gpu_target  B reserved
-_HEADER = struct.Struct("<IBBBBIHBB")
 # v3: frame_idx u64, t0 t1 tf t2 ai i64, aux u64, tm i64
 #
-# WHICH CLOCK: t0 and tm are the FPGA's, t1/tf/t2 are the host's. A span within one clock is a real
-# elapsed time; a span across the two also carries however far the clocks have drifted apart, which
-# on this bench is 0.36-2.6 ppm = 30-220 ms PER DAY. So tm-t0 (readout) is trustworthy and t1-t0
-# (photon->memory) is not. See docs/findings/clock_drift_not_bridge_backlog.md.
+# Clock and event semantics are declared by the run's timestamp-contract sidecar. HSB t0/tm use
+# FPGA PTP while t1/tf/t2 encode host observations/durations; synthetic t0/tm are projected onto
+# the host realtime anchor; V4L2 omits them. The wire parser preserves incoherent split records so
+# metric-level qualification can mark them invalid with an exact diagnostic instead of silently
+# dropping them or presenting them as latency.
 _RECORD = struct.Struct("<Qqqqqq Qq")
-HEADER_SIZE = _HEADER.size  # 16
 RECORD_SIZE = _RECORD.size  # 64 in v3 (was 56 in v2, before tm was added)
 
 # Re-exported so the scripts in scripts/ can read run files without each declaring its own
@@ -37,49 +33,129 @@ GPU_NAMES = {0: "-", 1: "igpu", 2: "dgpu"}
 KNOB_BITS = {"load": 1 << 0, "k1": 1 << 1, "k2": 1 << 2, "k3": 1 << 3, "k4": 1 << 4}
 
 
-def parse_datagram(data: bytes):
-    """Yield (header_dict, [record_dicts]) or raise ValueError on a bad datagram."""
-    if len(data) < HEADER_SIZE:
-        raise ValueError("short datagram")
-    magic, ver, host, src, knobs, seq, n, gpu, _rsvd = _HEADER.unpack_from(data, 0)
-    if magic != MAGIC:
-        raise ValueError(f"bad magic {magic:#x}")
-    header = {
-        "host_id": host,
-        "source": src,
-        "source_name": SOURCE_NAMES.get(src, "?"),
-        "knobs": knobs,
-        "knob_names": [k for k, b in KNOB_BITS.items() if knobs & b],
-        "seq": seq,
-        "gpu_target": gpu,
-        "gpu_name": GPU_NAMES.get(gpu, "?"),
-        "n": n,
+def validate_record_tuple(record, allow_ai_only=False):
+    """Validate and return one unpacked v3 record tuple.
+
+    Source/host spans are deliberately not required to be positive. The parser enforces host-side
+    encoding and structural presence only; source split ordering is a metric-level diagnostic so
+    a bad record cannot disappear from the benchmark evidence. Missing timestamps use zero.
+    """
+    if not isinstance(record, (tuple, list)) or len(record) != 8:
+        raise ValueError("v3 record must contain exactly 8 fields")
+    frame, t0, t1, tf, t2, ai, _aux, tm = record
+    if frame == (1 << 64) - 1:
+        raise ValueError("invalid frame index sentinel")
+    if any(v < 0 for v in (t0, t1, tf, t2, ai, tm)):
+        raise ValueError("negative timestamp or duration")
+    ai_only = allow_ai_only and ai > 0 and not any((t0, t1, tf, t2, tm))
+    if ai_only:
+        return tuple(record)
+    if t1 <= 0 or t2 <= 0:
+        raise ValueError("missing required host timestamps")
+    if tf:
+        if tf < t1 or t2 < tf:
+            raise ValueError("host timestamps are out of order")
+    elif t2 < t1:
+        raise ValueError("host timestamps are out of order")
+    if tm and not t0:
+        raise ValueError("FPGA readout timestamp without frame timestamp")
+    return tuple(record)
+
+
+def validate_ai_record_tuple(record):
+    """Validate one record from the independent AI-role stream.
+
+    ``allow_ai_only=True`` on the generic decoder means "AI-only records are also legal"; it does
+    not mean that a critical-path record is forbidden.  Role files need the stronger contract:
+    every duration is an accepted AI sample, every host/source stamp is absent, and ``aux`` is the
+    native cumulative admission-drop counter.
+    """
+    validated = validate_record_tuple(record, allow_ai_only=True)
+    _frame, t0, t1, tf, t2, ai, _aux, tm = validated
+    if ai <= 0 or any((t0, t1, tf, t2, tm)):
+        raise ValueError("AI role record must contain only frame_idx, ai_ns, and cumulative drops")
+    return validated
+
+
+def validate_critical_record_tuple(record):
+    """Validate one record from the critical-role stream.
+
+    Current applications publish AI durations only through the independently keyed AI role file.
+    Accepting an inline duration here would mix two admission windows and double-source one metric.
+    """
+    validated = validate_record_tuple(record)
+    if validated[5] != 0:
+        raise ValueError("critical role record must not contain an inline AI duration")
+    return validated
+
+
+def validate_ai_record_sequence(records):
+    """Validate the cross-record invariants of an AI-role evidence sequence.
+
+    Accepted AI sample indices are contiguous by native contract.  ``aux`` is a monotonically
+    increasing cumulative count, not the packed critical-stream auxiliary field.  A regression in
+    either value means records from different runs were mixed or the evidence is corrupt, so the
+    controller must fail closed rather than report a plausible latency distribution.
+    """
+    output = []
+    previous_frame = previous_drops = None
+    for index, record in enumerate(records):
+        validated = validate_ai_record_tuple(record)
+        frame = int(validated[0])
+        drops = int(validated[6])
+        if previous_frame is not None and frame != previous_frame + 1:
+            raise ValueError(
+                f"AI sample indices are not contiguous at record {index}: "
+                f"{previous_frame} -> {frame}"
+            )
+        if previous_drops is not None and drops < previous_drops:
+            raise ValueError(
+                f"AI cumulative admission drops regressed at record {index}: "
+                f"{previous_drops} -> {drops}"
+            )
+        output.append(validated)
+        previous_frame, previous_drops = frame, drops
+    return output
+
+
+def validate_critical_record_sequence(records):
+    """Validate critical records and require strictly increasing frame identities.
+
+    Gaps remain valid dropped-frame evidence. Duplicate or regressing identities cannot describe
+    one append-only run and therefore fail closed.
+    """
+    output = []
+    previous_frame = None
+    for index, record in enumerate(records):
+        validated = validate_critical_record_tuple(record)
+        frame = int(validated[0])
+        if previous_frame is not None and frame <= previous_frame:
+            raise ValueError(
+                f"critical frame indices are not strictly increasing at record {index}: "
+                f"{previous_frame} -> {frame}"
+            )
+        output.append(validated)
+        previous_frame = frame
+    return output
+
+
+def record_dict(record):
+    """Convert one record without assigning source-specific semantics absent its sidecar."""
+    frame, t0, t1, tf, t2, ai, aux, tm = validate_record_tuple(record)
+    have_tf = tf > 0
+    return {
+        "frame": frame,
+        "t0_ns": t0,
+        "t1_ns": t1,
+        "tf_ns": tf,
+        "t2_ns": t2,
+        "tm_ns": tm,
+        "receiver_to_prep_enqueue_us": (tf - t1) / 1e3 if have_tf else None,
+        "prep_enqueue_to_result_us": (t2 - tf) / 1e3 if have_tf else None,
+        "host_path_us": (t2 - t1) / 1e3,
+        # Interpretation comes from the source-specific timestamp contract. In particular, HSB
+        # t1-t0 remains experimental even with PTP evidence; synthetic uses a common anchor.
+        "source_to_memory_observation_us": (t1 - t0) / 1e3 if t0 else None,
+        "ai_us": ai / 1e3 if ai > 0 else None,
+        "drops": aux >> 32,
     }
-    records = []
-    off = HEADER_SIZE
-    for _ in range(n):
-        if off + RECORD_SIZE > len(data):
-            break
-        frame, t0, t1, tf, t2, ai, aux = _RECORD.unpack_from(data, off)
-        off += RECORD_SIZE
-        # tf == 0 means the app did not measure frame preparation (older build, or a pipeline
-        # with no prep stage). Fall back to attributing the whole span to compute rather than
-        # inventing a split, so an unmeasured field never silently becomes a plausible number.
-        have_tf = tf > 0 and t1 > 0
-        records.append(
-            {
-                "frame": frame,
-                "t0_ns": t0,
-                "t1_ns": t1,
-                "tf_ns": tf,
-                "t2_ns": t2,
-                # host-clock spans (trustworthy); transport/e2e also need FPGA PTP
-                "prep_us": (tf - t1) / 1e3 if have_tf else None,
-                "compute_us": (t2 - tf) / 1e3 if have_tf else (t2 - t1) / 1e3,
-                "transport_us": (t1 - t0) / 1e3,
-                "e2e_us": (t2 - t0) / 1e3,
-                "ai_us": ai / 1e3 if ai > 0 else None,
-                "drops": aux >> 32,
-            }
-        )
-    return header, records

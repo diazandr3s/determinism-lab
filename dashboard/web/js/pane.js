@@ -76,6 +76,33 @@ function updatePendingDot(hosts) {
   if (dot && dot.hidden === pending) dot.hidden = !pending;
 }
 
+function readinessView(profile) {
+  const readiness = (profile && profile.readiness) || {};
+  const status = readiness.status || (profile && profile.setup_complete ? "legacy_ready" : "needs_setup");
+  if (status === "ready") {
+    return {operational: true, label: "operationally ready", cls: "okpill",
+            detail: "Setup evidence is complete; benchmark rows and metrics are qualified separately."};
+  }
+  if (status === "experimental") {
+    return {operational: true, label: "experimental", cls: "warnpill",
+            detail: "Operational, but some setup evidence is incomplete; benchmark qualification remains per result and metric."};
+  }
+  if (status === "legacy_ready") {
+    return {operational: true, label: "legacy ready", cls: "warnpill",
+            detail: "Operational evidence predates component readiness; re-run onboarding before release."};
+  }
+  if (status === "failed") {
+    return {operational: false, label: "setup failed", cls: "warnpill",
+            detail: readiness.error || "Onboarding failed; inspect its readiness report."};
+  }
+  if (status === "in_progress") {
+    return {operational: false, label: "setting up", cls: "warnpill",
+            detail: "Onboarding is in progress; component state updates as each postcondition passes."};
+  }
+  return {operational: false, label: "needs setup", cls: "warnpill",
+          detail: "Run the repository onboarding skill or `python -m labctl onboard`."};
+}
+
 // The Home page. Deliberately the landing page, because the first time anyone opens this there
 // is nothing to chart — and a blank Hosts page with no tabs answers none of the questions a new
 // user actually has, which are "is anything registered?" and "what do I do next?".
@@ -86,25 +113,27 @@ function updatePendingDot(hosts) {
 function renderHome(hosts) {
   const ids = Object.keys(hosts).map(Number).sort((a, b) => a - b);
   const profs = ids.map(id => (hosts[id].profile) || {});
-  const ready = profs.filter(p => p.setup_complete !== false).length;
+  const readiness = profs.map(readinessView);
+  const ready = readiness.filter(item => item.operational).length;
   const pending = profs.length - ready;
   const el = document.getElementById("home-body");
 
-  const key = `${ids.join(",")}|${ready}|${pending}|${profs.map(p => p.name).join(",")}`;
+  const key = `${ids.join(",")}|${ready}|${pending}|${profs.map((p, i) =>
+    `${p.name}:${readiness[i].label}`).join(",")}`;
   if (el.dataset.key === key) return;   // static content; repaint only when the lab changes
   el.dataset.key = key;
 
   const list = ids.length
     ? `<table class="homelist"><tbody>` + ids.map((id, i) => {
         const p = profs[i];
-        const set = p.setup_complete !== false;
+        const state = readiness[i];
         // The name from THIS snapshot, not hostName() -- that reads `last`, which on the first
         // paint has not been filled in yet, so every row read "host 1", "host 2"...
         return `<tr><td><b>${esc(p.name || `host ${id}`)}</b></td>` +
-          `<td class="qmeta">${p.device_family || "—"}</td>` +
-          `<td class="qmeta">${p.address || p.alias || ""}</td>` +
-          `<td>${set ? `<span class="okpill">ready</span>`
-                     : `<span class="warnpill">needs setup</span>`}</td></tr>`;
+          `<td class="qmeta">${esc(p.device_family || "—")}</td>` +
+          `<td class="qmeta">${esc(p.address || p.alias || "")}</td>` +
+          `<td><span class="${state.cls}" title="${esc(state.detail || "")}">` +
+          `${esc(state.label)}</span></td></tr>`;
       }).join("") + `</tbody></table>`
     : "";
 
@@ -118,6 +147,10 @@ function renderHome(hosts) {
          from this laptop.</p>
       <p class="qmeta">Pick its device family if you know it, or choose <b>Other</b> and the
          dashboard will ask the machine what it is.</p>`;
+  } else if (pending) {
+    next = `<h3>${pending} device${pending > 1 ? "s need" : " needs"} setup</h3>
+      <p>Use the repository onboarding agent workflow shown below. Device controls stay disabled
+         until both synthetic topology smoke tests produce effective manifests.</p>`;
   } else {
     next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>
       <p>Go to <b>Hosts</b> to configure a run and press Start, or <b>Experiments</b> to queue
@@ -190,13 +223,15 @@ function render(msg) {
       // button is what actually applies `desired`. dirty = desired != applied (see isDirty).
       const seed = {
         load: h.knobs.includes("load"), cam: !!h.show_camera, depth: !!h.show_depth,
-        distributed: !!h.distributed,     // V2: two processes joined by UCXX (critical_path_distributed)
+        application_id: h.application_id ||
+          ((applicationForTopology(!!h.distributed) || DEFAULT_APPLICATION || {}).id || ""),
+        distributed: !!h.distributed,     // compatibility field derived from application_id below
         mps: !!h.mps,                     // CUDA MPS (host daemon; restart-gated)
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
         ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
-        ai_model: h.ai_model || "DA3-BASE", // which Depth Anything model the antagonist runs
+        ai_model: h.ai_model || DEFAULT_AI_MODEL, // catalogued antagonist default
         igpu: false,                      // route graphics to the iGPU (placeholder)
         kernel: h.kernel || "roi",                // critical kernel: off|roi|nbody
         // K3 split. Kernel-dependent, because the measured floor is: see defaultSms.
@@ -233,6 +268,10 @@ function render(msg) {
         sim_transport: (prof.sim || {}).transport || "memory",
         sim_width: (prof.sim || {}).width || 1920,
         sim_height: (prof.sim || {}).height || 1080,
+        // The browser's size control is geometry, so explicitly clear the CLI-only byte override.
+        // Otherwise a saved non-zero sim_bytes silently wins over the staged height at launch.
+        sim_bytes: 0,
+        sim_fps: (prof.sim || {}).fps || 60,
         // `??`, not `||`: 0 is a REAL value here (send the whole frame in one piece), and an `||`
         // would silently turn that choice back into the 8192 default every time the pane seeded.
         sim_chunk: (prof.sim || {}).chunk ?? 8192,
@@ -241,6 +280,8 @@ function render(msg) {
         video_height: (prof.video || {}).height || 1080,
         video_fps: (prof.video || {}).fps || 30,
       };
+      const selectedApplication = applicationById(seed.application_id);
+      if (selectedApplication) seed.distributed = selectedApplication.topology === "distributed";
       ui[hostId] = {
         desired: { ...seed }, applied: { ...seed },
         // Which control sections the user has expanded. Kept here (not in the DOM) so it
@@ -298,13 +339,12 @@ function render(msg) {
       }
     };
 
-    showRow("c", h.stats_compute || h.stats || {}, h.chart_compute || [], p.plotC, p.histC,
-            "#58a6ff", lockY);
-    showRow("p", h.stats_prep || {}, h.chart_prep || [], p.plotP, p.histP, "#3fb950", false);
-    // transport auto-scales (~180 ms dwarfs the rest)
-    showRow("t", h.stats_transport || {}, h.chart_transport || [], p.plotT, p.histT,
-            "#d29922", false);
-    showRow("a", h.stats_ai || {}, h.chart_ai || [], p.plotA, p.histA, "#f85149", false);
+    for (const metric of MEASURES) {
+      const stats = h[`stats_${metric.field}`] ||
+        (metric.metricId === "critical_compute" ? h.stats : {}) || {};
+      showRow(metric.key, stats, h[`chart_${metric.field}`] || [], p.plots[metric.key],
+              p.hists[metric.key], metric.color, metric.lockScale && lockY);
+    }
   }
 }
 
@@ -315,7 +355,7 @@ function statCells(s) {
     ["max", "MAX ⟨run⟩", s.max, "ms"], ["std", "STD", s.std, "ms"], ["n", "SAMPLES", s.n, ""],
   ];
   return cells.map(([cls, name, v, unit]) =>
-    `<div class="stat ${cls}"><div class="v">${v ?? "–"}</div>` +
+    `<div class="stat ${cls}"><div class="v">${esc(v ?? "–")}</div>` +
     `<div class="k">${name}${unit ? ` <span class="unit">${unit}</span>` : ""}</div></div>`).join("");
 }
 
@@ -330,8 +370,8 @@ function fillRow(hostId, key, s, chart, plot, hist, color, lockScale) {
 function fnode(x, y, w, h, cls, label, sub) {
   const dim = cls === "n-load-off";
   return `<rect class="node ${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/>` +
-    `<text class="label${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${label}</text>` +
-    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${sub}</text>` : "");
+    `<text class="label${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + (sub ? 19 : 25)}" text-anchor="middle">${esc(label)}</text>` +
+    (sub ? `<text class="sub${dim ? " load-off-txt" : ""}" x="${x + w / 2}" y="${y + 32}" text-anchor="middle">${esc(sub)}</text>` : "");
 }
 
 function drawFlow(hostId, h, u) {
@@ -403,14 +443,15 @@ function drawFlow(hostId, h, u) {
                  + " receiver",
            how: u.transport === "auto" || !u.transport ? "auto" : u.transport});
   const rxLabel = [sl.rx, sl.how + " → " + gpu];
-  // This node is the whole frame-preparation stage, i.e. everything between the arrival stamp
-  // (t1) and the prep stamp (tf): unpack, optical-black correction, demosaic.
-  const prepLabel = (isUsb || isSim) ? ["Frame Prep", "→ RGBA"]
-                                     : ["Frame Prep", "unpack + demosaic"];
+  // tf is a hand-off stamp after the asynchronous preparation work has been enqueued. It is not
+  // a CUDA-completion boundary, so this node and the corresponding metric must say "enqueue".
+  const prepLabel = (isUsb || isSim) ? ["Prep Enqueue", "RGBA work queued"]
+                                     : ["Prep Enqueue", "unpack + demosaic queued"];
   const aiSize = u.ai_size || 714;
   // Name the model actually selected. This said "V3 BASE" unconditionally, which was wrong the
   // moment the antagonist became switchable -- and the graph is the thing people screenshot.
-  const aiModelLabel = ((u.ai_model || "DA3-BASE").replace("DA3-", "V3 ")) + " · dynamic TRT";
+  const aiModelLabel = ((u.ai_model || DEFAULT_AI_MODEL).replace("DA3-", "V3 ")) +
+    " · dynamic TRT";
   const preLabel = ["Resize + convert", `→ ${aiSize}² fp32`];
   const camEdge = camOn ? "edge-cam-on" : "edge-load-off";
   const depthEdge = depthOn ? "edge-depth-on" : le;
@@ -422,9 +463,9 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 ${loadOn ? 212 : 168}" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" x="8" y="57" fill="#d29922">photon &#8594; memory</text>
-    <text class="band" x="288" y="57" fill="#3fb950">frame preparation</text>
-    <text class="band" x="436" y="12" fill="#58a6ff">critical compute</text>
+    <text class="band" x="8" y="57" fill="#d29922">source stamp &#8594; memory</text>
+    <text class="band" x="288" y="57" fill="#3fb950">to prep enqueue</text>
+    <text class="band" x="436" y="12" fill="#58a6ff">enqueue &#8594; result</text>
     <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
     <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
@@ -460,7 +501,7 @@ function drawFlow(hostId, h, u) {
     <text class="proclabel proc-depth" x="748" y="166" fill="#a371f7" stroke="none">process 4</text>` : ""}
 ` : ""}
     <path class="edge" d="M136,87 L152,87"/>
-    <!-- receive stamp (t1) happens at the capture node, so everything downstream is critical compute -->
+    <!-- t1 is at the receiver; the full t1->t2 path is the qualified comparison/deadline span. -->
     <path class="edge edge-prep" d="M272,87 L282,87"/>
     <path class="edge edge-crit" d="M386,87 C408,87 414,40 436,40"/>
     <path class="edge ${le}${dist ? " ucxx-edge" : ""}" d="M386,87 C408,87 414,132 436,132"/>
@@ -484,80 +525,97 @@ function drawFlow(hostId, h, u) {
   </svg>`;
   document.getElementById(`flow-${hostId}`).innerHTML = svg;
 
-  // Row 2 (critical compute): source-aware "what's measured" caption.
+  // The comparison-grade host path covers the complete same-clock receiver-to-result interval.
   const kname = u.kernel === "nbody" ? `N-Body (${fmtK(u.bodies)})`
               : u.kernel === "off"   ? "no compute"
               :                        "ROI reduce";
-  // These MUST list exactly the blue nodes in the diagram: the arrival stamp (t1) happens at the
-  // capture node, so the capture op itself is NOT critical compute — everything after it is.
-  const pipe = isUsb ? `${kname} → Benchmark`
-                     : `${kname} → Benchmark`;
+  const pipe = `${kname} → synchronized result`;
+  const titleH = document.getElementById(`rowtitle-h-${hostId}`);
+  if (titleH) {
+    titleH.dataset.tip =
+      `What's measured: t2 − t1, from the post-receiver host observation through preparation, ` +
+      `${pipe}.\n` +
+      `This is the comparison and hard-deadline metric: both endpoints use the paired host ` +
+      `monotonic clock, and the result is synchronized before t2 in qualified runs.\n` +
+      `Use this whole path for device and knob comparisons. The two tf hand-off components ` +
+      `below are useful diagnostics, but their asynchronous boundary does not split GPU work.`;
+  }
+
+  // tf->t2 is an asynchronous hand-off diagnostic, not kernel-only execution time.
   const titleC = document.getElementById(`rowtitle-c-${hostId}`);
   if (titleC) {
     titleC.dataset.tip =
-      `What's measured: from the frame being READY TO USE to the critical-path result being ` +
-      `ready — i.e. it starts exactly where Frame Preparation ends.\n` +
+      `What's observed: t2 − tf, from the asynchronous preparation enqueue stamp to the ` +
+      `synchronized critical-path result.\n` +
       `${pipe}.\n` +
-      `This is the APPLICATION's own compute, and nothing else. Ingestion work (unpack, ` +
-      `demosaic) used to be counted here, which made the number look like application cost ` +
-      `when most of it was not; it now has its own row.\n` +
-      `This is the deterministic stage the knobs act on — the one that must hold its deadline ` +
-      `every frame.`;
+      `Preparation is asynchronous, so pending unpack/demosaic or format-conversion work can ` +
+      `finish inside this interval. It is therefore NOT kernel-only time.\n` +
+      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path for comparisons and deadline decisions.`;
   }
 
-  // Frame preparation: ingestion work between arrival and the application kernel.
+  // t1->tf ends at asynchronous enqueue and does not prove that preparation completed.
   const titleP = document.getElementById(`rowtitle-p-${hostId}`);
   if (titleP) {
     titleP.dataset.tip =
-      `What's measured: from the frame LANDING IN MEMORY to it being READY TO USE.\n` +
-      (isUsb ? `FormatConverter → RGBA.\n`
-             : `CSI→Bayer unpack → optical-black correction → demosaic.\n`) +
-      `This is ISP/ingestion work: every camera application pays it and none of them choose it, ` +
-      `so it is not application compute. It sits on the critical path and the knobs act on it, ` +
-      `which is why it gets its own row rather than being folded into the transport figure.\n` +
-      `Caveat: demosaic is asynchronous, so the boundary is stamped when preparation is handed ` +
-      `on, not when the GPU finishes it — a slow demosaic surfaces in Critical Compute.`;
+      `What's observed: tf − t1, from the post-receiver host stamp until preparation has been ` +
+      `enqueued for downstream use.\n` +
+      (isUsb ? `Format conversion is queued for RGBA.\n`
+             : `CSI/Bayer unpack, optical-black correction and demosaic are queued.\n`) +
+      `tf is a hand-off stamp, not a CUDA completion event, so this does NOT mean the frame is ` +
+      `ready on the GPU. Pending work can appear in Prep Enqueue → Result.\n` +
+      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path for comparisons and deadline decisions.`;
   }
 
-  // AI workload: the soft-real-time branch, measured against its own deadline.
+  // AI timing covers accepted work inside the local role; the distributed entry point differs.
   const titleA = document.getElementById(`rowtitle-a-${hostId}`);
   if (titleA) {
     titleA.dataset.tip =
-      `What's measured: the AI branch end to end — frame entering the branch to the Depth ` +
-      `Anything output being ready on the GPU.\n` +
+      `What's measured: topology-local accepted AI work to the synchronized Depth Anything ` +
+      `result; admission drops are counted separately.\n` +
+      (dist
+        ? `DISTRIBUTED IS EXPERIMENTAL: timing begins after UCXX receive and cannot observe ` +
+          `upstream sender or in-flight network drops. Do not compare it with the single-process ` +
+          `pre-workload boundary as end-to-end branch latency.\n`
+        : `In single-process mode the entry boundary is before the local AI workload.\n`) +
       `Deliberately SOFT real-time: it is frame-paced at 60 fps, so it should keep up, but a ` +
-      `miss degrades only its own output. The critical path is the HARD real-time one.\n` +
+      `miss degrades only its own output. Critical Host Path is the HARD real-time metric.\n` +
       `The 16.7 ms line is one frame period. Raise the input resolution until this row crosses ` +
-      `it while Critical Compute holds — that contrast is the demo.`;
+      `it while Critical Host Path holds — that contrast is the demo.`;
   }
 
-  // Photon -> arrival: the yellow nodes. Absolute latency needs the FPGA's PTP stamp, which only
-  // the HSB path has; the USB webcam gives no hardware timestamp at all.
+  // Source timestamp -> post-receiver observation. Qualification depends on the source contract.
   const titleT = document.getElementById(`rowtitle-t-${hostId}`);
   if (titleT) {
     titleT.dataset.tip = isUsb
-      ? `What's measured: sensor-to-memory latency — NOT available on the USB path.\n` +
-        `The webcam provides no hardware timestamp, so there is no sensor-side reference clock ` +
-        `to measure against.\n` +
+      ? `What's measured: source timestamp to memory — NOT available on the USB path.\n` +
+        `The webcam provides no source-side timestamp, so there is no t0 observation to compare ` +
+        `with the post-receiver host stamp.\n` +
         `USB webcam → V4L2 capture.`
       : isSim
       ? `What's measured: from the SCHEDULED frame instant to the frame resident in GPU memory, ` +
         `over ${sl.how}.\n` +
-        `Uniquely on this path, every stamp comes from ONE clock — so this number is a real ` +
-        `elapsed time, with no drift term in it. On the sensor-bridge path t0 is the FPGA's and ` +
-        `t1 is the host's, and the gap between two free-running crystals rides along inside the ` +
-        `span (0.36–2.6 ppm here = 30–220 ms per DAY).\n` +
+        `The generator projects its monotonic schedule onto the same host realtime anchor used by ` +
+        `t1, so this is a same-anchor elapsed observation with no cross-clock drift term.\n` +
         `t0 is the instant the frame was DUE, not the moment the generator woke up, so scheduling ` +
         `delay lands in this span rather than disappearing into it.\n` +
         `This is not sensor latency. There is no lens, no exposure and no readout — it is what ` +
         `this machine costs to move ${simMb || "a frame"} into GPU memory over ${sl.how}.`
-      : `What's measured: from the FPGA's PTP stamp of the FIRST SENSOR DATA OUT ` +
-        `(frame-readout start) to the frame RESIDENT IN MEMORY on this machine.\n` +
-        `HSB camera → ${sl.rx}: sensor readout (~1 frame) + transport/buffering.\n` +
-        `Measured on this bench: ~15.8 ms readout + a LARGE, VARYING buffer inside the HSB FPGA ` +
-        `egress (~68 ms when first characterised, ~160 ms now). It grows under host backpressure ` +
-        `and is not cleared by a software reset. Under investigation with the sensor-bridge team ` +
-        `— treat the absolute value as the FPGA's, not this machine's.`;
+      : `What's observed: HSB FPGA frame timestamp t0 to host post-receiver observation t1.\n` +
+        `HSB camera → ${sl.rx}: this crosses FPGA PTP and host realtime clock domains.\n` +
+        `Always EXPERIMENTAL: PTP lock/offset evidence can bound clock alignment, but it does not ` +
+        `establish the exact receiver event represented by t1. Do not interpret this absolute ` +
+        `value as qualified source-to-memory latency.`;
+  }
+
+  const titleR = document.getElementById(`rowtitle-r-${hostId}`);
+  if (titleR) {
+    titleR.dataset.tip = isUsb
+      ? `Sensor Readout is unavailable: V4L2 provides neither FPGA t0 nor tm.`
+      : isSim
+      ? `Sensor Readout is unavailable: synthetic producer completion is not physical sensor readout.`
+      : `What's measured: HSB tm − t0, from FPGA frame timestamp to FPGA payload timestamp.\n` +
+        `Both stamps use the same FPGA clock, so this physical Sensor Readout duration does not ` +
+        `depend on host PTP offset. An incoherent tm<t0 record invalidates this metric.`;
   }
 
   // Row subtitles are source-specific too (the USB path has no HSB in it at all, and the HSB
@@ -567,8 +625,8 @@ function drawFlow(hostId, h, u) {
   // the flow diagram does not, and this function only runs when the diagram's key changes.
   const subT = document.getElementById(`rowsub-t-${hostId}`);
   if (subT) {
-    subT.textContent = isUsb ? "USB webcam → V4L2 capture (no hardware timestamp)"
-                     : isSim ? `generated → ${sl.how} (single clock, no drift term)`
-                             : `sensor readout + HSB→${sl.how} transport`;
+    subT.textContent = isUsb ? "V4L2 (no source timestamp)"
+                     : isSim ? `scheduled source stamp → ${sl.how} (same anchor)`
+                             : `HSB timestamp → host post-receiver observation (experimental)`;
   }
 }

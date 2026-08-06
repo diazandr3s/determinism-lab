@@ -28,6 +28,10 @@ class FakeBench:
         self.calls.append(("register",) + a)
         return {"id": 1}
 
+    def update(self, *a, **kw):
+        self.calls.append(("update",) + a + (kw,))
+        return True, ""
+
 
 class FakeSelf:
     def _json(self, obj, code=200):
@@ -39,7 +43,7 @@ server.HOSTS = {1: ("a", "r"), 2: ("b", "r")}
 fs = FakeSelf()
 call = lambda hid, body: server.Handler._benchmark(fs, hid, body)
 
-# The page posts no host_id at all; do_POST defaults it to 1, but even a bogus one must work.
+# Whole-lab actions intentionally have no host_id; `_benchmark` therefore ignores this argument.
 code, out = call(0, {"action": "run_all"})
 assert code == 200 and out["ok"], out
 assert server.BENCH.calls[-1] == ("start", [1, 2], None), server.BENCH.calls[-1]
@@ -47,14 +51,14 @@ print("ok  run_all drives every registered host, in id order")
 
 # Start Selected rides the SAME route with exp_ids attached, because the driver, the refusals and
 # the progress state are identical and only the expansion differs. `None` vs a list is the whole
-# distinction, so a malformed exp_ids must degrade to "run everything" rather than to an empty run.
+# distinction. A malformed selection is rejected rather than silently widening to "run everything".
 code, out = call(0, {"action": "run_all", "exp_ids": [3, 7]})
 assert code == 200 and out["ok"], out
 assert server.BENCH.calls[-1] == ("start", [1, 2], [3, 7]), server.BENCH.calls[-1]
 code, out = call(0, {"action": "run_all", "exp_ids": "3,7"})
-assert server.BENCH.calls[-1] == ("start", [1, 2], None), \
-    "a non-list exp_ids must fall back to running everything: %r" % (server.BENCH.calls[-1],)
-print("ok  run_all carries a selection when given one, and ignores a malformed one")
+assert code == 400 and not out["ok"], (code, out)
+assert server.BENCH.calls[-1] == ("start", [1, 2], [3, 7]), server.BENCH.calls[-1]
+print("ok  run_all carries a selection when given one, and rejects a malformed one")
 
 code, out = call(0, {"action": "stop"})
 assert code == 200 and out["ok"], out
@@ -71,10 +75,53 @@ code, out = call(99, {"action": "register", "config": {}})
 assert code == 400 and out["error"] == "unknown host", (code, out)
 print("ok  per-host actions still validate the host")
 
+# Registration and editing expose one strict public range. They never reinterpret a typo, bool,
+# zero sentinel, or out-of-range request by clamping it inside Bench.
+for body, wanted in (
+    ({"action": "register", "config": {}, "repeats": 100, "samples": 2000}, "repeats"),
+    ({"action": "register", "config": {}, "repeats": 1, "samples": 0}, "samples"),
+    ({"action": "register", "config": {}, "repeats": True, "samples": 2000}, "repeats"),
+    ({"action": "update_exp", "id": 1, "samples": 50001}, "samples"),
+    ({"action": "register", "config": []}, "run request must be an object"),
+    ({"action": "register", "config": ""}, "run request must be an object"),
+    ({"action": "register", "config": 0}, "run request must be an object"),
+    ({"action": "register", "config": False}, "run request must be an object"),
+    ({"action": "register", "config": None}, "run request must be an object"),
+):
+    before = list(server.BENCH.calls)
+    code, out = call(1, body)
+    assert code == 400 and wanted in out["error"], (body, code, out)
+    assert server.BENCH.calls == before, (body, server.BENCH.calls)
+code, out = call(1, {"action": "register", "config": {}, "repeats": 20, "samples": 50000})
+assert code == 200 and server.BENCH.calls[-1][-2:] == (20, 50000), server.BENCH.calls[-1]
+print("ok  register/update reject count coercion and clamping at the public API")
+
+# Labels are untrusted exported data. Reject non-text, controls, invalid Unicode and unbounded
+# values before either registry mutation path sees them.
+for body, wanted in (
+    ({"action": "register", "config": {}, "label": 7}, "label must be a string"),
+    ({"action": "register", "config": {}, "label": "line\nbreak"}, "control characters"),
+    ({"action": "register", "config": {}, "label": "x" * 121}, "at most 120"),
+    ({"action": "register", "config": {}, "label": "\ud800"}, "valid UTF-8"),
+    ({"action": "update_exp", "id": 1, "label": ["not", "text"]},
+     "label must be a string"),
+):
+    before = list(server.BENCH.calls)
+    code, out = call(1, body)
+    assert code == 400 and wanted in out["error"], (body, code, out)
+    assert server.BENCH.calls == before, (body, server.BENCH.calls)
+print("ok  register/update reject unsafe or unbounded labels before mutation")
+
 # The legacy single-host run now passes a list.
 code, out = call(2, {"action": "run"})
 assert code == 200 and server.BENCH.calls[-1] == ("start", [2], None), server.BENCH.calls[-1]
 print("ok  legacy per-host run still works")
+
+code, out = call(2, {"action": "run", "exp_ids": [21, 22]})
+assert code == 200 and server.BENCH.calls[-1] == ("start", [2], [21, 22]), server.BENCH.calls[-1]
+code, out = call(2, {"action": "run", "exp_ids": "21,22"})
+assert code == 400 and server.BENCH.calls[-1] == ("start", [2], [21, 22]), (code, out)
+print("ok  per-host run carries selected experiment ids and rejects malformed selections")
 
 code, out = call(1, {"action": "nonsense"})
 assert code == 400, (code, out)

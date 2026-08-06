@@ -16,6 +16,7 @@
  */
 
 #include <cstring>
+#include <limits>
 
 #include "ucxx_receiver_op.hpp"
 
@@ -80,52 +81,60 @@ void UcxxReceiverOp::compute([[maybe_unused]] holoscan::InputContext& input,
     auto data_status = tensor_request_->getStatus();
 
     if (header_status == UCS_OK && data_status == UCS_OK) {
-      // Parse header
-      const holoscan::ops::ucxx::TensorHeader* header =
-          reinterpret_cast<const holoscan::ops::ucxx::TensorHeader*>(header_buffer_.data());
+      // Copy out of the byte-aligned network buffer rather than dereferencing a potentially
+      // unaligned packed-struct pointer. The header is untrusted until every field and the
+      // overflow-safe reachable memory span have been validated.
+      holoscan::ops::ucxx::TensorHeader header{};
+      std::memcpy(&header, header_buffer_.data(), sizeof(header));
+      const auto expected_storage = receive_on_device_.get()
+                                        ? nvidia::gxf::MemoryStorageType::kDevice
+                                        : nvidia::gxf::MemoryStorageType::kHost;
+      std::string invalid_reason;
+      if (!holoscan::ops::ucxx::validateTensorHeader(
+              header, static_cast<size_t>(buffer_size_.get()), expected_storage, &invalid_reason)) {
+        HOLOSCAN_LOG_ERROR("Rejected invalid UCXX tensor header: {}", invalid_reason);
+      } else {
+        // Only validated rank/dimensions may reach Shape's range constructor.
+        std::vector<int32_t> dims(header.dims, header.dims + header.rank);
+        nvidia::gxf::Shape shape(dims);
+        nvidia::gxf::Tensor::stride_array_t strides{};
+        std::memcpy(strides.data(), header.strides, sizeof(header.strides));
 
-      // Create output tensor using received buffer
-      auto out_entity = holoscan::gxf::Entity::New(&context);
-      auto tensor_handle =
-          static_cast<nvidia::gxf::Entity&>(out_entity).add<nvidia::gxf::Tensor>("");
-      if (!tensor_handle) {
-        HOLOSCAN_LOG_ERROR("Failed to add tensor to entity");
-        tensor_buffer_ = nullptr;
-        tensor_request_ = nullptr;
-        header_request_ = nullptr;
-        return;
+        auto out_entity = holoscan::gxf::Entity::New(&context);
+        auto tensor_handle =
+            static_cast<nvidia::gxf::Entity&>(out_entity).add<nvidia::gxf::Tensor>("");
+        if (!tensor_handle) {
+          HOLOSCAN_LOG_ERROR("Failed to add tensor to entity");
+          tensor_buffer_ = nullptr;
+          tensor_request_ = nullptr;
+          header_request_ = nullptr;
+          return;
+        }
+
+        // Wrap only after validation proves the complete strided view stays inside the posted
+        // receive buffer and its storage matches that allocation.
+        auto buffer_ref = tensor_buffer_;
+        auto result = tensor_handle.value()->wrapMemory(shape,
+                                                        header.element_type,
+                                                        header.bytes_per_element,
+                                                        strides,
+                                                        expected_storage,
+                                                        tensor_buffer_.get(),
+                                                        [buffer_ref](void*) mutable {
+                                                          buffer_ref.reset();
+                                                          return nvidia::gxf::Success;
+                                                        });
+
+        if (!result) {
+          HOLOSCAN_LOG_ERROR("Failed to wrap memory in tensor");
+          tensor_buffer_ = nullptr;
+          tensor_request_ = nullptr;
+          header_request_ = nullptr;
+          return;
+        }
+
+        output.emit(out_entity, "out");
       }
-
-      // Build shape and strides from header
-      std::vector<int32_t> dims(header->dims, header->dims + header->rank);
-      nvidia::gxf::Shape shape(dims);
-      nvidia::gxf::Tensor::stride_array_t strides;
-      std::memcpy(strides.data(), header->strides, sizeof(header->strides));
-
-      // Wrap the received buffer in the tensor
-      auto buffer_ref = tensor_buffer_;
-      auto result = tensor_handle.value()->wrapMemory(shape,
-                                                      header->element_type,
-                                                      header->bytes_per_element,
-                                                      strides,
-                                                      receive_on_device_.get()
-                                                          ? nvidia::gxf::MemoryStorageType::kDevice
-                                                          : nvidia::gxf::MemoryStorageType::kHost,
-                                                      tensor_buffer_.get(),
-                                                      [buffer_ref](void*) mutable {
-                                                        buffer_ref.reset();
-                                                        return nvidia::gxf::Success;
-                                                      });
-
-      if (!result) {
-        HOLOSCAN_LOG_ERROR("Failed to wrap memory in tensor");
-        tensor_buffer_ = nullptr;
-        tensor_request_ = nullptr;
-        header_request_ = nullptr;
-        return;
-      }
-
-      output.emit(out_entity, "out");
     } else {
       if (header_status != UCS_OK) {
         HOLOSCAN_LOG_ERROR("Header receive failed with status: {}",
@@ -148,6 +157,11 @@ void UcxxReceiverOp::compute([[maybe_unused]] holoscan::InputContext& input,
     std::shared_ptr<::ucxx::Endpoint> ucxx_endpoint =
         endpoint_resource ? endpoint_resource->endpoint() : nullptr;
     if (!ucxx_endpoint) {
+      return;
+    }
+
+    if (buffer_size_.get() <= 0) {
+      HOLOSCAN_LOG_ERROR("UcxxReceiverOp: buffer_size must be positive (got {})", buffer_size_.get());
       return;
     }
 
@@ -178,6 +192,11 @@ void UcxxReceiverOp::compute([[maybe_unused]] holoscan::InputContext& input,
                                                    });
 
     const uint64_t tag_base = tag_.get();
+    if (tag_base == std::numeric_limits<uint64_t>::max()) {
+      HOLOSCAN_LOG_ERROR("UcxxReceiverOp: tag must leave room for the payload tag");
+      tensor_buffer_ = nullptr;
+      return;
+    }
     const ::ucxx::Tag tag_header{tag_base};
     const ::ucxx::Tag tag_payload{tag_base + 1};
 

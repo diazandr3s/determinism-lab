@@ -21,9 +21,11 @@
 > it needs to read it continuously. Until that is done, treat everything below as **the measured
 > growth rate plus an unproven attribution**.
 >
-> What does survive unchanged: `readout` (`tm−t0`) is FPGA-only and drift-free; the three host-side
-> spans are single-domain and unaffected; and one run measured a *negative* rate, which a simple
-> monotonic backlog still cannot explain.
+> What survives the clock analysis: `readout` (`tm−t0`) is FPGA-only and drift-free; host-side
+> durations are single-domain and unaffected by source/host clock drift; and one run measured a
+> *negative* rate, which a simple monotonic backlog still cannot explain. A later instrumentation
+> review separately established that the two `tf` components are asynchronous diagnostics and
+> distributed AI has a different entry boundary; qualified comparison uses `t2-t1`.
 
 Measured 2026-07-28. **This supersedes `hsb_transport_power_cycle.md`, which concluded the sensor
 bridge was buffering ~20 frames. That conclusion was wrong.** Nothing was queued anywhere.
@@ -87,9 +89,10 @@ it. The ratio test does it retrospectively from data we already had.
 
 ## What survives
 
-- **Preparation, critical compute and AI are unaffected.** All three are differences between two
-  host stamps taken by our own operators in one clock domain. No cross-domain arithmetic, no drift.
-  The headline determinism results do not depend on any of this.
+- **Host-side durations are unaffected by this clock drift.** They use local host timing and no
+  source/host cross-domain arithmetic. This says nothing about boundary equivalence: the current
+  contract treats the two `tf` components as experimental and distributed AI as topology-local.
+  The headline qualified determinism metric is the complete `t2-t1` Critical Host Path.
 - **Photon→memory is unusable as an absolute latency** until the clocks are disciplined. Its
   *short-window* behaviour is still meaningful — over a minute, drift contributes microseconds.
 

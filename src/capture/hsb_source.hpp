@@ -9,8 +9,8 @@ namespace determinism_lab {
  * Lattice HSB + IMX274 ingest, over whichever transport this machine actually has.
  *
  * ONE class, not three, because the transport is the only thing that differs: all three
- * receivers derive from the same BaseReceiverOp, carry the same metadata and stamp t1 the same
- * way, and everything downstream (CSI unpack -> optical-black -> demosaic) is identical. Making
+ * receivers carry the same FPGA metadata and feed the same repository-owned ArrivalStampOp, and
+ * everything downstream (CSI unpack -> optical-black -> demosaic) is identical. Making
  * them separate CaptureSources would duplicate that tail three times for no gain -- exactly the
  * drift this refactor exists to prevent.
  *
@@ -53,7 +53,11 @@ bool hsb_transport_built(const std::string& transport);
 
 // Best transport this machine can use right now, or "" if the HSB stack is absent entirely.
 // Probes the system -- an RDMA device that exists but is not attached must not be chosen.
-std::string hsb_probe_transport();
+std::string hsb_probe_transport(const std::string& ibv_name, uint32_t ibv_port);
+
+// True only for the exact RoCE device/port when sysfs reports logical ACTIVE, physical LinkUp,
+// and Ethernet link-layer state. Device-directory existence alone is not readiness.
+bool hsb_rdma_port_active(const std::string& ibv_name, uint32_t ibv_port);
 
 } // namespace determinism_lab
 

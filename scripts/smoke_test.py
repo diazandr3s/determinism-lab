@@ -21,9 +21,10 @@ look at the bytes the app actually wrote, tear down.
 
 What "pass" means
 -----------------
-For each case we assert the set of spans that SHOULD carry samples does, and -- just as
+For each case we assert the set of metrics that SHOULD carry samples does, and -- just as
 importantly -- that spans which should NOT exist are absent. A run that quietly stops
-measuring photon->memory is a regression even though everything still "works".
+measuring a configured source timestamp observation is a regression even though everything still
+"works". Qualification and naming still follow the source-specific catalog policy.
 
 Expectations are derived from PLATFORM CAPABILITY, never hardcoded per host, so onboarding a
 new machine is one entry in HOSTS rather than edits scattered through the checks.
@@ -40,29 +41,18 @@ Exit status is 0 only if every case passed, so it can gate a deploy.
 
 import argparse
 import base64
-import struct
 import pathlib
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 
-# MetricsRecord, mirrored from src/common/metrics_wire.hpp. MUST track it.
-#   v3: frame_idx u64 | t0 i64 | t1 i64 | tf i64 | t2 i64 | ai_ns i64 | aux u64 | tm i64
-#
-# This silently read GARBAGE when the wire went v2 (56 B) -> v3 (64 B): a 56-byte stride over
-# 64-byte records lands mid-field, and the misread ai_ns showed up as a phantom "ai" span on runs
-# with the antagonist switched OFF. It looked exactly like an app regression -- two smoke cases
-# went from pass to fail -- and it was this constant. Third tool bitten by the same bump, after
-# clock_ratio.py and the record-size arithmetic in two skills.
-#
-# Hence WIRE_VERSION below and the check in read_records(): the aggregator refuses a run whose
-# version it does not speak, and standalone scripts must do the same rather than quietly
-# reinterpreting the bytes.
-WIRE_VERSION = 3
-RECORD = struct.Struct("<Qqqqqq Qq".replace(" ", ""))
-RECORD_SIZE = 64
-assert RECORD.size == RECORD_SIZE, RECORD.size
+# Import the one record layout/validator used by the dashboard. A private struct here silently
+# walked 56-byte v2 strides across 64-byte v3 records and manufactured a phantom AI span.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
+from metrics_wire import (  # noqa: E402
+    RECORD, RECORD_SIZE, VERSION as WIRE_VERSION, validate_critical_record_sequence,
+)
 
 
 @dataclass
@@ -90,12 +80,17 @@ class Host:
     ai_size: int = 714
 
     @property
-    def has_transport(self) -> bool:
-        # photon->memory needs a stamp taken BEFORE the frame reached this host. The webcam has
+    def has_source_timestamp(self) -> bool:
+        # Source Timestamp->Memory needs a stamp taken before the frame reached this host. Webcam has
         # none. The sensor bridge has the FPGA's PTP stamp, and the synthetic source stamps its
         # own scheduled frame instant -- so a sim run that produces no transport span is a
         # failure, exactly as an HSB run would be.
         return self.frontend != "v4l2"
+
+    @property
+    def has_physical_sensor_readout(self) -> bool:
+        # Synthetic tm is producer completion, deliberately not physical sensor readout.
+        return self.frontend == "hsb"
 
 
 # DERIVED from the one description per machine, not restated.
@@ -108,12 +103,13 @@ class Host:
 # The test matrix keeps its OWN dataclass, though. What a test needs to know (does this platform
 # produce a transport span?) is not what the dashboard needs to know (what is the SM geometry?),
 # and collapsing them would make each carry the other's fields. One source, two views.
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
 from platform_profile import PROFILES  # noqa: E402
 
 
 def _host_from_profile(host_id, p) -> Host:
-    env = {"ENGINE": p.engines["DA3-BASE"]} if p.engines else {}
+    # run_app deliberately has no source-derived engine fallback: architecture/model identity must
+    # come from the same platform profile as the plan itself.
+    env = {"ENGINE": p.engines["DA3-BASE"], "AI_MODEL": "DA3-BASE"} if p.engines else {}
     if p.hsb_ip is not None:
         env["HOLOLINK_IP"] = p.hsb_ip
         env["EXPANDER"] = str(p.expander)
@@ -175,11 +171,13 @@ def sh(alias, command, timeout=180):
 
 def expected_spans(host: Host, case: Case) -> set:
     """Which measurements MUST carry samples for this host and case."""
-    spans = {"prep", "compute"}          # every build stamps tf and t2
-    if host.has_transport:
-        spans.add("transport")           # FPGA PTP stamp; HSB front-ends only
+    spans = {"host_path", "prep", "compute"}  # full comparison path + tf diagnostics
+    if host.has_source_timestamp:
+        spans.add("transport")
+    if host.has_physical_sensor_readout:
+        spans.add("readout")
     if case.load:
-        spans.add("ai")                  # the antagonist reports its own end-to-end latency
+        spans.add("ai")                  # topology-local accepted AI work
     return spans
 
 
@@ -228,7 +226,7 @@ def newest_run(alias):
     return out.strip() if rc == 0 else ""
 
 
-def read_spans(alias, path, n_records=200):
+def read_spans(alias, path, frontend, n_records=200):
     """Read the tail of a metrics file and report which spans actually carry data.
 
     Looking at the BYTES THE APP WROTE, rather than at the dashboard, is deliberate: it
@@ -255,24 +253,32 @@ def read_spans(alias, path, n_records=200):
         blob = base64.b64decode(p.stdout)
     except Exception:
         return set(), 0
-    count = len(blob) // RECORD_SIZE
+    if len(blob) % RECORD_SIZE:
+        return set(), 0
+    unpacked = [RECORD.unpack_from(blob, i) for i in range(0, len(blob), RECORD_SIZE)]
+    try:
+        records = validate_critical_record_sequence(unpacked)
+    except ValueError:
+        return set(), 0
+    count = len(records)
     spans = set()
-    for i in range(count):
-        _, t0, t1, tf, t2, ai, _, _tm = RECORD.unpack_from(blob, i * RECORD_SIZE)
-        if t0 > 0 and t1 > t0:
+    for _, t0, t1, tf, t2, _ai, _, tm in records:
+        if t0 > 0 and t1 > 0:
             spans.add("transport")
+        if frontend == "hsb" and t0 > 0 and tm >= t0:
+            spans.add("readout")
+        if t1 > 0 and t2 > t1:
+            spans.add("host_path")
         if tf > 0 and t1 > 0 and tf > t1:
             spans.add("prep")
         if t2 > 0 and tf > 0 and t2 > tf:
             spans.add("compute")
-        if ai > 0:
-            spans.add("ai")
     return spans, count
 
 
 def read_ai_stream(alias, host_id, n_records=200):
-    """In the distributed topology the AI role writes its OWN file; ai_ns is never in the
-    critical stream. Checking only the run file would report a false 'ai missing'."""
+    """The AI branch writes its own file in both topologies; critical records never borrow its
+    latest duration. Checking only the run file would therefore report a false 'ai missing'."""
     path = f"~/determinism-lab/results/ai_host{host_id}.bin"
     p = subprocess.run(["ssh", "-o", "BatchMode=yes", alias,
                         f"tail -c {n_records * RECORD_SIZE} {path} 2>/dev/null | base64"],
@@ -314,7 +320,7 @@ def run_case(host: Host, case: Case, settle: int, verbose: bool):
         time.sleep(5)
         path = newest_run(host.alias)
         if path and path != before:
-            _, count = read_spans(host.alias, path, 50)
+            _, count = read_spans(host.alias, path, host.frontend, 50)
             if count >= 30:
                 break
     if not path or path == before:
@@ -324,8 +330,8 @@ def run_case(host: Host, case: Case, settle: int, verbose: bool):
 
     # Let it stabilise, then look at a decent sample.
     time.sleep(8)
-    spans, count = read_spans(host.alias, path, 400)
-    if case.distributed and read_ai_stream(host.alias, host.host_id):
+    spans, count = read_spans(host.alias, path, host.frontend, 400)
+    if case.load and read_ai_stream(host.alias, host.host_id):
         spans.add("ai")
 
     active = roles_active(host.alias, case.distributed)

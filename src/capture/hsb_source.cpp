@@ -16,8 +16,9 @@
  * not directly comparable with Mini-on-sockets numbers. Same measurement definition, different
  * work inside it.
  *
- * t1 is stamped by the receiver itself in every case (from the FPGA's PTP clock), which is what
- * makes photon->memory measurable on this front-end at all.
+ * t1 is stamped by our ArrivalStampOp immediately after the receiver. Vendor `received_*`
+ * metadata is intentionally not trusted because its event semantics are not a stable application
+ * contract. FPGA t0/tm metadata passes through unchanged.
  *
  * The ImageProcessorOp built here is THE ONLY ONE in the process. It works in place on the
  * buffer it is handed and re-emits the same entity, so a second instance downstream silently
@@ -26,10 +27,11 @@
  */
 #include "capture/hsb_source.hpp"
 
-#include <cstdlib>
+#include <algorithm>
+#include <cctype>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
-#include <sys/stat.h>
 
 #include <holoscan/operators/bayer_demosaic/bayer_demosaic.hpp>
 
@@ -46,6 +48,7 @@
 #endif
 
 #include "common/metrics_wire.hpp"
+#include "operators/arrival_stamp/arrival_stamp.hpp"
 
 namespace determinism_lab {
 
@@ -69,12 +72,20 @@ bool hsb_transport_built(const std::string& transport)
 
 namespace {
 
-// Does this machine have a USABLE RDMA device right now? Existence of the class directory is
-// not enough -- the Spark has a ConnectX-7 whose device only appears once it is cabled and
-// brought up, and selecting RoCE there would wait forever on a link with no sensor behind it.
-bool rdma_device_present()
+bool valid_ibv_name(const std::string& name)
 {
-    return std::system("test -n \"$(ls -A /sys/class/infiniband 2>/dev/null)\"") == 0;
+    return !name.empty() && name != "." && name != ".."
+        && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+               return std::isalnum(c) != 0 || c == '_' || c == '-' || c == '.';
+           });
+}
+
+bool read_sysfs_state_code(const std::string& path, int expected)
+{
+    std::ifstream input(path);
+    int code = 0;
+    char colon = '\0';
+    return (input >> code >> colon) && colon == ':' && code == expected;
 }
 
 // "aa:bb:cc:dd:ee:ff" -> 6 bytes. Returns empty on anything malformed so the caller can report
@@ -99,7 +110,24 @@ std::vector<uint8_t> parse_mac_address(const std::string& mac_str)
 
 } // namespace
 
-std::string hsb_probe_transport()
+bool hsb_rdma_port_active(const std::string& ibv_name, uint32_t ibv_port)
+{
+    if (!valid_ibv_name(ibv_name) || ibv_port == 0) {
+        return false;
+    }
+    const std::string base = "/sys/class/infiniband/" + ibv_name + "/ports/"
+        + std::to_string(ibv_port) + "/";
+    if (!read_sysfs_state_code(base + "state", 4)  // 4: ACTIVE
+        || !read_sysfs_state_code(base + "phys_state", 5)) { // 5: LinkUp
+        return false;
+    }
+    std::ifstream layer_file(base + "link_layer");
+    std::string layer;
+    std::getline(layer_file, layer);
+    return layer == "Ethernet"; // RoCE, not an active native-InfiniBand port
+}
+
+std::string hsb_probe_transport(const std::string& ibv_name, uint32_t ibv_port)
 {
     // The best ingest this machine can actually do, decided at startup rather than at build time.
     //
@@ -113,7 +141,7 @@ std::string hsb_probe_transport()
     // the wrong place to discover the difference. CoE stays opt-in via --transport coe until it
     // delivers a frame; then it belongs at the top of this list.
 #ifdef HAVE_ROCE
-    if (rdma_device_present()) {
+    if (hsb_rdma_port_active(ibv_name, ibv_port)) {
         return "roce";
     }
 #endif
@@ -180,8 +208,11 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
         // FusaCoeCaptureOp IS the CsiConverter, so the sensor configures it directly instead of
         // a downstream CsiToBayerOp.
         camera->configure_converter(coe);
-        bayer = coe;
+        auto arrival_stamp = app.make_operator<ArrivalStampOp>("arrival_stamp");
+        app.add_flow(coe, arrival_stamp, { { "output", "input" } });
+        bayer = arrival_stamp;
         built.push_back(coe);
+        built.push_back(arrival_stamp);
     }
 #endif
 
@@ -216,9 +247,12 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
             receiver = app.make_operator<hololink::operators::LinuxReceiverOp>(
                 "receiver", cfg_.condition, receiver_common);
         }
-        app.add_flow(receiver, csi_to_bayer, { { "output", "input" } });
+        auto arrival_stamp = app.make_operator<ArrivalStampOp>("arrival_stamp");
+        app.add_flow(receiver, arrival_stamp, { { "output", "input" } });
+        app.add_flow(arrival_stamp, csi_to_bayer, { { "output", "input" } });
         bayer = csi_to_bayer;
         built.push_back(receiver);
+        built.push_back(arrival_stamp);
         built.push_back(csi_to_bayer);
     }
 

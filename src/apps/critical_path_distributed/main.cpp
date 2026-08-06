@@ -1,10 +1,6 @@
 /*
  * critical_path_distributed: the SAME measured pipeline as critical_path, split across processes.
  *
- * Named for what it is rather than for how the processes talk to each other -- it was
- * `critical_path_distributed` until 2026-07-29, which named the transport, an implementation detail that
- * could change without changing anything a reader cares about.
- *
  * TWO ORDINARY HOLOSCAN APPLICATIONS, one per role, with the holohub UCXX operators carrying the
  * frame between them:
  *
@@ -79,7 +75,10 @@
 #include <getopt.h>
 #include <sys/utsname.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -87,6 +86,8 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -115,8 +116,11 @@
 #include "operators/ucxx_send_receive/ucxx_endpoint.hpp"
 
 #include "common/metrics_wire.hpp"
+#include "common/parse_number.hpp"
 #include "common/platform_probe.hpp"
 #include "common/run_sidecar.hpp"
+#include "common/runtime_provenance.hpp"
+#include "common/synthetic_contract.hpp"
 #include "knobs/knobs.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
 #include "operators/arrival_stamp/arrival_stamp.hpp"
@@ -129,6 +133,51 @@
 
 namespace {
 
+bool valid_sha256(const std::string& value)
+{
+    return value.size() == 64
+        && std::all_of(value.begin(), value.end(),
+            [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+bool valid_image_id(const std::string& value)
+{
+    return value.rfind("sha256:", 0) == 0 && valid_sha256(value.substr(7));
+}
+
+bool valid_ai_model(const std::string& value)
+{
+    return value == "DA3-SMALL" || value == "DA3-BASE";
+}
+
+bool valid_git_revision(const std::string& value)
+{
+    return value.size() == 40
+        && std::all_of(value.begin(), value.end(),
+            [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+bool valid_device_uuid(const std::string& value)
+{
+    const bool compact = value.size() == 32
+        && std::all_of(value.begin(), value.end(),
+            [](unsigned char c) { return std::isxdigit(c) != 0; });
+    if (compact) {
+        return true;
+    }
+    if (value.size() != 36) {
+        return false;
+    }
+    for (size_t i = 0; i < value.size(); ++i) {
+        const bool hyphen = i == 8 || i == 13 || i == 18 || i == 23;
+        if ((hyphen && value[i] != '-')
+            || (!hyphen && std::isxdigit(static_cast<unsigned char>(value[i])) == 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Config {
     std::string role = "critical"; // critical | ai | camviz | depthviz
     // Front-end. "roce" = HSB/IMX274 (T7000, Mini). "v4l2" = USB webcam (DGX Spark), which has
@@ -136,6 +185,9 @@ struct Config {
     // its frame preparation is a format conversion rather than a demosaic.
     // "sim" = synthetic frames, for a machine with neither a bridge nor a camera.
     std::string source = "roce";
+    // Ingest implementation for the HSB source. `source` identifies the physical front-end;
+    // `transport` identifies how its frames reach the host.
+    std::string transport = "auto";
     std::string video_device = "/dev/video0";
     int32_t video_width = 1920;
     int32_t video_height = 1080;
@@ -154,6 +206,8 @@ struct Config {
     int32_t exposure = -1;
     int32_t analog_gain = -1;
     int32_t digital_gain = 4;
+    int32_t pattern = 11;
+    bool pattern_set = true;
     std::string hololink_ip = "192.168.0.3";
     bool skip_reset = false;
     std::string ibv_name = "roceP4p3s0f1";
@@ -164,21 +218,43 @@ struct Config {
     std::string kernel = "roi"; // off | roi | nbody
     int32_t bodies = 65536;
     std::string engine_path = "/work/models/da3_DA3-BASE_dgpu.engine";
+    std::string engine_sha256;
+    std::string ai_model;
+    std::string git_revision = "unknown";
+    bool git_dirty = false;
+    std::string deployment_manifest_sha256;
+    std::string binary_sha256;
+    std::string image_id;
+    bool cuda_mps_requested = false;
+    bool cuda_mps_active = false;
     int32_t ai_input_size = 714;
+    bool dynamic_input_dims = true;
+    bool enable_load = false;
     std::string metrics_file;
     // Same convention as critical_path so the dashboard can discover these runs: given a
-    // directory, write <dir>/run_<ts>_host<N>.bin plus a .json sidecar describing the config.
+    // directory, write <dir>/run_<ts>_<uuid>_host<N>.bin plus its effective manifest sidecar.
     std::string metrics_dir;
     std::string ai_metrics_file;
     std::string knobs; // comma list: k1,k2,k3
     determinism_lab::KnobConfig knob_cfg;
     int64_t host_id = 1;
-    int32_t camera_mode_for_sidecar = 0;
-
+    std::string device_uuid;
+    std::string expected_gpu_target = "auto";
+    int64_t gpu_target = determinism_lab::kGpuUnknown;
+    std::string gpu_uuid;
+    std::string gpu_name;
+    int cuda_driver_version = 0;
     // Viz roles are opt-in per stream: the sender only exists if the corresponding viewer was
     // requested, so an unused viewer costs the producer nothing.
     bool show_camera = false;
     bool show_depth = false;
+    bool validate_only = false; // launcher preflight; never touches capture hardware
+    bool result_sync = true;
+    std::string scheduler_mode = "busypoll";
+    int scheduler_workers = 3;
+    bool ptp_monitor = false;
+    bool latency_probe = false;
+    holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
 
     // UCXX transport. Producers LISTEN and consumers CONNECT, so a producer can come up first
     // (the critical role owns the ~40 s FPGA reset + PTP convergence) and run standalone until
@@ -217,6 +293,31 @@ struct Config {
      */
     bool sends_rgba() const { return source == "v4l2" || source == "sim"; }
 
+    int frame_width() const
+    {
+        if (source == "sim") {
+            int width = sim_width, height = sim_height;
+            determinism_lab::resolve_sim_geometry(sim_bytes, width, height);
+            return width;
+        }
+        return source == "v4l2" ? video_width : (camera_mode_index == 1 ? 1920 : 3840);
+    }
+
+    int frame_height() const
+    {
+        if (source == "sim") {
+            int width = sim_width, height = sim_height;
+            determinism_lab::resolve_sim_geometry(sim_bytes, width, height);
+            return height;
+        }
+        return source == "v4l2" ? video_height : (camera_mode_index == 1 ? 1080 : 2160);
+    }
+
+    double effective_fps() const
+    {
+        return source == "sim" ? sim_fps : (source == "v4l2" ? video_fps : 60.0);
+    }
+
     int wire_bytes() const
     {
         if (source == "sim") {
@@ -226,9 +327,11 @@ struct Config {
             // which is why the rule lives in one function that both sides call.
             int w = sim_width, h = sim_height;
             determinism_lab::resolve_sim_geometry(sim_bytes, w, h);
-            return w * h * 4; // RGBA8888
+            return static_cast<int>(static_cast<int64_t>(w) * h * 4); // validated <= INT32_MAX
         }
-        return source == "v4l2" ? video_width * video_height * 4 : frame_bytes;
+        return source == "v4l2"
+            ? static_cast<int>(static_cast<int64_t>(video_width) * video_height * 4)
+            : frame_bytes;
     }
 
     // CFA phase and CSI packing of the frames arriving over UCXX.
@@ -245,6 +348,7 @@ struct Config {
     // mode. NativeImx274Sensor reports RGGB for every mode, so only pixel_format varies.
     int bayer_format = 1; // hololink::csi::BayerFormat::RGGB
     int pixel_format = 1; // hololink::csi::PixelFormat::RAW_10
+    bool pixel_format_explicit = false;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -306,7 +410,7 @@ public:
         std::shared_ptr<Operator> critical_op = make_kernel(crit_stream);
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
             Arg("record_capacity", int64_t { 4096 }), Arg("print_every", int64_t { 60 }),
-            Arg("metrics_file", cfg_.metrics_file));
+            Arg("metrics_file", cfg_.metrics_file), Arg("result_sync", cfg_.result_sync));
 
         add_flow(graph.prepared, prep_stamp, { { graph.prepared_port, "input" } });
         if (critical_op) {
@@ -327,7 +431,9 @@ public:
         // front-end and silently wrong on the other, which is exactly what happened before.
         const std::string tee_tensor = capture->tee_tensor_name();
         auto endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint",
-            Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port),
+            // All distributed roles are sibling containers in the same host network namespace.
+            // Do not expose the unauthenticated UCXX control listener beyond this measured host.
+            Arg("hostname", std::string("127.0.0.1")), Arg("port", cfg_.ucxx_port),
             Arg("listen", true));
         auto sender = make_operator<ops::UcxxSenderOp>("ucxx_sender", Arg("endpoint", endpoint),
             Arg("tag", cfg_.ucxx_tag), Arg("blocking", false), Arg("tensor_name", tee_tensor),
@@ -348,7 +454,7 @@ public:
         // as the AI tee, so a stalled or absent viewer cannot push back on the critical path.
         if (cfg_.show_camera) {
             auto cam_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_cam",
-                Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 1),
+                Arg("hostname", std::string("127.0.0.1")), Arg("port", cfg_.ucxx_port + 1),
                 Arg("listen", true));
             auto cam_sender = make_operator<ops::UcxxSenderOp>("ucxx_sender_cam",
                 Arg("endpoint", cam_endpoint), Arg("tag", cfg_.ucxx_tag + 2),
@@ -451,8 +557,8 @@ public:
         determinism_lab::GpuWorkloadConfig wl_cfg;
         wl_cfg.stream = ai_stream;
         wl_cfg.pool_blocks = 8;
-        wl_cfg.frame_width = 3840;
-        wl_cfg.frame_height = 2160;
+        wl_cfg.frame_width = cfg_.frame_width();
+        wl_cfg.frame_height = cfg_.frame_height();
         wl_cfg.bayer_format = cfg_.sends_rgba() ? -1 : cfg_.bayer_format;
         // ALWAYS empty here, on BOTH front-ends, and this is the one place the distributed
         // topology genuinely differs from the single-process one.
@@ -469,7 +575,7 @@ public:
         wl_cfg.tee_tensor = "";
         wl_cfg.engine_path = cfg_.engine_path;
         wl_cfg.input_size = cfg_.ai_input_size;
-        wl_cfg.dynamic_input_dims = true;
+        wl_cfg.dynamic_input_dims = cfg_.dynamic_input_dims;
         auto gpu_workload = determinism_lab::make_gpu_workload(wl_cfg);
         const auto wl = gpu_workload->compose(*this);
         std::cout << "workload: " << gpu_workload->description() << std::endl;
@@ -490,7 +596,7 @@ public:
         std::shared_ptr<Operator> depth_sender;
         if (cfg_.show_depth) {
             auto depth_endpoint = make_resource<ops::UcxxEndpoint>("ucxx_endpoint_depth",
-                Arg("hostname", std::string("0.0.0.0")), Arg("port", cfg_.ucxx_port + 2),
+                Arg("hostname", std::string("127.0.0.1")), Arg("port", cfg_.ucxx_port + 2),
                 Arg("listen", true));
             // Same naming contract: InferenceOp emits its result under the name declared in
             // inference_map, so the sender has to be told it rather than defaulting to "".
@@ -523,6 +629,11 @@ public:
         if (depth_sender) {
             add_flow(inference, depth_sender, { { wl.result_port, "in" } });
         }
+
+        // K2 is a cross-topology contract, not just a bit in the critical sidecar. This process
+        // owns the complete AI branch, so every one of its operators runs on the dedicated
+        // load-core worker. K1 remains critical-only: this pool always uses default priority.
+        determinism_lab::apply_thread_pinning(*this, cfg_.knob_cfg, {}, all_ops);
     }
 
 private:
@@ -649,19 +760,31 @@ int main(int argc, char** argv)
 {
     Config cfg;
     const struct option opts[] = {
+        { "help", no_argument, nullptr, 'h' },
         { "role", required_argument, nullptr, 0 },
         { "hololink", required_argument, nullptr, 0 },
         { "skip-reset", no_argument, nullptr, 0 },
         { "ibv-name", required_argument, nullptr, 0 },
+        { "ibv-port", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
         { "bodies", required_argument, nullptr, 0 },
         { "engine", required_argument, nullptr, 0 },
+        { "engine-sha256", required_argument, nullptr, 0 },
+        { "ai-model", required_argument, nullptr, 0 },
+        { "git-revision", required_argument, nullptr, 0 },
+        { "git-dirty", required_argument, nullptr, 0 },
+        { "deployment-manifest-sha256", required_argument, nullptr, 0 },
+        { "binary-sha256", required_argument, nullptr, 0 },
+        { "image-id", required_argument, nullptr, 0 },
+        { "cuda-mps-requested", required_argument, nullptr, 0 },
+        { "cuda-mps-active", required_argument, nullptr, 0 },
         { "ai-input-size", required_argument, nullptr, 0 },
         { "frame-limit", required_argument, nullptr, 0 },
         { "metrics-file", required_argument, nullptr, 0 },
         { "metrics-dir", required_argument, nullptr, 0 },
         { "ai-metrics-file", required_argument, nullptr, 0 },
         { "source", required_argument, nullptr, 0 },
+        { "transport", required_argument, nullptr, 0 },
         { "expander-configuration", required_argument, nullptr, 0 },
         { "camera-mode", required_argument, nullptr, 0 },
         // CFA phase / CSI packing of the frames on the wire, for the consumer roles.
@@ -687,6 +810,13 @@ int main(int argc, char** argv)
         // omission this block's comment warns about: undeclared, glibc would try to resolve it by
         // prefix among the options above. Caught while adding the sensor controls below.
         { "sim-chunk", required_argument, nullptr, 0 },
+        { "static-engine", no_argument, nullptr, 0 },
+        { "no-result-sync", no_argument, nullptr, 0 },
+        { "scheduler", required_argument, nullptr, 0 },
+        { "workers", required_argument, nullptr, 0 },
+        { "ptp-monitor", no_argument, nullptr, 0 },
+        { "latency-probe", no_argument, nullptr, 0 },
+        { "log-level", required_argument, nullptr, 0 },
         // Sensor image controls. Only the critical role has a camera, but the launcher hands the
         // same argv to every role, so all three must be declared here.
         { "exposure", required_argument, nullptr, 0 },
@@ -698,13 +828,11 @@ int main(int argc, char** argv)
         { "dispatcher-core", required_argument, nullptr, 0 },
         { "critical-sms", required_argument, nullptr, 0 },
         { "load-sms", required_argument, nullptr, 0 },
-        // Accepted and ignored: run_app.sh passes the single-process build's flags to both
-        // topologies. "getopt already tolerates unknown ones" is NOT true for --load, and
-        // assuming it was cost a hard launch failure -- these must be declared, not left to
-        // chance.
+        // Shared launcher flags. These must be declared AND applied; accepting then ignoring one
+        // makes the sidecar disagree with the graph that actually ran.
         //
-        // --load is meaningless here (the antagonist is its own process, started by run_app.sh)
-        // but it MUST still appear in this table. glibc resolves an unrecognised long option by
+        // --load tells the critical role whether the antagonist process is part of this run. glibc
+        // resolves an unrecognised long option by
         // prefix, and only calls a prefix ambiguous when the candidates differ in
         // has_arg/flag/val. "load-core" and "load-sms" are identical in all three, so --load was
         // silently resolved to --load-core -- a required_argument option -- which then ate the
@@ -716,27 +844,85 @@ int main(int argc, char** argv)
         { "load", no_argument, nullptr, 0 },
         { "show-camera", no_argument, nullptr, 0 },
         { "show-depth", no_argument, nullptr, 0 },
+        { "validate-only", no_argument, nullptr, 0 },
         { "pattern", required_argument, nullptr, 0 },
         { "gpu-target", required_argument, nullptr, 0 },
         { "host-id", required_argument, nullptr, 0 },
+        { "device-uuid", required_argument, nullptr, 0 },
         { "ucxx-host", required_argument, nullptr, 0 },
         { "ucxx-port", required_argument, nullptr, 0 },
         { "ucxx-tag", required_argument, nullptr, 0 },
         { "frame-bytes", required_argument, nullptr, 0 },
         { 0, 0, nullptr, 0 },
     };
+
+    // Reject getopt_long's unique-prefix abbreviations and every undeclared flag. Benchmark
+    // commands are machine-generated contracts; accepting a prefix makes their meaning change when
+    // a future option is added.
+    for (int i = 1; i < argc; ++i) {
+        const std::string token(argv[i]);
+        if (token == "--") {
+            if (i + 1 < argc) {
+                std::cerr << "Unexpected positional argument: " << argv[i + 1] << std::endl;
+                return EXIT_FAILURE;
+            }
+            break;
+        }
+        if (token.rfind("--", 0) == 0) {
+            const size_t equals = token.find('=');
+            const std::string name
+                = token.substr(2, equals == std::string::npos ? std::string::npos : equals - 2);
+            const struct option* exact = nullptr;
+            for (const struct option* p = opts; p->name != nullptr; ++p) {
+                if (name == p->name) {
+                    exact = p;
+                    break;
+                }
+            }
+            if (!exact) {
+                std::cerr << "Unknown option --" << name << std::endl;
+                return EXIT_FAILURE;
+            }
+            if (exact->has_arg == required_argument && equals == std::string::npos) {
+                if (i + 1 >= argc) {
+                    std::cerr << "Missing value for --" << name << std::endl;
+                    return EXIT_FAILURE;
+                }
+                ++i;
+            }
+        } else if (!token.empty() && token[0] == '-' && token != "-h") {
+            std::cerr << "Unknown option " << token << std::endl;
+            return EXIT_FAILURE;
+        } else if (token != "-h") {
+            std::cerr << "Unexpected positional argument: " << token << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
     opterr = 0;
+    bool knobs_seen = false;
     while (true) {
         int idx = -1;
-        const int c = getopt_long(argc, argv, "", opts, &idx);
+        const int c = getopt_long(argc, argv, "h", opts, &idx);
         if (c == -1) {
             break;
         }
+        if (c == 'h') {
+            std::cout << "Usage: " << argv[0]
+                      << " --role critical|ai|camviz|depthviz [shared critical_path options]\n"
+                      << "Use critical_path --help for shared capture/workload/provenance flags; "
+                         "distributed-only controls are --ucxx-host, --ucxx-port, --ucxx-tag, "
+                         "--metrics-file, --ai-metrics-file, --bayer-format, "
+                         "--csi-pixel-format, and --frame-bytes.\n";
+            return EXIT_SUCCESS;
+        }
         if (c == '?' || idx < 0) {
-            continue;
+            std::cerr << "Invalid command-line option near '"
+                      << (optind > 0 ? argv[optind - 1] : "?") << "'" << std::endl;
+            return EXIT_FAILURE;
         }
         const std::string name(opts[idx].name);
         const std::string arg(optarg ? optarg : "");
+        try {
         if (name == "role") {
             cfg.role = arg;
         } else if (name == "hololink") {
@@ -745,168 +931,416 @@ int main(int argc, char** argv)
             cfg.skip_reset = true;
         } else if (name == "ibv-name") {
             cfg.ibv_name = arg;
+        } else if (name == "ibv-port") {
+            const uint64_t port = determinism_lab::parse_uint64_exact(arg);
+            if (port > 255) {
+                throw std::out_of_range("expected 1..255");
+            }
+            cfg.ibv_port = static_cast<uint32_t>(port);
         } else if (name == "critical-kernel") {
             cfg.kernel = arg;
         } else if (name == "bodies") {
-            cfg.bodies = std::stoi(arg);
+            cfg.bodies = determinism_lab::parse_int_exact(arg);
         } else if (name == "engine") {
             cfg.engine_path = arg;
+        } else if (name == "engine-sha256") {
+            cfg.engine_sha256 = arg;
+        } else if (name == "ai-model") {
+            cfg.ai_model = arg;
+        } else if (name == "git-revision") {
+            cfg.git_revision = arg;
+        } else if (name == "git-dirty") {
+            if (arg != "0" && arg != "1") {
+                throw std::invalid_argument("expected 0 or 1");
+            }
+            cfg.git_dirty = arg == "1";
+        } else if (name == "deployment-manifest-sha256") {
+            cfg.deployment_manifest_sha256 = arg;
+        } else if (name == "binary-sha256") {
+            cfg.binary_sha256 = arg;
+        } else if (name == "image-id") {
+            cfg.image_id = arg;
+        } else if (name == "cuda-mps-requested") {
+            if (arg != "0" && arg != "1") {
+                throw std::invalid_argument("expected 0 or 1");
+            }
+            cfg.cuda_mps_requested = arg == "1";
+        } else if (name == "cuda-mps-active") {
+            if (arg != "0" && arg != "1") {
+                throw std::invalid_argument("expected 0 or 1");
+            }
+            cfg.cuda_mps_active = arg == "1";
         } else if (name == "ai-input-size") {
-            cfg.ai_input_size = std::stoi(arg);
+            cfg.ai_input_size = determinism_lab::parse_int_exact(arg);
         } else if (name == "frame-limit") {
-            cfg.frame_limit = std::stoll(arg);
+            cfg.frame_limit = determinism_lab::parse_int64_exact(arg);
         } else if (name == "metrics-file") {
             cfg.metrics_file = arg;
         } else if (name == "show-camera") {
             cfg.show_camera = true;
         } else if (name == "show-depth") {
             cfg.show_depth = true;
+        } else if (name == "validate-only") {
+            cfg.validate_only = true;
         } else if (name == "metrics-dir") {
             cfg.metrics_dir = arg;
         } else if (name == "ai-metrics-file") {
             cfg.ai_metrics_file = arg;
         } else if (name == "source") {
             cfg.source = arg;
+        } else if (name == "transport") {
+            cfg.transport = arg;
         } else if (name == "expander-configuration") {
-            cfg.expander_configuration = std::stoi(arg);
+            cfg.expander_configuration = determinism_lab::parse_int_exact(arg);
         } else if (name == "bayer-format") {
-            cfg.bayer_format = std::stoi(arg);
+            cfg.bayer_format = determinism_lab::parse_int_exact(arg);
         } else if (name == "csi-pixel-format") {
-            cfg.pixel_format = std::stoi(arg);
+            cfg.pixel_format = determinism_lab::parse_int_exact(arg);
+            cfg.pixel_format_explicit = true;
         } else if (name == "camera-mode") {
-            cfg.camera_mode_index = std::stoi(arg);
+            cfg.camera_mode_index = determinism_lab::parse_int_exact(arg);
         } else if (name == "video-device") {
             cfg.video_device = arg;
         } else if (name == "video-width") {
-            cfg.video_width = std::stoi(arg);
+            cfg.video_width = determinism_lab::parse_int_exact(arg);
         } else if (name == "video-height") {
-            cfg.video_height = std::stoi(arg);
+            cfg.video_height = determinism_lab::parse_int_exact(arg);
         } else if (name == "video-format") {
             cfg.video_format = arg;
         } else if (name == "video-fps") {
-            cfg.video_fps = std::stof(arg);
+            cfg.video_fps = determinism_lab::parse_float_exact(arg);
         } else if (name == "sim-transport") {
             cfg.sim_transport = arg;
         } else if (name == "sim-width") {
-            cfg.sim_width = std::stoi(arg);
+            cfg.sim_width = determinism_lab::parse_int_exact(arg);
         } else if (name == "sim-height") {
-            cfg.sim_height = std::stoi(arg);
+            cfg.sim_height = determinism_lab::parse_int_exact(arg);
         } else if (name == "sim-bytes") {
-            cfg.sim_bytes = std::stoll(arg);
+            cfg.sim_bytes = determinism_lab::parse_int64_exact(arg);
         } else if (name == "sim-fps") {
-            cfg.sim_fps = std::stod(arg);
+            cfg.sim_fps = determinism_lab::parse_double_exact(arg);
         } else if (name == "sim-port") {
-            cfg.sim_port = std::stoi(arg);
+            cfg.sim_port = determinism_lab::parse_int_exact(arg);
         } else if (name == "sim-chunk") {
-            cfg.sim_chunk = std::stoll(arg);
+            cfg.sim_chunk = determinism_lab::parse_int64_exact(arg);
+        } else if (name == "static-engine") {
+            cfg.dynamic_input_dims = false;
+        } else if (name == "no-result-sync") {
+            cfg.result_sync = false;
+        } else if (name == "scheduler") {
+            cfg.scheduler_mode = arg;
+        } else if (name == "workers") {
+            cfg.scheduler_workers = determinism_lab::parse_int_exact(arg);
+        } else if (name == "ptp-monitor") {
+            cfg.ptp_monitor = true;
+        } else if (name == "latency-probe") {
+            cfg.latency_probe = true;
+        } else if (name == "log-level") {
+            if (arg == "trace") {
+                cfg.log_level = holoscan::LogLevel::TRACE;
+            } else if (arg == "debug") {
+                cfg.log_level = holoscan::LogLevel::DEBUG;
+            } else if (arg == "info") {
+                cfg.log_level = holoscan::LogLevel::INFO;
+            } else if (arg == "warn") {
+                cfg.log_level = holoscan::LogLevel::WARN;
+            } else if (arg == "error") {
+                cfg.log_level = holoscan::LogLevel::ERROR;
+            } else {
+                throw std::invalid_argument("expected trace|debug|info|warn|error");
+            }
         } else if (name == "exposure") {
-            cfg.exposure = std::stoi(arg);
+            cfg.exposure = determinism_lab::parse_int_exact(arg);
         } else if (name == "analog-gain") {
-            cfg.analog_gain = std::stoi(arg);
+            cfg.analog_gain = determinism_lab::parse_int_exact(arg);
         } else if (name == "digital-gain") {
-            cfg.digital_gain = std::stoi(arg);
+            cfg.digital_gain = determinism_lab::parse_int_exact(arg);
         } else if (name == "knobs") {
+            if (knobs_seen) {
+                throw std::invalid_argument("--knobs may be specified only once");
+            }
+            knobs_seen = true;
             cfg.knobs = arg;
         } else if (name == "critical-core") {
-            cfg.knob_cfg.critical_core = std::stoi(arg);
+            cfg.knob_cfg.critical_core = determinism_lab::parse_int_exact(arg);
         } else if (name == "load-core") {
-            cfg.knob_cfg.load_core = std::stoi(arg);
+            cfg.knob_cfg.load_core = determinism_lab::parse_int_exact(arg);
         } else if (name == "dispatcher-core") {
-            cfg.knob_cfg.dispatcher_core = std::stoi(arg);
+            cfg.knob_cfg.dispatcher_core = determinism_lab::parse_int_exact(arg);
         } else if (name == "critical-sms") {
-            cfg.knob_cfg.critical_sms = std::stoi(arg);
+            cfg.knob_cfg.critical_sms = determinism_lab::parse_int_exact(arg);
         } else if (name == "load-sms") {
-            cfg.knob_cfg.load_sms = std::stoi(arg);
+            cfg.knob_cfg.load_sms = determinism_lab::parse_int_exact(arg);
+        } else if (name == "load") {
+            cfg.enable_load = true;
+        } else if (name == "pattern") {
+            if (arg == "off" || arg == "none") {
+                cfg.pattern_set = false;
+            } else {
+                cfg.pattern = determinism_lab::parse_int_exact(arg);
+                cfg.pattern_set = true;
+            }
+        } else if (name == "gpu-target") {
+            if (arg != "igpu" && arg != "dgpu" && arg != "auto") {
+                throw std::invalid_argument("expected igpu|dgpu|auto");
+            }
+            cfg.expected_gpu_target = arg;
         } else if (name == "host-id") {
-            cfg.host_id = std::stoll(arg);
+            cfg.host_id = determinism_lab::parse_int64_exact(arg);
+        } else if (name == "device-uuid") {
+            cfg.device_uuid = arg;
         } else if (name == "ucxx-host") {
             cfg.ucxx_host = arg;
         } else if (name == "ucxx-port") {
-            cfg.ucxx_port = std::stoi(arg);
+            cfg.ucxx_port = determinism_lab::parse_int_exact(arg);
         } else if (name == "ucxx-tag") {
-            cfg.ucxx_tag = std::stoull(arg);
+            cfg.ucxx_tag = determinism_lab::parse_uint64_exact(arg);
         } else if (name == "frame-bytes") {
-            cfg.frame_bytes = std::stoi(arg);
+            cfg.frame_bytes = determinism_lab::parse_int_exact(arg);
+        }
+        } catch (const std::exception& e) {
+            std::cerr << "Invalid value for --" << name << ": " << e.what() << std::endl;
+            return EXIT_FAILURE;
         }
     }
 
-    // Only the critical role produces measurements; the ai role is a pure antagonist.
-    if (cfg.role == "critical" && !cfg.metrics_dir.empty() && cfg.metrics_file.empty()) {
-        determinism_lab::RunDescription run;
-        run.host_id = cfg.host_id;
-        // source/gpu_target were hardcoded to roce/dgpu here with the note "this build is HSB +
-        // dGPU only". That stopped being true once this app ran on the Mini (no RDMA NIC ->
-        // LinuxReceiverOp, no discrete GPU) and the Spark (--source v4l2 -> USB webcam, GB10
-        // iGPU), and the dashboard drew the wrong front-end box and row titles for both.
-        run.source = (cfg.source == "v4l2") ? determinism_lab::kSourceUsb
-            : (cfg.source == "sim")         ? determinism_lab::kSourceSim
-                                            : determinism_lab::hsb_source_code();
-        run.gpu_target = determinism_lab::gpu_target_code();
-        // These four are reported exactly as they were before this shared the writer with
-        // critical_path. knobs=0 is questionable -- the knobs ARE applied a few lines below
-        // -- and load=true is a statement about the topology (the AI role is a separate process
-        // that run_app.sh starts) rather than about a flag on this command line. Both are left
-        // alone deliberately: changing what a run REPORTS moves numbers on the dashboard, and
-        // that belongs in its own commit rather than riding along inside a refactor.
-        run.knobs = 0;
-        run.load = true;
-        run.show_camera = false;
-        run.show_depth = false;
-        run.distributed = true;
-        run.camera_mode = cfg.camera_mode_for_sidecar;
-        run.frame_limit = cfg.frame_limit;
-        run.kernel = cfg.kernel;
-        run.bodies = cfg.bodies;
-        run.ai_input_size = cfg.ai_input_size;
-        cfg.metrics_file = determinism_lab::write_run_sidecar(cfg.metrics_dir, run);
+    if (optind < argc) {
+        std::cerr << "Unexpected positional argument: " << argv[optind] << std::endl;
+        return EXIT_FAILURE;
     }
 
-    // Translate the comma list into the KnobConfig the shared layer expects, and gate K1 on an
-    // actual PREEMPT_RT kernel so it degrades to plain pinning elsewhere rather than failing.
+    if (cfg.role != "critical" && cfg.role != "ai" && cfg.role != "camviz"
+        && cfg.role != "depthviz") {
+        std::cerr << "unknown --role '" << cfg.role
+                  << "' (expected: critical | ai | camviz | depthviz)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.source != "roce" && cfg.source != "linux" && cfg.source != "v4l2"
+        && cfg.source != "sim") {
+        std::cerr << "Invalid --source " << cfg.source << " (expected roce|linux|v4l2|sim)"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.transport != "auto" && cfg.transport != "roce" && cfg.transport != "sockets"
+        && cfg.transport != "coe" && cfg.transport != "v4l2" && cfg.transport != "sim") {
+        std::cerr << "Invalid --transport " << cfg.transport
+                  << " (expected auto|roce|sockets|coe|v4l2|sim)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.source == "v4l2" || cfg.source == "sim") {
+        if (cfg.transport != "auto" && cfg.transport != cfg.source) {
+            std::cerr << "--source " << cfg.source << " conflicts with --transport "
+                      << cfg.transport << std::endl;
+            return EXIT_FAILURE;
+        }
+        cfg.transport = cfg.source;
+    } else if (cfg.source == "linux") {
+        if (cfg.transport != "auto" && cfg.transport != "sockets") {
+            std::cerr << "--source linux conflicts with --transport " << cfg.transport << std::endl;
+            return EXIT_FAILURE;
+        }
+        cfg.transport = "sockets";
+    } else if (cfg.transport == "v4l2" || cfg.transport == "sim") {
+        std::cerr << "--source roce conflicts with --transport " << cfg.transport << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.sim_transport != "memory" && cfg.sim_transport != "pcie"
+        && cfg.sim_transport != "udp" && cfg.sim_transport != "tcp") {
+        std::cerr << "Invalid --sim-transport " << cfg.sim_transport
+                  << " (expected memory|pcie|udp|tcp)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.kernel != "off" && cfg.kernel != "roi" && cfg.kernel != "nbody") {
+        std::cerr << "Invalid --critical-kernel " << cfg.kernel << " (expected off|roi|nbody)"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.frame_limit < 0 || cfg.bodies <= 0 || cfg.ai_input_size < 294
+        || cfg.ai_input_size % 14 != 0 || cfg.video_width <= 0 || cfg.video_height <= 0
+        || !std::isfinite(cfg.video_fps) || cfg.video_fps <= 0.0F || cfg.sim_width <= 0
+        || cfg.sim_height <= 0 || cfg.sim_bytes < 0 || !std::isfinite(cfg.sim_fps)
+        || cfg.sim_fps <= 0.0 || cfg.sim_chunk < 0 || cfg.sim_port < 1
+        || cfg.sim_port > 65535 || cfg.ucxx_port < 1 || cfg.ucxx_port > 65532
+        || cfg.frame_bytes <= 0 || cfg.camera_mode_index < 0 || cfg.camera_mode_index > 2
+        || cfg.scheduler_workers <= 0 || cfg.host_id <= 0 || cfg.host_id > 255
+        || (cfg.scheduler_mode != "busypoll" && cfg.scheduler_mode != "simple")) {
+        std::cerr << "Invalid capture/workload/scheduler configuration" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if ((cfg.pattern_set && (cfg.pattern < 0 || cfg.pattern > 255)) || cfg.ibv_port == 0
+        || cfg.ibv_port > 255 || cfg.expander_configuration < 0
+        || (cfg.exposure != -1 && (cfg.exposure < 12 || cfg.exposure > 65535))
+        || cfg.analog_gain < -1 || cfg.analog_gain > 65535
+        || (cfg.digital_gain != -1 && cfg.digital_gain != 0 && cfg.digital_gain != 1
+            && cfg.digital_gain != 2 && cfg.digital_gain != 4 && cfg.digital_gain != 8
+            && cfg.digital_gain != 16 && cfg.digital_gain != 32 && cfg.digital_gain != 64)
+        || cfg.bayer_format < 0 || cfg.bayer_format > 3 || cfg.pixel_format < 0
+        || cfg.pixel_format > 2) {
+        std::cerr << "Invalid sensor or pixel-format configuration" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.source != "v4l2" && cfg.source != "sim") {
+        const int mode_pixel_format = cfg.camera_mode_index == 2 ? 2 : 1;
+        if (cfg.pixel_format_explicit && cfg.pixel_format != mode_pixel_format) {
+            std::cerr << "--csi-pixel-format conflicts with the selected IMX274 camera mode"
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+        cfg.pixel_format = mode_pixel_format;
+    }
+    try {
+        (void)determinism_lab::resolve_synthetic_geometry(
+            cfg.sim_width, cfg.sim_height, cfg.sim_bytes);
+    } catch (const std::exception& e) {
+        std::cerr << "Invalid synthetic geometry: " << e.what() << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (static_cast<int64_t>(cfg.video_width) * cfg.video_height * 4
+        > determinism_lab::kMaxSyntheticFrameBytes) {
+        std::cerr << "V4L2 frame exceeds the 32-bit distributed transport limit" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.source == "v4l2" && !determinism_lab::valid_v4l2_fourcc(cfg.video_format)) {
+        std::cerr << "Invalid --video-format " << cfg.video_format
+                  << " (expected one to four alphanumeric FOURCC characters)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    try {
+        determinism_lab::validate_cuda_mps_runtime(
+            cfg.cuda_mps_requested, cfg.cuda_mps_active, cfg.validate_only);
+    } catch (const std::exception& e) {
+        std::cerr << "Invalid CUDA MPS provenance: " << e.what() << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.ptp_monitor || cfg.latency_probe) {
+        std::cerr << "--ptp-monitor and --latency-probe are not implemented in distributed mode; "
+                     "refusing to silently ignore them"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.role == "critical" && cfg.show_depth && !cfg.enable_load) {
+        std::cerr << "--show-depth requires --load" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if ((cfg.role == "camviz" || cfg.role == "depthviz") && !cfg.knobs.empty()
+        && cfg.knobs != "none") {
+        std::cerr << "--knobs applies only to critical/ai roles" << std::endl;
+        return EXIT_FAILURE;
+    }
+
+    // Parse exact comma-separated knob tokens. Substring matching made values such as `not-k1`
+    // activate K1 and let K4 appear in sidecars despite having no implementation.
     {
-        const std::string& k = cfg.knobs;
-        cfg.knob_cfg.k1_rt = k.find("k1") != std::string::npos;
-        cfg.knob_cfg.k2_threads = k.find("k2") != std::string::npos;
-        cfg.knob_cfg.k3_greenctx = k.find("k3") != std::string::npos;
+        std::stringstream tokens(cfg.knobs);
+        std::string token;
+        bool saw_none = false;
+        while (std::getline(tokens, token, ',')) {
+            if (token.empty()) {
+                continue;
+            }
+            if (token == "none") {
+                saw_none = true;
+            } else if (token == "k1") {
+                cfg.knob_cfg.k1_rt = true;
+            } else if (token == "k2") {
+                cfg.knob_cfg.k2_threads = true;
+            } else if (token == "k3") {
+                cfg.knob_cfg.k3_greenctx = true;
+            } else if (token == "k4") {
+                std::cerr << "K4 is not implemented; refusing to label it active" << std::endl;
+                return EXIT_FAILURE;
+            } else {
+                std::cerr << "Unknown knob '" << token << "' (expected k1|k2|k3)" << std::endl;
+                return EXIT_FAILURE;
+            }
+        }
+        if (saw_none && (cfg.knob_cfg.k1_rt || cfg.knob_cfg.k2_threads
+                            || cfg.knob_cfg.k3_greenctx)) {
+            std::cerr << "--knobs=none cannot be combined with active knobs" << std::endl;
+            return EXIT_FAILURE;
+        }
         struct utsname un {};
         cfg.knob_cfg.have_rt_kernel = (uname(&un) == 0)
             && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
-        if (cfg.role == "critical" && !cfg.knobs.empty()) {
-            std::cout << "knobs: " << cfg.knobs
-                      << (cfg.knob_cfg.have_rt_kernel ? "" : " (no PREEMPT_RT kernel)")
-                      << std::endl;
+        cfg.knob_cfg.use_critical_core = cfg.role == "critical";
+        // The critical role publishes the run manifest, so it must validate the remote load-core
+        // claim before publication when --load is requested. The AI process validates the same
+        // core again against its own container/cpuset before building its worker pool.
+        cfg.knob_cfg.use_load_core = cfg.role == "ai"
+            || (cfg.role == "critical" && cfg.enable_load);
+        cfg.knob_cfg.use_dispatcher_core = cfg.role == "critical";
+        try {
+            determinism_lab::validate_knob_config(cfg.knob_cfg);
+        } catch (const std::exception& e) {
+            std::cerr << "knobs: " << e.what() << std::endl;
+            return EXIT_FAILURE;
         }
     }
+    const determinism_lab::GpuIdentity gpu_identity = determinism_lab::probe_gpu_identity();
+    cfg.gpu_target = gpu_identity.target;
+    cfg.gpu_uuid = gpu_identity.uuid;
+    cfg.gpu_name = gpu_identity.name;
+    cfg.cuda_driver_version = gpu_identity.driver_version;
+    const int64_t expected_gpu = cfg.expected_gpu_target == "igpu"
+        ? determinism_lab::kGpuIntegrated
+        : cfg.expected_gpu_target == "dgpu" ? determinism_lab::kGpuDiscrete
+                                              : determinism_lab::kGpuUnknown;
+    if (cfg.gpu_target == determinism_lab::kGpuUnknown
+        || (expected_gpu != determinism_lab::kGpuUnknown && cfg.gpu_target != expected_gpu)) {
+        std::cerr << "GPU probe did not match --gpu-target=" << cfg.expected_gpu_target
+                  << "; refusing to label the run with a guessed device class" << std::endl;
+        return EXIT_FAILURE;
+    }
+    holoscan::set_log_level(cfg.log_level);
+    if (cfg.role == "ai" || (cfg.role == "critical" && cfg.enable_load)) {
+        std::ifstream engine_probe(cfg.engine_path, std::ios::binary);
+        if (!engine_probe.good()) {
+            std::cerr << "AI workload cannot start: no TensorRT engine at " << cfg.engine_path
+                      << ". Engines are GPU-architecture specific." << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+    const bool role_runs_ai = cfg.role == "ai" || cfg.enable_load;
+    if ((role_runs_ai && !valid_ai_model(cfg.ai_model))
+        || (!role_runs_ai && !cfg.ai_model.empty())) {
+        std::cerr << "--ai-model must be DA3-SMALL or DA3-BASE for an AI/load role, and must "
+                     "be omitted otherwise"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
+    const bool valid_engine_hash = valid_sha256(cfg.engine_sha256);
+    if (cfg.role == "critical" && !cfg.metrics_dir.empty()
+        && (!valid_device_uuid(cfg.device_uuid) || !valid_image_id(cfg.image_id)
+            || !valid_sha256(cfg.binary_sha256) || !valid_git_revision(cfg.git_revision)
+            || !valid_sha256(cfg.deployment_manifest_sha256)
+            || (cfg.enable_load && !valid_engine_hash))) {
+        std::cerr << "Metrics recording requires --device-uuid, an immutable "
+                     "--image-id=sha256:<64 hex>, a 40-hex --git-revision, "
+                     "--deployment-manifest-sha256, --binary-sha256, and a valid "
+                     "--engine-sha256 and --ai-model for load runs"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (cfg.validate_only) {
+        std::cout << "critical_path_distributed: configuration preflight passed" << std::endl;
+        return EXIT_SUCCESS;
+    }
+    try {
     if (cfg.role == "critical") {
         determinism_lab::apply_dispatcher_env(cfg.knob_cfg);
         determinism_lab::apply_pm_qos(cfg.knob_cfg);
     }
-
     if (cfg.role == "ai") {
-        // Same exposure as the single-process build: TensorRT engines are GPU-architecture
-        // specific, and when the file is missing InferenceOp fails parameter validation and takes
-        // the process down. Here that is less destructive (the critical role is a SEPARATE
-        // process and keeps measuring) but it still produces a silent, confusing dead role, so
-        // say plainly what is wrong and exit clean rather than dying inside graph activation.
-        std::ifstream engine_probe(cfg.engine_path, std::ios::binary);
-        if (!engine_probe.good()) {
-            std::cerr << "\n*** AI role NOT STARTED: no TensorRT engine at " << cfg.engine_path
-                      << "\n*** Engines are GPU-architecture specific and must be built on (or "
-                         "for) this machine."
-                      << "\n*** The critical role is unaffected and keeps measuring.\n"
-                      << std::endl;
-            return EXIT_SUCCESS;
-        }
         auto app = holoscan::make_application<AiApp>(cfg);
-        determinism_lab::configure_scheduler(*app);
+        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
         app->run();
     } else if (cfg.role == "camviz") {
         auto app = holoscan::make_application<CamVizApp>(cfg);
-        determinism_lab::configure_scheduler(*app);
+        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
         app->run();
     } else if (cfg.role == "depthviz") {
         auto app = holoscan::make_application<DepthVizApp>(cfg);
-        determinism_lab::configure_scheduler(*app);
+        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
         app->run();
     } else if (cfg.role == "critical") {
         // Everything the capture layer needs. The sensor-bridge fields stay null on the webcam
@@ -926,9 +1360,7 @@ int main(int argc, char** argv)
         // did not. So the flag never meant RDMA specifically -- it meant "the sensor bridge, by
         // whatever route this machine has". That is exactly what auto resolves, and it checks the
         // NIC is actually present rather than merely compiled in.
-        capture_cfg.transport = (cfg.source == "roce")     ? "auto"
-            : (cfg.source == "linux")                      ? "sockets"
-                                                           : cfg.source;
+        capture_cfg.transport = cfg.transport;
         capture_cfg.video_device = cfg.video_device;
         capture_cfg.video_width = cfg.video_width;
         capture_cfg.video_height = cfg.video_height;
@@ -943,9 +1375,18 @@ int main(int argc, char** argv)
         capture_cfg.sim_bytes = cfg.sim_bytes;
         capture_cfg.sim_fps = cfg.sim_fps;
         capture_cfg.sim_port = cfg.sim_port;
+        capture_cfg.sim_chunk = cfg.sim_chunk;
+
+        // Resolve availability/auto-selection before touching the bridge so an unsupported
+        // transport fails quickly rather than after a reset/PTP convergence cycle.
+        const int64_t preflight_source_code
+            = determinism_lab::make_capture_source(capture_cfg)->source_code();
 
         const bool needs_bridge
             = (capture_cfg.transport != "v4l2") && (capture_cfg.transport != "sim");
+        bool ptp_locked = false;
+        bool ptp_warm_start = false;
+        int64_t ptp_offset_ns = 0;
 #ifndef HAVE_HOLOLINK
         if (needs_bridge) {
             std::cerr << "critical_path_distributed was built without the HSB front-end; use "
@@ -967,10 +1408,14 @@ int main(int argc, char** argv)
             bridge_opts.expander_configuration = cfg.expander_configuration;
             bridge_opts.camera_mode = cfg.camera_mode_index;
             bridge_opts.skip_reset = cfg.skip_reset;
+            bridge_opts.pattern = cfg.pattern_set ? cfg.pattern : -1;
             bridge_opts.exposure = cfg.exposure;
             bridge_opts.analog_gain = cfg.analog_gain;
             bridge_opts.digital_gain = cfg.digital_gain;
             bridge = determinism_lab::bring_up_bridge(bridge_opts);
+            ptp_locked = bridge->ptp_locked();
+            ptp_warm_start = bridge->warm_start();
+            ptp_offset_ns = bridge->ptp_offset_ns();
 
             capture_cfg.cuda_context = bridge->cuda_context();
             capture_cfg.cuda_device_ordinal = bridge->cuda_device_ordinal();
@@ -979,16 +1424,124 @@ int main(int argc, char** argv)
         }
 #endif
 
+        auto manifest_source = determinism_lab::make_capture_source(capture_cfg);
+        const int64_t source_code = manifest_source->source_code();
+        if (source_code != preflight_source_code) {
+            throw std::runtime_error("capture selection changed during startup; refusing to write "
+                                     "an ambiguous run sidecar");
+        }
+        const std::string effective_source = determinism_lab::source_family_name(source_code);
+        const std::string effective_transport = determinism_lab::source_transport_name(source_code);
+        const int effective_width = manifest_source->frame_width();
+        const int effective_height = manifest_source->frame_height();
+        if (effective_source == "unknown" || effective_transport == "unknown"
+            || effective_width <= 0 || effective_height <= 0) {
+            throw std::runtime_error("capture source did not report a valid effective configuration");
+        }
+
+        determinism_lab::PreparedRunSidecar prepared_sidecar;
+        if (!cfg.metrics_dir.empty() && cfg.metrics_file.empty()) {
+            int64_t effective_knobs = 0;
+            if (cfg.enable_load) {
+                effective_knobs |= determinism_lab::kKnobLoad;
+            }
+            if (cfg.knob_cfg.k1_rt) {
+                effective_knobs |= determinism_lab::kKnobK1;
+            }
+            if (cfg.knob_cfg.k2_threads) {
+                effective_knobs |= determinism_lab::kKnobK2;
+            }
+            if (cfg.knob_cfg.k3_greenctx) {
+                effective_knobs |= determinism_lab::kKnobK3;
+            }
+
+            determinism_lab::RunDescription run;
+            run.application_id = "critical-path-distributed";
+            run.host_id = cfg.host_id;
+            run.device_uuid = cfg.device_uuid;
+            run.source = source_code;
+            run.gpu_target = cfg.gpu_target;
+            run.knobs = effective_knobs;
+            run.load = cfg.enable_load;
+            run.show_camera = cfg.show_camera;
+            run.show_depth = cfg.show_depth;
+            run.distributed = true;
+            run.camera_mode = cfg.camera_mode_index;
+            run.frame_limit = cfg.frame_limit;
+            run.kernel = cfg.kernel;
+            run.bodies = cfg.bodies;
+            run.ai_input_size = cfg.ai_input_size;
+            run.topology = "distributed";
+            run.requested_source = cfg.source;
+            run.effective_source = effective_source;
+            run.transport = effective_transport;
+            run.sim_transport = effective_source == "sim" ? cfg.sim_transport : "";
+            run.video_format = effective_source == "v4l2" ? cfg.video_format : "";
+            run.width = effective_width;
+            run.height = effective_height;
+            run.fps = cfg.effective_fps();
+            run.deadline_ms = 1000.0 / run.fps;
+            run.sim_chunk = effective_source == "sim"
+                ? determinism_lab::effective_sim_chunk_bytes(cfg.sim_transport,
+                      static_cast<int64_t>(effective_width) * effective_height * 4, cfg.sim_chunk)
+                : 0;
+            run.pattern_enabled = effective_source == "hsb" && cfg.pattern_set;
+            run.pattern = cfg.pattern;
+            run.exposure = effective_source == "hsb" ? cfg.exposure : -1;
+            run.analog_gain = effective_source == "hsb" ? cfg.analog_gain : -1;
+            run.digital_gain = effective_source == "hsb" ? cfg.digital_gain : -1;
+            run.ptp_locked = ptp_locked;
+            run.ptp_warm_start = ptp_warm_start;
+            run.ptp_offset_ns = ptp_offset_ns;
+            run.dynamic_input_dims = cfg.dynamic_input_dims;
+            run.result_sync = cfg.result_sync;
+            run.scheduler = cfg.scheduler_mode;
+            run.workers = cfg.scheduler_workers;
+            run.knobs_requested = cfg.knobs == "none" ? "" : cfg.knobs;
+            run.knobs_effective = effective_knobs;
+            run.critical_sms
+                = cfg.knob_cfg.k3_greenctx ? cfg.knob_cfg.critical_sms : 0;
+            run.load_sms = cfg.knob_cfg.k3_greenctx ? cfg.knob_cfg.load_sms : 0;
+            run.cuda_mps_requested = cfg.cuda_mps_requested;
+            run.cuda_mps_active = cfg.cuda_mps_active;
+            run.engine_path = cfg.enable_load ? cfg.engine_path : "";
+            run.engine_sha256 = cfg.enable_load ? cfg.engine_sha256 : "";
+            run.ai_model = cfg.enable_load ? cfg.ai_model : "";
+            run.git_revision = cfg.git_revision;
+            run.git_dirty = cfg.git_dirty;
+            run.deployment_manifest_sha256 = cfg.deployment_manifest_sha256;
+            run.binary_sha256 = cfg.binary_sha256;
+            run.image_id = cfg.image_id;
+            run.gpu_uuid = cfg.gpu_uuid;
+            run.gpu_name = cfg.gpu_name;
+            run.cuda_driver_version = cfg.cuda_driver_version;
+            {
+                struct utsname manifest_un {};
+                run.kernel_release
+                    = uname(&manifest_un) == 0 ? manifest_un.release : std::string("unknown");
+            }
+            prepared_sidecar = determinism_lab::prepare_run_sidecar(cfg.metrics_dir, run);
+            cfg.metrics_file = prepared_sidecar.metrics_file;
+        }
+
         auto app = holoscan::make_application<CriticalApp>(cfg, capture_cfg);
         app->enable_metadata(true);
         // The measured role, so this matters most: without it this build ran the default greedy
         // scheduler while critical_path ran the busy-poll EventBasedScheduler, and the two
         // topologies' numbers were being compared as though the apparatus were identical.
-        determinism_lab::configure_scheduler(*app);
+        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
+        // K1/K2 resources are created during composition. Only publish a manifest claiming those
+        // knobs after every requested thread-pool attachment has been constructed successfully.
+        app->compose_graph();
+        determinism_lab::publish_run_sidecar(prepared_sidecar);
         app->run();
     } else {
         std::cerr << "unknown --role '" << cfg.role
                   << "' (expected: critical | ai | camviz | depthviz)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;

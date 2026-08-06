@@ -4,17 +4,15 @@
  * The four determinism knobs are a *configuration layer* over the same pipeline (not separate
  * pipelines): each attaches resources / scheduling policy to the existing operators.
  *
- *   K1  RT priority (SCHED_FIFO) + CPU core isolation for the critical branch
+ *   K1  RT priority (SCHED_FIFO) for the critical branch
  *   K2  dedicated, core-pinned Holoscan worker thread per branch (critical vs load)
  *   K3  CUDA green context: reserve an SM partition per branch so the antagonist cannot
  *       occupy the critical branch's SMs
- *   K4  GPU-resident graph (bonus; wired separately)
+ *   K4  reserved in the wire format, but not implemented and therefore rejected
  *
  * Each knob is independently toggleable at runtime (--knobs) and reported in the metrics
- * sidecar. On a platform that cannot support a knob (e.g. K1 on a non-RT kernel, K3 where the
- * CUDA driver/arch lacks green contexts) the knob degrades to a logged no-op rather than an
- * error, so the same binary runs everywhere. Recipe + gotchas validated by the risk spike
- * (results/spike-notes.md).
+ * sidecar. A requested knob must activate or the run fails before recording; silently degrading a
+ * requested configuration produces a mislabeled benchmark.
  */
 
 #ifndef DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_KNOBS_HPP
@@ -31,14 +29,20 @@ namespace determinism_lab {
 // Runtime configuration of the determinism knobs. Cores/SM-splits default to the risk-spike
 // values for the T7000 dGPU (RTX PRO 6000, 188 SMs); run_app.sh overrides per host.
 struct KnobConfig {
-    bool k1_rt = false;       // RT priority + CPU core isolation
+    bool k1_rt = false;       // RT scheduling priority; K2 owns CPU affinity
     bool k2_threads = false;  // dedicated pinned worker thread per branch
     bool k3_greenctx = false; // CUDA green context (SM partition per branch)
-    bool k4_resident = false; // GPU-resident graph (bonus)
+    bool k4_resident = false; // reserved/unimplemented; validate_knob_config rejects true
 
     int critical_core = 7;    // isolated core for the critical worker(s)
     int load_core = 9;        // isolated core for the load worker(s)
     int dispatcher_core = 5;  // EBS dispatcher core (env-pinned; not a worker core)
+    // CPU roles present in THIS process. Distributed critical and AI roles share knob flags but
+    // own different workers; validation must not bless an unused core or require an unrelated
+    // one. The flag is considered only when its owning knob is enabled.
+    bool use_critical_core = false;  // K2 critical worker
+    bool use_load_core = false;      // K2 local/AI worker
+    bool use_dispatcher_core = false; // K1 EBS dispatcher
     // Green-context SM split (dGPU 188 SMs: [16, 168]). 16 is right for the ROI kernel, which is
     // flat across the whole SM range, and WRONG for N-Body, which needs ~47 on this GPU -- 16
     // costs it 2x even at 16k bodies and ~6x from 64k up (docs/findings/nbody_knee_sweep.md).
@@ -52,22 +56,28 @@ struct KnobConfig {
     int load_sms = 168;
     int dev_id = 0;           // CUDA device ordinal for the green context
 
-    bool have_rt_kernel = true; // false on non-RT hosts (Spark) -> K1 becomes a no-op
+    bool have_rt_kernel = true; // false on non-RT hosts -> a K1 request is rejected
 
-    bool any_pinning() const { return k1_rt || k2_threads; }
+    bool any_pinning() const { return (k1_rt && have_rt_kernel) || k2_threads; }
 };
 
-// K3 result: green-context-bound stream pools for the two branches. Both fields are null when
-// K3 is off or unsupported; callers then attach nothing and ops keep their default streams.
+// K3 result: green-context-bound stream pools for the two branches. Both fields are null only when
+// K3 is off; unsupported requested configurations throw instead of becoming mislabeled runs.
 struct GreenContextStreamPools {
     std::shared_ptr<holoscan::CudaStreamPool> critical;
     std::shared_ptr<holoscan::CudaStreamPool> load;
     bool active = false;
 };
 
+// Validate every requested knob against the live kernel/GPU/CPU affinity. Every active CPU role
+// must name an online CPU available to this process, and active roles must be pairwise distinct.
+// Throws with an actionable diagnostic when a knob cannot activate. Call before writing the run
+// sidecar.
+void validate_knob_config(const KnobConfig& cfg);
+
 // K3: build the green-context partitions + per-branch stream pools. Call inside compose()
-// BEFORE make_operator so the pools can be passed as Arg("cuda_stream_pool", ...). Guards on
-// CUDA driver >= 12.4 and (critical_sms + load_sms) <= device SM count.
+// BEFORE make_operator so the pools can be passed as Arg("cuda_stream_pool", ...). A requested
+// but unrealizable partition throws; it never returns an inactive pool for a requested K3.
 GreenContextStreamPools make_green_context_pools(holoscan::Fragment& frag, const KnobConfig& cfg);
 
 // K1 + K2: create dedicated thread pools and (RT-)pin the two branches' operators. Call inside
@@ -87,7 +97,7 @@ void apply_dispatcher_env(const KnobConfig& cfg);
 
 // K1 supplementary: hold /dev/cpu_dma_latency = 0 open for the process lifetime so cpuidle stays
 // out of deep C-states (cc7 exit latency ~10 ms on these cores; risk-spike finding). No-op
-// unless K1. The fd is intentionally leaked (closing it releases the PM-QoS request).
+// unless validated K1. The fd is intentionally leaked (closing it releases the PM-QoS request).
 void apply_pm_qos(const KnobConfig& cfg);
 
 // The scheduler EVERY app in the lab runs under. Shared, not copied, because the scheduler is

@@ -62,7 +62,9 @@ STATE = {1: {}, 2: {}, 3: {}}
 
 
 def go(hid, body):
-    control.launch(hid, "start", body, HOSTS, STATE, _NoLock())
+    outcome = control.launch(hid, "start", body, HOSTS, STATE, _NoLock())
+    if isinstance(outcome, dict) and not outcome.get("ok", True):
+        return {"_ERROR": outcome.get("error")}
     return dict(kv.split("=", 1) for kv in sent[-1].split() if "=" in kv)
 
 # --- HSB transport: never exposed before, and `auto` must stay the default ----------------------
@@ -73,7 +75,7 @@ check("TRANSPORT" not in e, "auto must pass NO transport -- the device resolves 
 e = go(1, {"transport": "coe"})
 check(e.get("TRANSPORT") == "coe", "CoE is selectable: that is how you retest it")
 e = go(1, {"transport": "; rm -rf /"})
-check("TRANSPORT" not in e, "an unknown transport must fall back to auto, not interpolate")
+check("_ERROR" in e, "an unknown transport must be rejected, not interpolated")
 print("ok  HSB transport stages, defaults to auto, and refuses anything else")
 
 # --- USB capture mode: MJPG vs YUYV is a 6x frame-rate difference on the C615 -------------------
@@ -82,8 +84,11 @@ check((e.get("VIDEO_FORMAT"), e.get("VIDEO_WIDTH"), e.get("VIDEO_FPS")) == ("YUY
       f"staged capture mode not passed: {e}")
 check(e.get("VIDEO_DEVICE") == "/dev/video0",
       "the device node is CABLING and still comes from the registry")
+e = go(2, {"video_format": "MJPG", "video_width": 1920, "video_height": 1080,
+           "video_fps": 29.97})
+check(e.get("VIDEO_FPS") == "29.97", f"fractional camera FPS was not preserved: {e}")
 e = go(2, {"video_format": "; rm -rf /"})
-check(e.get("VIDEO_FORMAT") == "MJPG", "a non-fourcc format must fall back, not interpolate")
+check("_ERROR" in e, "a non-fourcc format must be rejected, not interpolated")
 e = go(2, {})
 check(e.get("VIDEO_FORMAT") == "MJPG" and e.get("VIDEO_WIDTH") == "1920",
       "with nothing staged, the registry is the fallback")
@@ -94,10 +99,10 @@ e = go(3, {"sim_transport": "udp", "sim_width": 1280, "sim_height": 720})
 check((e.get("SIM_TRANSPORT"), e.get("SIM_WIDTH"), e.get("SIM_HEIGHT")) == ("udp", "1280", "720"),
       f"staged sim settings not passed: {e}")
 e = go(3, {"sim_transport": "carrier-pigeon"})
-check(e.get("SIM_TRANSPORT") == "memory", "an unknown sim transport must fall back")
+check("_ERROR" in e, "an unknown sim transport must be rejected")
 e = go(3, {"sim_width": 10 ** 9})
-check(int(e["SIM_WIDTH"]) <= 16384, "a browser-supplied geometry must be clamped")
-print("ok  synthetic transport and resolution stage, and are clamped")
+check("_ERROR" in e, "an out-of-range browser-supplied geometry must be rejected")
+print("ok  synthetic transport and resolution stage, and bad values are rejected")
 
 # --- the datagram size is an axis, and 0 is one of its values ----------------------------------
 # 0 means "the whole frame in one send" -- the floor for a socket path, and the cleanest way to
@@ -110,8 +115,8 @@ check(e.get("SIM_CHUNK") == "0", f"0 must survive as 0, not fall back: {e.get('S
 e = go(3, {})
 check(e.get("SIM_CHUNK") == "8192", "with nothing staged, the registry default is used")
 e = go(3, {"sim_chunk": 10 ** 9})
-check(int(e["SIM_CHUNK"]) <= 65507, "clamped to what a single UDP datagram can carry")
-print("ok  the datagram size stages, clamps, and treats 0 as a real value")
+check("_ERROR" in e, "oversized datagram settings are rejected")
+print("ok  the datagram size stages, validates, and treats 0 as a real value")
 
 # --- and a host on one front-end carries none of the others' env -------------------------------
 e = go(1, {})
@@ -120,6 +125,25 @@ e = go(3, {})
 check("TRANSPORT" not in e and not any(k.startswith("VIDEO_") for k in e),
       f"sim host carried foreign env: {e}")
 print("ok  each front-end carries only its own dials")
+
+# --- pre-schema queue compatibility -------------------------------------------------------------
+# Older dashboard releases persisted only the presentation aliases. Upgrading must translate
+# those requests before launch; accepting them in validation while launching a different config
+# would be worse than rejecting them.
+STATE[3]["rt_kernel"] = True
+e = go(3, {"rtos": True, "pin": False, "greenctx": False, "cam": True, "depth": True})
+check(e.get("KNOBS") == "k1", f"legacy K1 alias was not canonicalized: {e}")
+check("--show-camera" in sent[-1] and "--show-depth" in sent[-1] and "--load" in sent[-1],
+      f"legacy viewer aliases did not reach the launcher: {sent[-1]}")
+print("ok  legacy alias-only queue points replay through canonical launcher controls")
+
+# --- model identity is independent from the engine filename ------------------------------------
+e = go(3, {"load": True, "ai_model": "DA3-SMALL"})
+check(e.get("AI_MODEL") == "DA3-SMALL", f"selected model identity missing: {e}")
+check("DA3-SMALL" in e.get("ENGINE", ""), f"selected model engine does not agree: {e}")
+e = go(3, {"load": True})
+check(e.get("AI_MODEL") == "DA3-BASE", f"catalog default model was not explicit: {e}")
+print("ok  AI model identity and engine selection stay in agreement")
 
 # --- source is captured, not read from the registry at launch time -----------------------------
 #
@@ -137,7 +161,7 @@ check(not any(k.startswith("SIM_") for k in e), "and none of the sim env")
 e = go(1, {})
 check(e.get("SOURCE") == "roce", "with nothing captured, the registry still decides")
 e = go(1, {"source": "; rm -rf /"})
-check(e.get("SOURCE") == "roce", "an unknown source falls back rather than interpolating")
+check("_ERROR" in e, "an unknown source is rejected rather than interpolated")
 print("ok  an experiment replays the source it captured, whatever the host is set to now")
 
 # --- the stored default is reachable from launch -------------------------------------------------
@@ -201,4 +225,7 @@ check(ui["sensor"]["spec"]["digital_gain"]["options"] == spec["digital_gain"]["o
 print("ok  the sensor's controls are described server-side, not hardcoded in the UI")
 
 print("\nall ingest-setting checks passed" if not bad else "\ningest-setting checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("ingest-setting checks failed")

@@ -37,11 +37,19 @@ wearing a measured value's clothes is worse than an absent one, because nobody r
 """
 
 import json
+import math
 import os
 import pathlib
+import re
+import shutil
 import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from typing import Optional
+
+import descriptor_catalog
 
 # Runtime registry. Beside the server that owns it, and GITIGNORED because it holds addresses.
 # Overridable for tests.
@@ -56,6 +64,57 @@ REGISTRY_PATH = pathlib.Path(
     or pathlib.Path(__file__).resolve().parents[1] / "registry.json")
 
 _registry_lock = threading.Lock()
+
+
+@contextmanager
+def registry_file_lock(timeout=10.0, retry=0.05):
+    """Cross-process registry mutation lock shared by dashboard and labctl.
+
+    Atomic replacement prevents torn JSON, but it cannot prevent two controller processes from
+    reading generation N and independently replacing it with N+1. The sibling ``.lock`` file
+    serializes the complete read-modify-write transaction. Locks are never guessed stale or
+    stolen: after a timeout the operator gets an actionable error and can first verify that the
+    recorded PID is gone. Ownership is checked by both inode and a random token before unlinking.
+    """
+    lock_path = REGISTRY_PATH.with_name(REGISTRY_PATH.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + float(timeout)
+    token = str(uuid.uuid4())
+    acquired_stat = None
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            acquired_stat = os.fstat(fd)
+            payload = json.dumps({
+                "pid": os.getpid(), "created_at": time.time(), "token": token,
+            }).encode("utf-8") + b"\n"
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"timed out after {timeout:g}s waiting for registry lock {lock_path}; "
+                    "verify the PID recorded in that file is no longer running before removing it"
+                )
+            time.sleep(float(retry))
+    try:
+        yield
+    finally:
+        try:
+            current = lock_path.stat()
+            same_file = (current.st_dev, current.st_ino) == (
+                acquired_stat.st_dev, acquired_stat.st_ino)
+            metadata = json.loads(lock_path.read_text(encoding="utf-8"))
+            if same_file and metadata.get("token") == token:
+                lock_path.unlink()
+        except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
+            # Never remove a lock whose ownership cannot be proved. A leaked lock is loud and
+            # recoverable; deleting another process's live lock permits silent lost updates.
+            pass
 
 
 @dataclass
@@ -241,7 +300,7 @@ UNKNOWN_FAMILY = PlatformFamily(label="Unknown platform", engine_arch="unknown",
                                 greenctx=None, nbody_critical_sms=None,
                                 bodies=8192, ai_size=294)
 
-AI_MODELS = ("DA3-SMALL", "DA3-BASE")
+AI_MODELS = descriptor_catalog.ai_model_ids()
 
 
 def _resolve_address(alias):
@@ -284,7 +343,7 @@ class HostEntry:
     video_width: int = 1920
     video_height: int = 1080
     video_format: str = "MJPG"
-    video_fps: int = 30
+    video_fps: float = 30.0
     # Sensor-bridge ingest, used only when source == "roce".
     #   auto     resolve on the device to the fastest it can actually do now. The default, and why
     #            cabling an RDMA NIC needs no rebuild.
@@ -315,7 +374,7 @@ class HostEntry:
     sim_width: int = 1920
     sim_height: int = 1080
     sim_bytes: int = 0
-    sim_fps: int = 60
+    sim_fps: float = 60.0
     # Bytes per datagram/write on the udp|tcp transports. 0 = the whole frame in one piece.
     # A third axis alongside size and transport, and the one that decides whether the span is
     # dominated by per-syscall overhead or per-byte cost.
@@ -339,6 +398,14 @@ class HostEntry:
     # Flipped to True automatically the first time real records arrive from it -- data IS the
     # proof of setup, and a flag someone has to remember to clear is a flag that lies.
     setup_complete: bool = False
+    # Stable physical/logical identity.  host_id is only the one-byte slot used by the v3 wire
+    # format and may be recycled; it must never be used to join historical results to a device.
+    # Kept after every legacy field so old positional constructors remain source-compatible.
+    device_uuid: str = field(default_factory=lambda: str(uuid.uuid4()))
+    # Component readiness replaces the old all-or-nothing setup flag. Values are JSON objects so
+    # onboarding can add checks without a registry schema migration. `setup_complete` remains as a
+    # compatibility alias for older browser builds and is derived when readiness changes.
+    readiness: dict = field(default_factory=dict)
 
 
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
@@ -376,6 +443,7 @@ class PlatformProfile:
     lab description rather than something the dashboard and the smoke test each have to know.
     """
     host_id: int
+    device_uuid: str
     name: str
     alias: str
     device_family: str          # LABEL, for display
@@ -394,11 +462,12 @@ class PlatformProfile:
     known_family: bool
     reported_product: str
     setup_complete: bool
+    readiness: dict
     video_device: str
     video_width: int
     video_height: int
     video_format: str
-    video_fps: int
+    video_fps: float
     hsb_transport: str          # sensor-bridge ingest; meaningful only when source == "roce"
     sensor: str
     hsb_digital_gain: int
@@ -409,7 +478,7 @@ class PlatformProfile:
     sim_width: int
     sim_height: int
     sim_bytes: int
-    sim_fps: int
+    sim_fps: float
     sim_chunk: int
 
     def sim_geometry(self) -> tuple:
@@ -431,6 +500,7 @@ class PlatformProfile:
     def ui_dict(self) -> dict:
         """The subset the browser needs, so index.html carries no per-host table of its own."""
         return {
+            "device_uuid": self.device_uuid,
             "name": self.name,
             "alias": self.alias,
             # The resolved address, so Settings can show an IP rather than "IP: mini". Derived at
@@ -440,6 +510,7 @@ class PlatformProfile:
             "family_slug": self.family_slug,
             "known_family": self.known_family,
             "setup_complete": self.setup_complete,
+            "readiness": dict(self.readiness),
             "reported_product": self.reported_product,
             "source": self.source,
             # CABLING, edited from the Source row on the Hosts page. Sent for every host and read
@@ -474,8 +545,16 @@ class PlatformProfile:
                     "width": self.sim_geometry()[0], "height": self.sim_geometry()[1],
                     "bytes": self.sim_geometry()[2], "chunk": self.sim_chunk},
             "nbody_critical_sms": self.nbody_critical_sms,
+            "nvsmi_index": self.nvsmi_index,
             "models": sorted(self.engines.keys()),
             "greenctx": asdict(self.greenctx) if self.greenctx else None,
+            "capabilities": {
+                "greenctx": self.greenctx is not None,
+                "nvsmi_index": self.nvsmi_index,
+                "applications": dict((self.readiness or {}).get("applications") or {}),
+                "distributed_built": (self.readiness or {}).get("distributed_built"),
+                "rt_kernel": (self.readiness or {}).get("rt_kernel"),
+            },
         }
 
 
@@ -483,13 +562,19 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
     slug = _LEGACY_FAMILY_KEYS.get(entry.family, entry.family)
     known = slug in FAMILIES
     fam = FAMILIES.get(slug, UNKNOWN_FAMILY)
-    # Engine paths are DERIVED from the family's architecture rather than typed per host. Typing
-    # them per host is how a machine ends up pointed at another architecture's engine, which does
-    # not degrade -- InferenceOp fails parameter validation and takes the process down.
-    engines = ({m: f"/work/models/da3_{m}_{fam.engine_arch}.engine" for m in AI_MODELS}
-               if known else {})
+    # Engine paths are DERIVED from a validated architecture target rather than typed per host.
+    # Qualified families use their reviewed target. An experimental device has no family target,
+    # but labctl records the explicit --gpu-target after it successfully builds engines; accepting
+    # that safe token is what lets an onboarded unknown platform run AI without pretending it is a
+    # qualified T7000/T5000/Spark.
+    engine_target = fam.engine_arch if known else (entry.readiness or {}).get("engine_target")
+    if not isinstance(engine_target, str) or not re.fullmatch(r"[A-Za-z0-9_.+\-]{1,80}",
+                                                              engine_target):
+        engine_target = None
+    engines = ({m: f"/work/models/da3_{m}_{engine_target}.engine" for m in AI_MODELS}
+               if engine_target else {})
     return PlatformProfile(
-        host_id=entry.host_id, name=entry.name, alias=entry.alias,
+        host_id=entry.host_id, device_uuid=entry.device_uuid, name=entry.name, alias=entry.alias,
         # The LABEL is what the UI shows; the slug is what the registry stores.
         #
         # For an unrecognised platform, prefer what the BOARD called itself over anything typed
@@ -504,7 +589,7 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
         hsb_ip=entry.hsb_ip, expander=entry.expander, nvsmi_index=fam.nvsmi_index,
         bodies=fam.bodies, ai_size=fam.ai_size, has_display=entry.has_display,
         known_family=known, reported_product=entry.reported_product,
-        setup_complete=entry.setup_complete,
+        setup_complete=entry.setup_complete, readiness=dict(entry.readiness or {}),
         video_device=entry.video_device, video_width=entry.video_width,
         video_height=entry.video_height, video_format=entry.video_format,
         video_fps=entry.video_fps,
@@ -517,28 +602,172 @@ def _resolve(entry: HostEntry) -> PlatformProfile:
     )
 
 
-def load_registry() -> list:
-    """Read registry.json, seeding it from DEFAULT_HOSTS the first time."""
-    with _registry_lock:
-        if not REGISTRY_PATH.exists():
-            _write(DEFAULT_HOSTS)
-            return list(DEFAULT_HOSTS)
-        raw = json.loads(REGISTRY_PATH.read_text() or "[]")
+def _valid_uuid(value) -> bool:
+    try:
+        return str(uuid.UUID(str(value))) == str(value).lower()
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _normalise_entry(raw: dict):
+    """Return ``(HostEntry|None, migrated)`` for one persisted registry object."""
+    if not isinstance(raw, dict):
+        return None, False
+    fields = {k: raw[k] for k in HostEntry.__dataclass_fields__ if k in raw}
+    # An old registry predates both readiness and immutable identity. Preserve its operational
+    # state, assign identity once, and immediately persist that migration before results can use it.
+    fields.setdefault("setup_complete", True)
+    migrated = False
+    if not _valid_uuid(fields.get("device_uuid")):
+        fields["device_uuid"] = str(uuid.uuid4())
+        migrated = True
+    if "readiness" in raw and not isinstance(fields.get("readiness"), dict):
+        return None, False
+    if "readiness" not in raw:
+        fields["readiness"] = {
+            "status": "legacy_ready" if fields["setup_complete"] else "not_started",
+            "application_data": "ready" if fields["setup_complete"] else "unknown",
+            "migrated_from_setup_complete": True,
+        }
+        migrated = True
+    try:
+        return HostEntry(**fields), migrated
+    except (TypeError, ValueError):
+        return None, False
+
+
+def _entry_validation_error(entry):
+    """Return a precise persisted-registry error before values reach remote shell commands."""
+    if not isinstance(entry.name, str) or not 1 <= len(entry.name.strip()) <= 60:
+        return "name must contain 1..60 characters"
+    try:
+        entry.name.encode("utf-8")
+    except UnicodeEncodeError:
+        return "name must be valid UTF-8 text"
+    if any(ord(character) < 32 or ord(character) == 127 for character in entry.name):
+        return "name must not contain control characters"
+    if (not isinstance(entry.family, str)
+            or (entry.family and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}",
+                                                  entry.family))):
+        return "family is malformed"
+    if not isinstance(entry.results_dir, str) or not re.fullmatch(
+            r"[A-Za-z0-9_./~+\-]{1,512}", entry.results_dir):
+        return "results_dir is not a shell-safe remote path"
+    if entry.hsb_ip is not None:
+        parts = str(entry.hsb_ip).split(".")
+        if (len(parts) != 4 or any(not part.isdigit() or len(part) > 3
+                                   or not 0 <= int(part) <= 255 for part in parts)):
+            return "hsb_ip is not an IPv4 address"
+    if entry.expander is not None and (type(entry.expander) is not int
+                                       or not 0 <= entry.expander <= 7):
+        return "expander must be an integer from 0 through 7"
+    if not isinstance(entry.has_display, bool) or not isinstance(entry.setup_complete, bool):
+        return "has_display/setup_complete must be booleans"
+    if not isinstance(entry.readiness, dict):
+        return "readiness must be an object"
+    if not isinstance(entry.reported_product, str) or len(entry.reported_product) > 120:
+        return "reported_product must be a string of at most 120 characters"
+    if not isinstance(entry.video_device, str) or not re.fullmatch(r"/dev/video\d+",
+                                                                   entry.video_device):
+        return "video_device must have the form /dev/videoN"
+    if not isinstance(entry.video_format, str) or not re.fullmatch(r"[A-Za-z0-9]{1,4}",
+                                                                   entry.video_format):
+        return "video_format must be a one-to-four character FOURCC"
+    enums = {
+        "hsb_transport": {"auto", "roce", "sockets", "coe"},
+        "sensor": set(SENSORS),
+        "sim_transport": {"memory", "pcie", "udp", "tcp"},
+    }
+    for key, allowed in enums.items():
+        if getattr(entry, key) not in allowed:
+            return f"{key} has an unsupported value"
+    ranges = {
+        "video_width": (32, 7680), "video_height": (32, 4320),
+        "hsb_digital_gain": (0, 255), "hsb_exposure": (-1, 65535),
+        "hsb_analog_gain": (-1, 65535), "sim_width": (64, 16384),
+        "sim_height": (64, 16384), "sim_bytes": (0, 268435456),
+        "sim_chunk": (0, 65467),
+    }
+    for key, (lower, upper) in ranges.items():
+        value = getattr(entry, key)
+        if type(value) is not int or not lower <= value <= upper:
+            return f"{key} must be an integer between {lower} and {upper}"
+    for key, (lower, upper) in {"video_fps": (1, 480), "sim_fps": (1, 1000)}.items():
+        value = getattr(entry, key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(float(value)) or not lower <= float(value) <= upper:
+            return f"{key} must be a finite number between {lower} and {upper}"
+    return ""
+
+
+def _load_unlocked() -> tuple:
+    if not REGISTRY_PATH.exists():
+        # The caller rechecks and writes while holding the cross-process lock. Writing here would
+        # leave first-start initialization outside the same transaction used for every update.
+        return list(DEFAULT_HOSTS), True
+    try:
+        raw = json.loads(REGISTRY_PATH.read_text(encoding="utf-8") or "[]")
+    except (OSError, json.JSONDecodeError) as exc:
+        # Never silently replace an unreadable registry with an empty lab. That would make every
+        # device disappear and allow recycled host slots to be assigned to the wrong hardware.
+        raise RuntimeError(f"registry {REGISTRY_PATH} is unreadable: {exc}") from exc
+    if not isinstance(raw, list):
+        raise RuntimeError(f"registry {REGISTRY_PATH} must contain a JSON array")
     out = []
-    for r in raw:
-        # Tolerate a registry written by an older/newer UI: unknown keys are ignored and missing
-        # ones take their defaults, so a partial file degrades instead of crashing the dashboard.
-        fields = {k: r[k] for k in HostEntry.__dataclass_fields__ if k in r}
-        # A registry written BEFORE setup_complete existed has no such key, and those hosts were
-        # working -- that is why they were in the file. Absent means "predates the flag", so
-        # treat it as set up. Defaulting to False instead would greet an operator with "please
-        # set up using agents" on a bench that has been measuring for weeks.
-        fields.setdefault("setup_complete", True)
-        try:
-            out.append(HostEntry(**fields))
-        except TypeError:
-            continue
-    return out
+    migrated = False
+    host_ids = set()
+    device_uuids = set()
+    aliases = set()
+    for index, r in enumerate(raw):
+        entry, changed = _normalise_entry(r)
+        if entry is None:
+            raise RuntimeError(
+                f"registry {REGISTRY_PATH} row {index} is not a valid host object; "
+                "repair or restore the .bak file before starting the dashboard")
+        if type(entry.host_id) is not int or not 1 <= entry.host_id <= 255:
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} has an invalid host_id")
+        if entry.host_id in host_ids:
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} duplicates host_id "
+                               f"{entry.host_id}")
+        if entry.device_uuid in device_uuids:
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} duplicates device_uuid "
+                               f"{entry.device_uuid}")
+        if (not isinstance(entry.name, str) or not entry.name.strip()
+                or not isinstance(entry.alias, str) or entry.alias.startswith("-")
+                or len(entry.alias) > 255
+                or not re.fullmatch(r"[A-Za-z0-9_.:@%+\-\[\]]+", entry.alias)):
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} has an invalid name/SSH alias")
+        folded_alias = entry.alias.casefold()
+        if folded_alias in aliases:
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} duplicates SSH alias "
+                               f"{entry.alias!r}")
+        if entry.source not in ("roce", "v4l2", "sim"):
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} has invalid source "
+                               f"{entry.source!r}")
+        validation_error = _entry_validation_error(entry)
+        if validation_error:
+            raise RuntimeError(f"registry {REGISTRY_PATH} row {index} is invalid: "
+                               f"{validation_error}; repair or restore the .bak file")
+        host_ids.add(entry.host_id)
+        device_uuids.add(entry.device_uuid)
+        aliases.add(folded_alias)
+        out.append(entry)
+        migrated = migrated or changed
+    return out, migrated
+
+
+def load_registry() -> list:
+    """Read registry.json, applying identity/readiness migrations transactionally."""
+    with _registry_lock:
+        entries, migrated = _load_unlocked()
+        if migrated:
+            with registry_file_lock():
+                # Another process may have migrated or created it while we waited. Re-read inside
+                # the lock so our migration never rolls back its newer registry generation.
+                entries, migrated = _load_unlocked()
+                if migrated:
+                    _write(entries)
+        return entries
 
 
 def _write(entries) -> None:
@@ -546,18 +775,44 @@ def _write(entries) -> None:
     payload = json.dumps([asdict(e) for e in entries], indent=2) + "\n"
     # Write-then-rename: the aggregator reads this on every /control, and a half-written file
     # would take the dashboard down for every host rather than just the one being edited.
-    tmp = REGISTRY_PATH.with_suffix(".json.tmp")
-    tmp.write_text(payload)
+    tmp = REGISTRY_PATH.with_name(REGISTRY_PATH.name + f".{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if REGISTRY_PATH.exists():
+        # One known-good previous generation is enough to recover a manually damaged registry.
+        backup = REGISTRY_PATH.with_name(REGISTRY_PATH.name + ".bak")
+        shutil.copy2(REGISTRY_PATH, backup)
     tmp.replace(REGISTRY_PATH)
+    try:
+        dir_fd = os.open(REGISTRY_PATH.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass  # directory fsync is unavailable on some Windows filesystems
 
 
 def save_registry(entries) -> None:
     with _registry_lock:
-        _write(entries)
+        with registry_file_lock():
+            _write(entries)
 
 
-def mark_setup_complete(host_id: int) -> bool:
-    """Record that this machine has produced real data, so it is evidently set up.
+def mutate_registry(mutator):
+    """Apply one registry read-modify-write under a single lock and return the callback result."""
+    with _registry_lock:
+        with registry_file_lock():
+            entries, _migrated = _load_unlocked()
+            result = mutator(entries)
+            _write(entries)
+            return result
+
+
+def mark_application_data_ready(host_id: int, details=None) -> bool:
+    """Record only what receiving valid records proves: one application data path works.
 
     Called when records first arrive. Idempotent and cheap to call repeatedly -- it returns early
     unless something actually changes, so the collector can call it without thinking about cost.
@@ -567,13 +822,52 @@ def mark_setup_complete(host_id: int) -> bool:
     on: it means the source synced, cmake configured, the binaries built and (on a bridge host)
     PTP converged.
     """
-    entries = load_registry()
-    for e in entries:
-        if e.host_id == host_id and not e.setup_complete:
-            e.setup_complete = True
-            save_registry(entries)
-            return True
-    return False
+    changed = False
+
+    def update(entries):
+        nonlocal changed
+        for entry in entries:
+            if entry.host_id != host_id:
+                continue
+            readiness = dict(entry.readiness or {})
+            if readiness.get("application_data") != "ready":
+                readiness["application_data"] = "ready"
+                # Compatibility only: old web builds use this to reveal controls. It no longer
+                # means engines, both topologies, clock locks, and smoke tests have all passed.
+                entry.setup_complete = True
+                changed = True
+            if details is not None and readiness.get("last_valid_run") != dict(details):
+                readiness["last_valid_run"] = dict(details)
+                changed = True
+            entry.readiness = readiness
+            return
+
+    mutate_registry(update)
+    return changed
+
+
+def mark_setup_complete(host_id: int) -> bool:
+    """Compatibility wrapper; new code should call :func:`mark_application_data_ready`."""
+    return mark_application_data_ready(host_id)
+
+
+def update_readiness(host_id: int, **checks) -> bool:
+    """Atomically merge onboarding/probe readiness checks for one current device."""
+    changed = False
+
+    def update(entries):
+        nonlocal changed
+        for entry in entries:
+            if entry.host_id == host_id:
+                merged = dict(entry.readiness or {})
+                before = dict(merged)
+                merged.update(checks)
+                entry.readiness = merged
+                changed = merged != before
+                return
+
+    mutate_registry(update)
+    return changed
 
 
 def profiles() -> dict:
@@ -637,6 +931,23 @@ def greenctx_split(host_id: int, critical: Optional[int] = None):
     crit = critical if critical is not None else g.default_critical
     crit = max(g.min, min(crit, g.total - g.min))
     return (crit, g.total - crit)
+
+
+def greenctx_realizable(host_id: int, critical: int) -> bool:
+    """Whether a requested K3 split is in the platform's probe-validated geometry."""
+    profile = profiles().get(host_id)
+    if not profile or not profile.greenctx:
+        return False
+    g = profile.greenctx
+    if critical <= 0 or critical >= g.total:
+        return False
+    # GB10 is explicitly non-uniform; offering 8 is the known graph-activation failure.
+    if g.total == 48:
+        return critical in (4, 12, 16, 24)
+    # The T7000 driver exposes the quarter points in addition to its regular four-SM grid.
+    if g.total == 188 and critical in (47, 94, 141):
+        return True
+    return critical >= g.min and (g.total - critical) >= g.min and critical % g.step == 0
 
 
 class _ProfileView(dict):

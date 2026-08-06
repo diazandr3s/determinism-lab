@@ -70,7 +70,15 @@ function refresh(hostId) {
   // Probe wins; the static table only covers the gap before the first probe lands.
   const distOk = (h.distributed_built === null || h.distributed_built === undefined)
     ? cap.distributed : h.distributed_built;
-  if (!distOk) d.distributed = false;  // no critical_path_distributed build on this machine
+  const selectedApp = applicationById(d.application_id) || applicationForTopology(!!d.distributed);
+  if (selectedApp) {
+    d.application_id = selectedApp.id;
+    d.distributed = selectedApp.topology === "distributed";
+  }
+  if (!distOk && d.distributed) {
+    const fallback = APPLICATIONS.find(app => app.topology !== "distributed");
+    if (fallback) { d.application_id = fallback.id; d.distributed = false; }
+  }
   if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }  // no display server
   const dirty = isDirty(u);
   // ONE label, always "Run". It was "Start" then "Restart", which made the same button look like
@@ -90,7 +98,7 @@ function refresh(hostId) {
   // They are REGISTRY values rather than staged config, so they change from outside this tick --
   // without them the row would keep showing the old bridge until something else happened to move.
   const cabling = profileOf(hostId) || {};
-  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
+  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
                + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gfxOff}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
                + `|${JSON.stringify(cabling.video || null)}`
@@ -122,6 +130,15 @@ function refresh(hostId) {
       `<details class="ctlsec"${sec.cfg ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'cfg',this.open)">` +
       `<summary>App Configuration</summary><div class="ctlrows">` +
+      row("Application",
+        `<select class="sel tip" onchange="setApplication(${hostId}, this.value)" ` +
+        `data-tip="Selects a catalog application adapter. Each application declares its topology, ` +
+        `sources, workloads, metrics and smoke contract; unknown IDs are rejected.">` +
+        APPLICATIONS.map(app => {
+          const disabled = app.topology === "distributed" && !distOk;
+          return `<option value="${esc(app.id)}"${d.application_id === app.id ? " selected" : ""}` +
+            `${disabled ? " disabled" : ""}>${esc(app.label)}</option>`;
+        }).join("") + `</select>`) +
       row("Graphics",
         // Light switch, not a staged button: this one applies immediately.
         `<button class="swi tip ${gfxOff ? "" : "on"}" ${ds === "unreachable" ? "disabled" : ""} ` +
@@ -185,7 +202,7 @@ function refresh(hostId) {
         `stays like for like. LARGE/GIANT are CC-BY-NC and not shipped.&#10;` +
         `Off also drops the depth view, which has nothing to show without this branch.">` +
           `<option value="off"${d.load ? "" : " selected"}>AI Workload: OFF</option>` +
-          (h.ai_models || ["DA3-SMALL", "DA3-BASE"]).map(m =>
+          (h.ai_models || AI_MODEL_IDS).map(m =>
             `<option value="${m}"${d.load && d.ai_model === m ? " selected" : ""}>` +
             `${AI_MODEL_LABELS[m] || m}</option>`).join("") +
         `</select>`,
@@ -214,19 +231,6 @@ function refresh(hostId) {
       `ontoggle="setSection(${hostId},'knobs',this.open)">` +
       `<summary>Knobs</summary><div class="ctlrows">` +
       row("Process",
-        tog("distributed", "Distributed (UCXX)", d.distributed, "knob-on", distOk ? {tip:
-          "Runs the pipeline as TWO SEPARATE PROCESSES instead of one, joined by the UCXX " +
-          "operators from holohub (UcxxSenderOp / UcxxReceiverOp / UcxxEndpoint).&#10;" +
-          "• process 1 — the critical path: receiver → CSI→Bayer → kernel → benchmark&#10;" +
-          "• process 2 — Depth Anything, fed the Bayer frame over UCXX&#10;" +
-          "UCXX carries the frame by CUDA IPC zero-copy (same GPU, pointer handover, no host " +
-          "round trip), so the tee costs ~0.01 ms.&#10;" +
-          "Why it matters: the AI workload gets its own process and its own CUDA context, so it " +
-          "cannot contend with the critical path inside a shared one. The whole measured span " +
-          "stays in process 1, so the number stays comparable to the single-process build.&#10;" +
-          "Measured: p50 1.06 ms vs 1.05 ms single-process, with the AI at 36% GPU."}
-        : {disabled: true, tip:
-          "Needs the HSB camera path; this machine runs the USB webcam front-end."}),
         tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
           "DISABLED: on this bench the MPS daemon reliably WEDGES DOCKER. Twice now, after a run " +
           "left it up, every subsequent container hung in Created forever — docker start and even " +
@@ -357,10 +361,16 @@ function refresh(hostId) {
   // Not brought up yet: show the message, hide everything that would act on a device with no
   // build on it. setup_complete flips by itself the moment real records arrive, so this pane
   // fills in without anyone coming back to Settings to say "done".
-  const ready = prof.setup_complete !== false;
+  const readiness = readinessView(prof);
+  const ready = readiness.operational;
   const body = document.getElementById(`panebody-${hostId}`);
   const notice = document.getElementById(`notsetup-${hostId}`);
   if (body && body.hidden === ready) { body.hidden = !ready; notice.hidden = ready; }
+  const setupDetail = document.getElementById(`notsetup-detail-${hostId}`);
+  const setupMessage = readiness.detail || "Device readiness postconditions passed.";
+  if (setupDetail && setupDetail.textContent !== setupMessage) {
+    setupDetail.textContent = setupMessage;
+  }
 
   const famKey = `${prof.device_family}|${prof.known_family}`;
   if (p.lastFamKey !== famKey) {
@@ -418,8 +428,5 @@ function setBench(hostId, field, value) {
 }
 
 function benchPost(hostId, body) {
-  return fetch("/benchmark", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(Object.assign({host_id: hostId}, body)),
-  }).catch(() => {});
+  return apiJson("/benchmark", Object.assign({host_id: hostId}, body));
 }

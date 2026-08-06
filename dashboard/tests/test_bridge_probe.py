@@ -293,4 +293,7 @@ check(pp.PROFILES[1].video_device == "/dev/video0", "automatic camera detection 
 print("ok  the same split holds for the camera")
 
 print("\nall bridge-probe checks passed" if not bad else "\nbridge-probe checks FAILED")
-sys.exit(bad)
+if __name__ == "__main__":
+    sys.exit(bad)
+if bad:
+    raise AssertionError("bridge-probe checks failed")

@@ -19,12 +19,31 @@ they keep moving while you read them. A benchmark sample set has to be a closed 
 taken from a known window of one known run, or "n=2000, p99=x" does not mean anything.
 """
 
+import copy
 import csv
+import hashlib
 import io
 import json
+import math
+import os
+import re
+import struct
 import threading
 import time
+import zipfile
 from pathlib import Path
+import sys
+
+import descriptor_catalog
+import metrics_wire
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from labctl.request_schema import (  # noqa: E402
+    canonicalize_run_request,
+    validate_benchmark_label,
+)
 
 # ---------------------------------------------------------------------------------------------
 # Sampling policy. These are the two numbers that decide whether a result is defensible, so they
@@ -48,10 +67,30 @@ DEFAULT_SAMPLES = 2000
 # reason we know is that it got measured. If you change this, measure it again.
 SETTLE_SECONDS = 10.0
 
-# A capture that cannot reach its target is finished anyway rather than hanging the whole matrix.
-# Over budget the pipeline drops frames, so 2000 samples can take far longer than 33 s; this is
-# the point past which we stop waiting and report what we have, flagged `short`.
+# Fixed overhead plus two nominal sample windows. This remains bounded by the public sample/FPS
+# ranges, but unlike a fixed 240 s it does not accept a low-FPS or 50k request that is impossible
+# to complete even at perfect throughput. The second window is admission/drop headroom.
 CAPTURE_TIMEOUT = 240.0
+
+
+def capture_timeout_seconds(samples, fps):
+    try:
+        count, rate = int(samples), float(fps)
+    except (TypeError, ValueError):
+        return CAPTURE_TIMEOUT
+    if count <= 0 or not math.isfinite(rate) or rate <= 0:
+        return CAPTURE_TIMEOUT
+    return CAPTURE_TIMEOUT + 2.0 * count / rate
+
+
+def csv_safe_cell(value):
+    """Neutralize spreadsheet formulas without changing canonical JSON/result values."""
+    if not isinstance(value, str) or not value:
+        return value
+    candidate = value.lstrip(" ")
+    if candidate and candidate[0] in "=+-@\t\r\n":
+        return "'" + value
+    return value
 
 # How long to wait for a launched point to actually start producing data. A cold start on a
 # sensor-bridge host does an FPGA reset and PTP re-convergence, which is the slow case.
@@ -60,17 +99,217 @@ LAUNCH_TIMEOUT_COLD = 300.0
 
 # The camera runs at 60 fps, so a frame's whole host-side path (arrival -> result ready) has this
 # long before the next frame arrives. Used only to report a miss percentage; it is not enforced.
-FRAME_BUDGET_MS = 1000.0 / 60.0
+FRAME_BUDGET_MS = 1000.0 / 60.0  # legacy/default only; every real run derives this from FPS
 
-SPANS = ("compute", "prep", "transport", "ai")
+SPAN_METRICS = descriptor_catalog.span_metrics()
+SPANS = tuple(metric["state_field"] for metric in SPAN_METRICS)
+SPAN_AGGREGATIONS = {
+    metric["state_field"]: tuple(metric["aggregations"]) for metric in SPAN_METRICS
+}
 
 # Bumped when the MEANING of a stored label changes, so a persisted queue can be migrated rather
 # than silently reinterpreted. v2: the device name is no longer part of the label -- the UI adds it
 # from the registry when it draws the table, which is what makes a rename relabel old rows.
 LABEL_VERSION = 2
+STORE_SCHEMA_VERSION = 2
+QUALIFICATION_POLICY_VERSION = 4
+MIN_P99_SAMPLES = 1000
+METRIC_BY_ID = {metric["id"]: metric for metric in SPAN_METRICS}
+METRIC_BY_FIELD = {metric["state_field"]: metric for metric in SPAN_METRICS}
+
+DIAGNOSTIC_REASONS = {
+    "negative_source_to_memory": (
+        "t1 precedes t0, so the source-to-memory timestamp observation is incoherent"),
+    "negative_post_receiver_segment": (
+        "tm exceeds t1 (negative t1−tm segment), so the HSB timestamp split is incoherent"),
+    "negative_sensor_readout": (
+        "tm precedes t0, so the same-clock sensor-readout duration is incoherent"),
+    "missing_split_timestamp": (
+        "tm is absent, so the source-to-memory observation cannot be decomposed"),
+    "cross_clock_source_after_receiver": (
+        "HSB t0 exceeds host t1; this sign is possible across FPGA and host clock domains and "
+        "is retained as clock-alignment evidence, not structural invalidity"),
+    "cross_clock_metadata_after_receiver": (
+        "HSB tm exceeds host t1; this sign is possible across FPGA and host clock domains and "
+        "is retained as clock-alignment evidence, not structural invalidity"),
+}
 
 
-def summarize(vals):
+def _positive_number(value):
+    try:
+        number = float(value)
+        return number if number > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _integer(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def run_fps(state, request=None):
+    """Actual FPS from the effective manifest, with an explicit legacy fallback.
+
+    The sidecar is authoritative. The request fallback keeps historical/unit-test integrations
+    useful, but rows record that they were not verified rather than presenting it as measured.
+    """
+    state, request = state or {}, request or {}
+    manifest = state.get("effective_config") or state.get("manifest") or {}
+    fps = _positive_number(manifest.get("fps")) or _positive_number(state.get("fps"))
+    if fps:
+        return fps
+    source = request.get("source")
+    if source == "v4l2":
+        return _positive_number(request.get("video_fps")) or 30.0
+    if source == "sim":
+        return _positive_number(request.get("sim_fps")) or 60.0
+    return 60.0
+
+
+def run_budget_ms(state, request=None):
+    manifest = ((state or {}).get("effective_config")
+                or (state or {}).get("manifest") or {})
+    return (_positive_number(manifest.get("deadline_ms"))
+            or (1000.0 / run_fps(state, request)))
+
+
+def effective_mismatches(request, state):
+    """Material request/effective differences that make a benchmark row invalid."""
+    request = canonicalize_run_request(request or {})
+    if "manifest_status" not in (state or {}):
+        return []  # embedding/test without collector's manifest contract
+    if state.get("manifest_status") != "verified":
+        return [state.get("manifest_error") or "effective run manifest is not verified"]
+    m = state.get("effective_config") or {}
+    mismatches = []
+
+    def compare(label, wanted, actual):
+        if wanted is not None and wanted != actual:
+            mismatches.append(f"{label}: requested {wanted!r}, effective {actual!r}")
+
+    source_map = {"roce": "hsb", "v4l2": "v4l2", "sim": "sim"}
+    compare("source", source_map.get(request.get("source")), m.get("effective_source"))
+    requested_app = request.get("application_id")
+    if not requested_app:
+        try:
+            requested_app = descriptor_catalog.application_id_for_topology(
+                bool(request.get("distributed")))
+        except ValueError as exc:
+            mismatches.append(str(exc))
+    try:
+        requested_topology = descriptor_catalog.sidecar_topology(requested_app)
+    except ValueError as exc:
+        mismatches.append(str(exc))
+        requested_topology = None
+    compare("topology", requested_topology, m.get("topology"))
+    compare("application", requested_app, m.get("application_id"))
+    compare("load", bool(request.get("load") or request.get("show_depth")), m.get("load"))
+    compare("camera viewer", bool(request.get("show_camera")), m.get("show_camera"))
+    compare("depth viewer", bool(request.get("show_depth")), m.get("show_depth"))
+    requested_mps = bool(request.get("mps"))
+    compare("CUDA MPS request", requested_mps, m.get("cuda_mps_requested"))
+    compare("CUDA MPS activation", requested_mps, m.get("cuda_mps_active"))
+    if request.get("source") == "roce":
+        wanted_transport = request.get("transport")
+        if wanted_transport and wanted_transport != "auto":
+            compare("transport", wanted_transport, m.get("transport"))
+        for key, label in (("exposure", "exposure"), ("analog_gain", "analog gain")):
+            if request.get(key) is not None:
+                compare(label, _integer(request[key]), m.get(key))
+    if request.get("source") == "sim":
+        compare("synthetic transport", request.get("sim_transport"), m.get("sim_transport"))
+        requested_width = (_integer(request["sim_width"])
+                           if request.get("sim_width") is not None else None)
+        requested_height = (_integer(request["sim_height"])
+                            if request.get("sim_height") is not None else None)
+        compare("synthetic width", requested_width, m.get("width"))
+        requested_bytes = (_integer(request["sim_bytes"])
+                           if request.get("sim_bytes") is not None else None)
+        if requested_bytes and requested_bytes > 0:
+            row_width = requested_width or _integer(m.get("width"))
+            if row_width and row_width > 0:
+                row_bytes = row_width * 4
+                achieved_height = max(1, -(-requested_bytes // row_bytes))
+                compare("synthetic achieved height", achieved_height, m.get("height"))
+                compare("synthetic achieved payload bytes", row_width * achieved_height * 4,
+                        _integer(m.get("width")) * _integer(m.get("height")) * 4
+                        if _integer(m.get("width")) and _integer(m.get("height")) else None)
+        else:
+            compare("synthetic height", requested_height, m.get("height"))
+        effective_sim_transport = m.get("sim_transport") or request.get("sim_transport")
+        if request.get("sim_chunk") is not None and effective_sim_transport in ("udp", "tcp"):
+            requested_chunk = _integer(request["sim_chunk"])
+            frame_width, frame_height = _integer(m.get("width")), _integer(m.get("height"))
+            frame_bytes = (frame_width * frame_height * 4
+                           if frame_width and frame_height else None)
+            # 0 or a request at/above the payload means one whole-frame write. UDP then applies
+            # its protocol ceiling; TCP keeps the full frame. Mirror synthetic_contract.hpp.
+            if frame_bytes and (requested_chunk <= 0 or requested_chunk >= frame_bytes):
+                requested_chunk = frame_bytes
+            if effective_sim_transport == "udp":
+                requested_chunk = min(requested_chunk, 65467)
+            compare("synthetic chunk", requested_chunk, m.get("sim_chunk"))
+        compare("synthetic FPS", _positive_number(request.get("sim_fps")),
+                _positive_number(m.get("fps")))
+    elif request.get("source") == "v4l2":
+        compare("video FPS", _positive_number(request.get("video_fps")),
+                _positive_number(m.get("fps")))
+        compare("video width", request.get("video_width"), m.get("width"))
+        compare("video height", request.get("video_height"), m.get("height"))
+        compare("video format", request.get("video_format"), m.get("video_format"))
+    if request.get("kernel") is not None:
+        compare("kernel", request.get("kernel"), m.get("kernel"))
+    if request.get("kernel") == "nbody" and request.get("bodies") is not None:
+        compare("N-body size", _integer(request["bodies"]), m.get("bodies"))
+    if request.get("ai_size") is not None and bool(request.get("load") or request.get("show_depth")):
+        compare("AI input size", _integer(request["ai_size"]), m.get("ai_input_size"))
+    if bool(request.get("load") or request.get("show_depth")):
+        compare("AI model", request.get("ai_model") or descriptor_catalog.default_ai_model_id(),
+                m.get("ai_model"))
+    requested_gain = request.get("digital_gain", request.get("hsb_digital_gain"))
+    if request.get("source") == "roce" and requested_gain is not None:
+        compare("digital gain", _integer(requested_gain), m.get("digital_gain"))
+    requested_knobs = {x for x in str(request.get("knobs") or "").split(",") if x}
+    effective_bits = m.get("knobs_effective")
+    if effective_bits is not None:
+        effective_knobs = {k for k, bit in metrics_wire.KNOB_BITS.items()
+                           if int(effective_bits) & bit and k != "load"}
+        if requested_knobs != effective_knobs:
+            mismatches.append("knobs: requested %s, effective %s" %
+                              (sorted(requested_knobs), sorted(effective_knobs)))
+    if "k3" in requested_knobs and request.get("critical_sms") is not None:
+        requested_critical_sms = _integer(request["critical_sms"])
+        compare("critical Green Context SMs", requested_critical_sms, m.get("critical_sms"))
+        if _integer(m.get("load_sms")) is not None and _integer(m.get("load_sms")) <= 0:
+            mismatches.append("load Green Context SMs: effective allocation is not positive")
+    return mismatches
+
+
+def _atomic_write(path, text_or_bytes):
+    """Durable write-then-rename used by all benchmark state/artifacts."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    binary = isinstance(text_or_bytes, (bytes, bytearray))
+    with tmp.open("wb" if binary else "w", encoding=None if binary else "utf-8") as fh:
+        fh.write(text_or_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(path)
+    try:
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def summarize(vals, aggregations=None):
     """Percentile summary of a sample set. The single percentile implementation in this server."""
     if not vals:
         return {}
@@ -78,14 +317,235 @@ def summarize(vals):
     n = len(s)
     mean = sum(s) / n
     var = sum((x - mean) ** 2 for x in s) / n
-    # Nearest-rank on a 0-based sorted list. No interpolation: these are observed latencies, and
-    # an interpolated p99 is a number no frame ever took.
-    q = lambda p: s[min(n - 1, int(p * (n - 1) + 0.5))]
-    return {
+    # Conventional nearest-rank: rank=ceil(p*n), converted to a zero-based index. No
+    # interpolation: every reported percentile is an actually observed sample.
+    q = lambda p: s[min(n - 1, max(0, math.ceil(p * n) - 1))]
+    calculated = {
         "n": n, "min": round(s[0], 3), "mean": round(mean, 3), "p50": round(q(0.50), 3),
         "p90": round(q(0.90), 3), "p99": round(q(0.99), 3), "max": round(s[-1], 3),
-        "std": round(var ** 0.5, 3),
+        "std": round(var ** 0.5, 3), "abs_jitter": round(s[-1] - s[0], 3),
     }
+    if aggregations is None:
+        return calculated
+    wanted = {"n", *aggregations}
+    return {key: value for key, value in calculated.items() if key in wanted}
+
+
+def timestamp_diagnostics(t0, t1, tm, effective_source=None):
+    """Return record-level timestamp incoherences without pretending cross-clock spans are time."""
+    diagnostics = []
+    if t0 > 0 and t1 < t0:
+        diagnostics.append("cross_clock_source_after_receiver" if effective_source == "hsb"
+                           else "negative_source_to_memory")
+    if t0 > 0 and tm > 0 and tm < t0:
+        diagnostics.append("negative_sensor_readout")
+    if t0 > 0 and tm > 0 and tm > t1:
+        diagnostics.append("cross_clock_metadata_after_receiver" if effective_source == "hsb"
+                           else "negative_post_receiver_segment")
+    if t0 > 0 and tm == 0 and effective_source == "hsb":
+        diagnostics.append("missing_split_timestamp")
+    return diagnostics
+
+
+def _environment_reasons(row):
+    """Return row-wide invalid and experimental reasons shared by every measured metric."""
+    invalid = []
+    experimental = []
+    if row.get("manifest_status") != "verified":
+        invalid.append("effective sidecar provenance is not verified")
+    if row.get("aborted"):
+        invalid.append(str(row["aborted"]))
+    if row.get("short"):
+        invalid.append("one or more required fixed-N sample sets are short")
+    requested = row.get("requested_config") or row.get("config") or {}
+    requested = canonicalize_run_request(requested)
+    if requested.get("load") or requested.get("show_depth"):
+        have = ((row.get("spans") or {}).get("ai") or {}).get("n") or 0
+        need = int(row.get("samples_target") or 0)
+        if have < need:
+            invalid.append(f"requested AI workload has {have}/{need} samples")
+        if row.get("ai_admission_drops") is None:
+            invalid.append("requested AI workload has no cumulative admission-drop evidence")
+    activation_roles = (row.get("activation") or {}).get("roles") or {}
+    for field, role in (("show_camera", "camera_viewer"),
+                        ("show_depth", "depth_viewer")):
+        if requested.get(field) and activation_roles.get(role) != "ready":
+            invalid.append(
+                f"requested {role.replace('_', ' ')} activation is "
+                f"{activation_roles.get(role) or 'unknown'}"
+            )
+    readiness = row.get("readiness") or {}
+    if readiness.get("status") != "ready":
+        experimental.append(f"device readiness is {readiness.get('status') or 'unknown'}")
+    if (row.get("clocks") or {}).get("locked") is not True:
+        experimental.append("measurement GPU clocks were not verified locked")
+    effective = row.get("effective_config") or {}
+    if effective.get("git_dirty") is not False:
+        experimental.append("deployment Git state was dirty or unavailable")
+    return list(dict.fromkeys(invalid)), list(dict.fromkeys(experimental))
+
+
+def _metric_is_expected(metric, row, source_policy):
+    if source_policy and source_policy.get("status") == "unavailable":
+        return False
+    requested = row.get("requested_config") or row.get("config") or {}
+    if metric["state_field"] == "ai":
+        return bool(requested.get("load") or requested.get("show_depth"))
+    return True
+
+
+def qualify_metrics(row):
+    """Qualify every span independently so one experimental clock domain does not taint others."""
+    invalid, experimental = _environment_reasons(row)
+    effective = row.get("effective_config") or {}
+    effective_source = effective.get("effective_source")
+    effective_transport = effective.get("transport")
+    spans = row.get("spans") or {}
+    diagnostics = row.get("metric_diagnostics") or {}
+    target = int(row.get("samples_target") or 0)
+    output = {}
+    requested = canonicalize_run_request(row.get("requested_config") or row.get("config") or {})
+    application_id = effective.get("application_id") or requested.get("application_id")
+    if not application_id:
+        distributed = (effective.get("topology") == "distributed"
+                       or bool(requested.get("distributed")))
+        try:
+            application_id = descriptor_catalog.application_id_for_topology(distributed)
+        except ValueError:
+            application_id = None
+    try:
+        application = (descriptor_catalog.application_descriptor(application_id)
+                       if application_id else None)
+    except ValueError:
+        application = None
+    application_metrics = set((application or {}).get("metric_ids") or ())
+    application_topology = (application or {}).get("topology")
+
+    for metric in SPAN_METRICS:
+        metric_id = metric["id"]
+        field = metric["state_field"]
+        stats = spans.get(field) or {}
+        count = int(stats.get("n") or 0)
+        source_policy = validity = None
+        default_policy = metric.get("default_qualification")
+        transport_policy = (metric.get("transport_qualification") or {}).get(
+            effective_transport)
+        topology_policy = (metric.get("topology_qualification") or {}).get(
+            application_topology)
+        if metric.get("source_qualification") and effective_source:
+            try:
+                _source_id, source_policy, validity = descriptor_catalog.metric_source_policy(
+                    metric_id, effective_source)
+            except ValueError:
+                source_policy = None
+        expected = _metric_is_expected(metric, row, source_policy)
+        unsupported_by_application = bool(application and metric_id not in application_metrics)
+        if unsupported_by_application:
+            expected = False
+        if transport_policy and transport_policy.get("status") == "unavailable":
+            expected = False
+        if topology_policy and topology_policy.get("status") == "unavailable":
+            expected = False
+        reasons = list(invalid if invalid else experimental)
+        status = "invalid" if invalid else ("experimental" if experimental
+                                             else "comparison-grade")
+        interpretation = (source_policy or {}).get("interpretation", "same-clock-elapsed-time")
+
+        if not expected:
+            if count:
+                status = "invalid"
+                reasons = [
+                    (f"application {application_id!r} does not emit this metric, but samples "
+                     "were produced") if unsupported_by_application else
+                    "metric produced samples although its policy marks it unavailable"
+                ]
+            else:
+                status = "unavailable"
+                reasons = [(f"application {application_id!r} does not emit this metric"
+                            if unsupported_by_application else None)
+                           or (topology_policy or {}).get("reason")
+                           or (source_policy or {}).get("reason")
+                           or "metric was not requested in this configuration"]
+        elif count <= 0:
+            status = "invalid"
+            reasons.append("expected metric has no samples")
+        else:
+            if target and count < target:
+                status = "invalid"
+                reasons.append(f"metric has {count}/{target} required fixed samples")
+            elif count < MIN_P99_SAMPLES and status != "invalid":
+                status = "experimental"
+                reasons.append(
+                    f"p99 from {count} samples is exploratory; at least {MIN_P99_SAMPLES} are required")
+            if default_policy and default_policy.get("status") == "experimental":
+                if status != "invalid":
+                    status = "experimental"
+                interpretation = default_policy["interpretation"]
+                reasons.append(default_policy["reason"])
+            if source_policy and source_policy.get("status") == "experimental":
+                if status != "invalid":
+                    status = "experimental"
+                reasons.append(source_policy["reason"])
+            if transport_policy and transport_policy.get("status") == "experimental":
+                if status != "invalid":
+                    status = "experimental"
+                interpretation = transport_policy["interpretation"]
+                reasons.append(transport_policy["reason"])
+            if topology_policy and topology_policy.get("status") == "experimental":
+                if status != "invalid":
+                    status = "experimental"
+                interpretation = topology_policy["interpretation"]
+                reasons.append(topology_policy["reason"])
+            if metric_id == "photon_to_memory" and effective_source == "hsb":
+                offset = effective.get("ptp_offset_ns")
+                if (effective.get("ptp_locked") is not True or type(offset) is not int
+                        or not (abs(offset) < 10_000)):
+                    reasons.append(
+                        "HSB PTP lock/offset evidence is incomplete; PTP evidence cannot by itself "
+                        "promote this cross-clock observation")
+
+            metric_diagnostics = diagnostics.get(metric_id) or {}
+            invalid_codes = set((validity or {}).get("invalid_diagnostics") or ())
+            observed_invalid = [code for code in invalid_codes
+                                if int(metric_diagnostics.get(code) or 0) > 0]
+            if observed_invalid:
+                status = "invalid"
+                reasons.extend(
+                    f"{DIAGNOSTIC_REASONS.get(code, code)} "
+                    f"({int(metric_diagnostics[code])} record(s))"
+                    for code in observed_invalid)
+        entry = {
+            "status": status,
+            "reasons": list(dict.fromkeys(reason for reason in reasons if reason)),
+            "sample_count": count,
+            "sample_target": target if expected else 0,
+            "interpretation": interpretation,
+        }
+        if diagnostics.get(metric_id):
+            entry["diagnostics"] = dict(diagnostics[metric_id])
+        output[metric_id] = entry
+    return output
+
+
+def qualify_result(row):
+    """Derive overall status from independently qualified metrics and row-wide provenance."""
+    invalid, experimental = _environment_reasons(row)
+    metric_qualifications = qualify_metrics(row)
+    for metric_id, qualification in metric_qualifications.items():
+        if METRIC_BY_ID[metric_id].get("diagnostic_only"):
+            continue
+        if qualification["status"] not in ("invalid", "experimental"):
+            continue
+        label = METRIC_BY_ID[metric_id]["label"]
+        reasons = qualification.get("reasons") or [qualification["status"]]
+        target = invalid if qualification["status"] == "invalid" else experimental
+        target.extend(f"{label}: {reason}" for reason in reasons
+                      if reason not in invalid and reason not in experimental)
+    if invalid:
+        return "invalid", list(dict.fromkeys(invalid + experimental))
+    if experimental:
+        return "experimental", list(dict.fromkeys(experimental))
+    return "comparison-grade", []
 
 
 class Capture:
@@ -96,23 +556,42 @@ class Capture:
     reads the sample lists after seeing `done`.
     """
 
-    def __init__(self, run_id, samples, budget_ms=FRAME_BUDGET_MS):
+    def __init__(self, run_id, samples, budget_ms=FRAME_BUDGET_MS, require_ai=False,
+                 effective_source=None):
         self.run_id = run_id
         self.target = samples
+        self.require_ai = bool(require_ai)
+        self.effective_source = effective_source
         self.budget_ms = budget_ms
         self.data = {k: [] for k in SPANS}
         self.gaps = 0            # frames the pipeline never delivered during the capture window
         self.misses = 0          # frames whose host-side path exceeded the frame budget
         self.host_frames = 0     # frames for which the host-side path was measurable
         self.started_at = None   # wall time of the first accepted sample
+        self.last_at = None      # time of the most recent accepted sample (live or record clock)
         self.done = False
         self.aborted = None      # reason string, or None
+        self.metric_diagnostics = {}
+        # The independent AI stream stores a cumulative admission-drop counter in aux.  Keep the
+        # counter endpoints alongside the accepted latency samples: a fixed-N accepted set without
+        # its skipped-input denominator can make an overloaded branch look perfectly complete.
+        self.ai_baseline_drops = None
+        self.ai_last_drops = None
+        self.ai_admission_window = None
+        self.ai_evidence_prefix_records = 0
+        self.sample_window = "live-first-accepted"
 
-    def feed(self, frame_idx, last_frame, compute, prep, transport, ai, now):
+    def feed(self, frame_idx, last_frame, compute, prep, transport, ai, now, readout=None,
+             metric_diagnostics=()):
         if self.done:
             return
         if self.started_at is None:
             self.started_at = now
+        if len(self.data["compute"]) >= self.target:
+            # Distributed AI can finish after the critical target. Do not grow the other fixed-N
+            # spans while waiting for its role file to reach the same target.
+            self.maybe_done()
+            return
         # A jump in the sensor's frame index is a frame the pipeline never processed. Counted
         # inside the capture window only, so it describes THIS configuration rather than including
         # the drops every pipeline takes while starting up.
@@ -120,20 +599,62 @@ class Capture:
             self.gaps += int(frame_idx - last_frame - 1)
         d = self.data
         d["compute"].append(compute)
+        d["host_path"].append(compute + (prep or 0.0))
+        self.last_at = now
         if prep is not None:
             d["prep"].append(prep)
-            # The deadline that matters is the whole host-side path: from the frame arriving to
-            # the result being ready. Reported as a percentage rather than pass/fail because "how
-            # often" is the interesting question in a determinism lab.
-            self.host_frames += 1
-            if prep + compute > self.budget_ms:
-                self.misses += 1
+        # The deadline that matters is the whole host-side path: from frame arrival to result. When
+        # tf is absent, compute already represents the complete t1->t2 span, so it remains eligible
+        # rather than silently producing no deadline statistic.
+        self.host_frames += 1
+        if d["host_path"][-1] > self.budget_ms:
+            self.misses += 1
         if transport is not None:
             d["transport"].append(transport)
+        if readout is not None and self.effective_source == "hsb":
+            d["readout"].append(readout)
         if ai is not None:
+            # Compatibility path for an old inline AI duration.  It can fill the latency series,
+            # but it deliberately does not invent admission evidence; qualification will reject a
+            # requested AI result whose independent cumulative counter is absent.
             d["ai"].append(ai)
-        if len(d["compute"]) >= self.target:
-            self.done = True
+        for code in metric_diagnostics:
+            metric_ids = (("sensor_readout", "photon_to_memory")
+                          if code == "negative_sensor_readout"
+                          else ("photon_to_memory",))
+            for metric_id in metric_ids:
+                values = self.metric_diagnostics.setdefault(metric_id, {})
+                values[code] = int(values.get(code) or 0) + 1
+        self.maybe_done()
+
+    def add_ai(self, value, cumulative_drops=None, baseline_drops=None,
+               admission_window=None):
+        """Add one accepted AI latency and its native cumulative drop-counter snapshot."""
+        if self.done or value is None or len(self.data["ai"]) >= self.target:
+            self.maybe_done()
+            return
+        if (type(cumulative_drops) is not int or cumulative_drops < 0
+                or (baseline_drops is not None
+                    and (type(baseline_drops) is not int or baseline_drops < 0))):
+            self.finish("AI admission-drop evidence is missing or malformed")
+            return
+        if self.ai_baseline_drops is None:
+            baseline = cumulative_drops if baseline_drops is None else baseline_drops
+            if baseline > cumulative_drops:
+                self.finish("AI cumulative admission drops precede an invalid baseline")
+                return
+            self.ai_baseline_drops = baseline
+            self.ai_admission_window = admission_window or "first-accepted-sample"
+        if self.ai_last_drops is not None and cumulative_drops < self.ai_last_drops:
+            self.finish("AI cumulative admission drops regressed inside the capture window")
+            return
+        self.ai_last_drops = cumulative_drops
+        self.data["ai"].append(value)
+        self.maybe_done()
+
+    def maybe_done(self):
+        self.done = (len(self.data["compute"]) >= self.target
+                     and (not self.require_ai or len(self.data["ai"]) >= self.target))
 
     def finish(self, reason=None):
         self.done = True
@@ -141,16 +662,50 @@ class Capture:
             self.aborted = reason
 
     def result(self):
+        ai_n = len(self.data["ai"])
+        have_ai_drop_evidence = (self.ai_baseline_drops is not None
+                                 and self.ai_last_drops is not None)
+        ai_drops = (max(0, self.ai_last_drops - self.ai_baseline_drops)
+                    if have_ai_drop_evidence else None)
+        ai_attempts = (ai_n + ai_drops if ai_drops is not None else None)
         return {
-            "spans": {k: summarize(v) for k, v in self.data.items()},
+            "spans": {k: summarize(v, SPAN_AGGREGATIONS.get(k, ()))
+                      for k, v in self.data.items()},
             "gaps": self.gaps,
             "budget_ms": round(self.budget_ms, 2),
             "deadline_miss_pct": (round(100.0 * self.misses / self.host_frames, 2)
                                   if self.host_frames else None),
-            "seconds": round((time.time() - self.started_at), 1) if self.started_at else 0.0,
+            # Measure the accepted fixed-N window itself. Using wall time at serialization made
+            # quiet/offline capture report almost zero because all records were decoded together
+            # after the run; using the first/last accepted sample works for both acquisition paths.
+            "seconds": (round(max(0.0, self.last_at - self.started_at), 1)
+                        if self.started_at is not None and self.last_at is not None else 0.0),
             "samples_target": self.target,
-            "short": len(self.data["compute"]) < self.target,
+            "ai_samples_required": self.target if self.require_ai else 0,
+            "ai_coverage_pct": (round(100.0 * min(ai_n, self.target) / self.target, 2)
+                                if self.require_ai and self.target else None),
+            "ai_admission_drops": ai_drops if self.require_ai else None,
+            "ai_input_attempts": ai_attempts if self.require_ai else None,
+            "ai_admission_drop_pct": (
+                round(100.0 * ai_drops / ai_attempts, 2)
+                if self.require_ai and ai_attempts else None),
+            "ai_acceptance_pct": (
+                round(100.0 * ai_n / ai_attempts, 2)
+                if self.require_ai and ai_attempts else None),
+            "ai_admission_window": (self.ai_admission_window if self.require_ai else None),
+            "ai_cumulative_drops_start": (
+                self.ai_baseline_drops if self.require_ai else None),
+            "ai_cumulative_drops_end": self.ai_last_drops if self.require_ai else None,
+            "ai_evidence_prefix_records": (
+                self.ai_evidence_prefix_records if self.require_ai else 0),
+            "sample_window": self.sample_window,
+            "short": (len(self.data["compute"]) < self.target
+                      or (self.require_ai and ai_n < self.target)),
             "aborted": self.aborted,
+            "metric_diagnostics": {
+                metric_id: dict(values)
+                for metric_id, values in self.metric_diagnostics.items()
+            },
         }
 
 
@@ -167,7 +722,7 @@ class Bench:
     """
 
     def __init__(self, launch, host_state, store_dir, host_name=None,
-                 quiet=None, read_records=None):
+                 quiet=None, read_records=None, host_identity=None, sensitive_values=None):
         self._launch = launch
         self._host_state = host_state
         # (begin, end) for suspending this host's live stream, and a reader for the finished run
@@ -176,6 +731,9 @@ class Bench:
         self._quiet = quiet
         self._read_records = read_records
         self._host_name = host_name or (lambda hid: f"host {hid}")
+        self._host_identity = host_identity or (
+            lambda hid: {"device_uuid": f"host-id:{hid}", "name": self._host_name(hid)})
+        self._sensitive_values = sensitive_values or (lambda: ())
         self.dir = Path(store_dir)
         self._lock = threading.Lock()
         self._captures = {}        # host_id -> Capture, armed. Read lock-free by the reader.
@@ -192,20 +750,106 @@ class Bench:
 
     def _load(self):
         label_v = 1
+        loaded_unified = False
         try:
-            q = json.loads((self.dir / "queue.json").read_text())
+            saved = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
+            if int(saved.get("schema_version", 0)) != STORE_SCHEMA_VERSION:
+                raise ValueError("unsupported benchmark state schema")
+            self.queue = {int(k): v for k, v in saved.get("queue", {}).items()}
+            self.results = list(saved.get("results") or [])
+            self._next_id = int(saved.get("next_id", 1))
+            label_v = int(saved.get("label_v", 1))
+            loaded_unified = True
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            if loaded_unified:
+                raise FileNotFoundError
+            q = json.loads((self.dir / "queue.json").read_text(encoding="utf-8"))
             self.queue = {int(k): v for k, v in q.get("queue", {}).items()}
             self._next_id = int(q.get("next_id", 1))
             label_v = int(q.get("label_v", 1))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             pass
         try:
-            self.results = json.loads((self.dir / "results.json").read_text())
-        except (OSError, ValueError):
-            self.results = []
+            if loaded_unified:
+                raise FileNotFoundError
+            value = json.loads((self.dir / "results.json").read_text(encoding="utf-8"))
+            self.results = value if isinstance(value, list) else []
+        except (OSError, ValueError, TypeError):
+            if not loaded_unified:
+                self.results = []
+        identity_changed = self._migrate_identities()
+        request_changed = self._migrate_run_requests()
         if label_v < LABEL_VERSION:
             self._strip_baked_host_names()
             self._save()
+        elif identity_changed or request_changed or not loaded_unified:
+            self._save()
+
+    def _identity(self, host_id):
+        try:
+            value = dict(self._host_identity(host_id) or {})
+        except Exception:
+            value = {}
+        value.setdefault("device_uuid", f"host-id:{host_id}")
+        value.setdefault("name", self._host_name(host_id))
+        return value
+
+    def _migrate_identities(self):
+        """Make legacy identity explicit without attributing history to today's hardware."""
+        changed = False
+        for host_id, experiments in self.queue.items():
+            current = self._identity(host_id)
+            for exp in experiments:
+                if not exp.get("device_uuid"):
+                    # A queued request has not measured anything yet; binding it to the device now
+                    # prevents a later recycled slot from inheriting it.
+                    exp["device_uuid"] = current["device_uuid"]
+                    exp["host_name"] = current["name"]
+                    changed = True
+        for row in self.results:
+            if not row.get("device_uuid"):
+                # There is no defensible way to infer physical identity from an old recyclable
+                # host_id. Preserve the row under a stable legacy identity and label it visibly.
+                hid = row.get("host_id")
+                row["device_uuid"] = f"legacy-unverified-host-{hid}"
+                row.setdefault("host_name", self._host_name(hid))
+                row["legacy_unverified"] = True
+                changed = True
+            metric_qualifications = qualify_metrics(row)
+            qualification, reasons = qualify_result(row)
+            if (row.get("qualification") != qualification
+                    or row.get("qualification_reasons") != reasons
+                    or row.get("metric_qualifications") != metric_qualifications
+                    or row.get("qualification_policy_version") != QUALIFICATION_POLICY_VERSION):
+                row["metric_qualifications"] = metric_qualifications
+                row["qualification"] = qualification
+                row["qualification_reasons"] = reasons
+                row["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
+                changed = True
+        return changed
+
+    def _migrate_run_requests(self):
+        """Make alias-only queued requests replayable without changing their meaning."""
+        changed = False
+        for experiments in self.queue.values():
+            for experiment in experiments:
+                config = experiment.get("config")
+                if isinstance(config, dict):
+                    normalized = canonicalize_run_request(config)
+                    if normalized != config:
+                        experiment["config"] = normalized
+                        changed = True
+        return changed
+
+    @staticmethod
+    def _with_qualification(row):
+        value = dict(row)
+        value["metric_qualifications"] = qualify_metrics(value)
+        value["qualification"], value["qualification_reasons"] = qualify_result(value)
+        value["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
+        return value
 
     def _strip_baked_host_names(self):
         """One-time: drop the device name that used to be baked into stored labels.
@@ -237,10 +881,14 @@ class Bench:
     def _save(self):
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
-            (self.dir / "queue.json").write_text(json.dumps(
-                {"queue": {str(k): v for k, v in self.queue.items()},
-                 "next_id": self._next_id, "label_v": LABEL_VERSION}, indent=1))
-            (self.dir / "results.json").write_text(json.dumps(self.results, indent=1))
+            q = {"queue": {str(k): v for k, v in self.queue.items()},
+                 "next_id": self._next_id, "label_v": LABEL_VERSION}
+            unified = dict(q, schema_version=STORE_SCHEMA_VERSION, results=self.results)
+            # state.json is the transaction boundary. The two legacy files are compatibility
+            # mirrors only; a crash between them cannot create a mixed generation on next load.
+            _atomic_write(self.dir / "state.json", json.dumps(unified, indent=1) + "\n")
+            _atomic_write(self.dir / "queue.json", json.dumps(q, indent=1) + "\n")
+            _atomic_write(self.dir / "results.json", json.dumps(self.results, indent=1) + "\n")
         except OSError as exc:
             print(f"[bench] could not persist to {self.dir}: {exc}", flush=True)
 
@@ -254,7 +902,9 @@ class Bench:
         frees its number instead of leaving a gap. Numbers are per DEVICE -- "T7000-1" and
         "Mini-1" are both first points, which is what someone reading the table expects.
         """
-        used = [e.get("seq") or 0 for e in self.queue.get(host_id, [])]
+        current_uuid = self._identity(host_id)["device_uuid"]
+        used = [e.get("seq") or 0 for e in self.queue.get(host_id, [])
+                if e.get("device_uuid") == current_uuid]
         return max(used, default=0) + 1
 
     def display_label(self, host_id, exp):
@@ -270,7 +920,17 @@ class Bench:
         return f"{self._host_name(host_id)}-{(exp or {}).get('seq') or 1}"
 
     def register(self, host_id, config, label="", repeats=1, samples=DEFAULT_SAMPLES):
-        exp = {
+        if not isinstance(config, dict):
+            raise ValueError("experiment config must be a JSON object")
+        label = validate_benchmark_label(label)
+        identity = self._identity(host_id)
+        try:
+            repeat_count = max(1, min(20, int(repeats or 1)))
+            sample_count = max(100, min(50000, int(samples or DEFAULT_SAMPLES)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("repeats and samples must be integers") from exc
+        with self._lock:
+            exp = {
             "id": self._next_id,
             # AUTO-LABELLED POINTS STORE NO NAME, ONLY A NUMBER.
             #
@@ -285,22 +945,30 @@ class Bench:
             # generated FROM the config ("nbody 32k · DA3-BASE @504 · no knobs"), so the table
             # printed the same sentence twice and neither column was a short handle you could
             # refer to out loud.
-            "label": label or "",
+            "label": label,
             "seq": self._next_seq(host_id),
-            "repeats": max(1, min(20, int(repeats or 1))),
-            "samples": max(100, min(50000, int(samples or DEFAULT_SAMPLES))),
-            "config": config,
+            "repeats": repeat_count,
+            "samples": sample_count,
+            "config": dict(config),
+            "device_uuid": identity["device_uuid"],
+            "host_name": identity["name"],
             # WHEN it was registered. The queue survives an aggregator restart, so a point can sit
             # in it for days -- and "did I register this before or after I changed the cabling"
             # is not answerable from a label. Stamped here rather than derived from the id,
             # because ids are monotonic but say nothing about wall-clock time.
             "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        with self._lock:
+            }
             self._next_id += 1
             self.queue.setdefault(host_id, []).append(exp)
             self._save()
         return exp
+
+    def _belongs_to_current(self, host_id, obj):
+        # Missing can occur only in an in-memory legacy/test injection; persisted data is migrated
+        # before any public operation. Treat it as current long enough for the operation to stamp
+        # or remove it rather than making the row impossible to manage.
+        return not obj.get("device_uuid") or \
+            obj.get("device_uuid") == self._identity(host_id)["device_uuid"]
 
     def update(self, host_id, exp_id, label=None, repeats=None, samples=None):
         """Change one's mind about a registered point, without re-registering it.
@@ -324,13 +992,19 @@ class Bench:
             if self.run and self.run.get("active"):
                 return False, "a benchmark is running"
             if any(r.get("experiment_id") == exp_id and r.get("host_id") == host_id
+                   and (not r.get("device_uuid") or self._belongs_to_current(host_id, r))
                    for r in self.results):
                 return False, "this experiment has already been measured"
             for e in self.queue.get(host_id, []):
+                if not self._belongs_to_current(host_id, e):
+                    continue
                 if e["id"] != exp_id:
                     continue
+                identity = self._identity(host_id)
+                e.setdefault("device_uuid", identity["device_uuid"])
+                e.setdefault("host_name", identity["name"])
                 if label is not None:
-                    e["label"] = str(label)[:120]
+                    e["label"] = validate_benchmark_label(label)
                     # Clearing the box hands the point back to the auto default, so it needs a
                     # number. Points registered before `seq` existed have none, and every one of
                     # them would otherwise resolve to "<device>-1" -- several rows sharing a name
@@ -341,7 +1015,7 @@ class Bench:
                 if repeats is not None:
                     e["repeats"] = max(1, min(20, int(repeats)))
                 if samples is not None:
-                    e["samples"] = max(100, min(200000, int(samples))) if int(samples) else \
+                    e["samples"] = max(100, min(50000, int(samples))) if int(samples) else \
                         DEFAULT_SAMPLES
                 self._save()
                 return True, ""
@@ -349,18 +1023,21 @@ class Bench:
 
     def unregister(self, host_id, exp_id):
         with self._lock:
-            self.queue[host_id] = [e for e in self.queue.get(host_id, []) if e["id"] != exp_id]
+            self.queue[host_id] = [e for e in self.queue.get(host_id, [])
+                                   if e["id"] != exp_id or not self._belongs_to_current(host_id, e)]
             self._save()
 
     def clear_queue(self, host_id):
         with self._lock:
-            self.queue[host_id] = []
+            self.queue[host_id] = [e for e in self.queue.get(host_id, [])
+                                   if not self._belongs_to_current(host_id, e)]
             self._save()
 
     def clear_results(self, host_id=None):
         with self._lock:
             self.results = [r for r in self.results
-                            if host_id is not None and r["host_id"] != host_id]
+                            if host_id is not None and
+                            (r["host_id"] != host_id or not self._belongs_to_current(host_id, r))]
             self._save()
 
     # -- capture hookup ------------------------------------------------------------------------
@@ -399,6 +1076,8 @@ class Bench:
             points = []
             for host_id in host_ids:
                 for exp in self.queue.get(host_id, []):
+                    if not self._belongs_to_current(host_id, exp):
+                        continue
                     if wanted is not None and exp["id"] not in wanted:
                         continue
                     for r in range(exp["repeats"]):
@@ -423,6 +1102,18 @@ class Bench:
         with self._lock:
             if self.run:
                 self.run.update(kw)
+
+    def _launch_checked(self, host_id, action, config):
+        """Return an error string when the remote launcher rejected an action."""
+        try:
+            outcome = self._launch(host_id, action, config)
+        except Exception as exc:  # the driver records a point failure instead of dying
+            return f"launcher error: {type(exc).__name__}: {exc}"
+        if isinstance(outcome, dict) and not outcome.get("ok", True):
+            return str(outcome.get("error") or "remote launcher rejected the action")
+        if outcome is False:
+            return "remote launcher rejected the action"
+        return ""
 
     def _drive(self, points):
         # Which machines this run actually started. Owned here rather than inside _drive_inner so
@@ -487,7 +1178,12 @@ class Bench:
                 if not self._running(host_id):
                     self._set(phase="priming",
                               message="cold start (discarded) so every point is warm")
-                    self._launch(host_id, "start", exp["config"])
+                    launch_error = self._launch_checked(host_id, "start", exp["config"])
+                    if launch_error:
+                        dead.add(host_id)
+                        self._record_failure(host_id, exp, repeat,
+                                             f"priming launch failed: {launch_error}")
+                        continue
                     if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
                         # SKIP THIS HOST, do not abandon the run.
                         #
@@ -503,13 +1199,25 @@ class Bench:
                         continue
                     self._set(phase="launching", message="")
             prev_run = (self._host_state(host_id) or {}).get("run_id")
-            self._launch(host_id, "restart", exp["config"])
+            launch_error = self._launch_checked(host_id, "restart", exp["config"])
+            if launch_error:
+                self._record_failure(host_id, exp, repeat,
+                                     f"restart launch failed: {launch_error}")
+                continue
             if not self._wait_live(host_id, prev_run, LAUNCH_TIMEOUT_WARM):
                 self._record_failure(host_id, exp, repeat, "the app never went live")
                 continue
 
             st = self._host_state(host_id) or {}
             run_id = st.get("run_id")
+            mismatches = effective_mismatches(exp["config"], st)
+            if mismatches:
+                self._record_failure(host_id, exp, repeat,
+                                     "requested/effective mismatch: " + "; ".join(mismatches),
+                                     state_at_failure=st)
+                continue
+            fps = run_fps(st, exp["config"])
+            budget_ms = run_budget_ms(st, exp["config"])
             self._set(phase="settling")
             # The settle window is timed from the run's first record, which the aggregator already
             # tracks -- not from here, which would start the clock before the app has a pipeline.
@@ -537,24 +1245,33 @@ class Bench:
             # The app is already writing every record to disk. Nothing is lost but this host's
             # live chart, for the length of one point.
             self._set(phase="capturing")
-            cap = Capture(run_id, exp["samples"])
+            require_ai = bool(exp["config"].get("load") or exp["config"].get("show_depth"))
+            effective_source = (st.get("effective_config") or {}).get("effective_source")
+            cap = Capture(run_id, exp["samples"], budget_ms=budget_ms, require_ai=require_ai,
+                          effective_source=effective_source)
+            cap.fps = fps
+            capture_timeout = capture_timeout_seconds(exp["samples"], fps)
 
             if not self._read_records:
                 # LIVE CAPTURE, the original path. Kept for a Bench constructed without the quiet
                 # hooks -- the unit tests, and anything embedding this module without an ssh way
                 # to read a run file back.
                 self._captures[host_id] = cap
-                t_end = time.time() + CAPTURE_TIMEOUT
+                t_end = time.time() + capture_timeout
                 while not cap.done and time.time() < t_end and not self._stop.is_set():
                     self._set(captured=len(cap.data["compute"]))
                     time.sleep(0.2)
                 if not cap.done:
-                    cap.finish("timed out before reaching the sample target")
+                    if require_ai and len(cap.data["compute"]) >= cap.target:
+                        cap.finish(f"AI workload produced only {len(cap.data['ai'])}/"
+                                   f"{cap.target} required samples")
+                    else:
+                        cap.finish("timed out before reaching the sample target")
                 # The poll exits on `done`, set by the sample that COMPLETES the set -- without
                 # this the bar freezes one short and reads 1999/2000 forever.
                 self._set(captured=len(cap.data["compute"]))
                 self._captures.pop(host_id, None)
-                self._record(host_id, exp, repeat, run_id, cap)
+                self._record(host_id, exp, repeat, run_id, cap, state_snapshot=st)
                 if self._stop.is_set():
                     self._set(active=False, phase="stopped", message="stopped by user")
                     return
@@ -568,51 +1285,20 @@ class Bench:
             # dropped warning is worse than a missing number. The lock is a host setting rather
             # than a per-frame fact, so a value taken seconds earlier is the same value.
             clocks_at_start = dict((self._host_state(host_id) or {}).get("clocks") or {})
-            self._quiet_begin(host_id)
             recs = []
             try:
-                # WAIT FOR THE TARGET, not for a fixed duration.
-                #
-                # A first version waited `samples/60 x 2 + 15 s` and read once. That quietly
-                # truncated every configuration delivering below ~24 fps -- which is precisely the
-                # over-budget regime the lab exists to study, so the rows most worth having were
-                # the ones being cut short. The streamed path waits up to CAPTURE_TIMEOUT for its
-                # target; this now does the same.
-                #
-                # The file is re-read as it grows rather than streamed. Each read is one `cat` of
-                # ~128 KB for a 2000-sample point; a handful of those across a capture is far less
-                # work for the device than forwarding every record as it is written, which is the
-                # whole reason for this path.
-                need_s = exp["samples"] / 60.0
-                first_read_at = time.time() + need_s + 2.0
-                t_end = time.time() + CAPTURE_TIMEOUT
-                while time.time() < t_end and not self._stop.is_set():
-                    time.sleep(1.0)
-                    if time.time() < first_read_at:
-                        self._set(captured=len(cap.data["compute"]),
-                                  message="measuring with the live stream down")
-                        continue
-                    recs = self._read_run(host_id)
-                    cap = Capture(run_id, exp["samples"])
-                    if recs:
-                        self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
-                    self._set(captured=len(cap.data["compute"]),
-                              message="measuring with the live stream down")
-                    if cap.done:
-                        break
-                    # Re-read no more than every 10 s. Sooner would be a poll of its own.
-                    first_read_at = time.time() + 10.0
-                # ALWAYS READ AT LEAST ONCE before giving up. If CAPTURE_TIMEOUT is shorter than
-                # one capture's worth of frames the loop above can expire before its first read,
-                # and reporting "the run file could not be read back" would blame the file for a
-                # timeout that was simply too short. Whatever the run managed is a short capture,
-                # which is a result; nothing read at all is not.
-                if not recs:
-                    recs = self._read_run(host_id)
-                    cap = Capture(run_id, exp["samples"])
-                    if recs:
-                        self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
-                    self._set(captured=len(cap.data["compute"]))
+                self._quiet_begin(host_id)
+                self._set(message="measuring with critical and AI streams down")
+                # Exactly one SSH read. The collector-side callback waits on the target until the
+                # file contains the requested post-settle count, then transfers both role files in
+                # that same command. No repeated whole-file copies perturb the measured host.
+                recs = self._read_run(host_id, exp["samples"], fps, capture_timeout)
+                cap = Capture(run_id, exp["samples"], budget_ms=budget_ms,
+                              require_ai=require_ai, effective_source=effective_source)
+                cap.fps = fps
+                if recs:
+                    self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
+                self._set(captured=len(cap.data["compute"]))
             finally:
                 self._quiet_end(host_id)
             self._set(message="")
@@ -622,10 +1308,25 @@ class Bench:
                 self._record_failure(host_id, exp, repeat,
                                      "the run file could not be read back")
                 continue
+            post_state = self._host_state(host_id) or {}
+            captured_run_id = recs.get("run_id") if isinstance(recs, dict) else run_id
+            if captured_run_id != run_id:
+                cap.finish("quiet capture returned evidence for a different run")
+            if post_state.get("run_id") not in (None, run_id):
+                cap.finish("run changed during quiet capture")
+            if (post_state.get("run_id") == run_id
+                    and (post_state.get("manifest_status") != st.get("manifest_status")
+                         or post_state.get("effective_config") != st.get("effective_config"))):
+                cap.finish("effective run manifest changed during quiet capture")
             if not cap.done:
-                cap.finish("timed out before reaching the sample target")
+                if require_ai and len(cap.data["compute"]) >= cap.target:
+                    cap.finish(f"AI workload produced only {len(cap.data['ai'])}/"
+                               f"{cap.target} required samples")
+                else:
+                    cap.finish("timed out before reaching the sample target")
             self._set(captured=len(cap.data["compute"]))
-            self._record(host_id, exp, repeat, run_id, cap, clocks=clocks_at_start)
+            self._record(host_id, exp, repeat, run_id, cap, clocks=clocks_at_start,
+                         state_snapshot=st)
             if self._stop.is_set():
                 self._set(active=False, phase="stopped", message="stopped by user")
                 return
@@ -647,49 +1348,123 @@ class Bench:
 
     def _quiet_begin(self, host_id):
         if self._quiet:
-            self._quiet[0](host_id)
+            acknowledged = self._quiet[0](host_id)
+            if acknowledged is False:
+                raise RuntimeError("live stream workers did not acknowledge quiet mode")
 
     def _quiet_end(self, host_id):
         if self._quiet:
             self._quiet[1](host_id)
 
-    def _read_run(self, host_id):
-        return self._read_records(host_id) if self._read_records else []
+    def _read_run(self, host_id, samples=None, fps=None, timeout=None):
+        if not self._read_records:
+            return []
+        try:
+            return self._read_records(host_id, samples=samples, fps=fps, timeout=timeout)
+        except TypeError:
+            return self._read_records(host_id)  # compatibility with small injected test callbacks
 
     @staticmethod
     def _fill_from_records(cap, recs, target, finish_short=True):
         """Turn raw wire records into the same Capture the live path would have produced.
 
-        THE SAME WINDOW AS THE LIVE PATH: discard SETTLE_SECONDS from the first stamped record,
-        then take up to `target` samples. Anchored on t1, which is host-stamped on every front-end
-        and therefore present even where t0 is not (the webcam has no hardware timestamp).
+        Canonical quiet input is already a post-settle, fixed-N role window anchored by one remote
+        file-size snapshot.  Compatibility input containing a whole critical run instead discards
+        SETTLE_SECONDS from its first t1 stamp.  AI evidence is accepted only with the canonical
+        boundary marker because its role records intentionally contain no wall-clock timestamp.
 
         Field order is v3: frame_idx, t0, t1, tf, t2, ai, aux, tm. Spans are computed here exactly
         as the reader computes them, and a record missing a stamp contributes to no span rather
         than to a wrong one.
         """
         NS = 1e6
-        stamped = [r for r in recs if r[2] > 0]
+        windowed = False
+        ai_prefix_records = 0
+        if isinstance(recs, dict):
+            errors = list(recs.get("errors") or [])
+            if errors:
+                cap.finish("invalid run files: " + "; ".join(str(e) for e in errors[:5]))
+                return
+            critical = list(recs.get("critical") or [])
+            ai_records = list(recs.get("ai") or [])
+            windowed = recs.get("capture_window") == "post-baseline-fixed-n"
+            ai_prefix_records = recs.get("ai_prefix_records", 0)
+        else:
+            critical, ai_records = list(recs or []), []
+        try:
+            critical = metrics_wire.validate_critical_record_sequence(critical)
+            ai_records = metrics_wire.validate_ai_record_sequence(ai_records)
+        except ValueError as exc:
+            cap.finish(f"invalid metric record: {exc}")
+            return
+        if type(ai_prefix_records) is not int or ai_prefix_records not in (0, 1):
+            cap.finish("invalid AI capture-prefix metadata")
+            return
+        if cap.require_ai and windowed and ai_prefix_records != 1:
+            cap.finish("AI capture has no first-accepted post-snapshot counter baseline")
+            return
+        if ai_prefix_records > len(ai_records):
+            cap.finish("AI capture-prefix metadata exceeds the transferred evidence")
+            return
+        if cap.require_ai and ai_records and not windowed:
+            cap.finish("AI run files lack an exact post-settle capture-boundary marker")
+            return
+        cap.raw_records = {"critical": critical, "ai": ai_records}
+        cap.sample_window = ("post-settle-role-fixed-n" if windowed
+                             else "run-start-plus-settle")
+        cap.ai_evidence_prefix_records = ai_prefix_records
+        stamped = [r for r in critical if r[2] > 0]
         if not stamped:
             return
-        t0 = min(r[2] for r in stamped)
-        cutoff = t0 + SETTLE_SECONDS * 1e9
+        # The normal quiet reader snapshots both role-file sizes only after the settle wait and
+        # transfers the next fixed-N records.  Older/injected readers can still provide a full run;
+        # retain their explicit t1-based settle filter without confusing it with the canonical
+        # post-baseline capture mode.
+        cutoff = None if windowed else min(r[2] for r in stamped) + SETTLE_SECONDS * 1e9
         last_frame = None
-        now = time.time()
         for r in stamped:
-            if r[2] < cutoff:
+            if cutoff is not None and r[2] < cutoff:
                 continue
             if cap.done:
                 break
-            frame_idx, s_t0, s_t1, s_tf, s_t2, s_ai, _aux, _tm = r
-            compute = (s_t2 - s_tf) / NS if (s_tf > 0 and s_t2 >= s_tf) else None
+            frame_idx, s_t0, s_t1, s_tf, s_t2, s_ai, _aux, s_tm = r
+            # v3 normally carries tf, but the decoder explicitly supports legacy emitters that
+            # leave it at zero. Match the live path: in that case the complete t1->t2 host span is
+            # compute instead of dropping an otherwise valid frame from the benchmark.
+            compute = ((s_t2 - s_tf) / NS if (s_tf > 0 and s_t2 >= s_tf)
+                       else ((s_t2 - s_t1) / NS if s_t1 > 0 and s_t2 >= s_t1 else None))
             if compute is None:
                 continue
             prep = (s_tf - s_t1) / NS if (s_t1 > 0 and s_tf >= s_t1) else None
-            transport = (s_t1 - s_t0) / NS if (s_t0 > 0 and s_t1 >= s_t0) else None
+            # This crosses FPGA and host clocks. A negative observation is clock-offset evidence,
+            # not a malformed duration, and the live path deliberately preserves it too.
+            transport = (s_t1 - s_t0) / NS if s_t0 > 0 else None
+            readout = ((s_tm - s_t0) / NS
+                       if cap.effective_source == "hsb" and s_t0 > 0 and s_tm > 0 else None)
             ai = (s_ai / NS) if s_ai > 0 else None
-            cap.feed(frame_idx, last_frame, compute, prep, transport, ai, now)
+            cap.feed(frame_idx, last_frame, compute, prep, transport, ai, s_t1 / 1e9,
+                     readout=readout,
+                     metric_diagnostics=timestamp_diagnostics(
+                         s_t0, s_t1, s_tm, cap.effective_source))
             last_frame = frame_idx
+        # AI is an independent, soft-real-time branch and is not joined to the critical stream by
+        # frame index.  The canonical quiet reader snapshots both files after settle.  Critical
+        # takes the next N records.  AI takes the first accepted record after that snapshot as an
+        # excluded counter baseline, then the following N accepted latency samples.  The exact AI
+        # admission interval therefore starts at that first post-snapshot acceptance (slightly
+        # after the critical boundary) and may end later under load; its drop rate makes that
+        # different duration/admission behavior explicit instead of hiding it behind 100% coverage.
+        if ai_records:
+            selected = ai_records[ai_prefix_records:ai_prefix_records + target]
+            baseline = (int(ai_records[0][6]) if ai_prefix_records else
+                        (int(selected[0][6]) if selected else None))
+            boundary = ("first-accepted-post-snapshot" if ai_prefix_records
+                        else "first-accepted-sample")
+            for record in selected:
+                if cap.done:
+                    break
+                cap.add_ai(record[5] / NS, cumulative_drops=int(record[6]),
+                           baseline_drops=baseline, admission_window=boundary)
         # Only when the caller has stopped waiting. While a capture is still open this is
         # called repeatedly against a growing file, and finishing here would freeze the first
         # partial read as the result.
@@ -714,16 +1489,25 @@ class Bench:
             time.sleep(0.5)
         return False
 
-    def _record(self, host_id, exp, repeat, run_id, cap, clocks=None):
-        st = self._host_state(host_id) or {}
+    def _record(self, host_id, exp, repeat, run_id, cap, clocks=None, state_snapshot=None):
+        # Bind the row to the manifest that was verified before capture. The live host can move to
+        # another run while files are transferring; rereading it here would attach new provenance
+        # to old samples.
+        st = dict(state_snapshot) if state_snapshot is not None else (self._host_state(host_id) or {})
+        identity = self._identity(host_id)
         row = {
             "host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
+            "device_uuid": identity["device_uuid"], "host_name": identity["name"],
             # Carried so an auto-labelled row can be named at RENDER time, and so it
             # follows a later rename exactly as the queue entry does.
             "seq": exp.get("seq"),
             "repeat": repeat, "repeats": exp["repeats"], "run_id": run_id,
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "config": exp["config"],
+            "config": exp["config"],  # legacy alias for requested_config
+            "requested_config": exp["config"],
+            "effective_config": dict(st.get("effective_config") or {}),
+            "manifest_status": st.get("manifest_status", "embedding_unverified"),
+            "manifest_error": st.get("manifest_error"),
             # Provenance that decides whether the row can be compared with another one at all. An
             # unlocked GPU makes a result incomparable, and that fact has to travel WITH the row --
             # by the time anyone reads the table, the machine's state has moved on.
@@ -732,29 +1516,67 @@ class Bench:
             "clocks": (clocks if clocks is not None else (st.get("clocks") or {})),
             "source": st.get("source"), "gpu": st.get("gpu"),
             "graphics_enabled": st.get("graphics_enabled"),
+            "provenance": dict(st.get("provenance") or {}),
+            "readiness": dict(st.get("readiness") or {}),
+            "activation": dict(st.get("activation") or {}),
         }
         row.update(cap.result())
+        row["fps"] = getattr(cap, "fps", run_fps(st, exp["config"]))
+        row["raw_files"] = self._persist_raw(run_id, getattr(cap, "raw_records", None))
+        row["metric_qualifications"] = qualify_metrics(row)
+        row["qualification"], row["qualification_reasons"] = qualify_result(row)
+        row["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
         with self._lock:
             self.results.append(row)
             if self.run:
                 self.run.setdefault("batch", []).append(row)
             self._save()
 
-    def _record_failure(self, host_id, exp, repeat, why):
+    def _record_failure(self, host_id, exp, repeat, why, state_at_failure=None):
+        st = state_at_failure or {}
+        identity = self._identity(host_id)
         with self._lock:
             row = {"host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
+            "device_uuid": identity["device_uuid"], "host_name": identity["name"],
             # Carried so an auto-labelled row can be named at RENDER time, and so it
             # follows a later rename exactly as the queue entry does.
             "seq": exp.get("seq"),
                    "repeat": repeat, "repeats": exp["repeats"], "run_id": None,
                    "at": time.strftime("%Y-%m-%d %H:%M:%S"), "config": exp["config"],
+                   "requested_config": exp["config"],
+                   "effective_config": dict(st.get("effective_config") or {}),
+                   "manifest_status": st.get("manifest_status", "unavailable"),
+                   "manifest_error": st.get("manifest_error"),
                    "spans": {}, "gaps": 0, "deadline_miss_pct": None, "seconds": 0.0,
                    "samples_target": exp["samples"], "short": True, "aborted": why,
-                   "clocks": {}, "source": None, "gpu": None, "graphics_enabled": None}
+                   "clocks": {}, "source": None, "gpu": None, "graphics_enabled": None,
+                   "provenance": dict(st.get("provenance") or {}),
+                   "readiness": dict(st.get("readiness") or {}), "raw_files": []}
+            row["metric_qualifications"] = qualify_metrics(row)
+            row["qualification"], row["qualification_reasons"] = qualify_result(row)
+            row["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
             self.results.append(row)
             if self.run:
                 self.run.setdefault("batch", []).append(row)
             self._save()
+
+    def _persist_raw(self, run_id, roles):
+        """Persist quiet-capture raw v3 records locally and return relative artifact paths."""
+        if not roles:
+            return []
+        token = hashlib.sha256(str(run_id or time.time_ns()).encode()).hexdigest()[:24]
+        paths = []
+        for role, records in roles.items():
+            if not records:
+                continue
+            try:
+                payload = b"".join(metrics_wire.RECORD.pack(*r) for r in records)
+                rel = Path("raw") / f"{token}-{role}-wire-v{metrics_wire.VERSION}.bin"
+                _atomic_write(self.dir / rel, payload)
+                paths.append(str(rel).replace(os.sep, "/"))
+            except (OSError, struct.error) as exc:
+                print(f"[bench] could not persist raw records for {run_id}: {exc}", flush=True)
+        return paths
 
     # -- views ---------------------------------------------------------------------------------
 
@@ -764,69 +1586,303 @@ class Bench:
             if run:
                 run.pop("batch", None)
             return {
-                "queue": list(self.queue.get(host_id, [])),
+                "queue": [e for e in self.queue.get(host_id, [])
+                          if self._belongs_to_current(host_id, e)],
                 "run": run,
-                "results": [r for r in self.results if r["host_id"] == host_id],
+                "results": [r for r in self.results if r["host_id"] == host_id and
+                            (self._belongs_to_current(host_id, r) or r.get("legacy_unverified"))],
                 "settle_s": SETTLE_SECONDS,
                 "default_samples": DEFAULT_SAMPLES,
             }
 
-    def csv(self, host_id=None):
-        rows = [r for r in self.results if host_id is None or r["host_id"] == host_id]
-        cols = ["at", "host_id", "host", "label", "repeat", "run_id", "samples_target", "short",
-                "gaps", "deadline_miss_pct", "budget_ms", "seconds", "clocks_locked",
+    def export_rows(self, host_id=None):
+        """Return one immutable, qualified and redacted result generation for an export.
+
+        Export handlers must never walk ``self.results`` directly: capture completion, clear, and
+        import all replace or append to that list.  Taking the deep copy while holding the bench
+        lock gives every member of a JSON/CSV/bundle response the same closed generation without
+        holding the lock during ZIP compression or disk I/O.
+        """
+        with self._lock:
+            snapshot = copy.deepcopy([
+                row for row in self.results
+                if host_id is None or row.get("host_id") == host_id
+            ])
+
+        # Resolve the current display name once per device for this generation.  In particular,
+        # do not let a concurrent registry rename make CSV labels disagree with JSON host_name.
+        host_names = {}
+        for row in snapshot:
+            hid = row.get("host_id")
+            if hid not in host_names:
+                try:
+                    host_names[hid] = self._host_name(hid)
+                except Exception:
+                    host_names[hid] = row.get("host_name") or f"host {hid}"
+            row["host_name"] = host_names[hid]
+        return [self._redact(self._with_qualification(row)) for row in snapshot]
+
+    def csv(self, host_id=None, *, rows=None):
+        # Apply the same recursive policy as JSON and bundle exports before flattening. Config and
+        # provenance columns are user/extensible data, so assuming they can never grow an address
+        # field would make CSV the accidental unredacted export.
+        rows = self.export_rows(host_id) if rows is None else rows
+        cols = ["at", "host_id", "host", "device_uuid", "label", "repeat", "run_id",
+                "manifest_status", "qualification", "qualification_policy_version",
+                "qualification_reasons",
+                "fps", "samples_target", "short",
+                "gaps", "deadline_miss_pct", "budget_ms", "seconds",
+                "ai_samples_required", "ai_coverage_pct", "ai_admission_drops",
+                "ai_input_attempts", "ai_admission_drop_pct", "ai_acceptance_pct",
+                "ai_admission_window", "ai_cumulative_drops_start",
+                "ai_cumulative_drops_end", "ai_evidence_prefix_records", "sample_window",
+                "clocks_locked",
                 "clocks_sm_mhz", "source", "gpu", "graphics_enabled"]
         cfg_keys = sorted({k for r in rows for k in (r.get("config") or {})})
-        stat_keys = ("n", "min", "mean", "p50", "p90", "p99", "max", "std")
         cols += [f"cfg_{k}" for k in cfg_keys]
-        cols += [f"{s}_{k}" for s in SPANS for k in stat_keys]
+        metric_stats = {
+            metric["state_field"]: tuple(dict.fromkeys(("n", *metric["aggregations"])))
+            for metric in SPAN_METRICS
+        }
+        cols += [f"{span}_{key}" for span in SPANS for key in metric_stats[span]]
+        cols += [name for metric in SPAN_METRICS for name in (
+            f"{metric['state_field']}_qualification",
+            f"{metric['state_field']}_qualification_reasons",
+            f"{metric['state_field']}_diagnostics",
+        )]
         buf = io.StringIO()
         w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
         for r in rows:
             flat = {c: r.get(c) for c in cols}
-            flat["host"] = self._host_name(r["host_id"])
+            flat["host"] = r.get("host_name") or f"host {r.get('host_id')}"
             # A CSV has no render step, so an auto-labelled row has to be NAMED here or it exports
             # as an empty cell. Resolved through the same helper the UI and the progress line use,
             # so a spreadsheet and the dashboard cannot disagree about what a point is called.
-            flat["label"] = self.display_label(r["host_id"], r)
+            flat["label"] = (r.get("label") or
+                             f"{flat['host']}-{r.get('seq') or 1}")
             flat["clocks_locked"] = (r.get("clocks") or {}).get("locked")
             flat["clocks_sm_mhz"] = (r.get("clocks") or {}).get("sm_mhz")
+            flat["qualification_reasons"] = "; ".join(r.get("qualification_reasons") or [])
             for k in cfg_keys:
                 flat[f"cfg_{k}"] = (r.get("config") or {}).get(k)
             for s in SPANS:
                 st = (r.get("spans") or {}).get(s) or {}
-                for k in stat_keys:
+                for k in metric_stats[s]:
                     flat[f"{s}_{k}"] = st.get(k)
-            w.writerow(flat)
+            for metric in SPAN_METRICS:
+                field = metric["state_field"]
+                qualification = (r.get("metric_qualifications") or {}).get(metric["id"]) or {}
+                flat[f"{field}_qualification"] = qualification.get("status")
+                flat[f"{field}_qualification_reasons"] = "; ".join(
+                    qualification.get("reasons") or [])
+                flat[f"{field}_diagnostics"] = json.dumps(
+                    qualification.get("diagnostics") or {}, sort_keys=True,
+                    separators=(",", ":"))
+            w.writerow({key: csv_safe_cell(value) for key, value in flat.items()})
         return buf.getvalue()
 
+    def _redact(self, value):
+        """Remove structured and known textual controller/SSH addressing recursively."""
+        secret_keys = {"alias", "address", "ip", "host_address", "ssh_host", "hostname"}
+        if isinstance(value, dict):
+            return {k: self._redact(v) for k, v in value.items()
+                    if str(k).lower() not in secret_keys}
+        if isinstance(value, list):
+            return [self._redact(v) for v in value]
+        if isinstance(value, str):
+            # IPv4 literals commonly leak through launcher error strings even when every address
+            # field is removed. Registered SSH aliases/IPv6 values come from the injected current
+            # registry vocabulary and are replaced only at token boundaries.
+            text = re.sub(
+                r"(?<![0-9])(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})"
+                r"(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){3}(?![0-9])",
+                "[redacted-address]", value)
+            try:
+                terms = {str(term) for term in self._sensitive_values() if str(term)}
+            except Exception:
+                terms = set()
+            for term in sorted(terms, key=len, reverse=True):
+                text = re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(term)
+                              + r"(?![A-Za-z0-9_.-])", "[redacted-host]", text,
+                              flags=re.IGNORECASE)
+            return text
+        return value
 
-def describe(cfg):
-    """A short human label for a configuration, used when the user does not supply one.
+    def result_bundle(self, host_id=None):
+        """Return a provenance-complete, redacted ZIP for sharing between field teams."""
+        rows = self.export_rows(host_id)
+        files = {}
+        files["summary.json"] = (json.dumps(rows, indent=2, sort_keys=True) + "\n").encode()
+        files["summary.csv"] = self.csv(rows=rows).encode()
+        files["metric_schema.json"] = (json.dumps({
+            "wire_version": metrics_wire.VERSION,
+            "qualification_policy_version": QUALIFICATION_POLICY_VERSION,
+            "record_size": metrics_wire.RECORD_SIZE,
+            "record_fields": ["frame_idx", "t0_ns", "t1_ns", "tf_ns", "t2_ns",
+                              "ai_ns", "aux", "tm_ns"],
+            "span_metrics": list(SPAN_METRICS),
+            "state_fields": list(SPANS),
+            "stored_units": {span: "ms" for span in SPANS},
+            "metric_qualification_statuses": [
+                "comparison-grade", "experimental", "invalid", "unavailable"],
+            "minimum_samples_for_p99": MIN_P99_SAMPLES,
+            "quality_fields": {
+                "gaps": "missing critical-path frame indices inside the fixed-N window",
+                "deadline_miss_pct": "accepted critical host paths over the effective deadline",
+                "ai_admission_drops": (
+                    "native cumulative admission-counter delta across the AI evidence window"),
+                "ai_input_attempts": "accepted AI samples plus AI admission drops",
+                "ai_admission_drop_pct": "100 * AI admission drops / AI input attempts",
+                "ai_acceptance_pct": "100 * accepted AI samples / AI input attempts",
+            },
+        }, indent=2, sort_keys=True) + "\n").encode()
+        files["catalog/catalog.json"] = (
+            json.dumps(descriptor_catalog.canonical_catalog(), indent=2, sort_keys=True) + "\n"
+        ).encode()
+        files["catalog/dependency-lock.json"] = (
+            json.dumps(descriptor_catalog.dependency_lock(), indent=2, sort_keys=True) + "\n"
+        ).encode()
 
-    Names only what is on, because a label listing every default reads as noise and the config
-    travels with the row anyway.
-    """
-    bits = []
-    k = cfg.get("kernel", "roi")
-    bits.append(f"nbody {cfg.get('bodies', 0) // 1024}k" if k == "nbody" else f"kernel {k}")
-    if cfg.get("load"):
-        bits.append(f"{cfg.get('ai_model', 'AI')} @{cfg.get('ai_size', '?')}")
-    else:
-        bits.append("no AI")
-    # Spelled out, not K1/K2/K3. These labels end up in the results table, in exported CSVs and in
-    # whatever gets pasted into a report, where "K1+K2" means nothing to anyone who has not read
-    # our spec -- and the names are the same ones on the buttons that set them, so a row can be
-    # traced back to the control that produced it without a decoder ring.
-    knobs = [n for n, on in (("RT Scheduler", cfg.get("rtos")),
-                             ("Pinned Cores", cfg.get("pin")),
-                             ("Green Context", cfg.get("greenctx"))) if on]
-    if cfg.get("greenctx") and cfg.get("critical_sms"):
-        knobs[-1] = f"Green Context {cfg['critical_sms']} SM"
-    bits.append(" + ".join(knobs) if knobs else "no knobs")
-    if cfg.get("distributed"):
-        bits.append("distributed")
-    if cfg.get("cam") or cfg.get("depth"):
-        bits.append("viewers")
-    return " · ".join(bits)
+        run_sidecars = []
+        for index, row in enumerate(rows):
+            effective = row.get("effective_config") or {}
+            if not effective:
+                continue
+            token = hashlib.sha256(
+                (str(row.get("device_uuid")) + "\0" + str(row.get("run_id")) + "\0"
+                 + str(index)).encode()).hexdigest()[:24]
+            name = f"runs/{token}/effective-sidecar.json"
+            files[name] = (json.dumps({
+                "manifest_status": row.get("manifest_status"),
+                "manifest_error": row.get("manifest_error"),
+                "effective_config": effective,
+                "provenance": row.get("provenance") or {},
+            }, indent=2, sort_keys=True) + "\n").encode()
+            run_sidecars.append(name)
+
+        copied_raw = []
+        for row in rows:
+            for rel in row.get("raw_files") or []:
+                candidate = (self.dir / rel).resolve()
+                try:
+                    candidate.relative_to(self.dir.resolve())
+                except ValueError:
+                    continue
+                if candidate.is_file():
+                    name = "raw/" + candidate.name
+                    files[name] = candidate.read_bytes()
+                    copied_raw.append(name)
+        manifest = {
+            "schema": "determinism-lab/result-bundle/v1",
+            "created_unix_s": int(time.time()),
+            "result_count": len(rows),
+            "qualification_policy_version": QUALIFICATION_POLICY_VERSION,
+            "qualification_counts": {
+                value: sum(row.get("qualification") == value for row in rows)
+                for value in ("comparison-grade", "experimental", "invalid")
+            },
+            "metric_qualification_counts": {
+                status: sum(
+                    qualification.get("status") == status
+                    for row in rows
+                    for qualification in (row.get("metric_qualifications") or {}).values())
+                for status in ("comparison-grade", "experimental", "invalid", "unavailable")
+            },
+            "device_uuids": sorted({r.get("device_uuid") for r in rows
+                                    if r.get("device_uuid")}),
+            "wire_version": metrics_wire.VERSION,
+            "raw_files": sorted(copied_raw),
+            "effective_sidecars": sorted(run_sidecars),
+            "catalog_snapshots": ["catalog/catalog.json", "catalog/dependency-lock.json"],
+            "raw_omission": (None if copied_raw else
+                             "raw records predate local capture or the run failed before capture"),
+            "engine_build_metadata": {
+                "included": [],
+                "omission": ("TensorRT .build.json files live on measurement devices and are not "
+                             "read during export; engine path and SHA-256 remain in each verified "
+                             "effective sidecar."),
+            },
+            "legacy_unverified_results": sum(bool(r.get("legacy_unverified")) for r in rows),
+            "redaction": {
+                "policy": ("structured network-address/SSH fields, IPv4 literals, and current "
+                           "registered aliases/addresses are replaced"),
+                "limitation": ("free-form labels or remote errors may contain identifying text "
+                               "that is not a current registered alias; review before external sharing"),
+            },
+        }
+        files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+        files["verify_checksums.py"] = b'''#!/usr/bin/env python3
+import hashlib
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+failed = []
+for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+    digest, name = line.split("  ", 1)
+    path = root / name
+    actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
+    if actual != digest:
+        failed.append(f"{name}: expected {digest}, got {actual}")
+if failed:
+    raise SystemExit("checksum verification FAILED\\n" + "\\n".join(failed))
+print("all bundle checksums verified")
+'''
+        raw_note = manifest["raw_omission"] or "Raw wire-v3 records are included under raw/."
+        files["README.txt"] = (f"""Determinism Lab result bundle
+================================
+
+Schema: determinism-lab/result-bundle/v1
+Wire version: {metrics_wire.VERSION}
+
+Verify after extracting:
+  Linux/macOS: sha256sum -c SHA256SUMS
+  Windows/Linux/macOS: python verify_checksums.py
+
+Qualification:
+  Start with each row's metric_qualifications object: every metric has its own status, reasons,
+  sample count, target, interpretation, and any timestamp diagnostics. The row qualification is
+  the strict aggregate of the metrics expected for that run. "comparison-grade" requires a
+  verified effective sidecar, complete fixed-N critical and requested-AI samples, no abort,
+  operationally ready device evidence, a clean Git deployment, and locked GPU clocks.
+  "experimental" is a structurally valid measurement missing an environmental qualification;
+  "invalid" is incomplete, aborted, short, or lacks verified provenance. Legacy rows are preserved
+  for inspection and never promoted to comparison-grade.
+
+Timestamp interpretation:
+  HSB Source Timestamp -> Memory (t1-t0) is always an experimental cross-clock timestamp
+  observation. PTP lock/offset evidence does not establish the host receiver event semantics and
+  never promotes it to comparison-grade latency. HSB Sensor Readout (tm-t0) uses one FPGA clock and
+  can be comparison-grade. V4L2 has neither metric; synthetic Source Timestamp -> Memory is a
+  same-anchor elapsed observation, while physical Sensor Readout is unavailable. HSB asserts only
+  the same-FPGA-clock ordering t0<=tm. The signs of t1-t0 and t1-tm are retained as cross-clock
+  diagnostics, not treated as structural ordering failures. A same-clock incoherence such as
+  tm<t0 invalidates the affected metric and is never reported as latency.
+
+Sampling:
+  The default fixed set is {DEFAULT_SAMPLES} samples. A completed set below {MIN_P99_SAMPLES}
+  samples is exploratory/experimental for p99; a capture that misses its requested target is
+  invalid even when it happens to exceed that minimum.
+
+Raw data:
+  {raw_note}
+
+Privacy:
+  Structured address fields, IPv4 literals, and current registered aliases/addresses are
+  redacted. Review free-form labels and errors before sharing outside the intended field team.
+
+Start with manifest.json, summary.csv, and runs/*/effective-sidecar.json. Canonical descriptor
+and dependency-lock snapshots are under catalog/.
+""").encode()
+        checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                            for name, data in sorted(files.items()))
+        files["SHA256SUMS"] = checksums.encode()
+
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in sorted(files.items()):
+                info = zipfile.ZipInfo(name, time.localtime()[:6])
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                archive.writestr(info, data)
+        return output.getvalue()

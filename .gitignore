@@ -1,14 +1,17 @@
 # macOS Finder metadata. Seven of these were TRACKED, so every `git status` on a Mac showed
-# modified files nobody had touched -- and in a public repo they leak local folder state for no
+# modified files nobody had touched -- and in shared source history they leak local folder state for no
 # benefit whatever.
 .DS_Store
 
 # The runtime host registry: which machines are in this lab, what they are called and how to
 # reach them. Written by the dashboard when a host is onboarded, so it holds ADDRESSES, which is
-# why a public repository is the wrong place for it. Created on first run; see
+# why even an authenticated internal repository is the wrong place for it. Created on first run; see
 # dashboard/server/platform_profile.py.
 dashboard/registry.json
 dashboard/registry.json.tmp
+# Atomic-write generations and the one known-good recovery copy. These contain the same private
+# addresses/aliases as the live registry and must never be committed.
+dashboard/registry.json.*
 # Anything a run produced: metrics files, benchmark exports, and scripts/inventory.sh's per-host
 # dumps, which carry management IPs and a devkit serial for the same reason as above.
 results/*
@@ -22,7 +25,7 @@ node_modules/
 
 # Vendored clones of OTHER people's repositories, kept locally for reference and never ours to
 # commit. NVIDIA's skills repo is Apache-2.0 / CC-BY-4.0 -- redistributing it inside this public
-# repo would be republishing someone else's work under our history, and it would drift the moment
+# repository would be republishing someone else's work under our history, and it would drift the moment
 # they release. Clone it yourself:
 #     git clone https://github.com/NVIDIA/skills.git determinism-lab/external/skills
 external/skills/

@@ -24,6 +24,34 @@
     show("unhandled promise rejection: " + (e.reason && e.reason.message || e.reason));
   });
 })();
+
+// One acknowledged JSON path for every mutating action. The server replaces the meta placeholder
+// with a random per-process token and verifies it together with Origin, preventing an unrelated
+// web page from driving a loopback-only controller. Tests that load index.html directly retain an
+// empty token and exercise the same response/error handling.
+function sessionToken() {
+  const value = (document.querySelector('meta[name="determinism-token"]') || {}).content || "";
+  return value.startsWith("__") ? "" : value;
+}
+
+async function apiJson(path, payload, options = {}) {
+  const headers = {"Accept": "application/json"};
+  const token = sessionToken();
+  if (token) headers["X-Determinism-Token"] = token;
+  const init = {method: options.method || (payload === undefined ? "GET" : "POST"), headers};
+  if (payload !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(payload);
+  }
+  const response = await fetch(path, init);
+  let result = null;
+  try { result = await response.json(); }
+  catch (_) { throw new Error(`controller returned ${response.status} without JSON`); }
+  if (!response.ok || (result && result.ok === false)) {
+    throw new Error((result && result.error) || `controller request failed (${response.status})`);
+  }
+  return result;
+}
 // Host names come from the REGISTRY now (editable, per deployment), not from a table here. This
 // was `{1: "IGX Thor T7000", ...}` -- device families masquerading as names, which is why the tab
 // and the new Device Family chip would have said the same thing twice. The tab says what YOU call
@@ -124,7 +152,7 @@ function familySelect(id, selected) {
   // to be. Anything the probe cannot place is registered as unrecognised, which is a legitimate
   // state (K3 off, conservative sizing), not a failure.
   const opts = FAMILY_OPTIONS.map(f =>
-      `<option value="${f.slug}"${f.slug === selected ? " selected" : ""}>${f.label}</option>`)
+      `<option value="${esc(f.slug)}"${f.slug === selected ? " selected" : ""}>${esc(f.label)}</option>`)
     .concat([`<option value="auto"${selected ? "" : " selected"}>Other — detect from the device</option>`]);
   return `<select id="${id}">${opts.join("")}</select>`;
 }
@@ -140,7 +168,6 @@ async function ensureFamilies() {
 function renderSettings() {
   const rows = Object.keys(last).map(Number).sort((a, b) => a - b).map(hid => {
     const p = profileOf(hid) || {};
-    const esc = s => String(s || "").replace(/"/g, "&quot;");
     // The resolved address, not the ssh alias: "IP: mini" is not an IP. Falls back to whatever
     // was typed if ssh config cannot resolve it.
     const ip = p.address || p.alias || "—";
@@ -151,8 +178,8 @@ function renderSettings() {
     // page, in the Source row, beside the detection that answers most of it for you. Two editors
     // for one value drift apart, and the one next to the evidence is the one to keep.
     return `<div class="hostcard" data-host="${hid}">` +
-      `<div class="hf"><i>Type</i><span>${p.device_family || "—"}</span></div>` +
-      `<div class="hf"><i>IP</i><span>${ip}</span></div>` +
+      `<div class="hf"><i>Type</i><span>${esc(p.device_family || "—")}</span></div>` +
+      `<div class="hf"><i>IP</i><span>${esc(ip)}</span></div>` +
       `<div class="hf"><i>Name</i><input class="hname" value="${esc(p.name)}" ` +
         `data-orig="${esc(p.name)}"></div>` +
       // Buttons on their own line, so a mis-click cannot land on Remove while reaching for a
@@ -204,8 +231,7 @@ document.addEventListener("change", async (e) => {
 });
 
 async function hostsApi(payload) {
-  const r = await fetch("/hosts", { method: "POST", body: JSON.stringify(payload) });
-  return r.json();
+  return apiJson("/hosts", payload);
 }
 
 document.addEventListener("click", async (e) => {
@@ -278,37 +304,56 @@ document.addEventListener("click", async (e) => {
     return;
   }
 });
-// Per-host determinism-knob capability. rt: PREEMPT_RT kernel (K1 real-time priority). greenctx:
-// CUDA green-context SM partitioning (K3) — a DISCRETE-GPU feature, so only the T7000's RTX PRO
-// 6000 dGPU; the Mini/Spark integrated GPUs can't. Unknown hosts default to full capability.
-// rt: PREEMPT_RT kernel (the RTOS knob). greenctx: CUDA green-context SM partitioning (works on
-// discrete AND Tegra iGPUs — verified). igpu: has a SEPARATE iGPU to move graphics onto, so the
-// compute GPU can stay clean; only true where there are two GPUs (T7000 = dGPU + Thor iGPU).
-const HOST_CAPS = {
-  1: {rt: true,  greenctx: true,  igpu: true,  distributed: true},   // T7000: PREEMPT_RT, dGPU + Thor iGPU
-  2: {rt: true,  greenctx: true,  igpu: false, distributed: true},   // Mini: PREEMPT_RT, Thor iGPU only; HSB via LinuxReceiverOp (no RDMA NIC)
-  3: {rt: false, greenctx: true,  igpu: false, distributed: true},   // Spark: stock DGX-OS (non-RT), GB10 iGPU only
+// The generated snapshot is produced from catalog/catalog.json and lets the UI start offline.
+// Runtime capability and identity never come from the catalog or a numeric host slot: they are
+// facts reported in the host profile. Unknown/unprobed capability is conservative (off), because
+// a control that silently degrades makes the resulting benchmark provenance false.
+const LAB_CATALOG = globalThis.DETERMINISM_CATALOG || {
+  applications: [], sources: [], workloads: [], metrics: [], platforms: []
 };
-// `distributed` here is only a FALLBACK for the moment before the host has been probed. The
-// authoritative answer is h.distributed_built, which the aggregator reads off the machine.
-//
-// This entry used to be hardcoded false with the note "critical_path_distributed is only built where the HSB
-// stack is". That was true when written and later simply wrong: the webcam host got the
-// distributed build, runs both distributed smoke cases, and still had the button greyed out --
-// the UI was refusing a capability the machine actually had. Ask the host, do not assume.
-const caps = hostId => HOST_CAPS[hostId] || {rt: true, greenctx: true, distributed: true};
-// Critical kernel options — what actually runs between frame-received and
-// result-ready. The measurement is identical for all of them, so they are directly comparable.
+const catalogItems = section => Array.isArray(LAB_CATALOG[section])
+  ? LAB_CATALOG[section] : [];
+const catalogItem = (section, id) => catalogItems(section).find(x => x.id === id) || null;
+const APPLICATIONS = catalogItems("applications");
+const applicationById = id => APPLICATIONS.find(app => app.id === id) || null;
+const DEFAULT_APPLICATION = applicationById(LAB_CATALOG.default_application_id) ||
+  APPLICATIONS[0] || null;
+const applicationForTopology = distributed => {
+  const topology = distributed ? "distributed" : "single-process";
+  return APPLICATIONS.find(app => app.topology === topology) ||
+    (distributed ? null : DEFAULT_APPLICATION);
+};
+function caps(hostId) {
+  const p = profileOf(hostId) || {};
+  const c = p.capabilities || {};
+  const h = last[hostId] || {};
+  const live = h.capabilities || {};
+  return {
+    rt: c.rt_kernel === true || c.k1 === true ||
+        live.rt_kernel === true || live.rt_available === true,
+    greenctx: (!!p.greenctx || c.greenctx === true || live.greenctx === true) &&
+              c.k3 !== false && live.k3 !== false,
+    igpu: c.separate_graphics_gpu === true || live.graphics_separate_gpu === true || live.igpu === true,
+    distributed: h.distributed_built === true || c.distributed === true ||
+                 c.distributed_built === true || live.distributed === true ||
+                 live.distributed_built === true,
+  };
+}
+// Critical kernel options — the selected workload inside the receiver-to-result host path.
+// Comparisons use the full t1->t2 Critical Host Path; the tf->t2 component is an asynchronous
+// diagnostic and must not be interpreted as kernel-only execution time.
 // The row is already labelled "Critical Workload", so the options only need the state itself.
 // N-Body is "tunable", not "heavy": at 16k bodies it is lighter than ROI Mean is at 4K.
-const KERNELS = [
-  ["off",   "Off"],
-  ["roi",   "ROI Mean (light)"],
-  ["nbody", "N-Body (tunable)"],
-];
+const KERNELS = catalogItems("workloads")
+  .filter(w => w.kind === "critical-kernel")
+  .map(w => [w.id, w.label]);
 // N-body dial. Work is N² interactions, so latency scales quadratically: the top of the range
 // deliberately overruns the 16.7 ms frame budget so "missing the deadline" is demonstrable.
-const BODIES_MIN = 16384, BODIES_MAX = 262144, BODIES_STEP = 16384;
+const NBODY_SPEC = catalogItem("workloads", "nbody") || {};
+const NBODY_DIAL = (NBODY_SPEC.settings || []).find(x => x.id === "bodies") || {};
+const BODIES_MIN = NBODY_DIAL.minimum ?? 16384;
+const BODIES_MAX = NBODY_DIAL.maximum ?? 262144;
+const BODIES_STEP = NBODY_DIAL.step ?? 16384;
 const fmtK = n => `${Math.round(n / 1024)}k`;
 // AI input resolution — the antagonist's intensity dial. The AI branch runs at frame rate, so
 // resolution is what decides how much of each 16.7 ms period it occupies. Depth Anything V3
@@ -324,28 +369,28 @@ const fmtK = n => `${Math.round(n / 1024)}k`;
 // is over budget on the integrated parts at mid resolutions -- a legitimate demo state. SMALL is
 // what shows a pipeline that is genuinely contended and still holding, which is usually the more
 // useful field message on an iGPU.
-const AI_MODEL_LABELS = {
-  "DA3-SMALL": "DA3 SMALL · 80M",
-  "DA3-BASE":  "DA3 BASE · 120M",
-};
+const AI_SPEC = catalogItem("workloads", "depth-anything-v3") || {};
+const AI_MODEL_LABELS = Object.fromEntries((AI_SPEC.models || []).map(m => [m.id, m.label]));
+const AI_MODEL_IDS = (AI_SPEC.models || []).map(m => m.id);
+const DEFAULT_AI_MODEL = AI_MODEL_IDS.includes(AI_SPEC.default_model_id)
+  ? AI_SPEC.default_model_id : (AI_MODEL_IDS[0] || "");
 // Labels carry a QUALITATIVE tier, not a percentage. They used to quote a measured duty cycle,
 // but that figure was only ever true for one model on one GPU: the same resolution costs about
 // half as much under SMALL as under BASE, and roughly twice as much on an integrated part as on
 // the discrete one. With the model selectable a fixed number would be wrong for most
 // model x platform combinations, so the measured reference moved to the tooltip, where it can
 // say what it was measured on.
-const AI_SIZES = [
-  [294,  "294² · light"],
-  [504,  "504² · moderate"],
-  [714,  "714² · heavy"],
-  [1008, "1008² · near saturation"],
-  [1400, "1400² · over budget"],
-];
+const AI_SIZE_TIERS = ["light", "moderate", "heavy", "near saturation", "over budget"];
+const AI_SIZES = (AI_SPEC.input_sizes || [294, 504, 714, 1008, 1400])
+  .map((size, i) => [size, `${size}² · ${AI_SIZE_TIERS[i] || "custom"}`]);
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
-// Which nvidia-smi index the measured pipeline actually runs on, per host. NOTE this is the
-// nvidia-smi index, NOT the CUDA ordinal -- on the T7000 the dGPU is nvidia-smi 1 but CUDA 0.
-const MEASURED_GPU_INDEX = {1: 1, 2: 0, 3: 0};
+// nvidia-smi index is a probed/profile fact, not a host-id convention. NOTE this is not the CUDA
+// ordinal; on multi-GPU systems those indices can differ.
+const measuredGpuIndex = hostId => {
+  const p = profileOf(hostId) || {};
+  return Number.isInteger(p.nvsmi_index) ? p.nvsmi_index : undefined;
+};
 // Green-context SM geometry per host. `step` is the smallest group the driver will realize:
 // the dGPU splits 188 SMs into 4-SM groups; the GB10 realizes 16-SM groups, which is why [8,40]
 // crashes there while [16,32] works. Hosts whose granularity has NOT been probed get no slider
@@ -365,21 +410,28 @@ const MEASURED_GPU_INDEX = {1: 1, 2: 0, 3: 0};
 // is what happened. Adding a machine is now one entry on the server and nothing at all here.
 function profileOf(hostId) { return (last[hostId] && last[hostId].profile) || null; }
 function geomOf(hostId) { const p = profileOf(hostId); return (p && p.greenctx) || null; }
-// The four measurement spans, in pipeline order for the tab strip. `key` matches the DOM ids
+// Measurement spans, in catalog order for the tab strip. `key` matches the DOM ids
 // created by mkRow and the stats_/chart_ field suffixes from the aggregator.
 // `key` is the DOM/tab id; `field` is the aggregator's stats_/chart_ suffix. These differ, and
 // conflating them is what made every tab report "No samples yet" while the server was sending
 // full statistics: the lookup was stats_c / stats_p / stats_t / stats_a, none of which exist.
-const MEASURES = [
-  {key: "t", field: "transport", label: "Photon → Memory"},
-  {key: "p", field: "prep",      label: "Frame Preparation"},
-  {key: "c", field: "compute",   label: "Critical Compute"},
-  {key: "a", field: "ai",        label: "AI Workload"},
-];
+const MEASURES = catalogItems("metrics")
+  .filter(m => m.kind === "span" && m.ui_group === "pipeline" && m.ui_key && m.state_field)
+  .map(m => ({
+    key: m.ui_key, field: m.state_field, label: m.label, metricId: m.id,
+    color: /^#[0-9a-f]{6}$/i.test(m.ui_color || "") ? m.ui_color : "#8b949e",
+    subtitle: m.ui_subtitle || "measured span",
+    chartLabel: m.chart_label || `${m.label} (ms)`,
+    availabilityField: m.availability_field || null,
+    unavailableReason: m.unavailable_reason || "This measurement is unavailable in this configuration.",
+    emptyReason: m.empty_reason || "No samples yet — start the app, or wait for the first frames.",
+    lockScale: m.lock_scale === true,
+    clockDomain: m.clock_domain || "host",
+  }));
 const MEASURE_FIELD = Object.fromEntries(MEASURES.map(m => [m.key, m.field]));
 // Global, not per-host: when comparing machines you almost always want the same measurement on
 // each, and a per-host selection makes the tabs disagree as you switch devices.
-let activeMeasure = "c";
+let activeMeasure = (MEASURES.find(m => m.metricId === "critical_host_path") || MEASURES[0] || {key: "h"}).key;
 const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
@@ -423,21 +475,20 @@ function mkPlot(containerId, label, color) {
   return new uPlot(opts, [[], []], document.getElementById(containerId));
 }
 
-function mkRow(hostId, key, cls, title, sub) {
-  // key: "t" (photon->memory / transport) or "c" (critical compute)
+function mkRow(hostId, metric) {
+  const {key, label: title, subtitle: sub, color} = metric;
+  const crossesClockDomains = metric.clockDomain === "source-to-host";
   // The full "what's measured" explanation lives in a hover panel on the title rather than as
   // permanent body text — it is reference material, not something to read every time.
   return `
     <div class="mrow" id="mrow-${key}-${hostId}">
-      <h3 class="rowtitle tip ${cls}" id="rowtitle-${key}-${hostId}">${title}` +
+      <h3 class="rowtitle tip" style="color:${color}" id="rowtitle-${key}-${hostId}">${esc(title)}` +
         // The clock-drift pill sits between this row's title and its grey subtitle, and only on
-        // this row. Photon→memory is the ONE span that subtracts an FPGA stamp from a host stamp,
-        // so it is the only one drift can corrupt -- the other three are host-clock differences
-        // taken in a single domain and are unaffected. Up in the status strip it was a claim about
-        // the whole machine, which is not what it means.
-        (key === "t" ? `<span class="driftpill" id="driftpill-${hostId}"></span>` : ``) + `
-        <span class="rowsub" id="rowsub-${key}-${hostId}">${sub}</span>` +
-        (key === "t" ? `<span class="rowsub" id="driftnote-${hostId}"></span>` : ``) + `</h3>
+        // this row. The source-to-host observation is the one span whose qualification depends on
+        // source clock/event semantics; same-clock host spans and HSB readout are independent.
+        (crossesClockDomains ? `<span class="driftpill" id="driftpill-${hostId}"></span>` : ``) + `
+        <span class="rowsub" id="rowsub-${key}-${hostId}">${esc(sub)}</span>` +
+        (crossesClockDomains ? `<span class="rowsub" id="driftnote-${hostId}"></span>` : ``) + `</h3>
       <div class="mbody">
         <div class="stats" id="stats-${key}-${hostId}"></div>
         <div class="charts">
@@ -478,7 +529,7 @@ function mkPane(hostId) {
          -- there is no build to start and no engine to load -- so it gets this instead. -->
     <div class="notsetup" id="notsetup-${hostId}" hidden>
       <b>New host device. Please set up using agents.</b>
-      Registered, but nothing has been built or run on it yet.<br>
+      <span id="notsetup-detail-${hostId}">Registered, but nothing has been built or run on it yet.</span><br>
       This pane fills in on its own once the device produces its first measurements.
     </div>
     <!-- Wrapped, not omitted: the ids below are written to from a dozen places, and a pane
@@ -488,10 +539,7 @@ function mkPane(hostId) {
       <div class="controls" id="controls-${hostId}"></div>
       <div class="flow" id="flow-${hostId}"></div>
       <div class="mtabs" id="mtabs-${hostId}"></div>
-      ${mkRow(hostId, "c", "c", "Critical Compute", "the application kernel")}
-      ${mkRow(hostId, "p", "p", "Frame Preparation", "CSI unpack + demosaic")}
-      ${mkRow(hostId, "t", "t", "Photon &rarr; Memory", "sensor readout + transport")}
-      ${mkRow(hostId, "a", "a", "AI Workload", "Depth Anything, end to end")}
+      ${MEASURES.map(metric => mkRow(hostId, metric)).join("")}
       <!-- LOGS, last and closed.
            The app's own journal from the device, so a failure can be read here instead of in a
            second terminal. Closed by default and fetched only when opened: the charts are what
@@ -516,17 +564,12 @@ function mkPane(hostId) {
     </div>`;
   document.getElementById("panes").appendChild(el);
 
-  const plotT = mkPlot(`chart-t-${hostId}`, "photon→memory (ms)", "#d29922");
-  const plotC = mkPlot(`chart-c-${hostId}`, "compute (ms)", "#58a6ff");
-  const plotP = mkPlot(`chart-p-${hostId}`, "frame prep (ms)", "#3fb950");
-  const plotA = mkPlot(`chart-a-${hostId}`, "AI branch (ms)", "#f85149");
-  panes[hostId] = {
-    el, plotT, plotC, plotP, plotA,
-    histT: document.getElementById(`hist-t-${hostId}`),
-    histC: document.getElementById(`hist-c-${hostId}`),
-    histP: document.getElementById(`hist-p-${hostId}`),
-    histA: document.getElementById(`hist-a-${hostId}`),
-  };
+  const plots = {}, hists = {};
+  for (const metric of MEASURES) {
+    plots[metric.key] = mkPlot(`chart-${metric.key}-${hostId}`, metric.chartLabel, metric.color);
+    hists[metric.key] = document.getElementById(`hist-${metric.key}-${hostId}`);
+  }
+  panes[hostId] = {el, plots, hists};
 }
 
 /*

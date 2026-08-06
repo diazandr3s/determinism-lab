@@ -29,21 +29,42 @@ The routes:
 """
 
 import argparse
+import hmac
 import json
+import math
+import mimetypes
+import os
 import re
+import secrets
 import subprocess
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import collector
 import control
+import descriptor_catalog
 import platform_profile
+from labctl.request_schema import (
+    BENCHMARK_DEFAULT_SAMPLES,
+    validate_benchmark_count,
+    validate_benchmark_counts,
+    validate_benchmark_label,
+)
 # Imported by name so the handler body reads the way it did when this was one file. These are
 # collector's singletons -- the live host table, the shared lock, the per-host state, the
 # benchmark driver -- and the server only reads them.
 from collector import BENCH, HOSTS, WEB_DIR, _lock, launch, snapshot, state
+
+MAX_REQUEST_BYTES = 1024 * 1024
+SESSION_TOKEN = secrets.token_urlsafe(32)
+TEST_MODE = os.environ.get("DETERMINISM_LAB_TEST_MODE") == "1"
+_HOST_MUTATION_LEASE = threading.RLock()
+def load_catalog():
+    """Load the canonical descriptor and reproducibility lock in their public API shape."""
+    return descriptor_catalog.load_artifacts()
 
 
 def _looks_like_ipv4(s):
@@ -54,6 +75,158 @@ def _looks_like_ipv4(s):
                                    for p in parts)
 
 
+def _path_is_within(root, target):
+    """Platform-native containment check (works for both POSIX and Windows PurePaths)."""
+    try:
+        target.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _body_host_id(body):
+    """Return one strict JSON wire host ID; booleans/strings are not integer IDs."""
+    value = body.get("host_id")
+    if type(value) is not int or not 1 <= value <= 255:
+        raise ValueError("host_id must be an integer between 1 and 255")
+    return value
+
+
+def _duplicate_host(entries, alias, exclude_host_id=None):
+    """The registered machine matching an SSH target/address, if any."""
+    resolved = control.resolve_address(alias)
+    for entry in entries:
+        if entry.host_id == exclude_host_id:
+            continue
+        if entry.alias.casefold() == alias.casefold():
+            return entry, resolved or alias
+        existing = control.resolve_address(entry.alias)
+        if resolved and existing and existing == resolved:
+            return entry, resolved
+    return None, resolved
+
+
+def _validated_host_updates(body):
+    """Validate host fields without silently clamping or ignoring malformed settings."""
+    updates = {}
+
+    def string_field(key):
+        value = body[key]
+        if type(value) is not str:
+            raise ValueError(f"{key} must be a string")
+        return value
+
+    if "name" in body:
+        name = string_field("name").strip()
+        if not 1 <= len(name) <= 60:
+            raise ValueError("name must be between 1 and 60 characters")
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("name must be valid UTF-8 text") from exc
+        if any(ord(character) < 32 or ord(character) == 127 for character in name):
+            raise ValueError("name must not contain control characters")
+        updates["name"] = name
+    if "family" in body:
+        family = string_field("family").strip()
+        if family in ("auto", "unknown"):
+            family = ""
+        if family and family not in platform_profile.FAMILIES:
+            raise ValueError("family must be a catalogued platform family or unknown")
+        updates["family"] = family
+    if "alias" in body:
+        updates["alias"] = control.validate_ssh_target(string_field("alias"))
+    enums = {
+        "source": ("roce", "v4l2", "sim"),
+        "sim_transport": ("memory", "pcie", "udp", "tcp"),
+        "hsb_transport": ("auto", "roce", "sockets", "coe"),
+    }
+    for key, allowed in enums.items():
+        if key in body:
+            value = string_field(key)
+            if value not in allowed:
+                raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+            updates[key] = value
+    if "hsb_ip" in body:
+        value = string_field("hsb_ip").strip()
+        if value and not _looks_like_ipv4(value):
+            raise ValueError("hsb_ip must be an IPv4 address or empty")
+        updates["hsb_ip"] = value or None
+    patterns = {"video_device": r"/dev/video\d+", "video_format": r"[A-Za-z0-9]{1,4}"}
+    for key, pattern in patterns.items():
+        if key in body:
+            value = string_field(key)
+            if not re.fullmatch(pattern, value):
+                raise ValueError(f"{key} is malformed")
+            updates[key] = value
+    ranges = {
+        "video_width": (32, 7680), "video_height": (32, 4320),
+        "hsb_digital_gain": (0, 255), "hsb_exposure": (-1, 65535),
+        "hsb_analog_gain": (-1, 65535), "sim_width": (64, 16384),
+        "sim_height": (64, 16384), "sim_bytes": (0, 268435456),
+        "sim_chunk": (0, 65467), "expander": (0, 7),
+    }
+    for key, (lower, upper) in ranges.items():
+        if key not in body:
+            continue
+        value = body[key]
+        # JSON booleans are Python ints, and int(30.5)/int("30") silently changes the API type.
+        # Settings are a strict JSON contract: callers must send an actual integral JSON number.
+        if type(value) is not int:
+            raise ValueError(f"{key} must be an integer JSON number")
+        if not lower <= value <= upper:
+            raise ValueError(f"{key} must be between {lower} and {upper}")
+        updates[key] = value
+    for key, (lower, upper) in {"video_fps": (1, 480), "sim_fps": (1, 1000)}.items():
+        if key not in body:
+            continue
+        value = body[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(float(value)):
+            raise ValueError(f"{key} must be a finite JSON number")
+        if not lower <= float(value) <= upper:
+            raise ValueError(f"{key} must be between {lower} and {upper}")
+        updates[key] = value
+    return updates
+
+
+def _parse_hosts_arg(value):
+    """Argparse type for a strict comma-separated host-id filter."""
+    if value == "":
+        return []
+    parts = value.split(",")
+    if any(not part.strip() for part in parts):
+        raise argparse.ArgumentTypeError(
+            "--hosts must be a comma-separated list of integer host IDs")
+    try:
+        hosts = [int(part) for part in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "--hosts must be a comma-separated list of integer host IDs") from exc
+    if any(not 1 <= host_id <= 255 for host_id in hosts):
+        raise argparse.ArgumentTypeError("--hosts IDs must be between 1 and 255")
+    if len(hosts) != len(set(hosts)):
+        raise argparse.ArgumentTypeError("--hosts must not contain duplicate IDs")
+    return hosts
+
+
+def _parse_port_arg(value):
+    """Argparse type for a TCP port, with an operator-facing error instead of bind failure."""
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("port must be an integer between 1 and 65535") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def _benchmark_active():
+    """Read the driver's mutation lease without depending on a browser's disabled controls."""
+    run = getattr(BENCH, "run", None)
+    return bool(isinstance(run, dict) and run.get("active"))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -62,6 +235,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -70,48 +244,103 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/control", "/benchmark", "/hosts"):
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length", 0))
+        if not TEST_MODE:
+            origin = self.headers.get("Origin", "")
+            parsed = urllib.parse.urlparse(origin)
+            if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+                return self._json({"ok": False, "error": "mutating requests require a loopback Origin"}, 403)
+            supplied = self.headers.get("X-Determinism-Token", "")
+            if not supplied or not hmac.compare_digest(supplied, SESSION_TOKEN):
+                return self._json({"ok": False, "error": "missing or invalid session token"}, 403)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            return self._json({"ok": False, "error": "request body is too large"}, 413)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
-            self.send_error(400)
-            return
+            return self._json({"ok": False, "error": "request body is not valid JSON"}, 400)
+        if not isinstance(body, dict):
+            return self._json({"ok": False, "error": "request body must be a JSON object"}, 400)
+        return self._dispatch_post(body)
+
+    def _dispatch_post(self, body):
         if self.path == "/hosts":
-            return self._hosts(body)
-        host_id = int(body.get("host_id", 1))
+            with _HOST_MUTATION_LEASE:
+                if _benchmark_active():
+                    return self._json({
+                        "ok": False,
+                        "error": ("host operations are locked while a benchmark is active; "
+                                  "stop the benchmark first"),
+                    }, 409)
+                return self._hosts(body)
+        action = body.get("action", "")
+        global_benchmark = (self.path == "/benchmark"
+                            and action in ("run_all", "stop", "clear_results_all"))
+        if not global_benchmark and "host_id" not in body:
+            return self._json({"ok": False, "error": "host_id is required for this action"}, 400)
+        try:
+            host_id = None if global_benchmark else _body_host_id(body)
+        except ValueError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 400)
         if self.path == "/benchmark":
             return self._benchmark(host_id, body)
-        action = body.get("action", "")  # "start" | "restart" | "stop" | "graphics"
+        with _HOST_MUTATION_LEASE:
+            if _benchmark_active():
+                return self._json({
+                    "ok": False,
+                    "error": ("host controls are locked while a benchmark is active; use the "
+                              "benchmark Stop action so capture cleanup remains coordinated"),
+                }, 409)
+            return self._control(host_id, action, body)
 
-        # Graphics toggle: stop/start the desktop (gdm) on the measurement host. Xorg +
-        # gnome-shell + any NoMachine session render on the SAME GPU we measure on, and their
-        # bursts are the dominant cause of latency spikes -- so turning them off is a
-        # first-class part of the demo, not a workaround. Takes effect immediately (no restart).
+    def _control(self, host_id, action, body):
+        """Execute one accepted manual host mutation while the shared lease is held."""
+        # Graphics toggle: stop/start the desktop (gdm) on the measurement host. Xorg and the
+        # desktop render on the measured GPU, so the action is serialized with benchmark start.
         if action == "graphics":
             if host_id not in HOSTS:
-                self.send_error(400)
-                return
+                return self._json({"ok": False, "error": "unknown host"}, 400)
             alias, _ = HOSTS[host_id]
+            if "enabled" in body and not isinstance(body["enabled"], bool):
+                return self._json({"ok": False, "error": "enabled must be a boolean"}, 400)
             want_on = bool(body.get("enabled", True))
             cmd = ("sudo systemctl start gdm" if want_on else "sudo systemctl stop gdm")
-            subprocess.Popen(["ssh", "-o", "BatchMode=yes", alias, cmd],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                alias = control.validate_ssh_target(alias)
+                result = subprocess.run(
+                    control.ssh_argv(
+                        alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [cmd],
+                    capture_output=True, text=True, timeout=30)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 502)
+            if result.returncode:
+                return self._json({"ok": False,
+                                   "error": (result.stderr or result.stdout or
+                                             "graphics action failed").strip()[-2000:]}, 502)
             with _lock:
-                state[host_id]["graphics"] = want_on  # optimistic; poller confirms within 5s
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')
-            return
+                state[host_id]["graphics"] = want_on
+            return self._json({"ok": True, "accepted": True})
 
         if host_id not in HOSTS or action not in ("start", "restart", "stop"):
-            self.send_error(400)
-            return
-        launch(host_id, action, body)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(b'{"ok":true}')
+            return self._json({"ok": False,
+                               "error": ("unknown host" if host_id not in HOSTS
+                                         else f"unknown control action {action!r}")}, 400)
+        # Stop is an emergency lifecycle operation, not a replayable configuration. Stale staged
+        # fields must never prevent it from terminating a workload.
+        run_request = ({} if action == "stop" else
+                       {key: value for key, value in body.items()
+                        if key not in ("host_id", "action")})
+        if action != "stop":
+            validation_error = control.validate_run_request(
+                run_request, platform_profile.PROFILES.get(host_id))
+            if validation_error:
+                return self._json({"ok": False, "error": validation_error}, 400)
+        result = launch(host_id, action, run_request)
+        code = 200 if not isinstance(result, dict) or result.get("ok", True) else 502
+        return self._json(result if isinstance(result, dict) else {"ok": True}, code)
 
     def _hosts(self, body):
         """Onboard / rename / remove a machine. The write side of the runtime registry.
@@ -129,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
             # Ask the machine what it is, so the operator does not have to know our vocabulary.
             # Read-only and safe against a box that is off or unreachable: an unknown family is a
             # perfectly good answer, and the host is still usable with K3 disabled.
-            alias = str(body.get("alias", ""))[:120]
+            alias = str(body.get("alias", ""))
             families = [{"slug": s, "label": f.label}
                         for s, f in sorted(platform_profile.FAMILIES.items(),
                                            key=lambda kv: kv[1].label)]
@@ -138,6 +367,10 @@ class Handler(BaseHTTPRequestHandler):
                 # dropdown needs before anyone has typed anything.
                 return self._json({"ok": True, "reachable": None, "probe": {},
                                    "family": None, "families": families})
+            try:
+                alias = control.validate_ssh_target(alias)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc), "families": families}, 400)
             rc, fields = control.ssh_probe(alias)
             fam = platform_profile.recognise(fields) if rc == 0 else None
             return self._json({
@@ -150,14 +383,25 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if op == "add":
-            alias = str(body.get("alias", ""))[:120]
-            name = str(body.get("name", "") or alias)[:60]
-            family = str(body.get("family", ""))[:60]
+            alias = str(body.get("alias", ""))
+            name = str(body.get("name", "") or alias).strip()
+            family = str(body.get("family", "")).strip()
             if not alias:
-                return self._json({"ok": False, "error": "no address given"})
+                return self._json({"ok": False, "error": "no address given"}, 400)
+            if not 1 <= len(name) <= 60:
+                return self._json({"ok": False,
+                                   "error": "name must be between 1 and 60 characters"}, 400)
+            if family not in ("", "auto", "unknown") and family not in platform_profile.FAMILIES:
+                return self._json({"ok": False,
+                                   "error": "family must be a catalogued platform family or unknown"},
+                                  400)
+            try:
+                alias = control.validate_ssh_target(alias)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
 
             # ALREADY IN THE LAB? Compare RESOLVED addresses, not the strings that were typed.
-            # "mini" and "10.21.11.143" are the same machine, and the registry stores whichever
+            # "mini" and "192.0.2.143" are the same machine, and the registry stores whichever
             # one the operator happened to use first.
             #
             # This is not a tidiness rule. Registering one machine twice gives it two host_ids,
@@ -167,16 +411,6 @@ class Handler(BaseHTTPRequestHandler):
             # was quieter still: an address was mistyped as another bench machine's, the probe
             # dutifully reported what it found there, and the new tab was labelled with the right
             # platform for the wrong box.
-            new_addr = control.resolve_address(alias)
-            if new_addr:
-                for e in entries:
-                    if control.resolve_address(e.alias) == new_addr:
-                        return self._json({
-                            "ok": False,
-                            "error": f"{new_addr} is already host {e.host_id} "
-                                     f'("{e.name}", registered as "{e.alias}"). '
-                                     f"Rename or remove that one first."})
-
             # FAMILY IS THE OPERATOR'S CALL, and "auto" is a legitimate one meaning "you work it
             # out". Naming a family explicitly is trusted -- someone who knows the box is a T5000
             # should not be blocked because it is powered off or its ssh key is not set up yet.
@@ -188,21 +422,45 @@ class Handler(BaseHTTPRequestHandler):
             if family in ("", "auto", "unknown"):
                 rc, probe = control.ssh_probe(alias)
                 family = (platform_profile.recognise(probe) or "") if rc == 0 else ""
-            # Lowest free id. Host ids are small integers because they go into the wire record's
-            # host_id byte and into run filenames; reusing a freed one is fine and keeps them
-            # dense rather than climbing forever.
-            host_id = next(i for i in range(1, 256) if i not in by_id)
             # Keep what the board called itself even when we recognised it: it is the display name
             # for a platform we do NOT know, and the tooltip's corroboration for one we do.
             reported = (probe.get("product") or probe.get("model") or "")[:120]
-            entries.append(platform_profile.HostEntry(
-                host_id=host_id, name=name, alias=alias, family=family,
-                reported_product=reported,
-                source=str(body.get("source", "roce"))[:16],
-                hsb_ip=(str(body.get("hsb_ip", ""))[:64] or None),
-                expander=(int(body["expander"]) if str(body.get("expander", "")).strip() != ""
-                          else None)))
-            platform_profile.save_registry(entries)
+            source = str(body.get("source", "sim"))
+            if source not in ("roce", "v4l2", "sim"):
+                return self._json({"ok": False, "error": "source must be roce, v4l2, or sim"}, 400)
+            ip = str(body.get("hsb_ip", "")).strip()
+            if ip and not _looks_like_ipv4(ip):
+                return self._json({"ok": False, "error": "hsb_ip must be an IPv4 address"}, 400)
+            try:
+                expander = (int(body["expander"])
+                            if str(body.get("expander", "")).strip() != "" else None)
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "expander must be an integer"}, 400)
+            if expander is not None and not 0 <= expander <= 7:
+                return self._json({"ok": False, "error": "expander must be between 0 and 7"}, 400)
+            try:
+                def add_entry(current):
+                    duplicate, address = _duplicate_host(current, alias)
+                    if duplicate:
+                        raise ValueError(
+                            f"{address} is already host {duplicate.host_id} "
+                            f'("{duplicate.name}", registered as "{duplicate.alias}"). '
+                            "Rename or remove that one first.")
+                    used = {entry.host_id for entry in current}
+                    host_id = next((value for value in range(1, 256) if value not in used), None)
+                    if host_id is None:
+                        raise ValueError("the v3 wire format has no free host IDs")
+                    entry = platform_profile.HostEntry(
+                        host_id=host_id, name=name, alias=alias, family=family,
+                        reported_product=reported, source=source, hsb_ip=(ip or None),
+                        expander=expander)
+                    current.append(entry)
+                    return entry
+
+                added = platform_profile.mutate_registry(add_entry)
+            except (RuntimeError, ValueError) as exc:
+                return self._json({"ok": False, "error": str(exc)}, 409)
+            host_id = added.host_id
             with _lock:
                 state[host_id]  # defaultdict: materialise the row so the UI can render it
             # START ITS WORKERS NOW rather than at the next reconcile, so the device is being
@@ -215,91 +473,54 @@ class Handler(BaseHTTPRequestHandler):
             # cannot produce two sets of workers for one host.
             collector.ensure_watched(host_id)
             return self._json({"ok": True, "host_id": host_id,
+                               "device_uuid": added.device_uuid,
                                "family": family or None, "probe": probe,
                                "restart_required": False,
                                "note": "Added, and being watched now. Set it up with agents."})
 
         if op == "update":
-            host_id = int(body.get("host_id", 0))
-            e = by_id.get(host_id)
-            if not e:
-                return self._json({"ok": False, "error": f"no host {host_id}"})
-            for k, cap in (("name", 60), ("alias", 120), ("family", 60)):
-                if k in body:
-                    setattr(e, k, str(body[k])[:cap])
-            # CABLING, not identity. These three decide what the launcher does, so they are
-            # validated against the values the apps actually implement rather than truncated: a
-            # typo would reach run_app.sh as SOURCE=<garbage> and fall through to the sensor-bridge
-            # branch, i.e. a host with no bridge would try to bring one up.
-            # Changing the front-end deliberately does NOT re-arm detection. Flipping the dropdown
-            # is not a cabling event, and re-probing on every flip means a container start each
-            # time somebody looks around the UI. The cached answer is kept and simply not shown
-            # while the host is on another front-end; switching back displays it immediately.
-            #
-            # What DOES re-arm it is the host going away and coming back, which is when a cable is
-            # actually likely to have moved -- see collector.maybe_detect_bridge.
-            if "source" in body and str(body["source"]) in ("roce", "v4l2", "sim"):
-                e.source = str(body["source"])
-            if "hsb_ip" in body:
-                ip = str(body["hsb_ip"]).strip()[:45]
-                # Dotted quad or nothing. This is interpolated into an ssh command line by
-                # control.launch, so it is coerced to a literal rather than forwarded.
-                if ip == "" or _looks_like_ipv4(ip):
-                    e.hsb_ip = ip or None
-                else:
-                    return self._json({"ok": False, "error": f"'{ip}' is not an IPv4 address"})
-            for k, pat in (("video_device", r"/dev/video\d+"), ("video_format", r"[A-Za-z0-9]{1,4}")):
-                if k in body and re.fullmatch(pat, str(body[k])):
-                    setattr(e, k, str(body[k]))
-            for k, lo, hi in (("video_width", 32, 7680), ("video_height", 32, 4320),
-                              ("video_fps", 1, 480)):
-                if k in body:
-                    try:
-                        setattr(e, k, max(lo, min(hi, int(body[k]))))
-                    except (TypeError, ValueError):
-                        pass
-            if "sim_transport" in body and str(body["sim_transport"]) in (
-                    "memory", "pcie", "udp", "tcp"):
-                e.sim_transport = str(body["sim_transport"])
-            # The bridge's ingest, saved like the synthetic one beside it. Same validation shape:
-            # an unrecognised value is IGNORED rather than stored, because this reaches run_app.sh
-            # as TRANSPORT=<value> and a typo there is a failed launch.
-            if "hsb_transport" in body and str(body["hsb_transport"]) in (
-                    "auto", "roce", "sockets", "coe"):
-                e.hsb_transport = str(body["hsb_transport"])
-            # sim_chunk's floor is 0, not 1: zero means "the whole frame in one piece", which is a
-            # real choice rather than an unset value. The ceiling is the UDP datagram limit.
-            # Sensor image controls. digital gain has no "unset" -- 0 is the sensor floor and a
-            # legitimate choice -- while exposure and analog gain use -1 for "keep the mode
-            # default", so their floor is -1 rather than 0.
-            for k, lo, hi in (("hsb_digital_gain", 0, 255), ("hsb_exposure", -1, 65535),
-                              ("hsb_analog_gain", -1, 65535)):
-                if k in body:
-                    try:
-                        setattr(e, k, max(lo, min(hi, int(body[k]))))
-                    except (TypeError, ValueError):
-                        pass
-            for k, lo, hi in (("sim_width", 64, 16384), ("sim_height", 64, 16384),
-                              ("sim_bytes", 0, 268435456), ("sim_fps", 1, 1000),
-                              ("sim_chunk", 0, 65507)):
-                if k in body:
-                    try:
-                        setattr(e, k, max(lo, min(hi, int(body[k]))))
-                    except (TypeError, ValueError):
-                        pass
-            if "expander" in body:
-                try:
-                    e.expander = max(0, min(7, int(body["expander"])))
-                except (TypeError, ValueError):
-                    pass   # leave the stored value; a bad number is not a reason to lose a good one
-            platform_profile.save_registry(entries)
+            try:
+                host_id = _body_host_id(body)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            try:
+                updates = _validated_host_updates(body)
+
+                def update_entry(current):
+                    entry = next((item for item in current if item.host_id == host_id), None)
+                    if entry is None:
+                        raise LookupError(f"no host {host_id}")
+                    if "alias" in updates:
+                        duplicate, address = _duplicate_host(
+                            current, updates["alias"], exclude_host_id=host_id)
+                        if duplicate:
+                            raise ValueError(
+                                f"{address} is already host {duplicate.host_id} "
+                                f'("{duplicate.name}", registered as "{duplicate.alias}")')
+                    for key, value in updates.items():
+                        setattr(entry, key, value)
+                    return entry
+
+                platform_profile.mutate_registry(update_entry)
+            except LookupError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 404)
+            except (RuntimeError, ValueError) as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            # A connection-coordinate change gives the watcher a new identity; the old tail exits
+            # and this starts the replacement immediately. Other edits must not start workers in
+            # an embedding/test process that never asked the collector to run.
+            if "alias" in updates:
+                collector.ensure_watched(host_id)
             p = platform_profile.PROFILES.get(host_id)
             return self._json({"ok": True, "profile": p.ui_dict() if p else None})
 
         if op == "probe_camera":
             # The webcam twin of probe_bridge, delegating to the same detection the automatic path
             # runs so the hand-pressed button cannot answer differently from the automatic one.
-            host_id = int(body.get("host_id", 0))
+            try:
+                host_id = _body_host_id(body)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
             e = by_id.get(host_id)
             if not e:
                 return self._json({"ok": False, "error": f"no host {host_id}"})
@@ -315,7 +536,10 @@ class Handler(BaseHTTPRequestHandler):
             # is taking its clock from this host. Both are things the host knows and nobody should
             # have to type -- and the second one took a physical re-cable and two rounds of manual
             # tcpdump to establish the first time.
-            host_id = int(body.get("host_id", 0))
+            try:
+                host_id = _body_host_id(body)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
             e = by_id.get(host_id)
             if not e:
                 return self._json({"ok": False, "error": f"no host {host_id}"})
@@ -335,16 +559,28 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if op == "remove":
-            host_id = int(body.get("host_id", 0))
-            remaining = [e for e in entries if e.host_id != host_id]
-            if len(remaining) == len(entries):
-                return self._json({"ok": False, "error": f"no host {host_id}"})
-            platform_profile.save_registry(remaining)
+            try:
+                host_id = _body_host_id(body)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            try:
+                def remove_entry(current):
+                    index = next((i for i, entry in enumerate(current)
+                                  if entry.host_id == host_id), None)
+                    if index is None:
+                        raise LookupError(f"no host {host_id}")
+                    return current.pop(index)
+
+                platform_profile.mutate_registry(remove_entry)
+            except LookupError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 404)
+            except RuntimeError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 409)
             with _lock:
                 state.pop(host_id, None)
             return self._json({"ok": True})
 
-        return self._json({"ok": False, "error": f"unknown op '{op}'"})
+        return self._json({"ok": False, "error": f"unknown op '{op}'"}, 400)
 
     def _benchmark(self, host_id, body):
         """Registry + driver control. One endpoint, an `action` field, same shape as /control."""
@@ -357,7 +593,14 @@ class Handler(BaseHTTPRequestHandler):
             # rather than two: the driver, the refusals and the progress state are identical, and
             # the only difference is which points get expanded.
             ids = body.get("exp_ids")
-            ok, err = BENCH.start(sorted(HOSTS), ids if isinstance(ids, list) else None)
+            if ids is not None and (not isinstance(ids, list)
+                                    or any(not isinstance(value, int) for value in ids)):
+                return self._json({"ok": False, "error": "exp_ids must be an integer array"}, 400)
+            # Atomically publish the active benchmark state against manual host/control actions.
+            # ThreadingHTTPServer can otherwise pass both independent "not active" checks before
+            # either request mutates state.
+            with _HOST_MUTATION_LEASE:
+                ok, err = BENCH.start(sorted(HOSTS), ids if isinstance(ids, list) else None)
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "stop":
             BENCH.stop()
@@ -371,16 +614,42 @@ class Handler(BaseHTTPRequestHandler):
             # The stored config IS the /control request body. Storing the request rather than a
             # parsed summary is what makes a registered experiment replayable: there is no second
             # translation step that could drift from what the dashboard's own buttons send.
-            exp = BENCH.register(host_id, body.get("config") or {}, body.get("label", ""),
-                                 body.get("repeats", 1), body.get("samples", 0))
+            try:
+                config = body["config"] if "config" in body else {}
+                validation_error = control.validate_run_request(
+                    config, platform_profile.PROFILES.get(host_id))
+                if validation_error:
+                    return self._json({"ok": False, "error": validation_error}, 400)
+                config = control.canonicalize_run_request(config)
+                repeats, samples = validate_benchmark_counts(
+                    body.get("repeats", 1),
+                    body.get("samples", BENCHMARK_DEFAULT_SAMPLES),
+                )
+                label = validate_benchmark_label(body.get("label", ""))
+                exp = BENCH.register(host_id, config, label,
+                                     repeats, samples)
+            except (TypeError, ValueError) as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
             return self._json({"ok": True, "experiment": exp})
         if action == "update_exp":
-            ok, err = BENCH.update(host_id, int(body.get("id", 0)),
-                                   label=body.get("label"), repeats=body.get("repeats"),
-                                   samples=body.get("samples"))
+            try:
+                exp_id = int(body.get("id", 0))
+                repeats = (validate_benchmark_count("repeats", body["repeats"])
+                           if body.get("repeats") is not None else None)
+                samples = (validate_benchmark_count("samples", body["samples"])
+                           if body.get("samples") is not None else None)
+                label = (validate_benchmark_label(body["label"])
+                         if body.get("label") is not None else None)
+                ok, err = BENCH.update(host_id, exp_id, label=label,
+                                       repeats=repeats, samples=samples)
+            except (TypeError, ValueError) as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "unregister":
-            BENCH.unregister(host_id, int(body.get("id", 0)))
+            try:
+                BENCH.unregister(host_id, int(body.get("id", 0)))
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "id must be an integer"}, 400)
             return self._json({"ok": True})
         if action == "clear_queue":
             BENCH.clear_queue(host_id)
@@ -389,7 +658,12 @@ class Handler(BaseHTTPRequestHandler):
             BENCH.clear_results(host_id)
             return self._json({"ok": True})
         if action == "run":
-            ok, err = BENCH.start([host_id])
+            ids = body.get("exp_ids")
+            if ids is not None and (not isinstance(ids, list)
+                                    or any(not isinstance(value, int) for value in ids)):
+                return self._json({"ok": False, "error": "exp_ids must be an integer array"}, 400)
+            with _HOST_MUTATION_LEASE:
+                ok, err = BENCH.start([host_id], ids if isinstance(ids, list) else None)
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         return self._json({"ok": False, "error": "unknown action"}, 400)
 
@@ -398,11 +672,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_page()
         if self.path == "/stream":
             return self._serve_stream()
+        if self.path.split("?", 1)[0] == "/api/catalog":
+            return self._serve_catalog()
         if self.path.startswith("/benchmark/export"):
             return self._serve_export()
         if self.path.startswith("/logs"):
             return self._serve_logs()
-        if self.path.startswith("/js/") or self.path.startswith("/css/"):
+        if (self.path.startswith("/js/") or self.path.startswith("/css/")
+                or self.path.startswith("/vendor/")):
             return self._serve_static(self.path)
         self.send_error(404)
 
@@ -419,10 +696,13 @@ class Handler(BaseHTTPRequestHandler):
         """
         rel = path.lstrip("/").split("?", 1)[0]
         target = (WEB_DIR / rel).resolve()
-        if not str(target).startswith(str(WEB_DIR.resolve()) + "/") or not target.is_file():
+        if not _path_is_within(WEB_DIR.resolve(), target):
             self.send_error(404)
             return
-        ctype = "application/javascript" if target.suffix == ".js" else "text/css"
+        if not target.is_file() or target.suffix.lower() not in (".js", ".css", ".txt"):
+            self.send_error(404)
+            return
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         body = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -432,6 +712,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_catalog(self):
+        """Publish the versioned repo catalog without making the browser duplicate it."""
+        try:
+            catalog = load_catalog()
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return self._json({"ok": False, "error": f"catalog is invalid: {exc}"}, 500)
+        return self._json({"ok": True, **catalog})
 
     def _serve_logs(self):
         """The app's journal on one device, on demand.
@@ -467,15 +755,22 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_export(self):
         from urllib.parse import parse_qs, urlparse
         q = parse_qs(urlparse(self.path).query)
-        host_id = int(q["host_id"][0]) if q.get("host_id") else None
-        if (q.get("fmt") or ["csv"])[0] == "json":
-            body = json.dumps([r for r in BENCH.results
-                               if host_id is None or r["host_id"] == host_id],
-                              indent=1).encode()
+        try:
+            host_id = int(q["host_id"][0]) if q.get("host_id") else None
+        except (TypeError, ValueError):
+            return self._json({"ok": False, "error": "host_id must be an integer"}, 400)
+        fmt = (q.get("fmt") or ["csv"])[0]
+        if fmt == "bundle":
+            body = BENCH.result_bundle(host_id)
+            ctype, ext = "application/zip", "zip"
+        elif fmt == "json":
+            body = (json.dumps(BENCH.export_rows(host_id), indent=1) + "\n").encode()
             ctype, ext = "application/json", "json"
-        else:
+        elif fmt == "csv":
             body = BENCH.csv(host_id).encode()
             ctype, ext = "text/csv", "csv"
+        else:
+            return self._json({"ok": False, "error": "fmt must be csv, json, or bundle"}, 400)
         name = f"determinism-lab-benchmark{'-host' + str(host_id) if host_id else ''}.{ext}"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -493,6 +788,7 @@ class Handler(BaseHTTPRequestHandler):
         stamp = time.strftime("%H:%M:%S",
                               time.localtime((WEB_DIR / "index.html").stat().st_mtime))
         body = body.replace(b"__BUILD_STAMP__", f"{stamp}·{len(body) // 1024}k".encode())
+        body = body.replace(b"__SESSION_TOKEN__", SESSION_TOKEN.encode())
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         # This file changes constantly during development and the browser has no way to know.
@@ -500,27 +796,53 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
+                         "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def _serve_stream(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
         try:
-            while True:
-                self.wfile.write(f"data: {json.dumps(snapshot())}\n\n".encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+        except OSError:
+            return
+        while True:
+            # Keep snapshot/JSON construction outside the disconnect handler. A serialization bug
+            # is a server defect and must remain visible; only socket writes are expected to fail
+            # when a browser closes an SSE connection (ConnectionAbortedError on Windows).
+            payload = f"data: {json.dumps(snapshot())}\n\n".encode()
+            try:
+                self.wfile.write(payload)
                 self.wfile.flush()
-                time.sleep(1 / 15)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            except OSError:
+                return
+            time.sleep(1 / 15)
 
 
 def main():
+    # Fail before spawning SSH workers or serving a page. A dangling descriptor reference would
+    # otherwise hide controls or label metrics incorrectly while the UI still looked healthy.
+    load_catalog()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--http-port", type=int, default=8000)
+    ap.add_argument("--http-port", type=_parse_port_arg, default=8000)
+    ap.add_argument("--registry", type=Path,
+                    help="controller registry path (forwarded by labctl)")
+    ap.add_argument("--ssh-config", type=Path,
+                    help="OpenSSH config file used by every dashboard target operation")
+    ap.add_argument("--identity", type=Path,
+                    help="OpenSSH identity file used by every dashboard target operation")
+    ap.add_argument("--ssh-port", type=_parse_port_arg,
+                    help="OpenSSH target port used by every dashboard operation")
+    ap.add_argument("--proxy-jump", type=control.validate_ssh_target,
+                    help="OpenSSH jump target used by every dashboard operation")
     # WHICH MACHINES: the registry, unless you say otherwise.
     #
     # This used to default to "1,2,3" -- three ids hardcoded on a command line, which meant the
@@ -530,17 +852,25 @@ def main():
     #
     # --hosts survives as a FILTER, for watching a subset without removing the rest -- useful when
     # one box is being rebuilt, or when you deliberately want one bridge host at a time.
-    ap.add_argument("--hosts", default="",
+    ap.add_argument("--hosts", type=_parse_hosts_arg, default=None,
                     help="comma host_ids to pull (default: every host in the registry)")
     args = ap.parse_args()
+    if args.registry is not None:
+        platform_profile.REGISTRY_PATH = args.registry.resolve()
+    control.configure_ssh(
+        config_file=args.ssh_config.resolve() if args.ssh_config is not None else None,
+        identity_file=args.identity.resolve() if args.identity is not None else None,
+        port=args.ssh_port,
+        proxy_jump=args.proxy_jump,
+    )
     registry_ids = sorted(platform_profile.profiles())
-    if args.hosts.strip():
-        wanted = [int(x) for x in args.hosts.split(",") if x.strip()]
+    if args.hosts is not None:
+        wanted = args.hosts
         unknown = [h for h in wanted if h not in registry_ids]
         if unknown:
-            print(f"[dashboard] --hosts names {unknown}, which are not in the registry "
-                  f"({platform_profile.REGISTRY_PATH}). Known: {registry_ids}")
-            return
+            ap.error(
+                f"--hosts names {unknown}, which are not in the registry "
+                f"({platform_profile.REGISTRY_PATH}). Known: {registry_ids}")
     else:
         wanted = registry_ids
     if not wanted:
@@ -551,13 +881,13 @@ def main():
     # registered rather than on whether it is: a host added by a dashboard running older code, or
     # written into the registry by hand, was never picked up, and since `reachable` comes from a
     # poll only a worker performs, it read "unreachable" indefinitely with nothing to say why.
-    only = set(wanted) if args.hosts.strip() else None
+    only = set(wanted) if args.hosts is not None else None
     for hid in wanted:
         collector.ensure_watched(hid)
     threading.Thread(target=collector.watch_registry, args=(only,), daemon=True).start()
     named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
     print(f"[dashboard] pulling {named or '(none)'} via ssh tail"
-          f"{'' if args.hosts.strip() else ' (all hosts in the registry)'}")
+          f"{'' if args.hosts is not None else ' (all hosts in the registry)'}")
     print(f"[dashboard] open http://localhost:{args.http_port}")
     ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler).serve_forever()
 

@@ -4,8 +4,9 @@
  *     capture (CaptureSource) -> PrepStampOp (tf) -> critical kernel -> InstrumentationOp (t2)
  *
  * with an optional Depth Anything branch contending for the same GPU and optional Holoviz
- * viewers adding graphics load. critical_path_distributed runs the SAME pipeline split across
- * processes; both report the same four spans, which is what makes the two topologies comparable.
+ * viewers adding graphics load. critical_path_distributed runs the same critical pipeline split
+ * across processes. Both report the same t1->t2 Critical Host Path contract and asynchronous
+ * component diagnostics. Their AI entry boundaries differ, so AI is qualified per topology.
  *
  * The name is the thing being measured: a latency-critical sensor-to-compute path. It was
  * `critical_under_load` until 2026-07-29, which described only the optional --load mode and so
@@ -25,9 +26,11 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // HSB/IMX274 BRING-UP only (T7000/Mini) -- enumeration, the PTP registers and the sensor itself.
 // Absent on the DGX Spark build (HAVE_HOLOLINK off). The receiver and CSI-converter headers that
@@ -57,6 +60,7 @@
 #include "common/metrics_wire.hpp"
 #include "common/platform_probe.hpp"
 #include "common/run_sidecar.hpp"
+#include "common/synthetic_contract.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
@@ -101,7 +105,7 @@ std::shared_ptr<holoscan::Operator> make_critical_op(
  * the webcam. They were not two designs, they were one design copied -- and the copy is where the
  * defects lived, because a fix applied to one was not applied to the other. The webcam path spent
  * months with no PrepStampOp and no AiLatencyChannel purely because those were added HERE, so on
- * the Spark the Frame Preparation and AI Workload charts were blank while every other host filled
+ * the Spark the preparation-enqueue and AI accepted-work charts were blank while every other host filled
  * them in.
  *
  * The fork existed for exactly one reason: this class dereferenced `camera_` for frame geometry
@@ -140,8 +144,8 @@ public:
             condition = make_condition<BooleanCondition>("ok", true);
         }
 
-        // K3: green-context SM partitions. Pools are null when K3 is off/unsupported, in which
-        // case these ArgLists stay empty and every operator keeps its default stream. When
+        // K3: green-context SM partitions. Pools are null only when K3 is off; a requested but
+        // unsupported/unrealizable partition fails before recording. When
         // active, the critical kernel is bound to the critical partition and the load branch to
         // the load partition, so the antagonist physically cannot occupy the critical SMs.
         auto gc = determinism_lab::make_green_context_pools(*this, knobs_);
@@ -203,23 +207,20 @@ public:
         auto critical_op = make_critical_op(*this, workload_, crit_stream);
 
         const int64_t record_capacity = frame_limit_ ? frame_limit_ : 4096;
-        // Shared AI-latency channel: the AI branch publishes into it and InstrumentationOp
-        // reads it. Not metadata, because the AI branch runs with metadata disabled by design.
+        // Shared only by the AI branch's entry/exit stamps. AI timing is written to its own
+        // stream; it is asynchronous to critical completion and must never be copied into an
+        // unrelated critical record as an unkeyed "latest" value.
         auto ai_channel = make_resource<determinism_lab::AiLatencyChannel>("ai_channel");
         auto instrumentation_operator = make_operator<determinism_lab::InstrumentationOp>(
             "instrumentation", Arg("record_capacity", record_capacity),
             Arg("print_every", int64_t { 60 }), Arg("metrics_file", metrics_.metrics_file),
-            Arg("result_sync", metrics_.result_sync), Arg("ai_channel", ai_channel));
+            Arg("result_sync", metrics_.result_sync));
 
-        // FRAME PREPARATION, now measured as its own span. Optical-black correction and
-        // demosaic are ISP/ingestion work: every camera application pays them and none of them
-        // are application logic. Putting them on the measured path -- and marking the boundary
-        // with PrepStampOp (tf) -- means "critical compute" finally means just the application
-        // kernel, and the kernel operates on a real RGB image instead of raw CFA data.
-        //
-        // Cost: the headline t1->t2 number gets split, and the prep half is not small. That is
-        // the honest trade: a representative pipeline with a visible ingestion cost, rather than
-        // a flattering number that quietly excluded work every real system does.
+        // FRAME PREPARATION stays on the measured t1->t2 host path. PrepStampOp marks the host
+        // handoff after asynchronous work is enqueued; it does not prove demosaic completion.
+        // Therefore t1->tf and tf->t2 are diagnostic components (the latter may contain pending
+        // preparation plus the kernel), while their complete t1->t2 path is the comparison and
+        // deadline measurement.
         // Frame geometry comes from the SOURCE, not the camera. The camera pointer only exists on
         // the sensor-bridge path, and depending on it here is what forced a second application
         // class for the webcam. Asking the source keeps these branches front-end agnostic.
@@ -261,7 +262,7 @@ public:
             add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation_operator, { { "output", "input" } });
         } else {
-            // "off": measure the bare pipeline with no critical compute at all.
+            // "off": measure the bare critical host path with no selected workload operator.
             add_flow(prep_stamp, instrumentation_operator, { { "output", "input" } });
         }
 
@@ -384,16 +385,25 @@ public:
         add_flow(ai_stamp, wl.entry, { { "output", wl.entry_port } });
 
         // AiBenchmarkOp consumes the inference output, syncs the stream and publishes the AI
-        // branch's end-to-end latency (the fourth measurement) before dropping it. It is created
+        // branch's topology-local accepted-work latency before dropping it. It is created
         // UNCONDITIONALLY: it used to live in the else-branch below, so enabling --show-depth
         // removed it from the graph entirely and nothing closed the ai_ns span -- the AI Workload
         // chart went blank on every machine the moment the depth viewer was turned on.
         // With the viewer on it simply becomes a second consumer of the same output, which is
         // what critical_path_distributed's ai role already does, and which keeps the measurement point
         // identical either way (terminal consumer, same stream sync, both cases).
-        auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>(
-            "ai_benchmark", Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }));
+        const std::string ai_metrics_file = metrics_.metrics_dir.empty()
+            ? std::string {}
+            : metrics_.metrics_dir + "/ai_host" + std::to_string(metrics_.host_id) + ".bin";
+        auto ai_bench = make_operator<determinism_lab::AiBenchmarkOp>("ai_benchmark",
+            Arg("channel", ai_channel), Arg("print_every", int64_t { 300 }),
+            Arg("metrics_file", ai_metrics_file));
         ai_bench->enable_metadata(false);
+        // K2 owns the complete non-graphics AI branch, including both measurement endpoints.
+        // Leaving these two on shared scheduler workers would make the sidecar's load-core claim
+        // only partially true and allow stamp/finish dispatch jitter into the AI duration.
+        load_ops.push_back(std::static_pointer_cast<Operator>(ai_stamp));
+        load_ops.push_back(std::static_pointer_cast<Operator>(ai_bench));
         add_flow(wl.result, ai_bench, { { wl.result_port, "input" } });
 
         if (show_depth_) {
@@ -441,6 +451,75 @@ private:
 // APPLICATION no longer sits inside this guard, though, which is the point: what needs hololink
 // is now the bring-up, not the graph.
 #ifdef HAVE_HOLOLINK
+struct InstrumentFileCloser {
+    void operator()(std::FILE* file) const noexcept
+    {
+        if (file != nullptr) {
+            std::fclose(file);
+        }
+    }
+};
+
+using InstrumentFile = std::unique_ptr<std::FILE, InstrumentFileCloser>;
+
+InstrumentFile open_instrument_file(
+    const std::string& label, const std::string& path, const char* header)
+{
+    InstrumentFile file(std::fopen(path.c_str(), "a"));
+    if (!file) {
+        throw std::runtime_error(label + ": cannot open " + path);
+    }
+    if (std::fseek(file.get(), 0, SEEK_END) != 0) {
+        throw std::runtime_error(label + ": cannot seek " + path);
+    }
+    const long size = std::ftell(file.get());
+    if (size < 0) {
+        throw std::runtime_error(label + ": cannot inspect " + path);
+    }
+    if (size == 0 && std::fprintf(file.get(), "%s\n", header) < 0) {
+        throw std::runtime_error(label + ": cannot write header to " + path);
+    }
+    if (std::fflush(file.get()) != 0) {
+        throw std::runtime_error(label + ": cannot flush " + path);
+    }
+    return file;
+}
+
+// Own every optional instrument thread. Destruction sets the shared stop signal and joins before
+// BridgeSession is destroyed, including exception paths during graph construction or run().
+class InstrumentThreads {
+public:
+    InstrumentThreads()
+        : stop_(std::make_shared<std::atomic<bool>>(false))
+    {
+        threads_.reserve(2);
+    }
+
+    InstrumentThreads(const InstrumentThreads&) = delete;
+    InstrumentThreads& operator=(const InstrumentThreads&) = delete;
+
+    ~InstrumentThreads() { stop_and_join(); }
+
+    std::shared_ptr<std::atomic<bool>> stop_signal() const { return stop_; }
+
+    void add(std::thread thread) { threads_.push_back(std::move(thread)); }
+
+    void stop_and_join() noexcept
+    {
+        stop_->store(true, std::memory_order_relaxed);
+        for (auto& thread : threads_) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        threads_.clear();
+    }
+
+private:
+    std::shared_ptr<std::atomic<bool>> stop_;
+    std::vector<std::thread> threads_;
+};
+
 // ptp_synchronize() only waits for FPGA_PTP_SYNC_STAT (sync messages seen);
 // after hololink->reset() the FPGA PTP servo still needs tens of seconds to
 // pull its clock onto the master. Poll the offset-from-master register until
@@ -467,19 +546,11 @@ private:
  * the measured path, and an unrequested extra transaction per second is exactly the kind of thing
  * that would quietly widen a tail and be blamed on something else.
  */
-void start_ptp_monitor(const std::shared_ptr<hololink::Hololink>& hololink,
+std::thread start_ptp_monitor(const std::shared_ptr<hololink::Hololink>& hololink,
     const std::string& path, std::shared_ptr<std::atomic<bool>> stop)
 {
-    std::thread([hololink, path, stop] {
-        std::FILE* f = std::fopen(path.c_str(), "a");
-        if (!f) {
-            std::cerr << "ptp-monitor: cannot open " << path << std::endl;
-            return;
-        }
-        // Header only for a fresh file, so repeated runs append into one continuous timeline.
-        if (std::ftell(f) == 0) {
-            std::fprintf(f, "host_unix_ns,ofm_ns\n");
-        }
+    auto file = open_instrument_file("ptp-monitor", path, "host_unix_ns,ofm_ns");
+    return std::thread([hololink, stop, file = std::move(file)] {
         while (!stop->load(std::memory_order_relaxed)) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
@@ -497,49 +568,44 @@ void start_ptp_monitor(const std::shared_ptr<hololink::Hololink>& hololink,
             try {
                 const int32_t ofm
                     = static_cast<int32_t>(hololink->read_uint32(hololink::FPGA_PTP_OFM));
-                std::fprintf(f, "%lld,%d\n", static_cast<long long>(now_ns), ofm);
-                std::fflush(f);
+                std::fprintf(file.get(), "%lld,%d\n", static_cast<long long>(now_ns), ofm);
+                std::fflush(file.get());
             } catch (const std::exception& e) {
-                std::fprintf(f, "%lld,NaN\n", static_cast<long long>(now_ns));
-                std::fflush(f);
+                std::fprintf(file.get(), "%lld,NaN\n", static_cast<long long>(now_ns));
+                std::fflush(file.get());
                 std::cerr << "ptp-monitor: read failed (" << e.what() << "); continuing"
                           << std::endl;
             }
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
-        std::fclose(f);
-    }).detach();
+    });
 }
 
 /*
- * Measure TRUE end-to-end latency by changing something at the sensor and finding out which frame
- * the change arrives in. The software equivalent of waving a hand in front of the lens.
+ * Estimate an independent physical-response bound by changing something at the sensor and finding
+ * the first frame whose pixels clearly respond. This is the software equivalent of waving a hand
+ * in front of the lens, automated and repeatable.
  *
- * This exists because the whole photon->memory question reduces to one thing that timestamps
- * cannot answer: are the frames actually late, or is only the label on them late? A stamp can lie.
- * The arrival of a real change in the PIXELS cannot.
+ * The host-time delay from gain write to detected image change can distinguish prompt response
+ * from gross multi-frame buffering without relying on the HSB t0 stamp. It is not exact
+ * photon-to-memory latency: register actuation, exposure scheduling, threshold detection,
+ * transport, and the host receiver observation are all inside the bound.
  *
  * Step the digital gain at a known host time and watch roi_mean, which InstrumentationOp already
  * records for every frame. Then:
  *
- *     change appears ~1-3 frames later (under ~50 ms)   -> frames are ON TIME, the stamp is wrong
- *     change appears ~40 frames later  (~700 ms)        -> frames really ARE that late
+ *     change appears ~1-3 frames later   -> gross hundreds-of-ms buffering is inconsistent
+ *     change appears ~40 frames later    -> investigate buffering and sensor actuation
  *
- * A 40x separation needs no statistics to read, and it settles the question without inspecting the
- * board or trusting any timestamp -- including the ones under suspicion.
+ * A large separation is diagnostically useful, but the analysis deliberately reports a response
+ * bound rather than assigning the delay to a particular physical segment.
  */
-void start_latency_probe(const std::shared_ptr<hololink::sensors::NativeImx274Sensor>& camera,
+std::thread start_latency_probe(
+    const std::shared_ptr<hololink::sensors::NativeImx274Sensor>& camera,
     const std::string& path, std::shared_ptr<std::atomic<bool>> stop)
 {
-    std::thread([camera, path, stop] {
-        std::FILE* f = std::fopen(path.c_str(), "a");
-        if (!f) {
-            std::cerr << "latency-probe: cannot open " << path << std::endl;
-            return;
-        }
-        if (std::ftell(f) == 0) {
-            std::fprintf(f, "host_unix_ns,gain\n");
-        }
+    auto file = open_instrument_file("latency-probe", path, "host_unix_ns,gain");
+    return std::thread([camera, stop, file = std::move(file)] {
         // 4 is the value the app sets at startup; 8 is one stop brighter, which moves roi_mean far
         // enough to find unambiguously without saturating the sensor.
         const int gains[2] = { 4, 8 };
@@ -557,13 +623,19 @@ void start_latency_probe(const std::shared_ptr<hololink::sensors::NativeImx274Se
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             const int64_t now_ns = int64_t(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
-            camera->set_digital_gain_reg(gains[i]);
-            std::fprintf(f, "%lld,%d\n", static_cast<long long>(now_ns), gains[i]);
-            std::fflush(f);
-            std::cout << "latency-probe: gain -> " << gains[i] << std::endl;
+            try {
+                camera->set_digital_gain_reg(gains[i]);
+                std::fprintf(file.get(), "%lld,%d\n", static_cast<long long>(now_ns), gains[i]);
+                std::fflush(file.get());
+                std::cout << "latency-probe: gain -> " << gains[i] << std::endl;
+            } catch (const std::exception& e) {
+                // Like the PTP sampler, this diagnostic must never terminate the benchmark when
+                // the bridge control channel is momentarily busy.
+                std::cerr << "latency-probe: sensor update failed (" << e.what()
+                          << "); continuing" << std::endl;
+            }
         }
-        std::fclose(f);
-    }).detach();
+    });
 }
 
 #endif // HAVE_HOLOLINK
@@ -605,6 +677,8 @@ int main(int argc, char** argv)
     try {
         determinism_lab::CaptureConfig probe;
         probe.transport = o.transport;
+        probe.ibv_name = o.ibv_name;
+        probe.ibv_port = o.ibv_port;
         // The synthetic source VALIDATES its transport name in its constructor, so the probe has
         // to carry it: otherwise a typo in --sim-transport would pass here against the default and
         // then fail at graph activation, after the sidecar had already claimed the run was fine.
@@ -614,7 +688,18 @@ int main(int argc, char** argv)
         std::cerr << "capture: " << e.what() << std::endl;
         return EXIT_FAILURE;
     }
-    o.metrics.gpu_target = determinism_lab::gpu_target_code();
+    const determinism_lab::GpuIdentity gpu_identity = determinism_lab::probe_gpu_identity();
+    o.metrics.gpu_target = gpu_identity.target;
+    const int64_t expected_gpu = o.metrics.expected_gpu_target == "igpu"
+        ? determinism_lab::kGpuIntegrated
+        : o.metrics.expected_gpu_target == "dgpu" ? determinism_lab::kGpuDiscrete
+                                                     : determinism_lab::kGpuUnknown;
+    if (o.metrics.gpu_target == determinism_lab::kGpuUnknown
+        || (expected_gpu != determinism_lab::kGpuUnknown && o.metrics.gpu_target != expected_gpu)) {
+        std::cerr << "GPU probe did not match --gpu-target=" << o.metrics.expected_gpu_target
+                  << "; refusing to label the run with a guessed device class" << std::endl;
+        return EXIT_FAILURE;
+    }
     // Reflect load state into the knobs bitmask so the dashboard annotates it (b0=load).
     if (o.enable_load) {
         o.metrics.knobs |= determinism_lab::kKnobLoad;
@@ -628,20 +713,18 @@ int main(int argc, char** argv)
     if (o.knob_k3) {
         o.metrics.knobs |= determinism_lab::kKnobK3;
     }
-    if (o.knob_k4) {
-        o.metrics.knobs |= determinism_lab::kKnobK4;
-    }
-
     // Assemble the runtime knob configuration for Stage E. dev_id 0 because CUDA_VISIBLE_DEVICES
-    // already selects the target GPU. have_rt_kernel gates K1 (RT) to a no-op on non-RT hosts.
+    // already selects the target GPU. A requested K1/K3 must validate before a sidecar is written.
     determinism_lab::KnobConfig knobs;
     knobs.k1_rt = o.knob_k1;
     knobs.k2_threads = o.knob_k2;
     knobs.k3_greenctx = o.knob_k3;
-    knobs.k4_resident = o.knob_k4;
     knobs.critical_core = o.critical_core;
     knobs.load_core = o.load_core;
     knobs.dispatcher_core = o.dispatcher_core;
+    knobs.use_critical_core = true;
+    knobs.use_load_core = o.enable_load;
+    knobs.use_dispatcher_core = true;
     knobs.critical_sms = o.critical_sms;
     knobs.load_sms = o.load_sms;
     knobs.dev_id = 0;
@@ -650,24 +733,15 @@ int main(int argc, char** argv)
         knobs.have_rt_kernel = (uname(&un) == 0)
             && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
     }
-    // Each run gets its own timestamped file (+ JSON sidecar with the config) so runs never mix;
-    // the Mac dashboard tails the newest. See dashboard/server/collector.py.
-    {
-        determinism_lab::RunDescription run;
-        run.host_id = o.metrics.host_id;
-        run.source = o.metrics.source;
-        run.gpu_target = o.metrics.gpu_target;
-        run.knobs = o.metrics.knobs;
-        run.load = o.enable_load;
-        run.show_camera = o.show_camera;
-        run.show_depth = o.show_depth;
-        run.distributed = false;
-        run.camera_mode = o.camera_mode_index;
-        run.frame_limit = o.frame_limit;
-        run.kernel = o.workload.kernel;
-        run.bodies = o.workload.bodies;
-        run.ai_input_size = o.workload.ai_input_size;
-        o.metrics.metrics_file = determinism_lab::write_run_sidecar(o.metrics.metrics_dir, run);
+    try {
+        determinism_lab::validate_knob_config(knobs);
+    } catch (const std::exception& e) {
+        std::cerr << "knobs: " << e.what() << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (o.validate_only) {
+        std::cout << "critical_path: configuration preflight passed" << std::endl;
+        return EXIT_SUCCESS;
     }
 
     try {
@@ -700,6 +774,9 @@ int main(int argc, char** argv)
         // that difference is about BRING-UP, not about the measurement graph, which is why it now
         // lives in main() instead of in a second application.
         const bool needs_bridge = (o.transport != "v4l2") && (o.transport != "sim");
+        bool ptp_locked = false;
+        bool ptp_warm_start = false;
+        int64_t ptp_offset_ns = 0;
         if (o.transport == "sim") {
             // Print the ACHIEVED geometry, not the requested one: --sim-bytes rounds up to a whole
             // row, so the two differ, and the number that reaches the wire is the one that belongs
@@ -727,7 +804,7 @@ int main(int argc, char** argv)
         // Outlives the application, which holds raw pointers into it through CaptureConfig. Null
         // on the webcam path, where there is no bridge to bring up.
         std::unique_ptr<determinism_lab::BridgeSession> bridge;
-        auto ptp_stop = std::make_shared<std::atomic<bool>>(false);
+        InstrumentThreads instruments;
 
         if (needs_bridge) {
             std::cout << "critical_path: hololink=" << o.hololink_ip << " ibv=" << o.ibv_name
@@ -752,6 +829,9 @@ int main(int argc, char** argv)
             bridge_opts.analog_gain = o.analog_gain;
             bridge_opts.digital_gain = o.digital_gain;
             bridge = determinism_lab::bring_up_bridge(bridge_opts);
+            ptp_locked = bridge->ptp_locked();
+            ptp_warm_start = bridge->warm_start();
+            ptp_offset_ns = bridge->ptp_offset_ns();
 
             capture_cfg.cuda_context = bridge->cuda_context();
             capture_cfg.cuda_device_ordinal = bridge->cuda_device_ordinal();
@@ -760,6 +840,102 @@ int main(int argc, char** argv)
         }
 #endif // HAVE_HOLOLINK
 
+        // Build the effective manifest from the same fully populated CaptureConfig compose() will
+        // use. HSB geometry is only authoritative after bridge bring-up configured the camera.
+        auto manifest_source = determinism_lab::make_capture_source(capture_cfg);
+        const int64_t effective_source_code = manifest_source->source_code();
+        if (effective_source_code != o.metrics.source) {
+            throw std::runtime_error("capture selection changed during startup; refusing to write "
+                                     "an ambiguous run sidecar");
+        }
+        const int effective_width = manifest_source->frame_width();
+        const int effective_height = manifest_source->frame_height();
+        if (effective_width <= 0 || effective_height <= 0) {
+            throw std::runtime_error("capture source did not report valid effective geometry");
+        }
+
+        const std::string effective_source
+            = determinism_lab::source_family_name(effective_source_code);
+        const std::string effective_transport
+            = determinism_lab::source_transport_name(effective_source_code);
+        if (effective_source == "unknown" || effective_transport == "unknown") {
+            throw std::runtime_error("capture source returned an unknown source code");
+        }
+        const double effective_fps = effective_source == "sim" ? o.sim_fps
+            : effective_source == "v4l2"                       ? o.video_fps
+                                                                  : 60.0;
+
+        determinism_lab::RunDescription run;
+        run.application_id = "critical-path";
+        run.host_id = o.metrics.host_id;
+        run.device_uuid = o.metrics.device_uuid;
+        run.source = effective_source_code;
+        run.gpu_target = o.metrics.gpu_target;
+        run.knobs = o.metrics.knobs;
+        run.load = o.enable_load;
+        run.show_camera = o.show_camera;
+        run.show_depth = o.show_depth;
+        run.distributed = false;
+        run.camera_mode = o.camera_mode_index;
+        run.frame_limit = o.frame_limit;
+        run.kernel = o.workload.kernel;
+        run.bodies = o.workload.bodies;
+        run.ai_input_size = o.workload.ai_input_size;
+        run.topology = "single";
+        run.requested_source = o.source;
+        run.effective_source = effective_source;
+        run.transport = effective_transport;
+        run.sim_transport = effective_source == "sim" ? o.sim_transport : "";
+        run.video_format = effective_source == "v4l2" ? o.video_format : "";
+        run.width = effective_width;
+        run.height = effective_height;
+        run.fps = effective_fps;
+        run.deadline_ms = 1000.0 / effective_fps;
+        run.sim_chunk = effective_source == "sim"
+            ? determinism_lab::effective_sim_chunk_bytes(o.sim_transport,
+                  static_cast<int64_t>(effective_width) * effective_height * 4, o.sim_chunk)
+            : 0;
+        run.pattern_enabled = effective_source == "hsb" && o.pattern_set;
+        run.pattern = o.pattern;
+        run.exposure = effective_source == "hsb" ? o.exposure : -1;
+        run.analog_gain = effective_source == "hsb" ? o.analog_gain : -1;
+        run.digital_gain = effective_source == "hsb" ? o.digital_gain : -1;
+        run.ptp_locked = ptp_locked;
+        run.ptp_warm_start = ptp_warm_start;
+        run.ptp_offset_ns = ptp_offset_ns;
+        run.dynamic_input_dims = o.workload.dynamic_input_dims;
+        run.result_sync = o.metrics.result_sync;
+        run.scheduler = o.scheduler_mode;
+        run.workers = o.scheduler_workers;
+        run.knobs_requested = (o.knob_k1 ? "k1" : "")
+            + std::string(o.knob_k1 && (o.knob_k2 || o.knob_k3) ? "," : "")
+            + (o.knob_k2 ? "k2" : "")
+            + std::string(o.knob_k2 && o.knob_k3 ? "," : "") + (o.knob_k3 ? "k3" : "");
+        run.knobs_effective = o.metrics.knobs;
+        run.critical_sms = o.knob_k3 ? knobs.critical_sms : 0;
+        run.load_sms = o.knob_k3 ? knobs.load_sms : 0;
+        run.cuda_mps_requested = o.cuda_mps_requested;
+        run.cuda_mps_active = o.cuda_mps_active;
+        run.engine_path = o.enable_load ? o.engine_path : "";
+        run.engine_sha256 = o.enable_load ? o.engine_sha256 : "";
+        run.ai_model = o.enable_load ? o.ai_model : "";
+        run.git_revision = o.git_revision;
+        run.git_dirty = o.git_dirty;
+        run.deployment_manifest_sha256 = o.deployment_manifest_sha256;
+        run.binary_sha256 = o.binary_sha256;
+        run.image_id = o.image_id;
+        run.gpu_uuid = gpu_identity.uuid;
+        run.gpu_name = gpu_identity.name;
+        run.cuda_driver_version = gpu_identity.driver_version;
+        {
+            struct utsname manifest_un {};
+            run.kernel_release
+                = uname(&manifest_un) == 0 ? manifest_un.release : std::string("unknown");
+        }
+        const auto prepared_sidecar
+            = determinism_lab::prepare_run_sidecar(o.metrics.metrics_dir, run);
+        o.metrics.metrics_file = prepared_sidecar.metrics_file;
+
         // ---- 4. APP CONSTRUCTION -------------------------------------------------------------
         auto application = holoscan::make_application<CriticalUnderLoadApp>(capture_cfg,
             o.frame_limit, o.enable_load, o.engine_path, o.metrics, o.show_camera, o.show_depth,
@@ -767,29 +943,34 @@ int main(int argc, char** argv)
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
         determinism_lab::configure_scheduler(*application, o.scheduler_mode, o.scheduler_workers);
-        // K1 (must precede run(), which activates the graph + reads the dispatcher env). No-op
-        // unless k1 is on; RT auto-degrades on a non-RT kernel such as the Spark's.
+        // K1 (must precede run(), which activates the graph + reads the dispatcher env). K1 has
+        // already been rejected if this is not a PREEMPT_RT host.
         determinism_lab::apply_dispatcher_env(knobs);
         determinism_lab::apply_pm_qos(knobs);
+        // Compose builds the requested K1/K2 thread-pool resources. Publish provenance only after
+        // that succeeds; run() sees the graph is already composed and proceeds to activation.
+        application->compose_graph();
+        determinism_lab::publish_run_sidecar(prepared_sidecar);
 
 #ifdef HAVE_HOLOLINK
-        // Optional instruments, started AFTER PTP settles (or after a warm restart declines to
-        // wait), so the first sample is the state the run actually begins in -- which is itself
-        // the interesting number on a warm restart, where nothing re-checked the clock at all.
+        // Optional instruments start only after cold or warm PTP qualification. Their files are
+        // opened synchronously, so a requested instrument that cannot record aborts before run().
         if (bridge) {
             if (o.ptp_monitor) {
                 const std::string ptp_csv = o.metrics.metrics_dir + "/ptp_host"
                     + std::to_string(o.metrics.host_id) + ".csv";
                 std::cout << "ptp-monitor: sampling FPGA offset-from-master 1 Hz -> " << ptp_csv
                           << std::endl;
-                start_ptp_monitor(bridge->hololink(), ptp_csv, ptp_stop);
+                instruments.add(start_ptp_monitor(
+                    bridge->hololink(), ptp_csv, instruments.stop_signal()));
             }
             if (o.latency_probe) {
                 const std::string probe_csv = o.metrics.metrics_dir + "/probe_host"
                     + std::to_string(o.metrics.host_id) + ".csv";
                 std::cout << "latency-probe: stepping digital gain every 20 s -> " << probe_csv
                           << std::endl;
-                start_latency_probe(bridge->camera_shared(), probe_csv, ptp_stop);
+                instruments.add(start_latency_probe(
+                    bridge->camera_shared(), probe_csv, instruments.stop_signal()));
             }
         }
 #endif // HAVE_HOLOLINK
@@ -800,14 +981,14 @@ int main(int argc, char** argv)
 #ifdef HAVE_HOLOLINK
         // Stop the instrument threads before the session goes away underneath them. The bridge
         // itself (Hololink session + CUDA primary context) is released by ~BridgeSession.
-        ptp_stop->store(true, std::memory_order_relaxed);
+        instruments.stop_and_join();
         if (bridge) {
             bridge->stop();
         }
 #endif // HAVE_HOLOLINK
-    } catch (std::exception& e) {
-        std::cout << e.what() << std::endl;
-        return -1;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return EXIT_FAILURE;
     }
 
     return 0;

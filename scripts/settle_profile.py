@@ -10,10 +10,10 @@ warmup into the result; discard too much and you pay for it on every experiment 
 The dashboard has long used 3 s, on the reasoning that steady state arrives within ~1 s. That is
 plausible for CUDA/TensorRT init and almost certainly wrong for clock ramp, which settles over
 tens of seconds. Rather than argue about it, this measures it: bucket a long run by elapsed time
-and watch each span's median until it stops moving.
+and watch the comparison host path and asynchronous diagnostics until they stop moving.
 
 Usage:
-    ./settle_profile.py <ssh-alias> [--bucket 10] [--stable-pct 2] [--stable-buckets 3]
+    ./settle_profile.py <ssh-alias> [--bucket 10] [--mads 3]
 
 Reads the newest run file on that host, so start a representative run first -- ideally the
 configuration you actually benchmark, since a lightly-loaded pipeline settles faster than a
@@ -22,41 +22,47 @@ loaded one and would give you a reassuring but useless answer.
 
 import argparse
 import base64
+import json
 import pathlib
 import subprocess
 import sys
 from statistics import median
 
-# Import the ONE definition of the record layout rather than mirroring it.
-#
-# This block used to declare a 56-byte v2 record -- and RECORD_SIZE = 56 as a literal, so even
-# the length could not track the struct. (The `.replace("q", "q")` it carried was a no-op, which
-# is its own small warning about how much attention this line was getting.) The wire has been v3
-# and 64 bytes for some time; a stale stride returns plausible nonsense rather than an error.
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "server"))
-from metrics_wire import RECORD, RECORD_SIZE  # noqa: E402
+from run_artifact import ArtifactError, decode_critical_records, validate_sidecar
 
-SPANS = ("transport", "prep", "compute", "ai")
+SPANS = ("host_path", "receiver_enqueue_diag", "enqueue_result_diag")
 
 
 def fetch(alias):
-    """Pull the whole newest run file. base64 so binary survives the ssh pipe."""
-    cmd = ("F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); "
-           "echo $F >&2; base64 < $F")
+    """Pull one complete run and its semantic sidecar; base64 protects both over SSH."""
+    cmd = (
+        "set -eu; F=$(ls -t ~/determinism-lab/results/run_*.bin | head -1); "
+        "S=${F%.bin}.json; printf 'labctl_path=%s\\n' \"$F\"; "
+        "printf 'labctl_sidecar='; base64 \"$S\" | tr -d '\\n'; echo; "
+        "printf 'labctl_run='; base64 \"$F\" | tr -d '\\n'; echo"
+    )
     p = subprocess.run(["ssh", "-o", "BatchMode=yes", alias, cmd],
                        capture_output=True, text=True, timeout=600)
     if p.returncode != 0:
         sys.exit(f"could not read a run file from {alias}: {p.stderr.strip()}")
-    print(f"run file: {p.stderr.strip()}")
-    return base64.b64decode(p.stdout)
+    fields = dict(line.partition("=")[::2] for line in p.stdout.splitlines() if "=" in line)
+    path = fields.get("labctl_path", "")
+    try:
+        sidecar = json.loads(base64.b64decode(fields["labctl_sidecar"], validate=True))
+        blob = base64.b64decode(fields["labctl_run"], validate=True)
+        validate_sidecar(sidecar, pathlib.PurePosixPath(path).stem, location=f"{alias}:{path}")
+    except (KeyError, ValueError, json.JSONDecodeError, ArtifactError) as exc:
+        sys.exit(f"could not validate the newest run artifact from {alias}: {exc}")
+    print(f"run file: {path}")
+    return blob, sidecar
 
 
 def parse(blob):
     """-> list of (elapsed_seconds, {span: ms}) in arrival order."""
     out = []
     t0_ref = None
-    for i in range(len(blob) // RECORD_SIZE):
-        _, t0, t1, tf, t2, ai, _aux, _tm = RECORD.unpack_from(blob, i * RECORD_SIZE)
+    records = decode_critical_records(blob, location="fetched settle-profile run")
+    for _, _t0, t1, tf, t2, _ai, _aux, _tm in records:
         if t1 <= 0:
             continue
         if t0_ref is None:
@@ -64,14 +70,12 @@ def parse(blob):
         spans = {}
         # Only record a span when its endpoints are actually stamped; a zero means "this
         # platform or configuration does not produce it", which is different from zero latency.
-        if t0 > 0 and t1 > t0:
-            spans["transport"] = (t1 - t0) / 1e6
+        if t2 > t1:
+            spans["host_path"] = (t2 - t1) / 1e6
         if tf > 0 and tf > t1:
-            spans["prep"] = (tf - t1) / 1e6
+            spans["receiver_enqueue_diag"] = (tf - t1) / 1e6
         if t2 > 0 and tf > 0 and t2 > tf:
-            spans["compute"] = (t2 - tf) / 1e6
-        if ai > 0:
-            spans["ai"] = ai / 1e6
+            spans["enqueue_result_diag"] = (t2 - tf) / 1e6
         out.append(((t1 - t0_ref) / 1e9, spans))
     return out
 
@@ -85,12 +89,21 @@ def main():
                     help="settled once a bucket median is within this many MADs of steady state")
     args = ap.parse_args()
 
-    samples = parse(fetch(args.alias))
+    try:
+        blob, sidecar = fetch(args.alias)
+        samples = parse(blob)
+    except ArtifactError as exc:
+        sys.exit(str(exc))
     if not samples:
         sys.exit("no usable records")
     duration = samples[-1][0]
     print(f"{len(samples)} records over {duration:.0f} s "
           f"({len(samples)/max(duration,1):.0f} fps)\n")
+    print(f"source={sidecar['effective_source']} topology={sidecar['topology']} "
+          f"result_sync={sidecar['result_sync']}")
+    if not sidecar["result_sync"]:
+        sys.exit("result_sync=false: this run cannot establish synchronized host-path settling")
+    print("host_path is the comparison metric; *_diag columns are experimental tf hand-offs.\n")
 
     # Bucket by elapsed time and take each span's median per bucket.
     nb = int(duration // args.bucket) + 1

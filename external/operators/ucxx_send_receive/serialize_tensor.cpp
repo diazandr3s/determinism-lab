@@ -17,9 +17,33 @@
 
 #include "serialize_tensor.hpp"
 
+#include <limits>
+
 namespace holoscan::ops::ucxx {
 
 namespace {
+
+uint64_t supportedPrimitiveSize(PrimitiveType type) {
+  switch (type) {
+    case PrimitiveType::kUnsigned8:
+    case PrimitiveType::kInt8: return 1;
+    case PrimitiveType::kUnsigned16:
+    case PrimitiveType::kInt16:
+    case PrimitiveType::kFloat16: return 2;
+    case PrimitiveType::kUnsigned32:
+    case PrimitiveType::kInt32:
+    case PrimitiveType::kFloat32: return 4;
+    case PrimitiveType::kUnsigned64:
+    case PrimitiveType::kInt64:
+    case PrimitiveType::kFloat64: return 8;
+    default: return 0;
+  }
+}
+
+bool invalidHeader(std::string* reason, const char* message) {
+  if (reason) { *reason = message; }
+  return false;
+}
 
 // Map DLDataType to nvidia::gxf::PrimitiveType
 PrimitiveType dlTypeToPrimitive(DLDataType dtype) {
@@ -62,17 +86,81 @@ MemoryStorageType dlDeviceToStorage(DLDevice device) {
 // Handles contiguous, padded, and permuted positive-stride layouts.
 // Header strides must be in bytes. Returns 0 if any dimension is non-positive.
 size_t computeMemorySpan(const TensorHeader& header) {
-  if (header.rank == 0) { return header.bytes_per_element; }
   if (header.rank > Shape::kMaxRank) { return 0; }
-  size_t span = 0;
+  if (header.storage_type != MemoryStorageType::kHost &&
+      header.storage_type != MemoryStorageType::kDevice) {
+    return 0;
+  }
+  const uint64_t primitive_size = supportedPrimitiveSize(header.element_type);
+  if (primitive_size == 0 || header.bytes_per_element != primitive_size) { return 0; }
+  size_t span = static_cast<size_t>(primitive_size);
   for (uint32_t i = 0; i < header.rank; ++i) {
     if (header.dims[i] <= 0) { return 0; }
-    span += static_cast<size_t>(header.dims[i] - 1) * header.strides[i];
+    if (header.strides[i] > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) { return 0; }
+    const size_t count = static_cast<size_t>(header.dims[i] - 1);
+    const size_t stride = static_cast<size_t>(header.strides[i]);
+    if (count != 0 && stride > (std::numeric_limits<size_t>::max() - span) / count) { return 0; }
+    span += count * stride;
   }
-  return span + header.bytes_per_element;
+  return span;
 }
 
 }  // namespace
+
+bool validateTensorHeader(const TensorHeader& header,
+                          size_t buffer_capacity,
+                          MemoryStorageType expected_storage,
+                          std::string* reason) {
+  if (header.rank > Shape::kMaxRank) {
+    return invalidHeader(reason, "rank exceeds Shape::kMaxRank");
+  }
+  if (header.storage_type != MemoryStorageType::kHost &&
+      header.storage_type != MemoryStorageType::kDevice) {
+    return invalidHeader(reason, "unsupported storage type");
+  }
+  if (header.storage_type != expected_storage) {
+    return invalidHeader(reason, "sender storage does not match receive_on_device");
+  }
+  const uint64_t primitive_size = supportedPrimitiveSize(header.element_type);
+  if (primitive_size == 0) {
+    return invalidHeader(reason, "unsupported primitive type");
+  }
+  if (header.bytes_per_element != primitive_size) {
+    return invalidHeader(reason, "bytes_per_element does not match primitive type");
+  }
+  if (buffer_capacity == 0) {
+    return invalidHeader(reason, "receive buffer has zero capacity");
+  }
+
+  // The farthest reachable element of a positive-stride view is the sum of
+  // (dimension - 1) * stride plus one element. Check every operation before performing it so a
+  // hostile header cannot wrap the span back into the configured receive buffer.
+  uint64_t span = primitive_size;
+  const uint64_t capacity = static_cast<uint64_t>(buffer_capacity);
+  for (uint32_t i = 0; i < header.rank; ++i) {
+    if (header.dims[i] <= 0) {
+      return invalidHeader(reason, "tensor dimensions must be positive");
+    }
+    // The wire field is unsigned for compatibility, but values above INT64_MAX represent a
+    // negative signed stride from a malformed/foreign sender and are not supported.
+    if (header.strides[i] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return invalidHeader(reason, "negative or unrepresentable stride");
+    }
+    const uint64_t count = static_cast<uint64_t>(header.dims[i] - 1);
+    if (count != 0 && header.strides[i] > (std::numeric_limits<uint64_t>::max() - span) / count) {
+      return invalidHeader(reason, "tensor memory span overflows uint64");
+    }
+    span += count * header.strides[i];
+    if (span > capacity) {
+      return invalidHeader(reason, "tensor memory span exceeds receive buffer");
+    }
+  }
+  if (span > capacity) {
+    return invalidHeader(reason, "tensor element exceeds receive buffer");
+  }
+  if (reason) { reason->clear(); }
+  return true;
+}
 
 TensorHeader buildTensorHeader(const nvidia::gxf::Tensor& tensor) {
   TensorHeader header{};

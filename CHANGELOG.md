@@ -4,6 +4,9 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 
 ## Unreleased
 
+- Treat the optional DMI product UUID as non-fatal when binding launches to target hardware, so
+  Arm devices without that sysfs field reach the explicit fingerprint check under `pipefail`.
+
 ### Added
 
 - Cross-platform, standard-library `labctl` lifecycle with dry-run/approval boundaries.

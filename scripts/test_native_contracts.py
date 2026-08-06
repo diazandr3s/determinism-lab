@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -623,6 +624,76 @@ def test_launcher_early_validation() -> None:
     require(invalid_mps.returncode == 2 and "MPS must be exactly 0 or 1" in invalid_mps.stderr,
             "launcher accepted an ambiguous MPS request")
 
+    # product_uuid is legitimately absent on Arm targets (including T7000).  A PATH-local cat
+    # lets this host-runnable test exercise the actual launcher without making identity paths
+    # configurable (which would weaken the target binding).
+    with tempfile.TemporaryDirectory(prefix="detlab-missing-dmi-") as temp:
+        temp_path = Path(temp)
+        fake_cat = temp_path / "cat"
+        known_machine_id = "0123456789abcdef0123456789abcdef"
+        fake_cat.write_text(
+            "#!/usr/bin/env bash\n"
+            "case \"${1:-}\" in\n"
+            f"  /etc/machine-id) printf '%s\\n' '{known_machine_id}' ;;\n"
+            "  /sys/class/dmi/id/product_uuid) exit 1 ;;\n"
+            "  *) exec /bin/cat \"$@\" ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        fake_cat.chmod(0o700)
+        expected_fingerprint = hashlib.sha256(
+            f"machine-id={known_machine_id}\nproduct-uuid=\n".encode()
+        ).hexdigest()
+        missing_dmi = subprocess.run(
+            ["bash", str(launcher), "start"],
+            env=dict(
+                os.environ,
+                HOME=temp,
+                PATH=f"{temp}{os.pathsep}{os.environ.get('PATH', '')}",
+                SOURCE="sim",
+                DEVICE_UUID="00000000-0000-0000-0000-000000000000",
+                TARGET_FINGERPRINT_SHA256=expected_fingerprint,
+            ),
+            text=True,
+            capture_output=True,
+        )
+        require(
+            missing_dmi.returncode != 0
+            and (
+                "lifecycle lock prerequisite is missing" in missing_dmi.stderr
+                or "deployment root is missing" in missing_dmi.stderr
+            )
+            and "target fingerprint mismatch" not in missing_dmi.stderr,
+            "a missing optional DMI UUID prevented the hardware fingerprint preflight: "
+            f"rc={missing_dmi.returncode}, stderr={missing_dmi.stderr!r}",
+        )
+        fake_cat.write_text(
+            "#!/usr/bin/env bash\n"
+            "case \"${1:-}\" in\n"
+            "  /etc/machine-id|/sys/class/dmi/id/product_uuid) exit 1 ;;\n"
+            "  *) exec /bin/cat \"$@\" ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        missing_machine_id = subprocess.run(
+            ["bash", str(launcher), "start"],
+            env=dict(
+                os.environ,
+                HOME=temp,
+                PATH=f"{temp}{os.pathsep}{os.environ.get('PATH', '')}",
+                SOURCE="sim",
+                DEVICE_UUID="00000000-0000-0000-0000-000000000000",
+                TARGET_FINGERPRINT_SHA256="0" * 64,
+            ),
+            text=True,
+            capture_output=True,
+        )
+        require(
+            missing_machine_id.returncode == 2
+            and "target machine-id is unavailable" in missing_machine_id.stderr,
+            "a missing mandatory machine-id bypassed the explicit fail-closed diagnostic",
+        )
+
     for protected in (
         ["--source", "roce"],
         ["--device-uuid=00000000-0000-0000-0000-000000000000"],
@@ -828,6 +899,11 @@ def test_static_fail_closed_contracts() -> None:
             "run provenance is published before requested graph resources are composed")
     require('set -Eeuo pipefail' in launcher and 'verify_unit_started' in launcher,
             "launcher does not propagate failures")
+    require("machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } "
+            "| tr -d '[:space:]')" in launcher
+            and "product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null "
+                "|| true; }" in launcher,
+            "optional hardware identity reads can abort silently under pipefail")
     stop_app = launcher[launcher.index("stop_app() {"):launcher.index("verify_unit_started() {")]
     require('systemctl show "$u" -p ActiveState --value' in stop_app
             and 'docker container ls -a --filter "name=^/${u}$"' in stop_app

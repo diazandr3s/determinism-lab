@@ -132,8 +132,10 @@ def target_fingerprint_guard(expected):
     if not re.fullmatch(r"[0-9a-f]{64}", value):
         raise ValueError("device has no valid bound target fingerprint")
     return (
-        "machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]'); "
-        "product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]'); "
+        "machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } "
+        "| tr -d '[:space:]'); "
+        "product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } "
+        "| tr -d '[:space:]'); "
         "actual=$(printf 'machine-id=%s\\nproduct-uuid=%s\\n' \"$machine_id\" "
         "\"$product_uuid\" | sha256sum | cut -d' ' -f1); "
         f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{value}\" ] || "

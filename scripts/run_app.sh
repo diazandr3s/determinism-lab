@@ -260,8 +260,11 @@ if [ -n "${TARGET_FINGERPRINT_SHA256:-}" ]; then
     echo "run_app.sh: TARGET_FINGERPRINT_SHA256 must be 64 lowercase hex." >&2
     exit 2
   fi
-  machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]')
-  product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]')
+  # DMI is optional on Arm systems.  Keep the read itself non-fatal under this script's
+  # `pipefail`; the explicit machine-id check and digest comparison below own the policy/error.
+  machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } | tr -d '[:space:]')
+  product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } \
+    | tr -d '[:space:]')
   if [ -z "$machine_id" ]; then
     echo "run_app.sh: target machine-id is unavailable; refusing a hardware-bound mutation." >&2
     exit 2

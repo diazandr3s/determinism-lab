@@ -436,9 +436,10 @@ class Handler(BaseHTTPRequestHandler):
             lifecycle = ("sudo -n systemctl start gdm" if want_on
                          else "sudo -n systemctl stop gdm")
             cmd = (
-                "machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]'); "
-                "product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null "
+                "machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } "
                 "| tr -d '[:space:]'); "
+                "product_uuid=$({ cat /sys/class/dmi/id/product_uuid "
+                "2>/dev/null || true; } | tr -d '[:space:]'); "
                 "actual=$(printf 'machine-id=%s\\nproduct-uuid=%s\\n' "
                 '"$machine_id" "$product_uuid" | sha256sum | cut -d\' \' -f1); '
                 f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{fingerprint}\" ] || "

@@ -49,8 +49,10 @@ def _target_guard(expected: str | None) -> str:
     if not _SHA256_RE.fullmatch(value):
         raise ValidationError("target fingerprint must be 64 lowercase hex")
     return (
-        "machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]'); "
-        "product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]'); "
+        "machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } "
+        "| tr -d '[:space:]'); "
+        "product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } "
+        "| tr -d '[:space:]'); "
         "actual=$(printf 'machine-id=%s\\nproduct-uuid=%s\\n' \"$machine_id\" "
         "\"$product_uuid\" | sha256sum | cut -d' ' -f1); "
         f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{value}\" ] || "
@@ -215,8 +217,8 @@ printf 'labctl_uname='; uname -srmo 2>/dev/null | tr '\n' ' '; echo
 printf 'labctl_kernel='; uname -r 2>/dev/null
 printf 'labctl_product='; { cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || cat /proc/device-tree/model 2>/dev/null; } | tr '\000\n' '  '; echo
 printf 'labctl_compatible='; cat /proc/device-tree/compatible 2>/dev/null | tr '\000\n' '  '; echo
-machine_id=$(cat /etc/machine-id 2>/dev/null | tr -d '[:space:]')
-product_uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]')
+machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } | tr -d '[:space:]')
+product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } | tr -d '[:space:]')
 printf 'labctl_target_fingerprint_sha256='
 if [ -n "$machine_id" ]; then
   printf 'machine-id=%s\nproduct-uuid=%s\n' "$machine_id" "$product_uuid" \

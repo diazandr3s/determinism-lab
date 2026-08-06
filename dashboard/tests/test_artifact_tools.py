@@ -294,6 +294,15 @@ class ArtifactToolsTest(unittest.TestCase):
         self.assertEqual(flat["archive_root"], "")
         self.assertEqual(reads, [bundle])
 
+        # The bytes read are bounded independently of the earlier stat, closing a
+        # replacement/growth race between those two operations.
+        with (
+            mock.patch.object(pathlib.Path, "stat", return_value=mock.Mock(st_size=0)),
+            mock.patch.object(bundle_tail_report, "MAX_BUNDLE_BYTES", bundle.stat().st_size - 1),
+        ):
+            with self.assertRaisesRegex(bundle_tail_report.LabctlError, "300 MiB"):
+                bundle_tail_report.analyze_bundle(bundle)
+
         row["raw_files"] = []
         files["summary.json"] = (json.dumps([row]) + "\n").encode()
         write_bundle(wrapped=False)

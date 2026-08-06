@@ -146,6 +146,10 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
         if size > MAX_BUNDLE_BYTES:
             raise LabctlError("result bundle exceeds the 300 MiB diagnostic input limit")
         body = path.read_bytes()
+        # Re-check the bytes actually read so a replacement or growth between stat() and
+        # read_bytes() cannot bypass the compressed-input bound.
+        if len(body) > MAX_BUNDLE_BYTES:
+            raise LabctlError("result bundle exceeds the 300 MiB diagnostic input limit")
     except OSError as exc:
         raise LabctlError(f"cannot read result bundle {path}: {exc}") from exc
     output_rows = []

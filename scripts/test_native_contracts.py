@@ -871,6 +871,17 @@ def test_static_fail_closed_contracts() -> None:
     require('CLOCK_MONOTONIC' in arrival and 'CLOCK_REALTIME' in arrival
             and 'kArrivalMonotonicMetadata' in arrival,
             "arrival operator does not create a paired realtime/monotonic anchor")
+    received_s_check = arrival.index('meta->has_key("received_s")')
+    received_ns_check = arrival.index('meta->has_key("received_ns")')
+    received_s_erase = arrival.index('meta->erase("received_s")')
+    received_ns_erase = arrival.index('meta->erase("received_ns")')
+    received_s_set = arrival.index('meta->set("received_s"')
+    received_ns_set = arrival.index('meta->set("received_ns"')
+    require(received_s_check < received_s_erase < received_s_set
+            and received_ns_check < received_ns_erase < received_ns_set
+            and 'upstream_received_s != upstream_received_ns' in arrival
+            and 'metadata_policy(' not in arrival,
+            "arrival t1 does not precisely replace a complete vendor timestamp pair")
     require(hsb.count('make_operator<ArrivalStampOp>("arrival_stamp")') == 2
             and 'app.add_flow(receiver, arrival_stamp' in hsb
             and 'app.add_flow(coe, arrival_stamp' in hsb,

@@ -35,6 +35,19 @@ void ArrivalStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputC
     int64_t received_ns = 0;
     set_epoch_parts(received_realtime_ns, received_s, received_ns);
 
+    // Hololink packet receivers already attach vendor-defined received_s/received_ns values.
+    // This operator deliberately owns the benchmark t1 boundary, so replace exactly that pair
+    // without weakening the application-wide duplicate-key policy for any other metadata.  A
+    // partial upstream pair is corruption, not a value we should silently normalize.
+    const bool upstream_received_s = meta->has_key("received_s");
+    const bool upstream_received_ns = meta->has_key("received_ns");
+    if (upstream_received_s != upstream_received_ns) {
+        throw std::runtime_error("ArrivalStampOp: incomplete upstream received timestamp");
+    }
+    if (upstream_received_s
+        && (!meta->erase("received_s") || !meta->erase("received_ns"))) {
+        throw std::runtime_error("ArrivalStampOp: could not replace upstream received timestamp");
+    }
     meta->set("received_s", received_s);
     meta->set("received_ns", received_ns);
     meta->set(kArrivalMonotonicMetadata, received_monotonic_ns);

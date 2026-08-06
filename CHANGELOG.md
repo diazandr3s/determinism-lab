@@ -9,6 +9,8 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 - Avoid awk's reserved `index` built-in name in the launch-time clock attestation filter.
 - Disable systemd's argument-level environment expansion for distributed-role waiters so their
   loopback port variables reach the guarded shell instead of becoming empty strings.
+- Replace the complete Hololink receiver timestamp pair at the repository-owned post-receiver t1
+  boundary without weakening duplicate-key rejection for unrelated metadata.
 
 ### Added
 

@@ -215,6 +215,10 @@ for model in models_csv.split(','):
         'dependency_lock_sha256': hashlib.sha256(lock_raw).hexdigest(),
         'constraints_sha256': hashlib.sha256(constraints).hexdigest(),
         'image_id': image_id,
+        'onnx_version': '1.19.1',
+        'onnxruntime_version': '1.24.4',
+        'onnx_ir_version': 12,
+        'onnx_opset_imports': [{'domain': '', 'version': 17}],
         'cuda_visible_devices': '0',
         'profile': {'minimum': 294, 'optimum': 714, 'maximum': 1400},
     }

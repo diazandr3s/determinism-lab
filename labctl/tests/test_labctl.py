@@ -1729,6 +1729,10 @@ class EngineProvenanceTests(unittest.TestCase):
             "dependency_lock_sha256": "7" * 64,
             "constraints_sha256": "8" * 64,
             "image_id": "sha256:" + "c" * 64,
+            "onnx_version": "1.19.1",
+            "onnxruntime_version": "1.24.4",
+            "onnx_ir_version": 12,
+            "onnx_opset_imports": [{"domain": "", "version": 17}],
             "cuda_visible_devices": "0",
             "profile": profile or {"minimum": 294, "optimum": 714, "maximum": 1400},
         }

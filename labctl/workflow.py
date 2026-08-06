@@ -1144,6 +1144,10 @@ fi
                     "dependency_lock_sha256": inputs["dependency_lock_sha256"],
                     "constraints_sha256": inputs["constraints_sha256"],
                     "image_id": image_id,
+                    "onnx_version": "1.19.1",
+                    "onnxruntime_version": "1.24.4",
+                    "onnx_ir_version": 12,
+                    "onnx_opset_imports": [{"domain": "", "version": 17}],
                     "cuda_visible_devices": "0",
                 }
                 model_errors = [

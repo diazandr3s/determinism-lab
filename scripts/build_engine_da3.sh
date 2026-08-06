@@ -199,6 +199,29 @@ python3 -m pip install -q --constraint "$CONSTRAINTS" \
   -r requirements.txt addict timm safetensors onnx-graphsurgeon onnxscript
 # requirements.txt misses transitive deps of the vendored depth_anything_3 package; the export
 # died on "ModuleNotFoundError: No module named 'addict'". They are explicit and constrained above.
+# Prove the pinned validator can consume and execute the ONNX IR emitted by the pinned exporter
+# before downloading or exporting either large model. This catches dependency resolver drift and
+# the exact IR12/ORT-IR10 mismatch that a fresh T7000 qualification exposed.
+python3 - <<'IR_COMPAT'
+import numpy as np
+import onnx
+import onnxruntime as ort
+from onnx import TensorProto, helper
+
+assert onnx.__version__ == "1.19.1", onnx.__version__
+assert ort.__version__ == "1.24.4", ort.__version__
+x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])
+graph = helper.make_graph([helper.make_node("Identity", ["x"], ["y"])],
+                          "determinism_lab_ir12_probe", [x], [y])
+model = helper.make_model(
+    graph, opset_imports=[helper.make_operatorsetid("", 17)], ir_version=12)
+onnx.checker.check_model(model, full_check=True)
+session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+actual = session.run(None, {"x": np.array([3], dtype=np.float32)})[0]
+np.testing.assert_array_equal(actual, np.array([3], dtype=np.float32))
+print("ONNX IR12 compatibility probe: PASS (onnx 1.19.1, onnxruntime 1.24.4)")
+IR_COMPAT
 python3 -m pip freeze --all > "${OUT_DIR}/engine-python-freeze.txt"
 
 IFS=',' read -r -a MODEL_LIST <<< "$MODELS"
@@ -287,7 +310,11 @@ g.initializer.append(axes)
 g.node.insert(0, helper.make_node("Unsqueeze", [outer, outer + "_axes0"], [inner],
                                   name="batchify_for_holoinfer"))
 
-onnx.checker.check_model(m, full_check=False)
+opsets = [(item.domain, item.version) for item in m.opset_import]
+if m.ir_version != 12 or opsets != [("", 17)]:
+    raise SystemExit(
+        f"unexpected post-surgery ONNX contract: IR={m.ir_version}, opsets={opsets}")
+onnx.checker.check_model(m, full_check=True)
 onnx.save(m, path)
 print(f"   input {outer} is now rank 3 {tail}; batch restored inside the graph")
 RANK3
@@ -410,14 +437,25 @@ print(f'{v[len(v)//2]:.2f}' if v else '')" 2>/dev/null || true)
     continue
   fi
 
+  ONNX_VERSION=$(python3 -c 'import onnx; print(onnx.__version__)')
+  ONNXRUNTIME_VERSION=$(python3 -c 'import onnxruntime; print(onnxruntime.__version__)')
+  ONNX_IR_VERSION=$(python3 -c 'import onnx,sys; print(onnx.load(sys.argv[1], load_external_data=False).ir_version)' "${ONNX}")
+  ONNX_OPSETS_JSON=$(python3 -c '
+import json, onnx, sys
+m = onnx.load(sys.argv[1], load_external_data=False)
+print(json.dumps([{"domain": item.domain, "version": int(item.version)}
+                  for item in m.opset_import], separators=(",", ":"), sort_keys=True))
+' "${ONNX}")
   CANDIDATE_METADATA="${CANDIDATE}.build.json"
   if ! python3 - "$CANDIDATE_METADATA" "$CANDIDATE" "$ENGINE" "$TARGET" "$M" "$DA3_REV" "$MODEL_REPO" \
     "$MODEL_REV" "$HSDK_REV" "$MIN_RES" "$OPT_RES" "$MAX_RES" \
-    "$DEPENDENCY_LOCK_SHA256" "$CONSTRAINTS_SHA256" "$BUILD_IMAGE_ID" <<'PY'
+    "$DEPENDENCY_LOCK_SHA256" "$CONSTRAINTS_SHA256" "$BUILD_IMAGE_ID" \
+    "$ONNX_VERSION" "$ONNXRUNTIME_VERSION" "$ONNX_IR_VERSION" "$ONNX_OPSETS_JSON" <<'PY'
 import datetime, hashlib, json, os, pathlib, sys
 (
     out, engine, advertised_engine, target, model, exporter_rev, model_repo, model_rev,
     graph_surgeon_rev, lo, opt, hi, lock_sha, constraints_sha, image_id,
+    onnx_version, onnxruntime_version, onnx_ir_version, onnx_opsets_json,
 ) = sys.argv[1:]
 path = pathlib.Path(engine)
 payload = {
@@ -437,6 +475,10 @@ payload = {
     "dependency_lock_sha256": lock_sha,
     "constraints_sha256": constraints_sha,
     "image_id": image_id,
+    "onnx_version": onnx_version,
+    "onnxruntime_version": onnxruntime_version,
+    "onnx_ir_version": int(onnx_ir_version),
+    "onnx_opset_imports": json.loads(onnx_opsets_json),
 }
 destination = pathlib.Path(out)
 temporary = destination.with_name(destination.name + f".{os.getpid()}.tmp")

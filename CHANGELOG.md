@@ -33,6 +33,8 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 - Fail-open USB node discovery and stale standalone lifecycle identities used by later smoke runs.
 - Fresh-target application builds now keep their writable build mount outside the read-only
   source mount, avoiding an OCI mountpoint failure before the first build tree exists.
+- DA3 engine builds pin an ARM64 validator with ONNX IR 12 support, prove that support before
+  model export, and record the ONNX/ONNX Runtime/IR/opset identities in engine provenance.
 
 ## 0.1.0 - 2026-08-06
 

@@ -34,6 +34,8 @@ def main() -> None:
             if line.strip() and not line.lstrip().startswith("#")]
     require(pins and all(re.fullmatch(r"[A-Za-z0-9_.-]+==[^=\s]+", line) for line in pins),
             "engine Python constraints contain an unpinned requirement")
+    require("onnx==1.19.1" in pins and "onnxruntime==1.24.4" in pins,
+            "engine validator versions do not share the reviewed ONNX IR12 contract")
 
     for name, script in (("DA2", da2), ("DA3", da3)):
         require("set -euo pipefail" in script, f"{name} builder is not fail-fast")
@@ -72,6 +74,13 @@ def main() -> None:
     require('rm -f -- "${CANDIDATE}"' in da3
             and 'FAILED_MODELS+=("${M}:runtime-validation")' in da3,
             "DA3 runtime failure does not discard the failed candidate")
+    require("determinism_lab_ir12_probe" in da3
+            and 'assert ort.__version__ == "1.24.4"' in da3
+            and "onnx.checker.check_model(m, full_check=True)" in da3
+            and "m.ir_version != 12" in da3
+            and "m.ir_version = 10" not in da3
+            and '"onnxruntime_version": onnxruntime_version' in da3,
+            "DA3 IR12 compatibility is not proved and recorded without header rewriting")
     require('verified engine and build metadata already exist' in da2,
             "DA2 builder can accept an existing engine without metadata verification")
     print("PASS engine build provenance and failure contracts")

@@ -16,6 +16,8 @@ A target must provide:
   `mv`, `rm`, `grep`, `awk`, `sed`, `sort`, `date`, `id`, `dirname`, `tee`, `mkdir`, `tr`,
   `sleep`, `cp`, `cat`, `readlink`, `chmod`, `chown`, `env`, `rmdir`, `head`, `tail`, `cut`,
   `seq`, `paste`, `wc`, `nvidia-smi`, `systemctl`, and `systemd-run`;
+- `systemd-run` support for `--expand-environment=no` (systemd 246 or newer), used so managed
+  distributed-role waiters receive their shell variables without systemd expanding them first;
 - an NVIDIA runtime reported by `docker info`; later application build/smoke proves actual
   `docker run --gpus all` visibility once the pinned image exists;
 - key-based OpenSSH login with `BatchMode=yes`;

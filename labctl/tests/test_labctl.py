@@ -77,6 +77,7 @@ class FakeSSH:
                 "labctl_tool_systemctl=yes\nlabctl_tool_systemd-run=yes\n"
                 "labctl_tool_journalctl=yes\n"
                 "labctl_sudo_noninteractive=yes\n"
+                "labctl_systemd_run_no_expand=yes\n"
                 "labctl_tool_nvidia-smi=yes\nlabctl_docker_access=yes\n"
                 f"labctl_nvidia_runtime={'yes' if self.nvidia_runtime else 'no'}\n"
                 f"labctl_image={image}\nlabctl_gpu_names=NVIDIA RTX\n"
@@ -881,7 +882,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(result["checks"]["timeout"])
 
     def test_target_doctor_requires_noninteractive_sudo_and_systemd_lifecycle(self):
-        for field in ("sudo_noninteractive", "tool_systemctl", "tool_systemd-run"):
+        for field in (
+            "sudo_noninteractive",
+            "tool_systemctl",
+            "tool_systemd-run",
+            "systemd_run_no_expand",
+        ):
             class MissingLifecycle(FakeSSH):
                 def run(self, target, command, **kwargs):
                     result = super().run(target, command, **kwargs)

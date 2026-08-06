@@ -1000,6 +1000,7 @@ def test_static_fail_closed_contracts() -> None:
             "effective MPS/SM/V4L2 provenance is not shared, exact, and fail-closed")
     require("launch_after_loopback_port" in launcher
             and "determinism-lab-role-waiter" in launcher
+            and "systemd-run --expand-environment=no --unit=\"$unit\"" in launcher
             and ") >/dev/null 2>&1 &" not in launcher
             and "trap cleanup_failed_launch ERR EXIT" in launcher
             and launcher.count("trap - ERR EXIT") == 3,

@@ -974,7 +974,10 @@ launch_after_loopback_port() {
   # that fails immediately is visible through the unit state/log and fails this launcher call.
   local unit="$1" port="$2" tries="$3"
   shift 3
-  sudo -n systemd-run --unit="$unit" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
+  # systemd-run expands $name in command arguments before /bin/bash sees them unless told not
+  # to.  Without this, ${port} becomes empty and the managed waiter never launches its role.
+  sudo -n systemd-run --expand-environment=no --unit="$unit" \
+    "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
     "${SYSTEMD_OWNER_PROPS[@]}" \
     /bin/bash -c '
 set -Eeuo pipefail

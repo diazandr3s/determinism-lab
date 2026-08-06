@@ -234,6 +234,8 @@ for x in docker tar sha256sum base64 bash timeout find stat flock cmp du df inst
   command -v "$x" >/dev/null 2>&1 && echo "labctl_tool_${x}=yes" || echo "labctl_tool_${x}=no"
 done
 printf 'labctl_sudo_noninteractive='; sudo -n true >/dev/null 2>&1 && echo yes || echo no
+printf 'labctl_systemd_run_no_expand='; systemd-run --help 2>/dev/null \
+  | grep -q -- '--expand-environment=BOOL' && echo yes || echo no
 printf 'labctl_docker_access='; docker info >/dev/null 2>&1 && echo yes || echo no
 printf 'labctl_nvidia_runtime='; docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"' && echo yes || echo no
 printf 'labctl_image='; docker image inspect hololink-demo:2.7.0 >/dev/null 2>&1 && echo present || echo missing
@@ -260,6 +262,7 @@ printf 'labctl_clock_service='; systemctl is-active --quiet determinism-clocks.s
         checks["docker_access"] = facts.get("docker_access") == "yes"
         checks["nvidia_runtime"] = facts.get("nvidia_runtime") == "yes"
         checks["sudo_noninteractive"] = facts.get("sudo_noninteractive") == "yes"
+        checks["systemd_run_no_expand"] = facts.get("systemd_run_no_expand") == "yes"
         checks["target_identity"] = bool(_SHA256_RE.fullmatch(
             str(facts.get("target_fingerprint_sha256") or "")
         ))

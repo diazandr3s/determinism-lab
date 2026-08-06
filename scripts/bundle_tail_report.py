@@ -10,6 +10,7 @@ supports flat v1 and wrapped v2 layouts, and never contacts a measured target.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import pathlib
@@ -28,6 +29,9 @@ from labctl.errors import LabctlError  # noqa: E402
 
 
 MAX_BUNDLE_BYTES = 300 * 1024 * 1024
+MAX_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_BUNDLE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 1_000
 NS_PER_MS = 1_000_000
 
 
@@ -48,6 +52,47 @@ def _summary(values: list[float]) -> dict[str, Any]:
         "p99_9_ms": _nearest_rank(values, 0.999) if len(values) >= 10_000 else None,
         "max_ms": max(values) if values else None,
     }
+
+
+def _finite_number(value: Any, label: str, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LabctlError(f"{label} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result) or (positive and result <= 0):
+        raise LabctlError(
+            f"{label} must be a {'positive ' if positive else ''}finite number"
+        )
+    return result
+
+
+def _matching_stat(recorded: Any, calculated: dict[str, Any], label: str) -> None:
+    if not isinstance(recorded, dict) or recorded.get("n") != calculated["n"]:
+        raise LabctlError(f"{label} raw sample count does not match summary.json")
+    for key, calculated_key in (("p99", "p99_ms"), ("max", "max_ms")):
+        observed = _finite_number(recorded.get(key), f"{label} summary {key}")
+        expected = calculated[calculated_key]
+        if expected is None or abs(observed - float(expected)) > 0.0015:
+            raise LabctlError(f"{label} raw {key} does not match summary.json")
+
+
+def _validate_zip_bounds(infos: list[zipfile.ZipInfo]) -> None:
+    total = 0
+    for info in infos:
+        if info.file_size < 0 or info.compress_size < 0:
+            raise LabctlError("result bundle contains an invalid ZIP member size")
+        if info.file_size > MAX_BUNDLE_MEMBER_BYTES:
+            raise LabctlError(
+                f"result bundle member {info.filename!r} exceeds the 64 MiB input limit"
+            )
+        total += info.file_size
+        if total > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            raise LabctlError("result bundle exceeds the 256 MiB uncompressed input limit")
+        if info.file_size and (
+            info.compress_size == 0 or info.file_size / info.compress_size > MAX_COMPRESSION_RATIO
+        ):
+            raise LabctlError(
+                f"result bundle member {info.filename!r} has an unsafe compression ratio"
+            )
 
 
 def _critical_tail(records: list[tuple], budget_ms: float) -> dict[str, Any]:
@@ -74,8 +119,11 @@ def _critical_tail(records: list[tuple], budget_ms: float) -> dict[str, Any]:
 
 
 def _logical_raw_name(row: dict[str, Any], role: str, members: dict[str, str]) -> str:
+    raw_files = row.get("raw_files")
+    if not isinstance(raw_files, list) or any(not isinstance(name, str) for name in raw_files):
+        raise LabctlError("result row raw_files must be an array of strings")
     candidates = [
-        str(name) for name in row.get("raw_files") or []
+        name for name in raw_files
         if f"-{role}-wire-v{metrics_wire.VERSION}.bin" in str(name)
     ]
     if len(candidates) != 1:
@@ -100,11 +148,14 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
         body = path.read_bytes()
     except OSError as exc:
         raise LabctlError(f"cannot read result bundle {path}: {exc}") from exc
-    DashboardClient._verify_bundle(body)
-
     output_rows = []
     try:
-        with zipfile.ZipFile(path) as archive:
+        # Analyze the exact byte string that passed verification. Reopening ``path`` would permit
+        # a replacement between verification and interpretation.
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            _validate_zip_bounds(archive.infolist())
+            # Bounds are checked before the general verifier calls testzip/read on every member.
+            DashboardClient._verify_bundle(body)
             archive_root, members = _result_bundle_layout(archive.infolist())
             try:
                 rows = json.loads(archive.read(members["summary.json"]))
@@ -114,9 +165,16 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                 raise LabctlError("result bundle summary must be an array of result objects")
 
             for row in rows:
-                raw_files = row.get("raw_files") or []
+                raw_files = row.get("raw_files")
+                if not isinstance(raw_files, list) or any(
+                        not isinstance(name, str) for name in raw_files):
+                    raise LabctlError("result row raw_files must be an array of strings")
                 if not any("-critical-wire-" in str(name) for name in raw_files):
                     continue
+                effective = row.get("effective_config")
+                spans = row.get("spans")
+                if not isinstance(effective, dict) or not isinstance(spans, dict):
+                    raise LabctlError("result row effective_config/spans must be JSON objects")
                 critical_name = _logical_raw_name(row, "critical", members)
                 critical_raw = archive.read(members[critical_name])
                 if len(critical_raw) % metrics_wire.RECORD_SIZE:
@@ -135,23 +193,27 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                         f"result {row.get('run_id') or row.get('label')!r} has "
                         f"{len(critical)}/{target!r} critical records"
                     )
-                budget_ms = row.get("budget_ms")
-                if isinstance(budget_ms, bool) or not isinstance(budget_ms, (int, float)) \
-                        or not math.isfinite(float(budget_ms)) or float(budget_ms) <= 0:
-                    raise LabctlError("result row has no positive finite deadline budget")
-                critical_stats = _critical_tail(critical, float(budget_ms))
-
-                recorded = ((row.get("spans") or {}).get("host_path") or {})
-                if (recorded.get("n") != critical_stats["n"]
-                        or recorded.get("p99") is None
-                        or abs(float(recorded["p99"]) - float(critical_stats["p99_ms"])) > 0.0015):
+                # The row's budget_ms is rounded for presentation. Use the exact effective
+                # deadline that Capture used to count misses and prove the recomputation agrees.
+                deadline_ms = _finite_number(
+                    effective.get("deadline_ms"), "effective deadline_ms", positive=True
+                )
+                critical_stats = _critical_tail(critical, deadline_ms)
+                _matching_stat(spans.get("host_path"), critical_stats, "critical host-path")
+                recorded_miss_pct = _finite_number(
+                    row.get("deadline_miss_pct"), "summary deadline_miss_pct"
+                )
+                if abs(recorded_miss_pct - round(critical_stats["deadline_miss_pct"], 2)) > 0.001:
                     raise LabctlError(
-                        f"result {row.get('run_id') or row.get('label')!r} raw host-path "
-                        "statistics do not match summary.json"
+                        "critical raw deadline misses do not match summary.json"
                     )
 
                 ai_stats = None
-                if any("-ai-wire-" in str(name) for name in raw_files):
+                ai_expected = bool(effective.get("load") or effective.get("show_depth"))
+                have_ai_raw = any("-ai-wire-" in name for name in raw_files)
+                if ai_expected and not have_ai_raw:
+                    raise LabctlError("AI-enabled result row is missing AI raw evidence")
+                if have_ai_raw:
                     ai_name = _logical_raw_name(row, "ai", members)
                     ai_raw = archive.read(members[ai_name])
                     if len(ai_raw) % metrics_wire.RECORD_SIZE:
@@ -164,8 +226,14 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                     except ValueError as exc:
                         raise LabctlError(f"raw evidence {ai_name!r} is invalid: {exc}") from exc
                     prefix = row.get("ai_evidence_prefix_records", 0)
-                    if type(prefix) is not int or prefix not in (0, 1):
-                        raise LabctlError("result row has invalid AI prefix metadata")
+                    if type(prefix) is not int or prefix != 1:
+                        raise LabctlError(
+                            "canonical fixed-N AI evidence requires exactly one prefix record"
+                        )
+                    if len(ai_records) != prefix + target:
+                        raise LabctlError(
+                            "AI raw record count does not equal prefix plus fixed-N target"
+                        )
                     selected = ai_records[prefix:prefix + target]
                     if len(selected) != target:
                         raise LabctlError(
@@ -173,8 +241,12 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                             f"{len(selected)}/{target} AI records after its prefix"
                         )
                     ai_stats = _summary([record[5] / NS_PER_MS for record in selected])
+                    _matching_stat(spans.get("ai"), ai_stats, "AI accepted-work")
 
-                effective = row.get("effective_config") or {}
+                reasons = row.get("qualification_reasons") or []
+                if not isinstance(reasons, list) or any(not isinstance(reason, str)
+                                                        for reason in reasons):
+                    raise LabctlError("result row qualification_reasons must be a string array")
                 output_rows.append({
                     "label": row.get("label") or "",
                     "repeat": row.get("repeat"),
@@ -182,11 +254,16 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                     "topology": effective.get("topology"),
                     "graphics_enabled": row.get("graphics_enabled"),
                     "qualification": row.get("qualification"),
+                    "qualification_reasons": reasons,
+                    "graphics_attestation": row.get("graphics_attestation"),
                     "critical_host_path": critical_stats,
                     "ai_accepted_work": ai_stats,
                 })
     except zipfile.BadZipFile as exc:
         raise LabctlError(f"result bundle ZIP is invalid: {exc}") from exc
+
+    if not output_rows:
+        raise LabctlError("result bundle has no analyzable critical raw evidence")
 
     return {
         "schema": "determinism-lab/tail-report/v1",
@@ -195,7 +272,9 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
         "rows": output_rows,
         "note": (
             "Observed p99.9 requires at least 10000 samples per row and is a raw-tail "
-            "diagnostic; it does not replace the bundle qualification decision."
+            "diagnostic; it does not replace the bundle qualification decision. "
+            "graphics_enabled is the row's recorded pre-capture GDM service state unless a "
+            "verified graphics_attestation is also present."
         ),
     }
 
@@ -211,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         report = analyze_bundle(args.bundle)
-    except (LabctlError, OSError, ValueError) as exc:
+    except (LabctlError, OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"bundle_tail_report: {exc}", file=sys.stderr)
         return 2
     if args.json:
@@ -221,10 +300,15 @@ def main(argv: list[str] | None = None) -> int:
     for row in report["rows"]:
         critical = row["critical_host_path"]
         graphics = row["graphics_enabled"]
+        reasons = "; ".join(row["qualification_reasons"])
         print(
             f"{row['label'] or row['run_id']} r{row['repeat']} "
-            f"{row['topology'] or '?'} graphics={'on' if graphics is True else 'off' if graphics is False else 'unknown'}"
+            f"{row['topology'] or '?'} "
+            f"recorded_gdm={'active' if graphics is True else 'inactive' if graphics is False else 'unknown'} "
+            f"qualification={row['qualification'] or 'unknown'}"
         )
+        if reasons:
+            print(f"  qualification reasons: {reasons}")
         print(
             f"  critical n={critical['n']} p99={_fmt(critical['p99_ms'])} ms "
             f"p99.9={_fmt(critical['p99_9_ms'])} ms max={_fmt(critical['max_ms'])} ms; "

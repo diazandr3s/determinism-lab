@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -196,41 +197,62 @@ class ArtifactToolsTest(unittest.TestCase):
     def test_bundle_tail_report_verifies_v2_and_recomputes_raw_p999(self):
         root = "determinism-lab-result-bundle-test"
         raw_name = "raw/test-critical-wire-v3.bin"
+        ai_name = "raw/test-ai-wire-v3.bin"
         values = records("sim", 10_000)
         for index in range(len(values) - 11, len(values)):
             values[index] = (
                 *values[index][:4], values[index][2] + 20_000_000, *values[index][5:]
             )
         raw = b"".join(metrics_wire.RECORD.pack(*record) for record in values)
+        ai_values = [
+            (index, 0, 0, 0, 0, 100_000_000 if index == 0 else 1_000_000, 0, 0)
+            for index in range(10_001)
+        ]
+        ai_raw = b"".join(metrics_wire.RECORD.pack(*record) for record in ai_values)
         row = {
             "label": "tail",
             "repeat": 1,
             "run_id": "run-test",
             "samples_target": 10_000,
             "budget_ms": 10.0,
+            "deadline_miss_pct": 0.11,
             "graphics_enabled": False,
             "qualification": "comparison-grade",
-            "effective_config": {"topology": "single"},
-            "raw_files": [raw_name],
-            "spans": {"host_path": {"n": 10_000, "p99": 0.3}},
+            "qualification_reasons": [],
+            "effective_config": {
+                "topology": "single", "deadline_ms": 10.0, "load": True,
+            },
+            "raw_files": [raw_name, ai_name],
+            "ai_evidence_prefix_records": 1,
+            "spans": {
+                "host_path": {"n": 10_000, "p99": 0.3, "max": 20.0},
+                "ai": {"n": 10_000, "p99": 1.0, "max": 1.0},
+            },
         }
         files = {
             "summary.json": (json.dumps([row]) + "\n").encode(),
             raw_name: raw,
+            ai_name: ai_raw,
         }
         manifest = {
             "schema": "determinism-lab/result-bundle/v2",
             "archive_root": root,
         }
         files["manifest.json"] = (json.dumps(manifest) + "\n").encode()
-        files["SHA256SUMS"] = "".join(
-            f"{hashlib.sha256(payload).hexdigest()}  {name}\n"
-            for name, payload in sorted(files.items())
-        ).encode()
         bundle = self.root / "tail.zip"
-        with zipfile.ZipFile(bundle, "w") as archive:
-            for name, payload in files.items():
-                archive.writestr(f"{root}/{name}", payload)
+
+        def write_bundle(*, wrapped=True):
+            files.pop("SHA256SUMS", None)
+            files["SHA256SUMS"] = "".join(
+                f"{hashlib.sha256(payload).hexdigest()}  {name}\n"
+                for name, payload in sorted(files.items())
+            ).encode()
+            with zipfile.ZipFile(bundle, "w") as archive:
+                prefix = f"{root}/" if wrapped else ""
+                for name, payload in files.items():
+                    archive.writestr(f"{prefix}{name}", payload)
+
+        write_bundle()
 
         report = bundle_tail_report.analyze_bundle(bundle)
         critical = report["rows"][0]["critical_host_path"]
@@ -238,19 +260,57 @@ class ArtifactToolsTest(unittest.TestCase):
         self.assertAlmostEqual(critical["p99_9_ms"], 20.0)
         self.assertEqual(critical["deadline_misses"], 11)
         self.assertEqual(critical["over_two_deadlines"], 0)
+        self.assertEqual(report["rows"][0]["ai_accepted_work"]["max_ms"], 1.0)
+
+        row["ai_evidence_prefix_records"] = 0
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "prefix"):
+            bundle_tail_report.analyze_bundle(bundle)
+        row["ai_evidence_prefix_records"] = 1
 
         # A self-consistent ZIP checksum is not enough: raw and summary statistics must agree.
         row["spans"]["host_path"]["p99"] = 9.0
         files["summary.json"] = (json.dumps([row]) + "\n").encode()
-        files["SHA256SUMS"] = "".join(
-            f"{hashlib.sha256(payload).hexdigest()}  {name}\n"
-            for name, payload in sorted(files.items()) if name != "SHA256SUMS"
-        ).encode()
-        with zipfile.ZipFile(bundle, "w") as archive:
-            for name, payload in files.items():
-                archive.writestr(f"{root}/{name}", payload)
-        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "do not match"):
+        write_bundle()
+        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "does not match"):
             bundle_tail_report.analyze_bundle(bundle)
+
+        # The same reader consumes legacy flat v1 bytes and never reopens the path after its one
+        # bounded read, so the analyzed generation is the generation that was verified.
+        row["spans"]["host_path"]["p99"] = 0.3
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        files["manifest.json"] = b'{"schema":"determinism-lab/result-bundle/v1"}\n'
+        write_bundle(wrapped=False)
+        original_read = pathlib.Path.read_bytes
+        reads = []
+
+        def observed_read(path):
+            reads.append(path)
+            return original_read(path)
+
+        with mock.patch.object(pathlib.Path, "read_bytes", observed_read):
+            flat = bundle_tail_report.analyze_bundle(bundle)
+        self.assertEqual(flat["archive_root"], "")
+        self.assertEqual(reads, [bundle])
+
+        row["raw_files"] = []
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle(wrapped=False)
+        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "no analyzable"):
+            bundle_tail_report.analyze_bundle(bundle)
+
+        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "finite"):
+            bundle_tail_report._finite_number(float("nan"), "test")
+
+    def test_bundle_tail_report_uses_exact_deadline_not_rounded_display_budget(self):
+        values = records("sim", 10_000)
+        last = values[-1]
+        values[-1] = (*last[:4], last[2] + 16_668_000, *last[5:])
+        exact = bundle_tail_report._critical_tail(values, 1000.0 / 60.0)
+        rounded = bundle_tail_report._critical_tail(values, 16.67)
+        self.assertEqual(exact["deadline_misses"], 1)
+        self.assertEqual(rounded["deadline_misses"], 0)
 
 
 if __name__ == "__main__":

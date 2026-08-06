@@ -184,6 +184,20 @@ def build_parser() -> argparse.ArgumentParser:
     run_selector.add_argument("--host")
     run_selector.add_argument("--experiment-id", type=int, action="append")
     _add_apply(run)
+    graphics = benchmark_sub.add_parser(
+        "graphics", help="enable or disable the measured host desktop between benchmark queues"
+    )
+    graphics.add_argument("host")
+    graphics_state = graphics.add_mutually_exclusive_group(required=True)
+    graphics_state.add_argument(
+        "--enable", dest="graphics_enabled", action="store_true",
+        help="start the target display manager",
+    )
+    graphics_state.add_argument(
+        "--disable", dest="graphics_enabled", action="store_false",
+        help="stop the target display manager for a compute-only measurement",
+    )
+    _add_apply(graphics)
     export = benchmark_sub.add_parser("export")
     export.add_argument("--host")
     export.add_argument("--output", type=pathlib.Path)
@@ -676,6 +690,23 @@ def main(argv: list[str] | None = None) -> int:
                               "experiment_ids": args.experiment_id, "applied": False}
                 else:
                     result = client.benchmark_run(host_id, args.experiment_id)
+            elif args.benchmark_action == "graphics":
+                host = registry.resolve(args.host)
+                if not args.apply:
+                    result = {
+                        "status": "dry_run",
+                        "host_id": int(host["host_id"]),
+                        "graphics_enabled": args.graphics_enabled,
+                        "warning": (
+                            "this stops or starts the target display manager; keep application "
+                            "viewers off when graphics is disabled"
+                        ),
+                        "applied": False,
+                    }
+                else:
+                    result = client.benchmark_graphics(
+                        int(host["host_id"]), args.graphics_enabled
+                    )
             else:
                 host_id = None if not args.host else int(registry.resolve(args.host)["host_id"])
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

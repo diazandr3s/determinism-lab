@@ -2034,6 +2034,20 @@ class LegacyClient(DashboardClient):
 
 
 class DashboardClientTests(unittest.TestCase):
+    def test_graphics_control_is_typed_before_reaching_dashboard(self):
+        client = DashboardClient("http://127.0.0.1:8000")
+        with mock.patch.object(client, "post_json", return_value={"ok": True}) as post:
+            self.assertEqual(client.benchmark_graphics(7, False), {"ok": True})
+        post.assert_called_once_with(
+            "/control", {"action": "graphics", "host_id": 7, "enabled": False}
+        )
+        with mock.patch.object(client, "post_json") as post:
+            for host_id, enabled in ((0, False), (256, False), (True, False), (1, "false")):
+                with self.subTest(host_id=host_id, enabled=enabled), \
+                        self.assertRaises(LabctlError):
+                    client.benchmark_graphics(host_id, enabled)
+            post.assert_not_called()
+
     def test_legacy_export_becomes_explicitly_unverified_bundle(self):
         with tempfile.TemporaryDirectory() as raw:
             destination = pathlib.Path(raw) / "bundle.zip"
@@ -2176,6 +2190,28 @@ class DashboardClientTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_benchmark_graphics_preview_and_apply_use_same_typed_state(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            host = HostRegistry(registry_path).add(alias="device", name="Device")
+            common = [
+                "--json", "--registry", str(registry_path),
+                "benchmark", "graphics", "device", "--disable",
+            ]
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(main(common), 0)
+            preview = json.loads(stdout.getvalue())
+            self.assertEqual(preview["host_id"], int(host["host_id"]))
+            self.assertFalse(preview["graphics_enabled"])
+            self.assertFalse(preview["applied"])
+
+            with mock.patch.object(
+                    DashboardClient, "benchmark_graphics", return_value={"ok": True}
+            ) as graphics, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([*common, "--apply"]), 0)
+            graphics.assert_called_once_with(int(host["host_id"]), False)
+
     def test_benchmark_run_selectors_are_mutually_exclusive_before_preview_or_apply(self):
         for apply in (False, True):
             with self.subTest(apply=apply):

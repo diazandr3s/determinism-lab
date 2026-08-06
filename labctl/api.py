@@ -186,6 +186,18 @@ class DashboardClient:
             payload = {"action": "run", "host_id": host_id}
         return self.post_json("/benchmark", payload)
 
+    def benchmark_graphics(self, host_id: int, enabled: bool) -> dict[str, Any]:
+        """Set the measured host's desktop state through the serialized dashboard control path."""
+        if isinstance(host_id, bool) or not isinstance(host_id, int) or not 1 <= host_id <= 255:
+            raise LabctlError("host_id must be an integer between 1 and 255")
+        if not isinstance(enabled, bool):
+            raise LabctlError("enabled must be a boolean")
+        return self.post_json("/control", {
+            "action": "graphics",
+            "host_id": host_id,
+            "enabled": enabled,
+        })
+
     @staticmethod
     def _verify_bundle(body: bytes) -> None:
         try:

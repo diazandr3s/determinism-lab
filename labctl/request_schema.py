@@ -26,6 +26,11 @@ BENCHMARK_REPEATS_RANGE = (1, 20)
 BENCHMARK_SAMPLES_RANGE = (100, 50_000)
 BENCHMARK_DEFAULT_SAMPLES = 2_000
 BENCHMARK_LABEL_MAX_LENGTH = 120
+BENCHMARK_STATUS_SCHEMA = "determinism-lab/benchmark-status/v1"
+BENCHMARK_WAIT_DEFAULT_TIMEOUT = 3_600.0
+BENCHMARK_WAIT_DEFAULT_POLL = 2.0
+BENCHMARK_WAIT_TIMEOUT_RANGE = (1.0, 86_400.0)
+BENCHMARK_WAIT_POLL_RANGE = (0.1, 60.0)
 
 # Run-request values intentionally remain the executable vocabulary used by both native launchers.
 # The catalog IDs are presentation/extension identities.  Keep this one explicit adapter at the
@@ -51,6 +56,23 @@ def validate_benchmark_count(name: str, value: Any) -> int:
 def validate_benchmark_counts(repeats: Any, samples: Any) -> tuple[int, int]:
     return (validate_benchmark_count("repeats", repeats),
             validate_benchmark_count("samples", samples))
+
+
+def validate_benchmark_wait(timeout: Any, poll: Any) -> tuple[float, float]:
+    """Validate one bounded asynchronous wait without bool/string/NaN coercion."""
+    values = []
+    for name, value, bounds in (
+        ("timeout", timeout, BENCHMARK_WAIT_TIMEOUT_RANGE),
+        ("poll", poll, BENCHMARK_WAIT_POLL_RANGE),
+    ):
+        lower, upper = bounds
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or not lower <= float(value) <= upper):
+            raise ValueError(
+                f"{name} must be a finite number between {lower:g} and {upper:g} seconds"
+            )
+        values.append(float(value))
+    return values[0], values[1]
 
 
 def validate_benchmark_label(value: Any) -> str:

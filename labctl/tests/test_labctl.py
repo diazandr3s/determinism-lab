@@ -2036,6 +2036,91 @@ class LegacyClient(DashboardClient):
 
 
 class DashboardClientTests(unittest.TestCase):
+    @staticmethod
+    def benchmark_status_payload(active=False, phase=None):
+        phase = phase or ("capturing" if active else "idle")
+        run = None
+        if phase != "idle":
+            run = {
+                "active": active, "phase": phase, "current_host_id": 1,
+                "point": "baseline", "repeat": 1, "total_points": 3,
+                "completed_points": 1, "scope_completed_points": 1,
+                "captured": 500, "target": 2_000, "started_at": 123.0,
+                "message": "",
+            }
+        return {
+            "ok": True, "schema": "determinism-lab/benchmark-status/v1",
+            "host_id": None, "active": active, "phase": phase, "run": run,
+            "queue": {"experiments": 1, "planned_points": 3},
+            "results": {
+                "total": 1, "comparison-grade": 1, "experimental": 0,
+                "invalid": 0, "unknown": 0, "aborted": 0,
+                "legacy_unverified": 0,
+            },
+        }
+
+    def test_benchmark_status_is_typed_bounded_get_with_optional_host(self):
+        client = DashboardClient("http://127.0.0.1:8000")
+        payload = self.benchmark_status_payload()
+        payload["host_id"] = 7
+        with mock.patch.object(
+                client, "request", return_value=(json.dumps(payload).encode(), "application/json")
+        ) as request:
+            self.assertEqual(client.benchmark_status(7), payload)
+        request.assert_called_once_with(
+            "GET", "/api/benchmark/status?host_id=7", max_bytes=64 * 1024
+        )
+
+        with mock.patch.object(client, "request") as request:
+            for host_id in (0, 256, True, "1"):
+                with self.subTest(host_id=host_id), self.assertRaises(LabctlError):
+                    client.benchmark_status(host_id)
+            request.assert_not_called()
+
+        malformed = self.benchmark_status_payload()
+        malformed["active"] = "yes"
+        with self.assertRaisesRegex(LabctlError, "active field"):
+            client._validate_status_payload(malformed, None)
+
+    def test_benchmark_wait_completes_and_terminal_failures_are_nonzero(self):
+        client = DashboardClient("http://127.0.0.1:8000")
+        active = self.benchmark_status_payload(active=True)
+        done = self.benchmark_status_payload(active=False, phase="done")
+        with mock.patch.object(client, "benchmark_status", side_effect=[active, done]) as status, \
+                mock.patch("labctl.api.time.sleep") as sleep:
+            self.assertEqual(client.benchmark_wait(timeout=10, poll=0.25), done)
+        self.assertEqual(status.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+
+        failed = self.benchmark_status_payload(active=False, phase="failed")
+        failed["run"]["message"] = "driver error"
+        with mock.patch.object(client, "benchmark_status", return_value=failed), \
+                self.assertRaisesRegex(LabctlError, "failed phase: driver error"):
+            client.benchmark_wait(timeout=10, poll=1)
+
+    def test_benchmark_wait_timeout_and_numeric_bounds_fail_clearly(self):
+        client = DashboardClient("http://127.0.0.1:8000")
+        active = self.benchmark_status_payload(active=True)
+        with mock.patch.object(client, "benchmark_status", return_value=active), \
+                mock.patch("labctl.api.time.monotonic", side_effect=[10.0, 11.0]), \
+                self.assertRaisesRegex(
+                    LabctlError,
+                    r"timed out after 1 seconds; phase=capturing, point=baseline, progress=500/2000",
+                ):
+            client.benchmark_wait(timeout=1, poll=0.1)
+
+        with mock.patch.object(client, "benchmark_status") as status:
+            for timeout, poll, message in (
+                (0, 1, "timeout"), (86_401, 1, "timeout"),
+                (float("nan"), 1, "timeout"), (10, 0, "poll"),
+                (10, 61, "poll"), (10, float("inf"), "poll"),
+                (True, 1, "timeout"),
+            ):
+                with self.subTest(timeout=timeout, poll=poll), \
+                        self.assertRaisesRegex(LabctlError, message):
+                    client.benchmark_wait(timeout=timeout, poll=poll)
+            status.assert_not_called()
+
     def test_graphics_control_is_typed_before_reaching_dashboard(self):
         client = DashboardClient("http://127.0.0.1:8000")
         with mock.patch.object(client, "post_json", return_value={"ok": True}) as post:
@@ -2299,6 +2384,60 @@ class DashboardClientTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_benchmark_status_and_wait_resolve_only_local_host_scope(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            host = HostRegistry(registry_path).add(alias="device", name="Device")
+            common = ["--json", "--registry", str(registry_path), "benchmark"]
+            status_result = {"ok": True, "active": True, "phase": "capturing"}
+            with mock.patch.object(
+                    DashboardClient, "benchmark_status", return_value=status_result
+            ) as status, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([*common, "status", "--host", "device"]), 0)
+            status.assert_called_once_with(int(host["host_id"]))
+
+            done = {"ok": True, "active": False, "phase": "done"}
+            with mock.patch.object(
+                    DashboardClient, "benchmark_wait", return_value=done
+            ) as wait, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([
+                    *common, "wait", "--host", "device", "--timeout", "90", "--poll", "0.5",
+                ]), 0)
+            wait.assert_called_once_with(
+                int(host["host_id"]), timeout=90.0, poll=0.5
+            )
+
+    def test_benchmark_wait_cli_bounds_and_timeout_are_nonzero(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            HostRegistry(registry_path).add(alias="device", name="Device")
+            base = ["--registry", str(registry_path), "benchmark", "wait"]
+            with mock.patch.object(DashboardClient, "benchmark_wait") as wait:
+                for flag, value, message in (
+                    ("--timeout", "0", "timeout"),
+                    ("--timeout", "86401", "timeout"),
+                    ("--timeout", "nan", "timeout"),
+                    ("--poll", "0", "poll"),
+                    ("--poll", "61", "poll"),
+                    ("--poll", "inf", "poll"),
+                ):
+                    stderr = io.StringIO()
+                    with self.subTest(flag=flag, value=value), \
+                            contextlib.redirect_stderr(stderr):
+                        self.assertEqual(main([*base, flag, value]), 2)
+                    self.assertIn(message, stderr.getvalue())
+                wait.assert_not_called()
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                    DashboardClient, "benchmark_wait",
+                    side_effect=LabctlError("benchmark wait timed out after 1 seconds"),
+            ), contextlib.redirect_stderr(stderr):
+                self.assertEqual(main([
+                    *base, "--host", "device", "--timeout", "1",
+                ]), 2)
+            self.assertIn("timed out", stderr.getvalue())
+
     def test_benchmark_graphics_preview_and_apply_use_same_typed_state(self):
         with tempfile.TemporaryDirectory() as raw:
             registry_path = pathlib.Path(raw) / "registry.json"

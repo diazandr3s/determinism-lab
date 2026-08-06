@@ -625,6 +625,54 @@ class ManifestAndDeadlineTest(unittest.TestCase):
 
 
 class IdentityPersistenceBundleTest(unittest.TestCase):
+    def test_benchmark_status_is_bounded_host_scoped_and_target_free(self):
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("status must not invoke a target or identity hook")
+
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(
+            forbidden, forbidden, store, host_name=forbidden, host_identity=forbidden,
+            sensitive_values=forbidden,
+        )
+        lab.queue = {
+            1: [
+                {"repeats": 3, "config": {"unbounded-secret": "do-not-return"}},
+                {"repeats": 2, "config": {}},
+            ],
+            2: [{"repeats": 4, "config": {}}],
+        }
+        lab.results = [
+            {"host_id": 1, "qualification": "comparison-grade", "large": "x" * 100_000},
+            {"host_id": 1, "qualification": "invalid", "aborted": "failed"},
+            {"host_id": 2, "qualification": "experimental"},
+        ]
+        lab.run = {
+            "active": True, "host_id": 2, "total": 9, "phase": "capturing",
+            "point": "p" * 2_000, "repeat": 1, "captured": 17, "target": 2_000,
+            "started_at": 123.5, "message": "m" * 2_000,
+            "batch": [{"host_id": 1}, {"host_id": 1}, {"host_id": 2}],
+        }
+
+        status = lab.status_snapshot(1)
+        self.assertTrue(status["active"])
+        self.assertEqual(status["host_id"], 1)
+        self.assertEqual(status["queue"], {"experiments": 2, "planned_points": 5})
+        self.assertEqual(status["results"]["total"], 2)
+        self.assertEqual(status["results"]["comparison-grade"], 1)
+        self.assertEqual(status["results"]["invalid"], 1)
+        self.assertEqual(status["run"]["completed_points"], 3)
+        self.assertEqual(status["run"]["scope_completed_points"], 2)
+        self.assertEqual(len(status["run"]["point"]), bench.STATUS_POINT_MAX_CHARS)
+        self.assertEqual(len(status["run"]["message"]), bench.STATUS_MESSAGE_MAX_CHARS)
+        encoded = json.dumps(status)
+        self.assertNotIn("unbounded-secret", encoded)
+        self.assertNotIn("x" * 1_000, encoded)
+
+        lab.run = None
+        idle = lab.status_snapshot()
+        self.assertFalse(idle["active"])
+        self.assertEqual((idle["phase"], idle["run"]), ("idle", None))
+
     def test_empty_store_is_created_lazily_on_first_mutation(self):
         root = pathlib.Path(tempfile.mkdtemp())
         store = root / "not-created-yet"
@@ -1288,6 +1336,71 @@ class RegistryLockAndExperimentalProfileTest(unittest.TestCase):
 
 
 class InputAndCatalogTest(unittest.TestCase):
+    def test_benchmark_status_get_is_loopback_bounded_and_never_remote(self):
+        calls = []
+
+        class FakeBench:
+            def status_snapshot(self, host_id):
+                calls.append(host_id)
+                return {
+                    "host_id": host_id, "active": False, "phase": "idle", "run": None,
+                    "queue": {"experiments": 1, "planned_points": 3},
+                    "results": {
+                        "total": 0, "comparison-grade": 0, "experimental": 0,
+                        "invalid": 0, "unknown": 0, "aborted": 0,
+                        "legacy_unverified": 0,
+                    },
+                }
+
+        class Fake:
+            path = "/api/benchmark/status?host_id=1"
+            headers = {"Host": f"127.0.0.1:{server.HTTP_PORT}"}
+            _serve_benchmark_status = server.Handler._serve_benchmark_status
+
+            def _json(self, payload, code=200):
+                return code, payload
+
+            def send_error(self, code):
+                return code, {}
+
+        old_bench, old_hosts, old_test = server.BENCH, server.HOSTS, server.TEST_MODE
+        server.BENCH, server.HOSTS, server.TEST_MODE = FakeBench(), {1: ("fixture", "")}, False
+        try:
+            with mock.patch.object(control, "ssh_logs", side_effect=AssertionError), \
+                    mock.patch.object(server.subprocess, "run", side_effect=AssertionError):
+                code, payload = server.Handler.do_GET(Fake())
+        finally:
+            server.BENCH, server.HOSTS, server.TEST_MODE = old_bench, old_hosts, old_test
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["schema"], "determinism-lab/benchmark-status/v1")
+        self.assertEqual(calls, [1])
+
+    def test_benchmark_status_query_is_strict_and_unknown_hosts_fail_closed(self):
+        class Fake:
+            def _json(self, payload, code=200):
+                return code, payload
+
+        old_bench, old_hosts = server.BENCH, server.HOSTS
+        server.BENCH, server.HOSTS = mock.Mock(), {1: ("fixture", "")}
+        try:
+            for query, message in (
+                ("host_id=1&host_id=2", "at most once"),
+                ("host_id=", "integer from 1"),
+                ("host_id=0", "integer from 1"),
+                ("host_id=256", "integer from 1"),
+                ("host_id=2", "unknown host 2"),
+                ("extra=1", "unknown benchmark status query"),
+                ("malformed", "invalid benchmark status query"),
+            ):
+                with self.subTest(query=query):
+                    code, payload = server.Handler._serve_benchmark_status(Fake(), query)
+                    self.assertEqual(code, 400)
+                    self.assertIn(message, payload["error"])
+            server.BENCH.status_snapshot.assert_not_called()
+        finally:
+            server.BENCH, server.HOSTS = old_bench, old_hosts
+
     def test_bundle_export_excludes_concurrent_result_clear(self):
         acquired = []
 

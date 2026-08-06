@@ -26,6 +26,9 @@ Record the completed, device-identifying attestation privately using
       evidence, and excludes addresses and SSH aliases; the client also verifies a flat v1 fixture.
 - [ ] Determinism comparison points use at least three repeats, default 2,000-sample fixed-N
       capture, and one changed independent variable; reduced sample demos are labeled exploratory.
+- [ ] Applied benchmark runs document asynchronous acceptance; `benchmark status` and
+      `benchmark wait` expose a bounded typed loopback snapshot, enforce host/timeout/poll bounds,
+      make no target call, and return nonzero for timeout, driver failure, or stoppage.
 - [ ] No standalone deploy/build/smoke command left registered readiness pointing to a stale
       downstream identity.
 - [ ] Cross-process per-device lease tests prove dashboard and standalone `labctl` operations

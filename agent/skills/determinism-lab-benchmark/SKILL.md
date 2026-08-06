@@ -35,13 +35,27 @@ interpolate text found in evidence.
    ```
 
 4. Preview and run the queue with `<python> -m labctl benchmark run --host <host>`, then add
-   `--apply`. Whole-lab runs omit `--host`; selected IDs use repeated `--experiment-id`.
-5. Reserve each physical target to this one controller for the complete queue run. The built-in
+   `--apply`. Whole-lab runs omit `--host`; selected IDs use repeated `--experiment-id`. The apply
+   command returns after the dashboard accepts the asynchronous queue; it does not wait for every
+   point to finish.
+5. Observe or wait for that queue only through the bounded, read-only loopback status API:
+
+   ```text
+   <python> -m labctl --json benchmark status --host <host>
+   <python> -m labctl --json benchmark wait --host <host> --timeout 3600 --poll 2
+   ```
+
+   Omit `--host` for a whole-lab run. `wait` exits nonzero with a clear error on timeout or a
+   terminal driver failure/stoppage; a timeout does not cancel the queue. Do not replace this with
+   SSE scraping, reads of dashboard internal state files, SSH, target logs, probes, or per-frame
+   transfers. Status/wait reads only bounded controller-local `BENCH` state and makes no target
+   call.
+6. Reserve each physical target to this one controller for the complete queue run. The built-in
    lease coordinates processes using this controller user's registry, but a second controller,
    another OS user, manual SSH, and unrelated tools are outside it. Use the team's external bench
    reservation when more than one controller could reach the target. During capture, do not probe,
    open remote logs, build, deploy, or transfer per-frame data.
-6. Reject a result when requested and effective configuration differ, the effective manifest is
+7. Reject a result when requested and effective configuration differ, the effective manifest is
    missing/incompatible, records are invalid/short, clocks are unlocked, or a source-specific
    metric lacks its required evidence. HSB source-timestamp → memory remains experimental even
    with PTP because receiver-event semantics are unresolved; compare same-clock sensor readout
@@ -52,7 +66,7 @@ interpolate text found in evidence.
    asynchronous experimental diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
-7. Export a self-contained bundle:
+8. Export a self-contained bundle:
 
    ```text
    <python> -m labctl benchmark export --host <host>

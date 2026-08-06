@@ -278,10 +278,20 @@ metadata such as repeats and sample count belongs on the command line, not in `r
 <python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000 --apply
 <python> -m labctl benchmark run --host <host>
 <python> -m labctl benchmark run --host <host> --apply
+<python> -m labctl --json benchmark status --host <host>
+<python> -m labctl --json benchmark wait --host <host> --timeout 3600 --poll 2
 <python> -m labctl benchmark export --host <host>
 ```
 
 Use **Start All** or **Start Selected** in the Experiments page for the same operations visually.
+An applied `benchmark run` returns when the dashboard accepts the asynchronous queue, not when the
+measurements finish. `benchmark status` returns one bounded progress snapshot; `benchmark wait`
+polls that same controller-local snapshot and exits nonzero after its finite timeout or when the
+driver stops/fails. Omit `--host` to observe the whole accepted queue. A wait timeout does not stop
+or otherwise mutate the queue. Neither command calls a target, opens remote logs, reads raw records,
+or transfers per-frame evidence, so use these commands instead of improvised SSH/SSE polling while
+the capture is quiet.
+
 During fixed-sample capture, the dashboard suspends probes and live remote readers; do not build,
 deploy, open target logs, or start other workloads. Reserve each target to this one controller for
 the complete queue run. Local leases and the per-command target lock cannot exclude a second

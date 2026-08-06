@@ -116,6 +116,8 @@ QUALIFICATION_POLICY_VERSION = 5
 MIN_P99_SAMPLES = 1000
 MAX_BUNDLE_RAW_FILE_BYTES = 32 * 1024 * 1024
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+STATUS_POINT_MAX_CHARS = 256
+STATUS_MESSAGE_MAX_CHARS = 512
 METRIC_BY_ID = {metric["id"]: metric for metric in SPAN_METRICS}
 METRIC_BY_FIELD = {metric["state_field"]: metric for metric in SPAN_METRICS}
 
@@ -1829,6 +1831,102 @@ class Bench:
         return paths
 
     # -- views ---------------------------------------------------------------------------------
+
+    def status_snapshot(self, host_id=None):
+        """Return a bounded, controller-local view of asynchronous benchmark progress.
+
+        This deliberately does not call the host-state, identity, launch, or raw-record hooks.
+        Agents can poll it during a quiet capture without creating target traffic or receiving the
+        unbounded queue/result documents used by the browser and export paths.
+        """
+        with self._lock:
+            queued = [
+                experiment
+                for queued_host, experiments in self.queue.items()
+                if host_id is None or queued_host == host_id
+                for experiment in experiments
+            ]
+            results = [
+                row for row in self.results
+                if host_id is None or row.get("host_id") == host_id
+            ]
+            if isinstance(self.run, dict):
+                current = {
+                    field: self.run.get(field) for field in (
+                        "active", "phase", "host_id", "point", "repeat", "total",
+                        "captured", "target", "started_at", "message",
+                    )
+                }
+                batch_host_ids = [
+                    row.get("host_id") for row in self.run.get("batch", [])
+                    if isinstance(row, dict)
+                ] if isinstance(self.run.get("batch"), list) else []
+            else:
+                current = None
+                batch_host_ids = []
+
+        planned_points = 0
+        for experiment in queued:
+            repeats = experiment.get("repeats")
+            planned_points += repeats if type(repeats) is int and repeats > 0 else 0
+
+        qualification_counts = {
+            status: sum(row.get("qualification") == status for row in results)
+            for status in ("comparison-grade", "experimental", "invalid")
+        }
+        qualification_counts["unknown"] = (
+            len(results) - sum(qualification_counts.values())
+        )
+
+        run_status = None
+        if current is not None:
+            scope_completed = sum(
+                host_id is None or batch_host_id == host_id
+                for batch_host_id in batch_host_ids
+            )
+
+            def integer(field, default=0):
+                value = current.get(field)
+                return value if type(value) is int and value >= 0 else default
+
+            started_at = current.get("started_at")
+            if (isinstance(started_at, bool) or not isinstance(started_at, (int, float))
+                    or not math.isfinite(started_at) or started_at < 0):
+                started_at = None
+            current_host = current.get("host_id")
+            if type(current_host) is not int or not 1 <= current_host <= 255:
+                current_host = None
+            run_status = {
+                "active": current.get("active") is True,
+                "phase": str(current.get("phase") or "unknown")[:64],
+                "current_host_id": current_host,
+                "point": str(current.get("point") or "")[:STATUS_POINT_MAX_CHARS],
+                "repeat": integer("repeat"),
+                "total_points": integer("total"),
+                "completed_points": len(batch_host_ids),
+                "scope_completed_points": scope_completed,
+                "captured": integer("captured"),
+                "target": integer("target"),
+                "started_at": started_at,
+                "message": str(current.get("message") or "")[:STATUS_MESSAGE_MAX_CHARS],
+            }
+
+        return {
+            "host_id": host_id,
+            "active": bool(run_status and run_status["active"]),
+            "phase": run_status["phase"] if run_status else "idle",
+            "run": run_status,
+            "queue": {
+                "experiments": len(queued),
+                "planned_points": planned_points,
+            },
+            "results": {
+                "total": len(results),
+                **qualification_counts,
+                "aborted": sum(bool(row.get("aborted")) for row in results),
+                "legacy_unverified": sum(bool(row.get("legacy_unverified")) for row in results),
+            },
+        }
 
     def snapshot(self, host_id):
         with self._lock:

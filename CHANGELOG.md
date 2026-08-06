@@ -4,6 +4,8 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 
 ## Unreleased
 
+- Add bounded, read-only loopback benchmark status and finite `labctl benchmark wait` operations
+  so agents can follow asynchronous queues without target probes, logs, SSE scraping, or raw reads.
 - Treat the optional DMI product UUID as non-fatal when binding launches to target hardware, so
   Arm devices without that sysfs field reach the explicit fingerprint check under `pipefail`.
 - Avoid awk's reserved `index` built-in name in the launch-time clock attestation filter.

@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import pathlib
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,8 +22,10 @@ from .errors import LabctlError
 from .request_schema import (
     BENCHMARK_REPEATS_RANGE,
     BENCHMARK_SAMPLES_RANGE,
+    BENCHMARK_STATUS_SCHEMA,
     validate_benchmark_counts,
     validate_benchmark_label,
+    validate_benchmark_wait,
 )
 
 
@@ -170,6 +174,7 @@ class DashboardClient:
         payload: dict[str, Any] | None = None,
         *,
         accepted: tuple[int, ...] = (200,),
+        max_bytes: int | None = None,
     ) -> tuple[bytes, str]:
         if method != "GET":
             self._bootstrap()
@@ -189,7 +194,11 @@ class DashboardClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = response.read()
+                body = response.read() if max_bytes is None else response.read(max_bytes + 1)
+                if max_bytes is not None and len(body) > max_bytes:
+                    raise LabctlError(
+                        f"dashboard API {path} exceeded its {max_bytes}-byte response limit"
+                    )
                 if response.status not in accepted:
                     raise LabctlError(f"dashboard returned HTTP {response.status}")
                 return body, response.headers.get_content_type()
@@ -243,6 +252,108 @@ class DashboardClient:
         else:
             payload = {"action": "run", "host_id": host_id}
         return self.post_json("/benchmark", payload)
+
+    @staticmethod
+    def _validate_status_payload(
+        value: Any, requested_host_id: int | None,
+    ) -> dict[str, Any]:
+        if not isinstance(value, dict) or value.get("ok") is not True:
+            error = value.get("error") if isinstance(value, dict) else None
+            raise LabctlError(str(error or "dashboard returned an invalid benchmark status"))
+        if value.get("schema") != BENCHMARK_STATUS_SCHEMA:
+            raise LabctlError("dashboard benchmark status schema is unsupported")
+        if value.get("host_id") != requested_host_id:
+            raise LabctlError("dashboard benchmark status host scope does not match the request")
+        if not isinstance(value.get("active"), bool):
+            raise LabctlError("dashboard benchmark status active field is invalid")
+        phase = value.get("phase")
+        if not isinstance(phase, str) or not phase or len(phase) > 64:
+            raise LabctlError("dashboard benchmark status phase is invalid")
+
+        run = value.get("run")
+        if run is not None:
+            if not isinstance(run, dict) or run.get("active") != value["active"]:
+                raise LabctlError("dashboard benchmark run status is invalid")
+            if run.get("phase") != phase:
+                raise LabctlError("dashboard benchmark phase fields disagree")
+            current_host = run.get("current_host_id")
+            if (current_host is not None
+                    and (type(current_host) is not int or not 1 <= current_host <= 255)):
+                raise LabctlError("dashboard benchmark current host is invalid")
+            for field in (
+                "repeat", "total_points", "completed_points", "scope_completed_points",
+                "captured", "target",
+            ):
+                if type(run.get(field)) is not int or run[field] < 0:
+                    raise LabctlError(f"dashboard benchmark {field} is invalid")
+            if (not isinstance(run.get("point"), str) or len(run["point"]) > 256
+                    or not isinstance(run.get("message"), str) or len(run["message"]) > 512):
+                raise LabctlError("dashboard benchmark status text is invalid")
+            started_at = run.get("started_at")
+            if (started_at is not None
+                    and (isinstance(started_at, bool)
+                         or not isinstance(started_at, (int, float))
+                         or not math.isfinite(started_at) or started_at < 0)):
+                raise LabctlError("dashboard benchmark start time is invalid")
+        elif value["active"] or phase != "idle":
+            raise LabctlError("dashboard benchmark status has no run details")
+
+        for section, fields in (
+            ("queue", ("experiments", "planned_points")),
+            ("results", ("total", "comparison-grade", "experimental", "invalid",
+                         "unknown", "aborted", "legacy_unverified")),
+        ):
+            payload = value.get(section)
+            if not isinstance(payload, dict):
+                raise LabctlError(f"dashboard benchmark {section} status is invalid")
+            for field in fields:
+                if type(payload.get(field)) is not int or payload[field] < 0:
+                    raise LabctlError(
+                        f"dashboard benchmark {section}.{field} is invalid"
+                    )
+        return value
+
+    def benchmark_status(self, host_id: int | None = None) -> dict[str, Any]:
+        if (host_id is not None
+                and (type(host_id) is not int or not 1 <= host_id <= 255)):
+            raise LabctlError("host_id must be an integer between 1 and 255")
+        query = "" if host_id is None else "?" + urllib.parse.urlencode({"host_id": host_id})
+        body, _ = self.request(
+            "GET", "/api/benchmark/status" + query, max_bytes=64 * 1024
+        )
+        try:
+            value = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LabctlError("dashboard returned invalid benchmark status JSON") from exc
+        return self._validate_status_payload(value, host_id)
+
+    def benchmark_wait(
+        self, host_id: int | None = None, *, timeout: float, poll: float,
+    ) -> dict[str, Any]:
+        try:
+            timeout, poll = validate_benchmark_wait(timeout, poll)
+        except ValueError as exc:
+            raise LabctlError(str(exc)) from exc
+        deadline = time.monotonic() + timeout
+        while True:
+            status = self.benchmark_status(host_id)
+            if not status["active"]:
+                if status["phase"] in {"failed", "stopped"}:
+                    message = ((status.get("run") or {}).get("message") or "no detail")
+                    raise LabctlError(
+                        f"benchmark ended in {status['phase']} phase: {message}"
+                    )
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                run = status.get("run") or {}
+                point = run.get("point") or "unknown point"
+                progress = f"{run.get('captured', 0)}/{run.get('target', 0)}"
+                raise LabctlError(
+                    f"benchmark wait timed out after {timeout:g} seconds; "
+                    f"phase={status['phase']}, point={point}, progress={progress}"
+                )
+            time.sleep(min(poll, remaining))
 
     def benchmark_graphics(self, host_id: int, enabled: bool) -> dict[str, Any]:
         """Set the measured host's desktop state through the serialized dashboard control path."""

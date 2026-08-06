@@ -17,10 +17,13 @@ from .errors import HostNotFound, LabctlError, ValidationError
 from .registry import HostRegistry
 from .request_schema import (
     BENCHMARK_DEFAULT_SAMPLES,
+    BENCHMARK_WAIT_DEFAULT_POLL,
+    BENCHMARK_WAIT_DEFAULT_TIMEOUT,
     application_contract,
     application_support_contract,
     canonicalize_run_request,
     validate_benchmark_label,
+    validate_benchmark_wait,
     validate_run_request,
 )
 from .ssh import OpenSSH, SSHOptions
@@ -184,6 +187,22 @@ def build_parser() -> argparse.ArgumentParser:
     run_selector.add_argument("--host")
     run_selector.add_argument("--experiment-id", type=int, action="append")
     _add_apply(run)
+    status = benchmark_sub.add_parser(
+        "status", help="read bounded asynchronous queue progress from the local dashboard"
+    )
+    status.add_argument("--host")
+    wait = benchmark_sub.add_parser(
+        "wait", help="wait for the asynchronous benchmark queue to become inactive"
+    )
+    wait.add_argument("--host")
+    wait.add_argument(
+        "--timeout", type=float, default=BENCHMARK_WAIT_DEFAULT_TIMEOUT,
+        help="maximum wait in seconds (1..86400; default: 3600)",
+    )
+    wait.add_argument(
+        "--poll", type=float, default=BENCHMARK_WAIT_DEFAULT_POLL,
+        help="status poll interval in seconds (0.1..60; default: 2)",
+    )
     graphics = benchmark_sub.add_parser(
         "graphics", help="enable or disable the measured host desktop between benchmark queues"
     )
@@ -446,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
             args.repeats, args.samples = validate_benchmark_registration(
                 args.repeats, args.samples)
             args.label = validate_benchmark_label(args.label)
+        if args.command == "benchmark" and args.benchmark_action == "wait":
+            args.timeout, args.poll = validate_benchmark_wait(args.timeout, args.poll)
         if args.command == "doctor":
             if args.doctor_scope == "controller":
                 result = workflow.doctor_controller()
@@ -690,6 +711,16 @@ def main(argv: list[str] | None = None) -> int:
                               "experiment_ids": args.experiment_id, "applied": False}
                 else:
                     result = client.benchmark_run(host_id, args.experiment_id)
+            elif args.benchmark_action in {"status", "wait"}:
+                host_id = None
+                if args.host:
+                    host_id = int(registry.resolve(args.host)["host_id"])
+                if args.benchmark_action == "status":
+                    result = client.benchmark_status(host_id)
+                else:
+                    result = client.benchmark_wait(
+                        host_id, timeout=args.timeout, poll=args.poll
+                    )
             elif args.benchmark_action == "graphics":
                 host = registry.resolve(args.host)
                 if not args.apply:
@@ -707,11 +738,13 @@ def main(argv: list[str] | None = None) -> int:
                     result = client.benchmark_graphics(
                         int(host["host_id"]), args.graphics_enabled
                     )
-            else:
+            elif args.benchmark_action == "export":
                 host_id = None if not args.host else int(registry.resolve(args.host)["host_id"])
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 destination = args.output or repo / "results/exports" / f"result-bundle-{stamp}.zip"
                 result = {"bundle": str(client.export_bundle(destination, host_id))}
+            else:
+                raise AssertionError(args.benchmark_action)
             print_payload(result, as_json=args.json)
             return 0
         raise AssertionError(args.command)

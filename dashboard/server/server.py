@@ -22,6 +22,7 @@ The routes:
 
     GET  /                    the single-file UI
     GET  /stream              server-sent events, one snapshot at 15 Hz
+    GET  /api/benchmark/status bounded controller-local benchmark progress, no target I/O
     POST /benchmark/export    token-protected CSV, JSON, or bounded evidence bundle
     POST /control             start / restart / stop the app, toggle the desktop
     POST /benchmark           register, run and clear experiments
@@ -57,6 +58,7 @@ import descriptor_catalog
 import platform_profile
 from labctl.request_schema import (
     BENCHMARK_DEFAULT_SAMPLES,
+    BENCHMARK_STATUS_SCHEMA,
     validate_benchmark_count,
     validate_benchmark_counts,
     validate_benchmark_label,
@@ -850,12 +852,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not TEST_MODE and not _valid_http_host(self.headers.get("Host")):
             return self._json({"ok": False, "error": "request Host is not this loopback server"}, 403)
+        parsed = urllib.parse.urlsplit(self.path)
         if self.path in ("/", "/index.html"):
             return self._serve_page()
         if self.path == "/stream":
             return self._serve_stream()
-        if self.path.split("?", 1)[0] == "/api/catalog":
+        if parsed.path == "/api/catalog":
             return self._serve_catalog()
+        if parsed.path == "/api/benchmark/status":
+            return self._serve_benchmark_status(parsed.query)
         if (self.path.startswith("/js/") or self.path.startswith("/css/")
                 or self.path.startswith("/vendor/")):
             return self._serve_static(self.path)
@@ -898,6 +903,49 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return self._json({"ok": False, "error": f"catalog is invalid: {exc}"}, 500)
         return self._json({"ok": True, **catalog})
+
+    def _serve_benchmark_status(self, query):
+        """Return bounded local driver state without touching a measurement target."""
+        try:
+            params = urllib.parse.parse_qs(
+                query, keep_blank_values=True, strict_parsing=True
+            )
+        except ValueError as exc:
+            return self._json({
+                "ok": False, "error": f"invalid benchmark status query: {exc}"
+            }, 400)
+        unknown = sorted(set(params) - {"host_id"})
+        if unknown:
+            return self._json({
+                "ok": False,
+                "error": "unknown benchmark status query field(s): " + ", ".join(unknown),
+            }, 400)
+        values = params.get("host_id", [])
+        if len(values) > 1:
+            return self._json({
+                "ok": False, "error": "host_id must be supplied at most once"
+            }, 400)
+        host_id = None
+        if values:
+            raw_host_id = values[0]
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", raw_host_id):
+                return self._json({
+                    "ok": False, "error": "host_id must be an integer from 1 through 255"
+                }, 400)
+            host_id = int(raw_host_id)
+            if host_id > 255:
+                return self._json({
+                    "ok": False, "error": "host_id must be an integer from 1 through 255"
+                }, 400)
+            if host_id not in HOSTS:
+                return self._json({
+                    "ok": False, "error": f"unknown host {host_id}"
+                }, 400)
+        return self._json({
+            "ok": True,
+            "schema": BENCHMARK_STATUS_SCHEMA,
+            **BENCH.status_snapshot(host_id),
+        })
 
     def _logs(self, host_id, body):
         """Token-protected, bounded, explicit target log read.

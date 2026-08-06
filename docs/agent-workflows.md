@@ -14,7 +14,7 @@ and on macOS/Linux use a `python3` whose version is `>=3.11,<3.15`.
 | Deploy/build | `determinism-lab-setup` | activated deployment identity; current binary identities |
 | AI engines | `determinism-lab-build-engines` | SMALL/BASE provenance matches image and target |
 | Smoke | `determinism-lab-smoke-test` | exact critical plus bounded valid DA3-BASE AI activation/drop evidence from both topologies |
-| Benchmark | `determinism-lab-benchmark` | fixed-sample qualified result bundle |
+| Benchmark | `determinism-lab-benchmark` | accepted queue reaches bounded local `wait`; fixed-sample qualified result bundle |
 | Failure | `determinism-lab-troubleshoot` | first failing layer identified with preserved evidence |
 
 ## Agent rules
@@ -60,7 +60,8 @@ when known, and the user's explicit approvals. It should then:
    run evidence;
 9. pass exact-count critical and bounded valid DA3-BASE AI activation/drop smoke in both synthetic
    topologies;
-10. produce the first result bundle without undocumented file transfer.
+10. wait for the accepted asynchronous queue through bounded controller-local status, then produce
+    the first result bundle without undocumented target reads or file transfer.
 
 Claude and Codex should reach the same `labctl` postconditions. If either guide requires a shell
 recipe absent from the canonical skill, add a typed `labctl` operation rather than copy the recipe.

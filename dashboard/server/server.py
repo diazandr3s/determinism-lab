@@ -756,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
         action = body.get("action", "")
         if action in {
             "register", "update_exp", "unregister", "clear_queue", "clear_results",
-            "clear_results_all",
+            "clear_results_all", "validate_source",
         } and _benchmark_active():
             return self._json({
                 "ok": False,
@@ -839,6 +839,39 @@ class Handler(BaseHTTPRequestHandler):
             with _device_operation_lease([host_id]):
                 BENCH.clear_results(host_id)
             return self._json({"ok": True})
+        if action == "validate_source":
+            ids = body.get("exp_ids")
+            apply = body.get("apply", False)
+            if (not isinstance(ids, list) or any(type(value) is not int for value in ids)):
+                return self._json({
+                    "ok": False, "error": "exp_ids must be an integer array",
+                }, 400)
+            if type(apply) is not bool:
+                return self._json({"ok": False, "error": "apply must be a boolean"}, 400)
+            try:
+                with _device_operation_lease([host_id]) as leased:
+                    profile = platform_profile.profiles().get(host_id)
+                    if profile is None or profile.device_uuid != leased[host_id].device_uuid:
+                        raise ValidationError(
+                            "validated device identity changed while acquiring its lease")
+                    evidence = BENCH.validate_physical_source(
+                        host_id, ids, dict(profile.readiness or {}))
+                    evidence["target_fingerprint_sha256"] = (
+                        profile.target_fingerprint_sha256)
+                    if not apply:
+                        return self._json({
+                            "ok": True, "applied": False,
+                            "would_set": "physical_and_synthetic",
+                            "evidence": evidence,
+                        })
+                    recorded = platform_profile.record_physical_source_validation(
+                        host_id, profile.device_uuid, evidence)
+            except (ValueError, ValidationError) as exc:
+                return self._json({"ok": False, "error": str(exc)}, 409)
+            return self._json({
+                "ok": True, "applied": True, "readiness": recorded,
+                "metric_caveat": evidence.get("metric_caveat"),
+            })
         if action == "run":
             ids = body.get("exp_ids")
             if ids is not None and (not isinstance(ids, list)

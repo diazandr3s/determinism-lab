@@ -31,6 +31,7 @@ import struct
 import threading
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
@@ -43,6 +44,14 @@ if str(REPO_ROOT) not in sys.path:
 from labctl.request_schema import (  # noqa: E402
     canonicalize_run_request,
     validate_benchmark_label,
+)
+from labctl.source_validation import (  # noqa: E402
+    PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
+    PHYSICAL_SOURCE_POLICY,
+    PHYSICAL_SOURCE_POLICY_VERSION,
+    canonical_sha256,
+    readiness_environment_sha256,
+    synthetic_smoke_ready,
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -118,6 +127,16 @@ MAX_BUNDLE_RAW_FILE_BYTES = 32 * 1024 * 1024
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 STATUS_POINT_MAX_CHARS = 256
 STATUS_MESSAGE_MAX_CHARS = 512
+PHYSICAL_SOURCE_MIN_REPEATS = 3
+PHYSICAL_SOURCE_MIN_SAMPLES = 2000
+PHYSICAL_CAPTURE_FIELDS = (
+    "spans", "gaps", "budget_ms", "deadline_miss_pct", "seconds",
+    "samples_target", "ai_samples_required", "ai_coverage_pct",
+    "ai_admission_drops", "ai_input_attempts", "ai_admission_drop_pct",
+    "ai_acceptance_pct", "ai_admission_window", "ai_cumulative_drops_start",
+    "ai_cumulative_drops_end", "ai_evidence_prefix_records", "sample_window",
+    "short", "aborted", "metric_diagnostics",
+)
 METRIC_BY_ID = {metric["id"]: metric for metric in SPAN_METRICS}
 METRIC_BY_FIELD = {metric["state_field"]: metric for metric in SPAN_METRICS}
 
@@ -816,7 +835,7 @@ class Bench:
 
     def __init__(self, launch, host_state, store_dir, host_name=None,
                  quiet=None, read_records=None, host_identity=None, sensitive_values=None,
-                 operation_lease=None):
+                 operation_lease=None, current_readiness=None):
         self._launch = launch
         self._host_state = host_state
         # (begin, end) for suspending this host's live stream, and a reader for the finished run
@@ -828,6 +847,7 @@ class Bench:
         self._host_identity = host_identity or (
             lambda hid: {"device_uuid": f"host-id:{hid}", "name": self._host_name(hid)})
         self._sensitive_values = sensitive_values or (lambda: ())
+        self._current_readiness = current_readiness or (lambda _hid: {})
         self._operation_lease = operation_lease
         self._active_operation_lease = None
         self.dir = Path(store_dir)
@@ -1218,6 +1238,368 @@ class Bench:
             except (OSError, ValueError) as exc:
                 print(f"[bench] could not remove unreferenced raw artifact {rel}: {exc}",
                       flush=True)
+
+    # -- physical-source validation -----------------------------------------------------------
+
+    @staticmethod
+    def _physical_config(config):
+        """Remove only the topology selector from one otherwise exact run request."""
+        normalized = canonicalize_run_request(config or {})
+        for key in ("application_id", "distributed"):
+            normalized.pop(key, None)
+        return normalized
+
+    @staticmethod
+    def _effective_physical_contract(effective):
+        """Return all settings except identities expected to differ by run or topology.
+
+        A deny-list makes a newly added effective setting a comparison axis by default.  That is
+        safer than silently ignoring it until this validator happens to learn its name.
+        """
+        excluded = {
+            "application_id", "topology", "distributed", "binary_sha256",
+            "run_id", "run_uuid", "start_unix_s", "start_unix_ns",
+            # PTP is validated and retained for every row.  Offset and cold/warm convergence are
+            # observations, not settings, so they are not required to be byte-identical.
+            "ptp_offset_ns", "ptp_warm_start",
+        }
+        return {key: copy.deepcopy(value) for key, value in effective.items()
+                if key not in excluded}
+
+    def _raw_validation_evidence(self, row):
+        """Re-decode raw role files and require exact agreement with their stored summary."""
+        raw_files = row.get("raw_files") or []
+        if not isinstance(raw_files, list) or not raw_files:
+            raise ValueError("physical validation requires retained raw wire evidence")
+        roles = {}
+        raw_digests = {}
+        unresolved_raw_root = self.dir / "raw"
+        if unresolved_raw_root.is_symlink():
+            raise ValueError("raw evidence directory must not be a symbolic link")
+        raw_root = unresolved_raw_root.resolve()
+        pattern = re.compile(
+            rf"raw/[0-9a-f]{{24}}-(critical|ai)-wire-v{metrics_wire.VERSION}\.bin"
+        )
+        for rel in raw_files:
+            if not isinstance(rel, str) or not pattern.fullmatch(rel):
+                raise ValueError(f"row has unsafe or unsupported raw evidence path {rel!r}")
+            unresolved = self.dir / Path(rel)
+            if unresolved.is_symlink():
+                raise ValueError(f"raw evidence {rel!r} must not be a symbolic link")
+            path = unresolved.resolve()
+            try:
+                path.relative_to(raw_root)
+            except ValueError as exc:
+                raise ValueError("raw evidence escapes the benchmark store") from exc
+            if not path.is_file():
+                raise ValueError(f"raw evidence {rel!r} is missing or is not a regular file")
+            size = path.stat().st_size
+            if size <= 0 or size > MAX_BUNDLE_RAW_FILE_BYTES:
+                raise ValueError(f"raw evidence {rel!r} has an invalid size")
+            payload = path.read_bytes()
+            if len(payload) != size or len(payload) > MAX_BUNDLE_RAW_FILE_BYTES:
+                raise ValueError(f"raw evidence {rel!r} changed while it was read")
+            if not payload or len(payload) % metrics_wire.RECORD_SIZE:
+                raise ValueError(f"raw evidence {rel!r} is empty or torn")
+            role = pattern.fullmatch(rel).group(1)
+            if role in roles:
+                raise ValueError(f"row has duplicate {role} raw evidence")
+            records = [
+                metrics_wire.RECORD.unpack_from(payload, offset)
+                for offset in range(0, len(payload), metrics_wire.RECORD_SIZE)
+            ]
+            roles[role] = records
+            raw_digests[role] = hashlib.sha256(payload).hexdigest()
+
+        target = row.get("samples_target")
+        if type(target) is not int or target < PHYSICAL_SOURCE_MIN_SAMPLES:
+            raise ValueError(
+                f"physical validation requires at least {PHYSICAL_SOURCE_MIN_SAMPLES} samples")
+        if "critical" not in roles or len(roles["critical"]) != target:
+            raise ValueError(
+                f"raw critical evidence must contain exactly {target} fixed-N records")
+        requested = canonicalize_run_request(row.get("requested_config") or row.get("config") or {})
+        require_ai = bool(requested.get("load") or requested.get("show_depth"))
+        if require_ai or "ai" in roles:
+            raise ValueError("physical source readiness uses the baseline path with AI disabled")
+
+        effective = row.get("effective_config") or {}
+        budget_ms = row.get("budget_ms")
+        if (isinstance(budget_ms, bool) or not isinstance(budget_ms, (int, float))
+                or not math.isfinite(float(budget_ms)) or float(budget_ms) <= 0):
+            raise ValueError("physical result has no valid positive frame budget")
+        cap = Capture(
+            row.get("run_id"), target,
+            budget_ms=float(budget_ms),
+            require_ai=False,
+            effective_source=effective.get("effective_source"),
+        )
+        cap.fps = row.get("fps")
+        self._fill_from_records(cap, {
+            "critical": roles["critical"],
+            "ai": [],
+            "capture_window": "post-baseline-fixed-n",
+            "ai_prefix_records": 0,
+        }, target, finish_short=True)
+        recomputed = cap.result()
+        mismatches = [key for key in PHYSICAL_CAPTURE_FIELDS
+                      if row.get(key) != recomputed.get(key)]
+        if mismatches:
+            raise ValueError(
+                "raw evidence does not reproduce stored result field(s): "
+                + ", ".join(mismatches)
+            )
+        return raw_digests, recomputed
+
+    def validate_physical_source(self, host_id, experiment_ids, readiness):
+        """Validate an explicit two-topology physical baseline and return immutable evidence.
+
+        This is an evidence operation only.  It does not mutate readiness; the authenticated
+        server route writes the evidence artifact first and then installs its bounded reference.
+        """
+        if (not isinstance(experiment_ids, list) or len(experiment_ids) != 2
+                or any(type(value) is not int or value <= 0 for value in experiment_ids)
+                or len(set(experiment_ids)) != 2):
+            raise ValueError("experiment_ids must contain two distinct positive integers")
+        if not isinstance(readiness, dict):
+            raise ValueError("current device readiness is unavailable")
+        if readiness.get("status") != "ready":
+            raise ValueError("physical validation requires operational readiness status ready")
+        if not synthetic_smoke_ready(readiness):
+            raise ValueError("physical validation requires current load smoke in both topologies")
+        source = readiness.get("selected_source")
+        if source not in {"hsb", "v4l2"}:
+            raise ValueError("selected source must be hsb or v4l2")
+        sources = readiness.get("source_evidence")
+        sources = sources if isinstance(sources, dict) else {}
+        source_state = sources.get(source)
+        source_state = source_state if isinstance(source_state, dict) else {}
+        if source_state.get("detection_status") != "detected":
+            raise ValueError(f"current {source} probe evidence is not detected")
+
+        identity = self._identity(host_id)
+        if not isinstance(identity, dict) or not isinstance(identity.get("device_uuid"), str):
+            raise ValueError("current immutable device identity is unavailable")
+        device_uuid = identity.get("device_uuid")
+        with self._lock:
+            experiments = [
+                copy.deepcopy(exp) for exp in self.queue.get(host_id, [])
+                if exp.get("id") in set(experiment_ids)
+                and self._belongs_to_current(host_id, exp)
+            ]
+            rows = copy.deepcopy([
+                row for row in self.results
+                if row.get("host_id") == host_id
+                and row.get("experiment_id") in set(experiment_ids)
+                and self._belongs_to_current(host_id, row)
+            ])
+        if {exp.get("id") for exp in experiments} != set(experiment_ids):
+            raise ValueError("both selected experiments must be registered to the current device")
+
+        requested_contract = None
+        effective_contract = None
+        topology_evidence = {}
+        metric_states = {key: set() for key in (
+            "photon_to_memory", "sensor_readout", "critical_host_path")}
+        graphics_states = set()
+        evidence_rows = []
+        current_environment = readiness_environment_sha256(readiness)
+
+        for exp in experiments:
+            repeats = exp.get("repeats")
+            samples = exp.get("samples")
+            if (type(repeats) is not int or not PHYSICAL_SOURCE_MIN_REPEATS <= repeats <= 20):
+                raise ValueError(
+                    f"experiment {exp.get('id')} requires {PHYSICAL_SOURCE_MIN_REPEATS}..20 "
+                    "repeats")
+            if (type(samples) is not int
+                    or not PHYSICAL_SOURCE_MIN_SAMPLES <= samples <= 50_000):
+                raise ValueError(
+                    f"experiment {exp.get('id')} requires "
+                    f"{PHYSICAL_SOURCE_MIN_SAMPLES}..50000 samples")
+            if not isinstance(exp.get("config"), dict):
+                raise ValueError(f"experiment {exp.get('id')} has a malformed request")
+            config = canonicalize_run_request(exp.get("config") or {})
+            wanted_source = {"roce": "hsb", "v4l2": "v4l2"}.get(config.get("source"))
+            if wanted_source != source:
+                raise ValueError(
+                    f"experiment {exp.get('id')} does not request selected source {source}")
+            if (config.get("load") or config.get("show_camera") or config.get("show_depth")
+                    or config.get("mps") or (config.get("knobs") or "")):
+                raise ValueError(
+                    f"experiment {exp.get('id')} is not a viewer/load/scheduling-free baseline")
+            if config.get("kernel", "roi") != "roi":
+                raise ValueError(
+                    f"experiment {exp.get('id')} must use the standard ROI critical workload")
+            this_requested = self._physical_config(config)
+            if requested_contract is None:
+                requested_contract = this_requested
+            elif this_requested != requested_contract:
+                raise ValueError("single-process and distributed requests differ beyond topology")
+
+            exp_rows = [row for row in rows if row.get("experiment_id") == exp.get("id")]
+            if len(exp_rows) < repeats:
+                raise ValueError(
+                    f"experiment {exp.get('id')} has only {len(exp_rows)}/{repeats} result rows")
+            selected_rows = exp_rows[-repeats:]
+            if [row.get("repeat") for row in selected_rows] != list(range(1, repeats + 1)):
+                raise ValueError(
+                    f"experiment {exp.get('id')} latest results are not one complete repeat set")
+
+            topology = None
+            for row in selected_rows:
+                if any(not isinstance(row.get(field), dict) for field in (
+                        "effective_config", "clocks", "provenance", "activation", "spans",
+                        "metric_diagnostics")):
+                    raise ValueError("physical result contains malformed structured evidence")
+                if row.get("device_uuid") != device_uuid:
+                    raise ValueError("result device UUID does not match the current registry device")
+                if row.get("samples_target") != samples:
+                    raise ValueError("result sample target does not match its registered experiment")
+                effective = row.get("effective_config") or {}
+                row_request = row.get("requested_config", row.get("config"))
+                if not isinstance(row_request, dict):
+                    raise ValueError("physical result has a malformed requested configuration")
+                row_request = canonicalize_run_request(row_request)
+                if row_request != config:
+                    raise ValueError(
+                        "physical result request does not match its registered experiment")
+                mismatches = effective_mismatches(row_request, {
+                    "manifest_status": row.get("manifest_status"),
+                    "manifest_error": row.get("manifest_error"),
+                    "effective_config": effective,
+                })
+                if mismatches:
+                    raise ValueError(
+                        "physical result requested/effective mismatch: " + "; ".join(mismatches))
+                row_topology = effective.get("topology")
+                if row_topology not in {"single", "distributed"}:
+                    raise ValueError("result has no supported effective topology")
+                if topology is None:
+                    topology = row_topology
+                elif topology != row_topology:
+                    raise ValueError("one experiment produced mixed effective topologies")
+                if effective.get("effective_source") != source:
+                    raise ValueError("result effective source does not match current selected source")
+                if type(row.get("graphics_enabled")) is not bool:
+                    raise ValueError("physical result has no explicit graphics-enabled evidence")
+                graphics_states.add(row["graphics_enabled"])
+                this_effective = self._effective_physical_contract(effective)
+                if effective_contract is None:
+                    effective_contract = this_effective
+                elif this_effective != effective_contract:
+                    raise ValueError("physical results differ in effective settings beyond topology")
+
+                current_row = copy.deepcopy(row)
+                current_row["readiness"] = copy.deepcopy(readiness)
+                invalid, experimental = _environment_reasons(current_row)
+                if invalid or experimental:
+                    raise ValueError(
+                        f"experiment {exp.get('id')} repeat {row.get('repeat')} has "
+                        "environmental qualification failures: "
+                        + "; ".join(invalid + experimental)
+                    )
+                if source == "hsb":
+                    offset = effective.get("ptp_offset_ns")
+                    if (effective.get("ptp_locked") is not True or type(offset) is not int
+                            or abs(offset) >= 10_000):
+                        raise ValueError("HSB result lacks locked, bounded per-run PTP evidence")
+
+                raw_digests, recomputed = self._raw_validation_evidence(row)
+                qualifications = qualify_metrics(current_row)
+                for metric_id in metric_states:
+                    metric_states[metric_id].add(
+                        (qualifications.get(metric_id) or {}).get("status"))
+                host_status = (qualifications.get("critical_host_path") or {}).get("status")
+                if host_status not in {"comparison-grade", "experimental"}:
+                    raise ValueError("physical result has no valid Critical Host Path evidence")
+                if source == "hsb" and (
+                    (qualifications.get("sensor_readout") or {}).get("status")
+                        != "comparison-grade"
+                    or (qualifications.get("photon_to_memory") or {}).get("status")
+                        != "experimental"
+                ):
+                    raise ValueError("HSB result does not preserve reviewed metric semantics")
+                if source == "v4l2" and (
+                    (qualifications.get("sensor_readout") or {}).get("status") != "unavailable"
+                    or (qualifications.get("photon_to_memory") or {}).get("status")
+                        != "unavailable"
+                    or host_status != "comparison-grade"
+                ):
+                    raise ValueError("V4L2 result does not preserve reviewed metric semantics")
+
+                projection = {
+                    "device_uuid": row.get("device_uuid"),
+                    "experiment_id": row.get("experiment_id"),
+                    "repeat": row.get("repeat"),
+                    "run_id": row.get("run_id"),
+                    "captured_at": row.get("at"),
+                    "requested_config": row.get("requested_config") or row.get("config") or {},
+                    "effective_config": effective,
+                    "manifest_status": row.get("manifest_status"),
+                    "clocks": row.get("clocks") or {},
+                    "graphics_enabled": row.get("graphics_enabled"),
+                    "provenance": row.get("provenance") or {},
+                    "capture_summary": recomputed,
+                    "metric_qualifications": qualifications,
+                    "raw_sha256": raw_digests,
+                }
+                evidence_rows.append({
+                    **projection,
+                    "row_sha256": canonical_sha256(projection),
+                    "ptp": {
+                        "locked": effective.get("ptp_locked"),
+                        "offset_ns": effective.get("ptp_offset_ns"),
+                        "warm_start": effective.get("ptp_warm_start"),
+                    },
+                })
+
+            key = "single_process" if topology == "single" else "distributed"
+            if key in topology_evidence:
+                raise ValueError("selected experiments do not cover two distinct topologies")
+            topology_evidence[key] = {
+                "experiment_id": exp.get("id"),
+                "repeats": repeats,
+                "samples_per_repeat": samples,
+            }
+
+        if set(topology_evidence) != {"single_process", "distributed"}:
+            raise ValueError("physical validation requires single-process and distributed results")
+        if len(graphics_states) != 1:
+            raise ValueError("graphics-enabled state differs across physical validation rows")
+        metric_scope = {
+            metric_id: (next(iter(statuses)) if len(statuses) == 1 else sorted(statuses))
+            for metric_id, statuses in metric_states.items()
+        }
+        config_identity = {
+            "requested": requested_contract,
+            "effective": effective_contract,
+        }
+        return {
+            "schema": PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
+            "policy": PHYSICAL_SOURCE_POLICY,
+            "policy_version": PHYSICAL_SOURCE_POLICY_VERSION,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "device_uuid": device_uuid,
+            "source": source,
+            "environment_sha256": current_environment,
+            "configuration_sha256": canonical_sha256(config_identity),
+            "qualification_policy_version": QUALIFICATION_POLICY_VERSION,
+            "catalog_sha256": canonical_sha256(descriptor_catalog.canonical_catalog()),
+            "repository_commit": ((readiness.get("deployment_identity") or {})
+                                  .get("git_revision")),
+            "coverage": topology_evidence,
+            "graphics_enabled": next(iter(graphics_states)),
+            "metric_scope": metric_scope,
+            "rows": evidence_rows,
+            "metric_caveat": (
+                "HSB source-timestamp to memory remains an experimental cross-clock "
+                "observation; this validates the physical path, not that metric."
+                if source == "hsb" else
+                "V4L2 provides no source-side timestamp; source-to-memory and sensor-readout "
+                "metrics remain unavailable."
+            ),
+        }
 
     # -- capture hookup ------------------------------------------------------------------------
 
@@ -2094,6 +2476,32 @@ class Bench:
         ).encode()
         files["catalog/dependency-lock.json"] = descriptor_catalog.dependency_lock_bytes()
 
+        readiness_snapshots = []
+        physical_evidence_files = []
+        exported_host_ids = ({host_id} if host_id is not None
+                             else {row.get("host_id") for row in rows})
+        for current_host_id in sorted(value for value in exported_host_ids
+                                      if type(value) is int):
+            current = self._current_readiness(current_host_id) or {}
+            device_uuid = current.get("device_uuid")
+            readiness = current.get("readiness")
+            if not device_uuid or not isinstance(readiness, dict):
+                continue
+            token = hashlib.sha256(str(device_uuid).encode("utf-8")).hexdigest()[:24]
+            current_name = f"readiness/{token}/current.json"
+            files[current_name] = (json.dumps(self._redact({
+                "device_uuid": device_uuid,
+                "readiness": readiness,
+            }), indent=2, sort_keys=True) + "\n").encode()
+            readiness_snapshots.append(current_name)
+            physical = current.get("physical_evidence")
+            if isinstance(physical, dict):
+                evidence_name = f"readiness/{token}/physical-source-evidence.json"
+                files[evidence_name] = (
+                    json.dumps(self._redact(physical), indent=2, sort_keys=True) + "\n"
+                ).encode()
+                physical_evidence_files.append(evidence_name)
+
         run_sidecars = []
         for index, row in enumerate(rows):
             effective = row.get("effective_config") or {}
@@ -2165,6 +2573,8 @@ class Bench:
                 name: hashlib.sha256(files[name]).hexdigest()
                 for name in ("catalog/catalog.json", "catalog/dependency-lock.json")
             },
+            "current_readiness_snapshots": sorted(readiness_snapshots),
+            "physical_source_evidence": sorted(physical_evidence_files),
             "raw_omission": (None if copied_raw else
                              "raw records predate local capture or the run failed before capture"),
             "engine_build_metadata": {
@@ -2263,7 +2673,10 @@ Privacy:
   redacted. Review free-form labels and errors before sharing outside the intended field team.
 
 Start with manifest.json, summary.csv, and runs/*/effective-sidecar.json. Canonical descriptor
-and dependency-lock snapshots are under catalog/.
+and dependency-lock snapshots are under catalog/. A host-specific modern export also includes a
+post-run current readiness snapshot under readiness/. When physical-source validation has been
+applied, its immutable evidence document is beside that snapshot. Result-row readiness remains the
+historical state captured at measurement time; the current snapshot records later promotion.
 """).encode()
         checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                             for name, data in sorted(files.items()))

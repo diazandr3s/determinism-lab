@@ -253,6 +253,22 @@ class DashboardClient:
             payload = {"action": "run", "host_id": host_id}
         return self.post_json("/benchmark", payload)
 
+    def benchmark_validate_source(self, host_id: int, experiment_ids: list[int],
+                                  *, apply: bool) -> dict[str, Any]:
+        if (type(host_id) is not int or not 1 <= host_id <= 255
+                or not isinstance(experiment_ids, list) or len(experiment_ids) != 2
+                or any(type(value) is not int or value <= 0 for value in experiment_ids)
+                or len(set(experiment_ids)) != 2 or type(apply) is not bool):
+            raise LabctlError(
+                "physical source validation requires one host, two distinct experiment IDs, "
+                "and a boolean apply decision")
+        return self.post_json("/benchmark", {
+            "action": "validate_source",
+            "host_id": host_id,
+            "exp_ids": list(experiment_ids),
+            "apply": apply,
+        })
+
     @staticmethod
     def _validate_status_payload(
         value: Any, requested_host_id: int | None,

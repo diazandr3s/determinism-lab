@@ -145,6 +145,29 @@ Set `source` to `sim`.
 Synthetic timestamps use one projected host-clock anchor. They are suitable for comparing the
 compute path but are not physical sensor latency.
 
+## Physical-source readiness baseline
+
+Readiness promotion is intentionally narrower than an arbitrary physical benchmark. Create two
+requests from one exact baseline: set `application_id` to `critical-path` in one and
+`critical-path-distributed` in the other, with every other requested field identical. Use the
+selected physical source, `kernel: "roi"`, and explicitly set `load`, `show_camera`, `show_depth`,
+and `mps` to `false` and `knobs` to the empty string. Register each for at least three repeats and
+2,000 samples, run them, then pass the two resulting experiment IDs explicitly:
+
+```text
+<python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id>
+<python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id> --apply
+```
+
+Preview performs the full server-side check; apply repeats it under the device lease before
+writing evidence. Imported JSON, a label, or browser selection alone cannot grant readiness. All
+rows must belong to the current immutable device, reproduce exactly from retained raw records,
+match current deployment/image/application/GPU/clock readiness, and carry one consistent observed
+graphics-enabled state. HSB additionally requires `ptp_locked: true` with integer offset magnitude
+below 10,000 ns on every row. Applying the result changes source-path scope to
+`physical_and_synthetic`; it does not change row qualification or promote HSB cross-clock or V4L2
+unavailable source-side metrics.
+
 ## Cross-field and evidence rules
 
 - `application_id` is authoritative. Do not combine it with a conflicting `distributed` value.

@@ -1823,6 +1823,9 @@ fi
                 "synthetic_smoke_status": "ready",
                 "physical_source_detected": physical_source_detected,
                 "physical_source_smoke_status": physical_source_smoke_status,
+                "physical_source_validation_status": (
+                    "not_tested" if physical_source_detected else "not_applicable"
+                ),
                 "qualified_scope": (
                     "synthetic_only" if physical_source_detected else "synthetic"
                 ),

@@ -17,6 +17,7 @@ import uuid
 from typing import Any, Callable
 
 from .errors import HostNotFound, ValidationError
+from .source_validation import PHYSICAL_SOURCE_POLICY
 from .util import atomic_write_json, load_json, validate_ssh_target, validate_slug
 
 
@@ -609,12 +610,22 @@ class HostRegistry:
                         "smoke_status": (
                             "not_tested" if hsb_status == "detected" else "unavailable"
                         ),
+                        "validation": {
+                            "status": ("not_tested" if hsb_status == "detected"
+                                       else "unavailable"),
+                            "policy": PHYSICAL_SOURCE_POLICY,
+                        },
                     },
                     "v4l2": {
                         "detection_status": usb_status,
                         "smoke_status": (
                             "not_tested" if usb_status == "detected" else "unavailable"
                         ),
+                        "validation": {
+                            "status": ("not_tested" if usb_status == "detected"
+                                       else "unavailable"),
+                            "policy": PHYSICAL_SOURCE_POLICY,
+                        },
                     },
                     "synthetic": {"smoke_status": "not_tested"},
                 },

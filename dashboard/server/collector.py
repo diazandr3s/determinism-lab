@@ -2093,6 +2093,7 @@ def _new_bench():
             if value
         ],
         operation_lease=_benchmark_operation_lease,
+        current_readiness=platform_profile.current_readiness_evidence,
         store_dir=benchmark_store_dir(platform_profile.REGISTRY_PATH),
     )
 

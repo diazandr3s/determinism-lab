@@ -23,7 +23,7 @@ from unittest import mock
 import agent.sync_skills as sync_skills
 import tools.check_docs as check_docs
 from labctl.api import DashboardClient, _DashboardHTTPError, _result_bundle_layout
-from labctl.cli import main
+from labctl.cli import _record_lifecycle_readiness, main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
 from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
@@ -1377,6 +1377,10 @@ class WorkflowTests(unittest.TestCase):
             hsb_saved["readiness"]["source_evidence"]["hsb"]["smoke_status"],
             "not_tested",
         )
+        self.assertEqual(
+            hsb_saved["readiness"]["source_evidence"]["hsb"]["validation"]["status"],
+            "not_tested",
+        )
         self.assertEqual(hsb_saved["readiness"]["family"], "igx-thor-t5000")
         self.assertEqual(hsb_saved["readiness"]["platform_qualification"], "qualified")
         self.assertEqual(
@@ -2235,6 +2239,24 @@ class DashboardClientTests(unittest.TestCase):
         with self.assertRaisesRegex(LabctlError, "either --host or --experiment-id"):
             client.benchmark_run(1, [7])
 
+    def test_physical_source_validation_requires_one_exact_topology_pair(self):
+        client = DashboardClient("http://127.0.0.1:8000")
+        with mock.patch.object(client, "post_json", return_value={"ok": True}) as post:
+            client.benchmark_validate_source(7, [41, 42], apply=False)
+        post.assert_called_once_with("/benchmark", {
+            "action": "validate_source", "host_id": 7,
+            "exp_ids": [41, 42], "apply": False,
+        })
+        for host_id, ids, apply in (
+            (0, [41, 42], True), (7, [41], True), (7, [41, 41], True),
+            (7, [41, -2], True), (7, [41, 42], "yes"),
+        ):
+            with self.subTest(host_id=host_id, ids=ids, apply=apply), \
+                    mock.patch.object(client, "post_json") as post, \
+                    self.assertRaisesRegex(LabctlError, "two distinct experiment IDs"):
+                client.benchmark_validate_source(host_id, ids, apply=apply)
+            post.assert_not_called()
+
     def test_invalid_benchmark_registration_counts_never_reach_the_dashboard(self):
         client = DashboardClient("http://127.0.0.1:8000")
         cases = (
@@ -2460,6 +2482,50 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main([*common, "--apply"]), 0)
             graphics.assert_called_once_with(int(host["host_id"]), False)
 
+    def test_deployment_lifecycle_invalidates_physical_source_validation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            registry = HostRegistry(root / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            registry.set_probe(str(host["device_uuid"]), {
+                "selected_source": "hsb", "probed_at": "now",
+                "capabilities": {"rt_kernel": True},
+                "hsb": {"status": "detected", "ip": "192.0.2.1", "sensor_number": 0},
+                "usb": {"status": "not_detected"},
+            })
+
+            def seed(readiness):
+                readiness.update({
+                    "status": "ready", "clock_lock": "ready", "source_clean": "ready",
+                    "smoke": {"single_process": "ready", "distributed": "ready", "load": True},
+                    "qualification_scope": "physical_and_synthetic",
+                })
+                evidence = readiness["source_evidence"]["hsb"]
+                evidence["validation"] = {
+                    "status": "ready", "evidence_path": "private.json",
+                }
+                readiness["source_evidence"]["synthetic"] = {"smoke_status": "ready"}
+                return True
+
+            registry.mutate_readiness(str(host["device_uuid"]), seed)
+            current = registry.resolve(str(host["device_uuid"]))
+            workflow = LabWorkflow(REPO, FakeSSH(), registry)
+            updated = _record_lifecycle_readiness(
+                registry, workflow, current, "deploy", {
+                    "manifest_sha256": "a" * 64,
+                    "content_manifest_sha256": "b" * 64,
+                    "git_revision": "c" * 40,
+                    "git_dirty": False,
+                })
+            readiness = updated["readiness"]
+            self.assertEqual(readiness["qualification_scope"], "none")
+            self.assertEqual(
+                readiness["source_evidence"]["hsb"]["validation"]["status"], "stale")
+            self.assertIn(
+                "deployment changed",
+                readiness["source_evidence"]["hsb"]["validation"]["stale_reason"])
+
     def test_benchmark_run_selectors_are_mutually_exclusive_before_preview_or_apply(self):
         for apply in (False, True):
             with self.subTest(apply=apply):
@@ -2473,6 +2539,37 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("--host", stderr.getvalue())
                 self.assertIn("--experiment-id", stderr.getvalue())
+
+    def test_validate_source_previews_and_applies_through_the_same_server_validator(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            host = HostRegistry(registry_path).add(alias="device", name="Device")
+            common = [
+                "--json", "--registry", str(registry_path),
+                "benchmark", "validate-source", "device",
+                "--experiment-id", "41", "--experiment-id", "42",
+            ]
+            for apply in (False, True):
+                argv = [*common, "--apply"] if apply else common
+                with mock.patch.object(
+                    DashboardClient, "benchmark_validate_source",
+                    return_value={"ok": True, "applied": apply},
+                ) as validate, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(argv), 0)
+                validate.assert_called_once_with(
+                    int(host["host_id"]), [41, 42], apply=apply)
+
+            for ids in (("41",), ("41", "41"), ("41", "-2")):
+                argv = [
+                    "--registry", str(registry_path),
+                    "benchmark", "validate-source", "device",
+                ]
+                for value in ids:
+                    argv.extend(("--experiment-id", value))
+                with mock.patch.object(DashboardClient, "benchmark_validate_source") as validate, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(argv), 2)
+                validate.assert_not_called()
 
     def test_benchmark_registration_bounds_match_in_preview_and_apply(self):
         cases = (

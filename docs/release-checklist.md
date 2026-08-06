@@ -16,13 +16,18 @@ Record the completed, device-identifying attestation privately using
 - [ ] Synthetic smoke requests DA3-BASE load and proves exact critical-frame count, bounded valid
       AI activation/drop evidence, plus current deployment, image, binary, engine, device, and
       application identities in both topologies.
-- [ ] Available physical HSB/V4L2 sources pass hardware smoke; HSB rows record PTP evidence, while
-      source-timestamp → memory remains labeled experimental and sensor readout is compared.
+- [ ] Each available selected HSB/V4L2 source passes explicit physical-path validation using one
+      single-process and one distributed baseline, at least three complete 2,000-sample repeats
+      each, raw-summary recomputation, consistent graphics state, and current immutable identities.
+- [ ] HSB evidence records locked/bounded per-run PTP while source-timestamp → memory remains
+      labeled experimental and sensor readout is compared; V4L2 source-side timing stays
+      unavailable and Critical Host Path is compared.
 - [ ] Requested/effective mismatch, invalid records, K1/K3 activation failure, and unlocked clocks
       fail visibly in negative tests.
 - [ ] A clean Windows/macOS/Linux controller onboards a fresh target using only documented inputs.
 - [ ] A result-bundle v2 ZIP extracts into exactly one top-level directory, validates every
       checksum, preserves the dependency lock byte-for-byte, contains provenance/schema/raw
+      evidence plus separate historical-row and current-readiness snapshots and active physical
       evidence, and excludes addresses and SSH aliases; the client also verifies a flat v1 fixture.
 - [ ] Determinism comparison points use at least three repeats, default 2,000-sample fixed-N
       capture, and one changed independent variable; reduced sample demos are labeled exploratory.
@@ -31,6 +36,9 @@ Record the completed, device-identifying attestation privately using
       make no target call, and return nonzero for timeout, driver failure, or stoppage.
 - [ ] No standalone deploy/build/smoke command left registered readiness pointing to a stale
       downstream identity.
+- [ ] Deployment/application identity changes and missing/tampered physical artifacts mark active
+      physical validation stale; source/cabling changes clear active source readiness and require
+      a new probe and validation.
 - [ ] Cross-process per-device lease tests prove dashboard and standalone `labctl` operations
       conflict across registry paths and release after owner-process exit; the release operator
       also confirms no manual SSH or second-controller action overlaps benchmark capture.

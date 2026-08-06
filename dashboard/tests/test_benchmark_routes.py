@@ -33,6 +33,14 @@ class FakeBench:
         self.calls.append(("update",) + a + (kw,))
         return True, ""
 
+    def validate_physical_source(self, host_id, exp_ids, readiness):
+        self.calls.append(("validate_source", host_id, list(exp_ids), readiness))
+        return {
+            "schema": "determinism-lab/physical-source-evidence/v1",
+            "source": "hsb", "device_uuid": "11111111-1111-4111-8111-111111111111",
+            "metric_caveat": "cross-clock remains experimental",
+        }
+
 
 class FakeSelf:
     def _json(self, obj, code=200):
@@ -41,9 +49,24 @@ class FakeSelf:
 
 server.BENCH = FakeBench()
 server.HOSTS = {1: ("a", "r"), 2: ("b", "r")}
+
+
+class FakeProfile:
+    def __init__(self, host_id):
+        self.device_uuid = "11111111-1111-4111-8111-111111111111"
+        self.target_fingerprint_sha256 = "9" * 64
+        self.readiness = {"status": "ready", "host_id": host_id}
+        self.source = "roce"
+
+
+fake_profiles = {host_id: FakeProfile(host_id) for host_id in server.HOSTS}
 server._device_operation_lease = lambda host_ids: contextlib.nullcontext({
-    host_id: object() for host_id in host_ids
+    host_id: fake_profiles[host_id] for host_id in host_ids
 })
+server.platform_profile.profiles = lambda: fake_profiles
+server.platform_profile.record_physical_source_validation = lambda hid, device_uuid, evidence: {
+    "source": evidence["source"], "qualification_scope": "physical_and_synthetic",
+}
 fs = FakeSelf()
 call = lambda hid, body: server.Handler._benchmark(fs, hid, body)
 
@@ -126,6 +149,20 @@ assert code == 200 and server.BENCH.calls[-1] == ("start", [2], [21, 22]), serve
 code, out = call(2, {"action": "run", "exp_ids": "21,22"})
 assert code == 400 and server.BENCH.calls[-1] == ("start", [2], [21, 22]), (code, out)
 print("ok  per-host run carries selected experiment ids and rejects malformed selections")
+
+# Physical-source validation is an explicit preview/apply operation over exactly two experiment
+# IDs. The server owns the result evidence and immutable device lease; the browser cannot submit
+# an evidence object of its own.
+code, out = call(1, {"action": "validate_source", "exp_ids": [41, 42], "apply": False})
+assert code == 200 and out["ok"] and not out["applied"], (code, out)
+assert server.BENCH.calls[-1][:3] == ("validate_source", 1, [41, 42])
+code, out = call(1, {"action": "validate_source", "exp_ids": [41, 42], "apply": True})
+assert code == 200 and out["applied"], (code, out)
+for malformed in ({"exp_ids": "41,42", "apply": False},
+                  {"exp_ids": [41, 42], "apply": "yes"}):
+    code, out = call(1, {"action": "validate_source", **malformed})
+    assert code == 400 and not out["ok"], (malformed, code, out)
+print("ok  physical-source validation previews before its explicit apply")
 
 code, out = call(1, {"action": "nonsense"})
 assert code == 400, (code, out)

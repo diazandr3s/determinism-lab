@@ -115,9 +115,9 @@ function toggleSelectAll() {
 }
 
 // Every registered point in the lab, as selection keys.
-function currentExpKeys() {
+function currentExpKeys(hosts = last) {
   const out = [];
-  for (const [hid, h] of Object.entries(last)) {
+  for (const [hid, h] of Object.entries(hosts)) {
     for (const e of ((h.bench || {}).queue || [])) out.push(selKey(+hid, e.id));
   }
   return out;
@@ -129,6 +129,36 @@ function benchRunSelected() {
   if (!ids.length) return;
   apiJson("/benchmark", {action: "run_all", exp_ids: ids})
     .catch(err => alert(err.message || "could not start"));
+}
+
+function selectedPhysicalPair(hosts = last) {
+  const live = new Set(currentExpKeys(hosts));
+  const keys = [...selectedExps].filter(k => live.has(k));
+  if (keys.length !== 2) return null;
+  const parsed = keys.map(k => k.split(":").map(Number));
+  if (parsed[0][0] !== parsed[1][0]) return null;
+  return {hostId: parsed[0][0], experimentIds: parsed.map(item => item[1])};
+}
+
+async function benchValidatePhysicalSource() {
+  const pair = selectedPhysicalPair();
+  if (!pair) return;
+  try {
+    const preview = await apiJson("/benchmark", {
+      action: "validate_source", host_id: pair.hostId,
+      exp_ids: pair.experimentIds, apply: false,
+    });
+    const source = ((preview.evidence || {}).source || "physical").toUpperCase();
+    const caveat = (preview.evidence || {}).metric_caveat || "Metric qualifications are unchanged.";
+    if (!confirm(`Validation preview passed for ${source}.\n\n${caveat}\n\n` +
+                 `Promote this selected source path into current readiness?`)) return;
+    await apiJson("/benchmark", {
+      action: "validate_source", host_id: pair.hostId,
+      exp_ids: pair.experimentIds, apply: true,
+    });
+  } catch (err) {
+    alert(err.message || "physical source validation failed");
+  }
 }
 
 // Force the next renderExperiments() to redraw. The repaint key exists to stop a 15 Hz stream
@@ -183,6 +213,7 @@ function registeredTable(hosts, run) {
   // is absent on points registered before that column existed. The id is exact and always there.
   rows.sort((a, b) => a.e.id - b.e.id);
   const active = !!(run && run.active);
+  const physicalPair = selectedPhysicalPair(hosts);
   const head =
     `<div class="exphead">` +
       `<b class="secttl">Registered Experiments</b>` +
@@ -204,7 +235,13 @@ function registeredTable(hosts, run) {
           `order. Use the dots in the first column, or Select All in its header.&#10;&#10;` +
           `This is how you re-measure something: tick a point that has already run and press ` +
           `this. It captures every repeat again and adds new rows alongside the old ones, so the ` +
-          `two are there to compare.">Start Selected</button>`) +
+          `two are there to compare.">Start Selected</button>` +
+          `<button class="btn" ${physicalPair ? "" : "disabled"} ` +
+          `onclick="benchValidatePhysicalSource()" title="Select exactly two measured baseline ` +
+          `experiments on one device: one single-process and one distributed, each with at least ` +
+          `three repeats of 2,000 samples. The dashboard previews and revalidates raw evidence ` +
+          `before asking whether to update readiness. Metric-level caveats remain unchanged.` +
+          `">Validate Physical Source</button>`) +
     `</div>`;
 
   if (!rows.length) {

@@ -274,7 +274,7 @@ Keep the dashboard running. Save a run request as JSON, then preview and registe
 metadata such as repeats and sample count belongs on the command line, not in `request.json`.
 
 ```text
-<python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3
+<python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000
 <python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000 --apply
 <python> -m labctl benchmark run --host <host>
 <python> -m labctl benchmark run --host <host> --apply
@@ -302,16 +302,38 @@ Use at least three repeats for a determinism claim and compare the same statisti
 rows. The UI's one-repeat default is convenient for a quick live demo, but it only describes that
 run's within-run distribution and should be labeled exploratory.
 
+For HSB or V4L2 source-exercised readiness, register and measure one baseline in each topology.
+The two requests must differ only by `application_id`/topology and must keep ROI enabled while
+viewers, AI load, MPS, and scheduling knobs remain off. After both experiments have at least three
+complete 2,000-sample repeats, preview and then apply their explicit IDs:
+
+```text
+<python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id>
+<python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id> --apply
+```
+
+The preview re-decodes every retained raw record, reproduces the stored summaries, checks current
+device/deployment/image/binary/GPU/clock and per-run PTP evidence, and requires the observed
+graphics-enabled state to be consistent across all rows. Apply writes an immutable private
+evidence artifact before atomically changing readiness from `synthetic_only` to
+`physical_and_synthetic`. This describes source-path coverage only: HSB source-timestamp → memory
+stays experimental, while V4L2 source-timestamp and sensor-readout metrics stay unavailable.
+Changing lifecycle identities invalidates the validation; source/cabling changes clear active
+source readiness and require a new probe and validation. In the UI, tick the same two registered
+points and use **Validate Physical Source** for the same preview/apply flow.
+
 A shareable result-bundle v2 ZIP extracts into one timestamped top-level directory and contains a
-manifest, JSON and CSV summaries, schema snapshot, available raw records, and SHA-256 checksums.
-The dependency-lock snapshot preserves the repository file's exact bytes, so its digest can be
-matched directly to engine build provenance. Parsed, validated engine metadata captured during
-onboarding is retained in each row's readiness snapshot; per-run sidecars bind that evidence to an
-engine path and SHA-256. Export performs no target read and does not claim to include the original
-byte-for-byte device `.build.json` files. Network addresses and SSH aliases are excluded. `labctl`
-continues to validate existing flat v1 bundles. If an old dashboard cannot produce an
-effective-manifest bundle, `labctl` creates a wrapped bundle marked `legacy_unverified`; it is
-retained for history but is not comparison-grade evidence.
+manifest, JSON and CSV summaries, schema snapshot, available raw records, current readiness plus
+active physical-validation evidence, and SHA-256 checksums. Historical rows retain the readiness
+captured when they ran; export does not rewrite them. The dependency-lock snapshot preserves the
+repository file's exact bytes, so its digest can be matched directly to engine build provenance.
+Parsed, validated engine metadata captured during onboarding is retained in each row's readiness
+snapshot; per-run sidecars bind that evidence to an engine path and SHA-256. Export performs no
+target read and does not claim to include the original byte-for-byte device `.build.json` files.
+Network addresses and SSH aliases are excluded. `labctl` continues to validate existing flat v1
+bundles. If an old dashboard cannot produce an effective-manifest bundle, `labctl` creates a
+wrapped bundle marked `legacy_unverified`; it is retained for history but is not comparison-grade
+evidence.
 
 ## Architecture
 

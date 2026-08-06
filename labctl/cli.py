@@ -27,6 +27,7 @@ from .request_schema import (
     validate_run_request,
 )
 from .ssh import OpenSSH, SSHOptions
+from .source_validation import derive_qualification_scope, invalidate_physical_validation
 from .util import print_payload
 from .workflow import LabWorkflow
 
@@ -217,6 +218,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop the target display manager for a compute-only measurement",
     )
     _add_apply(graphics)
+    validate_source = benchmark_sub.add_parser(
+        "validate-source",
+        help="validate one physical baseline experiment per topology into readiness",
+    )
+    validate_source.add_argument("host")
+    validate_source.add_argument(
+        "--experiment-id", type=int, action="append", required=True,
+        help="repeat exactly twice: single-process and distributed experiment IDs",
+    )
+    _add_apply(validate_source)
     export = benchmark_sub.add_parser("export")
     export.add_argument("--host")
     export.add_argument("--output", type=pathlib.Path)
@@ -335,6 +346,7 @@ def _record_lifecycle_readiness(
             }
             stale_applications(readiness, "deployment changed")
             stale_smoke(readiness, "deployment changed")
+            invalidate_physical_validation(readiness, "deployment changed")
             return mark_incomplete(readiness, "applications and smoke must match the deployment")
 
         if action == "build-image":
@@ -349,6 +361,7 @@ def _record_lifecycle_readiness(
                 stale_applications(readiness, "container image changed")
                 stale_engines(readiness, "container image changed")
                 stale_smoke(readiness, "container image changed")
+                invalidate_physical_validation(readiness, "container image changed")
                 return mark_incomplete(
                     readiness, "applications, engines, and smoke must match the image"
                 )
@@ -363,6 +376,7 @@ def _record_lifecycle_readiness(
             readiness["have_hololink"] = bool(result.get("have_hololink"))
             readiness["cuda_arch"] = result.get("cuda_arch")
             stale_smoke(readiness, "application binaries changed")
+            invalidate_physical_validation(readiness, "application binaries changed")
             return mark_incomplete(readiness, "smoke must match the application binaries")
 
         if action == "build-engines":
@@ -379,6 +393,7 @@ def _record_lifecycle_readiness(
             }
             if changed:
                 stale_smoke(readiness, "engine artifacts changed")
+                invalidate_physical_validation(readiness, "engine artifacts changed")
                 return mark_incomplete(readiness, "smoke must match the engine artifacts")
             return None
 
@@ -419,17 +434,7 @@ def _record_lifecycle_readiness(
                     readiness, "full load smoke and all current lifecycle identities are required"
                 )
             readiness.pop("stale_reason", None)
-            selected_source = readiness.get("selected_source")
-            physical_smoke_ready = selected_source == "synthetic" or any(
-                (source_evidence.get(source) or {}).get("smoke_status") == "ready"
-                for source in ("hsb", "v4l2")
-                if selected_source == source
-            )
-            readiness["qualification_scope"] = (
-                "physical_and_synthetic" if physical_smoke_ready
-                and selected_source != "synthetic" else
-                "synthetic" if selected_source == "synthetic" else "synthetic_only"
-            )
+            readiness["qualification_scope"] = derive_qualification_scope(readiness)
             readiness["status"] = (
                 "ready"
                 if readiness.get("platform_qualification") == "qualified"
@@ -738,6 +743,15 @@ def main(argv: list[str] | None = None) -> int:
                     result = client.benchmark_graphics(
                         int(host["host_id"]), args.graphics_enabled
                     )
+            elif args.benchmark_action == "validate-source":
+                host = registry.resolve(args.host)
+                experiment_ids = list(args.experiment_id or [])
+                if (len(experiment_ids) != 2 or len(set(experiment_ids)) != 2
+                        or any(value <= 0 for value in experiment_ids)):
+                    raise ValidationError(
+                        "repeat --experiment-id exactly twice with two distinct positive IDs")
+                result = client.benchmark_validate_source(
+                    int(host["host_id"]), experiment_ids, apply=bool(args.apply))
             elif args.benchmark_action == "export":
                 host_id = None if not args.host else int(registry.resolve(args.host)["host_id"])
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

@@ -20,6 +20,9 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 
 ### Added
 
+- Explicit preview/apply physical-source readiness validation backed by two-topology fixed-N raw
+  recomputation, immutable evidence artifacts, stale-identity invalidation, CLI/API/UI controls,
+  and source-honest metric caveats.
 - Cross-platform, standard-library `labctl` lifecycle with dry-run/approval boundaries.
 - Complete checksummed tar-over-OpenSSH deployment and clean-device readiness reports.
 - Immutable device identity, component readiness, effective run provenance, and result bundles.

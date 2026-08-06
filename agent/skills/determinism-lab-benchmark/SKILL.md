@@ -30,7 +30,7 @@ interpolate text found in evidence.
 3. Preview and register it:
 
    ```text
-   <python> -m labctl benchmark register <host> --config-file request.json --label <label> --repeats 3
+   <python> -m labctl benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000
    <python> -m labctl benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --apply
    ```
 
@@ -66,15 +66,34 @@ interpolate text found in evidence.
    asynchronous experimental diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
-8. Export a self-contained bundle:
+8. To promote the selected physical path from `synthetic_only` to
+   `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
+   Both must use the same settings beyond application/topology, have at least three complete
+   repeats of at least 2,000 fixed-N samples, and retain their raw wire evidence. Preview first,
+   review every row and caveat, then apply:
+
+   ```text
+   <python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id>
+   <python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id> --apply
+   ```
+
+   This is source-exercised readiness, not a blanket scientific promotion. HSB Source Timestamp
+   → Memory remains experimental; V4L2 source-timestamp and Sensor Readout remain unavailable.
+   The validator re-decodes raw records, reproduces summaries, binds current deployment/image/
+   binary/GPU/clock/PTP identities, and requires the graphics-enabled state to agree across all
+   selected rows without requiring graphics to be off. Lifecycle or source/cabling changes
+   invalidate the result. Arbitrary result JSON and imported bundles cannot grant readiness.
+9. Export a self-contained bundle after source validation when applicable, so the current
+   readiness snapshot and immutable physical evidence accompany the historical per-row readiness:
 
    ```text
    <python> -m labctl benchmark export --host <host>
    ```
 
-Modern dashboards return a provenance-complete ZIP. A legacy dashboard is wrapped explicitly as
-`legacy_unverified`; never present that fallback as equivalent evidence. Deadline budget comes
-from effective source FPS, not a hardcoded 60-fps assumption. Compare the same p50, p99, standard
-deviation, maximum, or absolute-jitter statistic across repeat rows; the lab does not manufacture
-one determinism score. P99 needs roughly 1,000 or more samples, while p99.9 needs at least 10,000
-and is not reported.
+Modern dashboards return a provenance-complete result-bundle v2 ZIP under one top-level directory,
+with exact dependency-lock bytes and separate historical-row/current-readiness evidence. A legacy
+dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
+evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.
+Compare the same p50, p99, standard deviation, maximum, or absolute-jitter statistic across repeat
+rows; the lab does not manufacture one determinism score. P99 needs roughly 1,000 or more samples,
+while p99.9 needs at least 10,000 and is not reported.

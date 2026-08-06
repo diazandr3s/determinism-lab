@@ -80,6 +80,16 @@ function readinessView(profile) {
   const readiness = (profile && profile.readiness) || {};
   const status = readiness.status || (profile && profile.setup_complete ? "legacy_ready" : "needs_setup");
   if (status === "ready") {
+    const source = readiness.selected_source;
+    const validation = (((readiness.source_evidence || {})[source] || {}).validation || {});
+    if ((source === "hsb" || source === "v4l2") && validation.status === "ready") {
+      const sourceLabel = source === "hsb" ? "HSB" : "V4L2";
+      const caveat = source === "hsb"
+        ? "HSB source timestamp → memory remains experimental; Sensor Readout and allowed host metrics keep their per-row qualification."
+        : "V4L2 has no source-side timestamp; source-to-memory and Sensor Readout remain unavailable.";
+      return {operational: true, label: `ready · ${sourceLabel} exercised`, cls: "okpill",
+              detail: `Synthetic load smoke and the ${sourceLabel} 2-topology, 3×2000 physical baseline passed. ${caveat}`};
+    }
     return {operational: true, label: "operationally ready", cls: "okpill",
             detail: "Setup evidence is complete; benchmark rows and metrics are qualified separately."};
   }

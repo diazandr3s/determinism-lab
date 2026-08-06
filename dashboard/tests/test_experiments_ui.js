@@ -61,6 +61,12 @@ assert.deepStrictEqual(Array.from(measureLabels), ["Source Timestamp → Memory"
                                                    "Prep Enqueue → Result", "AI Accepted Work"]);
 assert(ctx.readinessView({readiness: {status: "ready"}}).label === "operationally ready",
        "setup readiness must not imply scientific qualification");
+const exercised = ctx.readinessView({readiness: {
+  status: "ready", selected_source: "hsb",
+  source_evidence: {hsb: {validation: {status: "ready"}}},
+}});
+assert(/HSB exercised/.test(exercised.label) && /remains experimental/.test(exercised.detail),
+       "physical path readiness must remain explicit about HSB metric qualification");
 
 // --- 1. nothing registered anywhere -----------------------------------------------------------
 R({1: {bench: {queue: [], results: [], run: null}}});
@@ -110,6 +116,7 @@ assert(/>Start All</.test(h) && />Start Selected</.test(h),
 // qualified one you reach for after ticking something.
 assert(h.indexOf(">Start All<") < h.indexOf(">Start Selected<"),
        "Start All must precede Start Selected");
+assert(/Validate Physical Source/.test(h), "the explicit physical validation control is missing");
 assert(/2 points · 3 runs/.test(h), "count points AND runs -- repeats are what costs bench time");
 assert(/<th[^>]*>Registered<\/th>/.test(h), "a registration timestamp column: " + h.slice(0, 700));
 assert(/removeExp\(/.test(h), "delete must go through the confirm, not straight to unregister");
@@ -124,6 +131,14 @@ assert(!/removeExp\([^"]*[^;&]"[a-z]/i.test(body.innerHTML),
        "a raw quote inside the onclick attribute: " + del[0]);
 console.log("ok  a label with quotes does not break the remove handler");
 console.log("ok  registered points list above");
+
+// Exactly two selected points on one device enable the preview/apply physical validation action.
+vm.runInContext('selectedExps.clear(); selectedExps.add("1:31"); selectedExps.add("1:32")', ctx);
+R({1: {bench: {queue: [q(31, "single", 3), q(32, "distributed", 3)],
+                    results: [], run: null}}});
+assert(/<button class="btn"\s+onclick="benchValidatePhysicalSource\(\)"/.test(body.innerHTML),
+       "one-device topology pair must enable physical validation: " + body.innerHTML.slice(0, 900));
+vm.runInContext('selectedExps.clear()', ctx);
 
 // A point registered before the timestamp existed shows an em dash rather than an invented time.
 R({1: {bench: {queue: [{id: 5, label: "old", repeats: 1, samples: 2000, config: {}}],

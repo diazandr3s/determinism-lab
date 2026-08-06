@@ -46,6 +46,11 @@ synthetic_single_load_smoke_artifact:
 synthetic_distributed_load_smoke_artifact:
 physical_HSB_smoke_artifact:   # unavailable/not-tested with reason is allowed
 physical_V4L2_smoke_artifact:  # unavailable/not-tested with reason is allowed
+selected_physical_source:      # HSB, V4L2, or unavailable
+physical_validation_policy:    # physical-baseline-2topology-3x2000/v1
+physical_validation_artifact:  # immutable checksummed private readiness artifact
+physical_validation_scope:     # physical_and_synthetic, synthetic_only, or none
+physical_metric_caveat:        # preserve HSB experimental / V4L2 unavailable semantics
 exceptions_and_expiry:
 ```
 
@@ -53,7 +58,8 @@ Record observed versions exactly as emitted by the approved inventory/doctor and
 private raw evidence. Do not fill an unknown field from a family assumption. Distinguish
 `profile_reviewed` (the catalog build profile was reviewed) from `exact_environment_qualified`
 (this commit passed on this recorded device/software baseline); only the latter closes the
-individual hardware gate.
+individual hardware gate. `physical_and_synthetic` is source-path coverage within that exact
+environment; it is not an end-to-end sensor-latency claim or a metric-level override.
 
 ## Acceptance rule
 

@@ -78,6 +78,23 @@ immutable sidecar for validity and diagnosis, but PTP does not resolve the RoCE 
 semantics. HSB source-timestamp → memory therefore remains experimental. The same-FPGA-clock
 sensor-readout duration (`tm - t0`) is the comparison-grade physical-source metric.
 
+Physical-source readiness is an explicit evidence promotion layered on that operational state.
+The controller accepts exactly one single-process and one distributed baseline experiment, each
+with at least three complete 2,000-sample repeats. It re-decodes the retained raw wire records,
+reproduces every stored capture summary, binds the evidence to the current immutable environment,
+and verifies identical requested/effective settings except for run/topology identities and PTP
+observations. The full per-run requested/effective configuration, provenance, clock attestation,
+PTP observation, metric qualification, raw digest, and summary are retained in a private immutable
+artifact. The registry stores only a bounded checksummed pointer. The artifact is written first;
+the pointer and `physical_and_synthetic` scope are then installed under the registry lock.
+
+That scope means “the selected source path ran the reviewed matrix,” not “every source metric is
+comparison-grade.” Metric status remains descriptor-derived. Environment-identity changes and
+source/cabling changes mark the pointer stale; startup also fails closed on a missing, oversized,
+symlinked, identity-mismatched, or checksum-mismatched artifact. Historical result-row readiness
+is never rewritten. Bundles add a separate current-readiness snapshot and the verified physical
+artifact so both past measurement context and present device state remain visible.
+
 ## Measurement data flow
 
 1. A validated run request reaches the launcher.
@@ -95,13 +112,16 @@ sensor-readout duration (`tm - t0`) is the comparison-grade physical-source metr
 7. Fixed-sample benchmark capture uses effective FPS to derive its deadline, snapshots both role
    files after settle, and preserves the AI cumulative admission-counter interval alongside its
    accepted latency samples.
-8. A result-bundle v2 ZIP wraps summaries, manifest/schema/provenance, raw records when available,
-   embedded readiness evidence, and checksums in one top-level directory. Its dependency-lock
-   member retains the repository file's exact byte identity. Parsed engine-build metadata in the
-   readiness snapshot was captured and validated during onboarding; export performs no target I/O
-   and does not embed the original device `.build.json` byte streams. On-demand target logs are
-   diagnostic input and are not included in a shareable result bundle. The client verifier retains
-   read compatibility with the earlier flat v1 layout.
+8. An explicit physical-source validation may promote current source-path coverage using two
+   raw-backed topology baselines; it does not alter any stored result or metric qualification.
+9. A result-bundle v2 ZIP wraps summaries, manifest/schema/provenance, raw records when available,
+   historical-row readiness, current readiness and verified physical evidence, and checksums in
+   one top-level directory. Its dependency-lock member retains the repository file's exact byte
+   identity. Parsed engine-build metadata in the readiness snapshot was captured and validated
+   during onboarding; export performs no target I/O and does not embed the original device
+   `.build.json` byte streams. On-demand target logs are diagnostic input and are not included in a
+   shareable result bundle. The client verifier retains read compatibility with the earlier flat
+   v1 layout.
 
 Requested/effective mismatches fail before a row is accepted. Missing metadata is invalid rather
 than converted to zero or an unsigned sentinel.

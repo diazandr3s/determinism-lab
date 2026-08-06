@@ -87,6 +87,15 @@ valid contiguous accepted-AI records; its cumulative admission-drop counter must
 each decoded evidence payload is capped at 1 MiB. The runtime validator rejects anything outside
 those numeric bounds.
 
+V4L2 selection is fail-closed: onboarding accepts only a complete bounded mode enumeration with
+the exact saved format, geometry, and discrete frame rate. It never infers 30 fps from a 60-fps
+entry or silently chooses among multiple capture-capable nodes. If onboarding reports an
+unsupported mode or `ambiguous_capture_nodes`, use the canonical benchmark skill's typed
+`labctl --json probe` mode workflow to select one exact reported tuple/node and record it, then
+resume onboarding. The unsaved default cannot disambiguate cameras; an explicit missing node or
+any partial node enumeration fails closed. Do not use raw `v4l2-ctl` output or direct SSH as a
+substitute.
+
 Controller doctor remediation such as `git submodule update` or `git lfs pull` mutates the local
 checkout and may use the network. Show those commands, inspect status read-only first, and run
 them only after explicit authorization; a failed doctor is not permission to repair a checkout.

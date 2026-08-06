@@ -222,6 +222,35 @@ check(c["supported"] is True, f"MJPG 1920x1080@30 is offered: {c}")
 check(len(c["nodes"]) == 2, "both nodes are reported -- that they share a name is the point")
 print("ok  the capture node is picked by which one enumerates modes, not by name")
 
+CAM_MULTI = CAM.replace(
+    "FMTS /dev/video1\nENDFMTS\n",
+    "FMTS /dev/video1\n"
+    "\t[0]: 'MJPG' (Motion-JPEG, compressed)\n"
+    "\t\tSize: Discrete 1920x1080\n"
+    "\t\t\tInterval: Discrete 0.033s (30.000 fps)\n"
+    "ENDFMTS\n",
+)
+stored_device = pp.PROFILES[1].video_device
+stub_ssh(CAM_MULTI)
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["status"] == "ambiguous" and c["device"] == "",
+      f"an unverified default must not choose between two capture nodes: {c}")
+check(c["capture_devices"] == ["/dev/video0", "/dev/video1"],
+      f"both ambiguous capture nodes must be reported: {c}")
+check(pp.PROFILES[1].video_device == stored_device,
+      "ambiguous dashboard detection must not persist an arbitrary first node")
+print("ok  an unverified default cannot hide multiple capture-capable nodes")
+
+stub_ssh(CAM.replace("FMTS /dev/video1\nENDFMTS\n", "FMTFAIL /dev/video1\n"))
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["status"] == "incomplete" and c["device"] == "",
+      f"one failed node must make dashboard enumeration incomplete: {c}")
+check(c["failed_nodes"] == ["/dev/video1"],
+      f"the failed node must remain visible: {c}")
+print("ok  a partial dashboard enumeration cannot select or persist a camera")
+
 hosts({"op": "update", "host_id": 1, "video_format": "YUYV"})
 stub_ssh(CAM)
 collector.detect_camera(1, "fixture-a")
@@ -231,6 +260,14 @@ check(c["supported"] is False,
 check(c["modes"][0]["fourcc"] == "MJPG" and c["modes"][0]["fps"] == 30.0,
       f"the best mode should head the list: {c['modes'][:1]}")
 print("ok  a mode the camera cannot do at the configured rate is caught")
+
+hosts({"op": "update", "host_id": 1, "video_format": "MJPG", "video_fps": 30})
+stub_ssh(CAM.replace("0.033s (30.000 fps)", "0.017s (60.000 fps)"))
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["supported"] is False,
+      "an enumerated discrete 60-fps entry must not be treated as proof of 30 fps")
+print("ok  a faster discrete V4L2 rate does not prove a requested slower rate")
 
 stub_ssh("v4l2ctl=no\n")
 collector.detect_camera(1, "fixture-a")

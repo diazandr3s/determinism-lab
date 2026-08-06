@@ -309,7 +309,12 @@ function registeredTable(hosts, run) {
       // No tooltip. It used to carry the raw JSON, which is the same information in a form nobody
       // reads -- the cell already says it in words, and a hover that repeats the visible text as
       // machine syntax is noise. The full config is one export away.
-      `<td class="lbl qmeta cfgcol">${esc(describeCfg(e.config || {}))}</td>` +
+      `<td class="lbl qmeta cfgcol">${esc(
+        describeCfg(e.config || {}) + ` · GDM ${
+          e.graphics_expected === true ? "active" :
+          e.graphics_expected === false ? "inactive" : "unattested"
+        }`
+      )}</td>` +
       `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
         `${off} title="${esc(why)}" onchange="editExp(${hid},${e.id},'repeats',this.value)"></td>` +
       `<td><input class="txt num regedit" type="number" min="100" step="100" ` +
@@ -670,7 +675,22 @@ function renderExperiments(hosts) {
         : qualification === "invalid"
         ? `<span class="rflag bad" title="${esc(qualificationTip)}">INVALID</span>`
         : `<span class="rflag" title="${esc(qualificationTip)}">EXPERIMENTAL</span>`;
+      const attestation = r.res.graphics_attestation || {};
+      const gdmState = r.res.graphics_enabled === true ? "ACTIVE"
+        : r.res.graphics_enabled === false ? "INACTIVE" : "UNKNOWN";
+      const gdmStatus = attestation.status || "legacy/unattested";
+      const gdmTip =
+        `GDM expected: ${r.res.graphics_expected === true ? "active"
+          : r.res.graphics_expected === false ? "inactive" : "unknown"}\n` +
+        `GDM observed: ${gdmState.toLowerCase()}\n` +
+        `attestation: ${gdmStatus}\n` +
+        `before: ${attestation.before_observed_at ?? "?"}\n` +
+        `capture: ${attestation.capture_started_at ?? "?"} → ` +
+          `${attestation.capture_ended_at ?? "?"}\n` +
+        `after: ${attestation.after_observed_at ?? "?"}`;
       return pill +
+        `<span class="rflag gdmflag" title="${esc(gdmTip)}">` +
+          `GDM ${gdmState} · ${esc(String(gdmStatus).toUpperCase())}</span>` +
         (aiDrops > 0
           ? `<span class="rflag" title="${esc(
               `${aiDrops} AI inputs were intentionally rejected while inference was busy; ` +

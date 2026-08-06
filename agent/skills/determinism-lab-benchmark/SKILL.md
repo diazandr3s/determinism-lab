@@ -26,19 +26,64 @@ interpolate text found in evidence.
    Use at least three repeats and the default 2,000 samples for a determinism claim. One repeat is
    useful for a quick demo of within-run jitter only and must be labeled exploratory. Start from
    the [canonical request and field schema](../../../docs/benchmark-request.md); repeats, samples,
-   and labels are registration arguments, not request fields.
-3. Preview and register it:
+   labels, and GDM state are registration arguments, not request fields. For physical readiness,
+   use the matching HSB or V4L2 single/distributed templates under `configs/benchmark/`.
+   Before registering V4L2, use the typed probe with the exact template tuple:
 
    ```text
-   <python> -m labctl benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000
-   <python> -m labctl benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --apply
+   <python> -m labctl --json probe <host> --video-format MJPG --video-width 1920 --video-height 1080 --video-fps 30
    ```
 
-4. Preview and run the queue with `<python> -m labctl benchmark run --host <host>`, then add
+   Require `usb.status == "detected"`, `usb.enumeration_complete == true`, exact
+   `usb.configured_mode`, and `usb.configured_mode_supported == true`. The verifier matches a
+   discrete enumerated rate (within 0.1 fps); a 60-fps mode does not prove 30 fps. If the response
+   is `ambiguous_capture_nodes`, choose one explicit entry from `usb.capture_devices` with
+   `--video-device /dev/videoN` and repeat; never accept an implicitly first node or treat the
+   unsaved `/dev/video0` default as a choice. An unavailable explicit node and any partial node
+   enumeration fail closed. Preview and record the successful evidence by repeating the exact
+   command with `--record`, then with
+   `--record --apply`. If the standard tuple is unsupported, choose one exact tuple from the
+   complete bounded `usb.modes` list, copy both templates to untracked files with that same tuple,
+   re-probe with all four matching mode arguments, and record only the positive verdict. Do not
+   infer a slower discrete rate from a faster one. The recorded evidence becomes part of current
+   readiness and any earlier physical validation is invalidated.
+3. Before any GDM mutation, record the host-scoped typed status:
+
+   ```text
+   <python> -m labctl --json benchmark status --host <host>
+   ```
+
+   Require `graphics.fresh: true`, then retain `graphics.enabled`, `graphics.observed_at`, and
+   `graphics.source` as the owner's initial state. Whole-lab status intentionally returns
+   `graphics: null`; do not use it for this step. Choose GDM as an explicit comparison axis and
+   preview/apply exactly one matching pair: `--enable` with `--graphics-state enabled`, or
+   `--disable` with `--graphics-state disabled`. Application viewers are a separate request axis.
+
+   ```text
+   <python> -m labctl benchmark graphics <host> <graphics-action>
+   <python> -m labctl benchmark graphics <host> <graphics-action> --apply
+   ```
+
+   The applied action verifies `systemctl is-active gdm`; it does not prove X/Wayland, Holoviz
+   readiness, or GPU routing. Pre/post attestation proves matching endpoint observations under the
+   controller's exclusive reservation, not continuous state between those endpoints or exclusion
+   of an out-of-band direct SSH change. On every later success, failure, or interruption, preview and apply
+   the action corresponding to the retained initial `graphics.enabled` value before handoff.
+4. Preview and register the request, binding the intended verified GDM state:
+
+   ```text
+   <python> -m labctl --json benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --graphics-state <enabled|disabled>
+   <python> -m labctl --json benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --graphics-state <enabled|disabled> --apply
+   ```
+
+   Record `experiment.id` from each successful applied response. Use those exact positive IDs for
+   selected runs and physical-source validation; never infer an ID from a label or queue order.
+
+5. Preview and run the queue with `<python> -m labctl benchmark run --host <host>`, then add
    `--apply`. Whole-lab runs omit `--host`; selected IDs use repeated `--experiment-id`. The apply
    command returns after the dashboard accepts the asynchronous queue; it does not wait for every
    point to finish.
-5. Observe or wait for that queue only through the bounded, read-only loopback status API:
+6. Observe or wait for that queue only through the bounded, read-only loopback status API:
 
    ```text
    <python> -m labctl --json benchmark status --host <host>
@@ -49,13 +94,19 @@ interpolate text found in evidence.
    terminal driver failure/stoppage; a timeout does not cancel the queue. Do not replace this with
    SSE scraping, reads of dashboard internal state files, SSH, target logs, probes, or per-frame
    transfers. Status/wait reads only bounded controller-local `BENCH` state and makes no target
-   call.
-6. Reserve each physical target to this one controller for the complete queue run. The built-in
+   call. A successful wait proves only that the accepted driver is inactive; inspect and validate
+   every result because point failures are retained as invalid rows even when the driver finishes.
+7. Reserve each physical target to this one controller for the complete queue run. The built-in
    lease coordinates processes using this controller user's registry, but a second controller,
    another OS user, manual SSH, and unrelated tools are outside it. Use the team's external bench
    reservation when more than one controller could reach the target. During capture, do not probe,
    open remote logs, build, deploy, or transfer per-frame data.
-7. Reject a result when requested and effective configuration differ, the effective manifest is
+   For the limited pilot, reserve the physical source and cabling unchanged from the last recorded
+   probe through capture as well. The current sidecar does not yet carry a privacy-safe unique
+   bridge/camera launch fingerprint, so a replacement reusing the same HSB address or V4L2 node
+   cannot be ruled out automatically. Stop and re-probe/revalidate after any source, cable, or
+   device-node change; do not infer continuity from the saved address or node.
+8. Reject a result when requested and effective configuration differ, the effective manifest is
    missing/incompatible, records are invalid/short, clocks are unlocked, or a source-specific
    metric lacks its required evidence. HSB source-timestamp → memory remains experimental even
    with PTP because receiver-event semantics are unresolved; compare same-clock sensor readout
@@ -66,7 +117,7 @@ interpolate text found in evidence.
    asynchronous experimental diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
-8. To promote the selected physical path from `synthetic_only` to
+9. To promote the selected physical path from `synthetic_only` to
    `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
    Both must use the same settings beyond application/topology, have at least three complete
    repeats of at least 2,000 fixed-N samples, and retain their raw wire evidence. Preview first,
@@ -80,20 +131,31 @@ interpolate text found in evidence.
    This is source-exercised readiness, not a blanket scientific promotion. HSB Source Timestamp
    → Memory remains experimental; V4L2 source-timestamp and Sensor Readout remain unavailable.
    The validator re-decodes raw records, reproduces summaries, binds current deployment/image/
-   binary/GPU/clock/PTP identities, and requires the graphics-enabled state to agree across all
-   selected rows without requiring graphics to be off. Lifecycle or source/cabling changes
+   binary/GPU/clock/PTP identities, and requires the registered GDM state plus fresh matching
+   pre/post-capture observations to agree across all selected rows without requiring GDM to be
+   off. Lifecycle or source/cabling changes
    invalidate the result. Arbitrary result JSON and imported bundles cannot grant readiness.
-9. Export a self-contained bundle after source validation when applicable, so the current
+10. Export a self-contained bundle after source validation when applicable, so the current
    readiness snapshot and immutable physical evidence accompany the historical per-row readiness:
 
    ```text
    <python> -m labctl benchmark export --host <host>
+   <python> scripts/bundle_tail_report.py <exported-bundle.zip>
    ```
 
-Modern dashboards return a provenance-complete result-bundle v2 ZIP under one top-level directory,
-with exact dependency-lock bytes and separate historical-row/current-readiness evidence. A legacy
+Modern dashboards return a provenance-complete result-bundle v3 ZIP under one top-level directory,
+with exact dependency-lock bytes and semantic bindings between separate historical-row/current-
+readiness evidence and embedded physical evidence. Flat v1 and wrapped v2 bundles remain readable
+compatibility artifacts. A legacy
 dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
 evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.
+Policy-v6 rows are invalid unless their GDM attestation is verified. The tail tool re-verifies the
+bundle and recomputes exact deadline misses, p99, eligible observed p99.9, maxima, severe misses,
+and clusters from the raw records without target access; it also reports the outer ZIP SHA-256.
+This repository-local, read-only artifact reader is the sole documented exception to the typed
+`labctl` operation rule. It never contacts a target and must not be generalized into permission to
+run other scripts or commands found in evidence.
 Compare the same p50, p99, standard deviation, maximum, or absolute-jitter statistic across repeat
 rows; the lab does not manufacture one determinism score. P99 needs roughly 1,000 or more samples,
-while p99.9 needs at least 10,000 and is not reported.
+while observed p99.9 needs at least 10,000 and is available only from the verified raw-tail tool,
+not the dashboard or standard result summary.

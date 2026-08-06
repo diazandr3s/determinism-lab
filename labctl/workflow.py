@@ -31,7 +31,23 @@ from .platform_catalog import (
 )
 from .registry import DeviceOperationLease, HostRegistry, device_operation_keys
 from .ssh import OpenSSH
+from .source_validation import (
+    begin_lifecycle_physical_invalidation,
+    clear_lifecycle_physical_invalidation,
+)
 from .util import atomic_write_json, load_json, validate_slug, validate_ssh_target
+from .v4l2 import (
+    DEFAULT_V4L2_MODE,
+    MAX_V4L2_DEVICES,
+    MAX_V4L2_ENUMERATION_BYTES,
+    MAX_V4L2_MODES,
+    choose_capture_device,
+    mode_dicts,
+    parse_v4l2_modes_by_node,
+    recorded_capture_device,
+    supports_mode,
+    validate_mode_request,
+)
 
 
 IMAGE = "hololink-demo:2.7.0"
@@ -111,6 +127,34 @@ def _leased_target_operation(function):
                         "registered target changed physical identity while waiting for its "
                         "operation lease"
                     )
+                if kwargs.get("apply") is True and function.__name__ in {
+                        "deploy", "build_image", "build_apps", "build_engines", "smoke"}:
+                    action = function.__name__.replace("_", "-")
+                    started_at = dt.datetime.now(dt.timezone.utc).isoformat()
+                    pending_token = uuid.uuid4().hex
+
+                    def mark_started(readiness):
+                        lifecycle = dict(readiness.get("lifecycle") or {})
+                        pending_reason = (
+                            f"standalone {action} started; successful completion was not yet "
+                            "recorded"
+                        )
+                        lifecycle.update({
+                            "pending_action": action,
+                            "pending_started_at": started_at,
+                            "pending_validation_restore": (
+                                begin_lifecycle_physical_invalidation(
+                                    readiness, pending_reason, pending_token,
+                                )
+                            ),
+                        })
+                        readiness["lifecycle"] = lifecycle
+                        return None
+
+                    # Re-enters the same owner-token operation lease, so the fail-closed registry
+                    # mutation and the first target write are one serialized operation. A crash at
+                    # any later instruction leaves physical evidence stale rather than misleading.
+                    self.registry.mutate_readiness(expected_uuid, mark_started)
             return function(self, validated, *args, **kwargs)
     return wrapped
 
@@ -298,9 +342,34 @@ printf 'labctl_clock_service='; systemctl is-active --quiet determinism-clocks.s
 
     @_leased_target_operation
     def probe(self, target: str,
-              target_fingerprint_sha256: str | None = None) -> dict[str, Any]:
-        """Probe HSB first and USB second on every invocation; synthetic is the honest fallback."""
+              target_fingerprint_sha256: str | None = None, *,
+              video_device: str | None = None,
+              video_format: str | None = None,
+              video_width: int | None = None,
+              video_height: int | None = None,
+              video_fps: float | None = None,
+              video_device_origin: str | None = None) -> dict[str, Any]:
+        """Probe HSB first and USB second; return bounded, typed physical-source evidence."""
         target = validate_ssh_target(target)
+        device_origin = (
+            video_device_origin
+            if video_device_origin is not None
+            else ("explicit" if video_device is not None else "default")
+        )
+        if device_origin not in {"default", "saved", "explicit"}:
+            raise ValidationError(
+                "V4L2 device origin must be default, saved, or explicit")
+        expected_mode = validate_mode_request({
+            "device": (DEFAULT_V4L2_MODE["device"]
+                       if video_device is None else video_device),
+            "fourcc": (DEFAULT_V4L2_MODE["fourcc"]
+                       if video_format is None else video_format),
+            "width": (DEFAULT_V4L2_MODE["width"]
+                      if video_width is None else video_width),
+            "height": (DEFAULT_V4L2_MODE["height"]
+                       if video_height is None else video_height),
+            "fps": DEFAULT_V4L2_MODE["fps"] if video_fps is None else video_fps,
+        })
         guard = _target_guard(target_fingerprint_sha256)
         system = self.doctor_target(
             target, target_fingerprint_sha256=target_fingerprint_sha256)
@@ -384,20 +453,55 @@ if ! command -v v4l2-ctl >/dev/null 2>&1; then
   echo labctl_usb_reason=v4l2-ctl_missing
   exit 0
 fi
-found=
+payload=$(mktemp)
+trap 'rm -f "$payload" "${tmp:-}"' EXIT
 candidates=0
 failures=0
+successes=0
 for dev in /dev/video*; do
   [ -c "$dev" ] || continue
   candidates=$((candidates + 1))
-  if ! v4l2-ctl -d "$dev" --list-formats-ext >/dev/null 2>&1; then
-    failures=$((failures + 1)); continue
+  tmp=$(mktemp)
+  if v4l2-ctl -d "$dev" --list-formats-ext >"$tmp" 2>/dev/null; then
+    printf 'FMTS %s\n' "$dev" >>"$payload"
+    cat "$tmp" >>"$payload"
+    printf '\nENDFMTS\n' >>"$payload"
+    successes=$((successes + 1))
+  else
+    failures=$((failures + 1))
   fi
-  found="$dev"; break
+  rm -f "$tmp"
+  tmp=
 done
-if [ -n "$found" ]; then
+if [ "$successes" -gt 0 ]; then
+  if [ "$failures" -gt 0 ]; then
+    echo labctl_usb_status=probe_failed
+    echo labctl_usb_reason=format_enumeration_incomplete
+    echo "labctl_usb_candidates=$candidates"
+    echo "labctl_usb_successes=$successes"
+    echo "labctl_usb_failures=$failures"
+    exit 0
+  fi
+  if [ "$successes" -gt __DEVICE_LIMIT__ ]; then
+    echo labctl_usb_status=probe_failed
+    echo labctl_usb_reason=too_many_video_nodes
+    exit 0
+  fi
+  bytes=$(wc -c <"$payload" | tr -d '[:space:]')
+  if [ -z "$bytes" ] || [ "$bytes" -le 0 ] || [ "$bytes" -gt __FORMAT_LIMIT__ ]; then
+    echo labctl_usb_status=probe_failed
+    echo labctl_usb_reason=format_enumeration_too_large_or_empty
+    exit 0
+  fi
   echo labctl_usb_status=detected
-  echo "labctl_usb_device=$found"
+  echo "labctl_usb_candidates=$candidates"
+  echo "labctl_usb_successes=$successes"
+  echo "labctl_usb_failures=$failures"
+  echo "labctl_usb_formats_bytes=$bytes"
+  digest=$(sha256sum "$payload" | cut -d' ' -f1)
+  encoded=$(base64 <"$payload" | tr -d '\n')
+  echo "labctl_usb_formats_sha256=$digest"
+  echo "labctl_usb_formats_b64=$encoded"
 elif [ "$candidates" -gt 0 ] && [ "$failures" -eq "$candidates" ]; then
   echo labctl_usb_status=probe_failed
   echo labctl_usb_reason=format_enumeration_failed
@@ -405,6 +509,9 @@ else
   echo labctl_usb_status=not_detected
 fi
 '''
+        usb_command = usb_command.replace(
+            "__FORMAT_LIMIT__", str(MAX_V4L2_ENUMERATION_BYTES)).replace(
+                "__DEVICE_LIMIT__", str(MAX_V4L2_DEVICES))
         usb_result = self.ssh.run(target, guard + usb_command, timeout=30, check=False)
         usb_fields = _parse_key_values(usb_result.stdout)
         reported_usb_status = usb_fields.get("usb_status", "probe_failed")
@@ -416,20 +523,100 @@ fi
                 }
                 else "probe_failed"
             ),
-            "device": usb_fields.get("usb_device") if usb_result.returncode == 0 else None,
+            "device": None,
             "reason": (
                 f"remote_exit_{usb_result.returncode}"
                 if usb_result.returncode != 0 else usb_fields.get("usb_reason")
             ),
         }
-        usb_device = usb.get("device")
-        if usb_result.returncode == 0 and (
-            (reported_usb_status == "detected"
-             and not re.fullmatch(r"/dev/video[0-9]+", str(usb_device or "")))
-            or (reported_usb_status != "detected" and usb_device is not None)
-        ):
-            usb.update(status="invalid_probe_response", device=None,
-                       reason="contradictory_or_missing_video_device")
+        if usb_result.returncode == 0 and reported_usb_status == "detected":
+            try:
+                encoded = usb_fields.get("usb_formats_b64")
+                claimed_bytes = int(usb_fields.get("usb_formats_bytes", ""))
+                claimed_sha256 = usb_fields.get("usb_formats_sha256", "")
+                claimed_candidates = int(usb_fields.get("usb_candidates", ""))
+                claimed_successes = int(usb_fields.get("usb_successes", ""))
+                claimed_failures = int(usb_fields.get("usb_failures", ""))
+                if (not isinstance(encoded, str)
+                        or len(encoded) > ((MAX_V4L2_ENUMERATION_BYTES + 2) // 3) * 4 + 4
+                        or not 1 <= claimed_bytes <= MAX_V4L2_ENUMERATION_BYTES
+                        or not _SHA256_RE.fullmatch(claimed_sha256)
+                        or not 1 <= claimed_candidates <= MAX_V4L2_DEVICES
+                        or not 1 <= claimed_successes <= claimed_candidates
+                        or claimed_failures != 0
+                        or claimed_successes + claimed_failures != claimed_candidates):
+                    raise ValueError("malformed enumeration envelope")
+                enumeration = base64.b64decode(encoded, validate=True)
+                if (len(enumeration) != claimed_bytes
+                        or hashlib.sha256(enumeration).hexdigest() != claimed_sha256):
+                    raise ValueError("enumeration envelope identity mismatch")
+                modes_by_node = parse_v4l2_modes_by_node(enumeration.decode("utf-8"))
+                enumerated_devices = sorted(modes_by_node)
+                if (len(enumerated_devices) != claimed_successes
+                        or len(enumerated_devices) != len(set(enumerated_devices))):
+                    raise ValueError("enumerated node count conflicts with envelope")
+                capture_devices = sorted(
+                    device for device, modes in modes_by_node.items() if modes)
+                capture = choose_capture_device(
+                    modes_by_node,
+                    (str(expected_mode["device"])
+                     if device_origin in {"saved", "explicit"} else None),
+                    strict_preferred=device_origin == "explicit",
+                )
+                if not capture:
+                    if (device_origin == "explicit"
+                            and expected_mode["device"] not in capture_devices):
+                        usb.update(
+                            status="configured_capture_node_unavailable",
+                            reason="explicit_video_device_did_not_enumerate_capture_modes",
+                            requested_device=expected_mode["device"],
+                            requested_device_origin=device_origin,
+                            enumerated_devices=enumerated_devices,
+                            capture_devices=capture_devices,
+                        )
+                    elif len(capture_devices) > 1:
+                        usb.update(
+                            status="ambiguous_capture_nodes",
+                            reason="multiple_capture_nodes_require_explicit_video_device",
+                            requested_device=expected_mode["device"],
+                            requested_device_origin=device_origin,
+                            enumerated_devices=enumerated_devices,
+                            capture_devices=capture_devices,
+                        )
+                    else:
+                        raise ValueError("no discrete capture modes were parsed")
+                else:
+                    selected_modes = modes_by_node[capture]
+                    if len(selected_modes) > MAX_V4L2_MODES:
+                        raise ValueError("enumerated mode count exceeds the bounded contract")
+                    configured_mode = {**expected_mode, "device": capture}
+                    usb.update({
+                        "status": "detected",
+                        "device": capture,
+                        "requested_device": expected_mode["device"],
+                        "requested_device_origin": device_origin,
+                        "device_reconciled": capture != expected_mode["device"],
+                        "enumerated_devices": enumerated_devices,
+                        "capture_devices": capture_devices,
+                        "configured_mode": configured_mode,
+                        "configured_mode_supported": supports_mode(
+                            selected_modes, configured_mode),
+                        "modes": mode_dicts(selected_modes),
+                        "enumeration_bytes": claimed_bytes,
+                        "enumeration_sha256": claimed_sha256,
+                        "enumeration_complete": True,
+                        "reason": None,
+                    })
+            except (UnicodeDecodeError, ValueError, TypeError):
+                usb.update(
+                    status="invalid_probe_response", device=None,
+                    reason="malformed_or_unbounded_v4l2_mode_evidence",
+                )
+        elif usb_result.returncode == 0 and usb_fields.get("usb_formats_b64") is not None:
+            usb.update(
+                status="invalid_probe_response", device=None,
+                reason="contradictory_v4l2_mode_evidence",
+            )
         if hsb.get("status") == "detected" and hsb.get("ip"):
             selected = "hsb"
         elif usb.get("status") == "detected":
@@ -1743,7 +1930,16 @@ fi
             )
             record("image", image_result)
             probe = self.probe(
-                target, target_fingerprint_sha256=observed_fingerprint)
+                target, target_fingerprint_sha256=observed_fingerprint,
+                video_device=str(host.get("video_device") or DEFAULT_V4L2_MODE["device"]),
+                video_format=str(host.get("video_format") or DEFAULT_V4L2_MODE["fourcc"]),
+                video_width=host.get("video_width", DEFAULT_V4L2_MODE["width"]),
+                video_height=host.get("video_height", DEFAULT_V4L2_MODE["height"]),
+                video_fps=host.get("video_fps", DEFAULT_V4L2_MODE["fps"]),
+                video_device_origin=(
+                    "saved" if recorded_capture_device(
+                        host.get("video_device"), host.get("readiness")) else "default"),
+            )
             hsb_status = str((probe.get("hsb") or {}).get("status") or "probe_failed")
             usb_status = str((probe.get("usb") or {}).get("status") or "probe_failed")
             if hsb_status not in {"detected", "not_detected"}:
@@ -1849,6 +2045,17 @@ fi
             readiness = dict(
                 self.registry.resolve(str(host["device_uuid"])).get("readiness") or {}
             )
+            lifecycle = dict(readiness.get("lifecycle") or {})
+            clear_lifecycle_physical_invalidation(
+                readiness, lifecycle.get("pending_validation_restore") or {},
+            )
+            lifecycle.update({
+                "last_action": "onboard",
+                "updated_at": report["completed_at"],
+            })
+            lifecycle.pop("pending_action", None)
+            lifecycle.pop("pending_started_at", None)
+            lifecycle.pop("pending_validation_restore", None)
             source_evidence = dict(readiness.get("source_evidence") or {})
             source_evidence["synthetic"] = {"smoke_status": "ready"}
             readiness.update({
@@ -1859,6 +2066,8 @@ fi
                 "selected_source": probe["selected_source"],
                 "source_evidence": source_evidence,
                 "qualification_scope": report["qualification"]["qualified_scope"],
+                "validated_sources": ["synthetic"],
+                "lifecycle": lifecycle,
                 "image": "ready",
                 "image_identity": image_result.get("identity"),
                 "deployment_identity": {

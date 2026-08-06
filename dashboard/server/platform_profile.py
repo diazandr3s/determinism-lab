@@ -63,6 +63,7 @@ from labctl.source_validation import (
     PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
     PHYSICAL_SOURCE_POLICY,
     PHYSICAL_SOURCE_POLICY_VERSION,
+    RESULT_QUALIFICATION_POLICY_VERSION,
     apply_validation_reference,
     canonical_sha256,
     derive_qualification_scope,
@@ -660,6 +661,10 @@ def _refresh_physical_evidence_state(entry: HostEntry) -> bool:
                 or evidence.get("schema") != PHYSICAL_SOURCE_EVIDENCE_SCHEMA
                 or evidence.get("policy") != PHYSICAL_SOURCE_POLICY
                 or evidence.get("policy_version") != PHYSICAL_SOURCE_POLICY_VERSION
+                or evidence.get("qualification_policy_version")
+                    != RESULT_QUALIFICATION_POLICY_VERSION
+                or evidence.get("catalog_sha256")
+                    != canonical_sha256(descriptor_catalog.canonical_catalog())
                 or evidence.get("device_uuid") != entry.device_uuid
                 or evidence.get("source") != source
                 or evidence.get("target_fingerprint_sha256")
@@ -1040,6 +1045,11 @@ def record_physical_source_validation(host_id: int, expected_device_uuid: str,
     if (evidence.get("policy") != PHYSICAL_SOURCE_POLICY
             or evidence.get("policy_version") != PHYSICAL_SOURCE_POLICY_VERSION):
         raise ValueError("physical evidence policy is unsupported")
+    if evidence.get("qualification_policy_version") != RESULT_QUALIFICATION_POLICY_VERSION:
+        raise ValueError("physical evidence qualification policy is not current")
+    if evidence.get("catalog_sha256") != canonical_sha256(
+            descriptor_catalog.canonical_catalog()):
+        raise ValueError("physical evidence descriptor catalog is not current")
     if not re.fullmatch(
             r"[0-9a-f]{64}", str(evidence.get("target_fingerprint_sha256") or "")):
         raise ValueError("physical evidence has no immutable target fingerprint")
@@ -1101,6 +1111,43 @@ def record_physical_source_validation(host_id: int, expected_device_uuid: str,
     }
 
 
+def invalidate_physical_result_evidence(host_ids, reason: str) -> list[int]:
+    """Fail closed before deleting result/raw generations used by readiness evidence.
+
+    Immutable validation artifacts remain as audit records, but their registry pointers become
+    stale so subsequent exports cannot present deleted raw captures as active readiness proof.
+    """
+    if (not isinstance(host_ids, (list, tuple, set, frozenset))
+            or any(type(host_id) is not int or not 1 <= host_id <= 255 for host_id in host_ids)):
+        raise ValueError("physical evidence invalidation requires valid host IDs")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("physical evidence invalidation requires a reason")
+    wanted = set(host_ids)
+    invalidated = []
+
+    def update(entries):
+        for entry in entries:
+            if entry.host_id not in wanted:
+                continue
+            readiness = dict(entry.readiness or {})
+            sources = readiness.get("source_evidence")
+            sources = sources if isinstance(sources, dict) else {}
+            active = any(
+                isinstance(sources.get(source), dict)
+                and isinstance(sources[source].get("validation"), dict)
+                and sources[source]["validation"].get("status") == "ready"
+                for source in ("hsb", "v4l2")
+            )
+            if not active:
+                continue
+            invalidate_physical_validation(readiness, reason.strip())
+            entry.readiness = readiness
+            invalidated.append(entry.host_id)
+
+    mutate_registry(update)
+    return sorted(invalidated)
+
+
 def current_readiness_evidence(host_id: int) -> dict:
     """Return current registry readiness plus verified physical evidence for export."""
     profile = profiles().get(host_id)
@@ -1115,6 +1162,7 @@ def current_readiness_evidence(host_id: int) -> dict:
     validation = source_state.get("validation")
     validation = validation if isinstance(validation, dict) else {}
     evidence = None
+    evidence_payload = None
     if validation.get("status") == "ready":
         path = _physical_evidence_path(validation.get("evidence_path"))
         if not path.is_file():
@@ -1128,10 +1176,13 @@ def current_readiness_evidence(host_id: int) -> dict:
         if hashlib.sha256(payload).hexdigest() != validation.get("evidence_sha256"):
             raise ValueError("physical evidence changed after readiness was loaded")
         evidence = json.loads(payload)
+        evidence_payload = payload
     return {
         "device_uuid": profile.device_uuid,
+        "target_fingerprint_sha256": profile.target_fingerprint_sha256,
         "readiness": readiness,
         "physical_evidence": evidence,
+        "physical_evidence_bytes": evidence_payload,
     }
 
 

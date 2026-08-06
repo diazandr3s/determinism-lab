@@ -17,8 +17,19 @@ import uuid
 from typing import Any, Callable
 
 from .errors import HostNotFound, ValidationError
-from .source_validation import PHYSICAL_SOURCE_POLICY
+from .source_validation import (
+    PHYSICAL_SOURCE_POLICY,
+    derive_qualification_scope,
+    synthetic_smoke_ready,
+)
 from .util import atomic_write_json, load_json, validate_ssh_target, validate_slug
+from .v4l2 import (
+    MAX_V4L2_DEVICES,
+    MAX_V4L2_ENUMERATION_BYTES,
+    MAX_V4L2_MODES,
+    supports_mode,
+    validate_mode_request,
+)
 
 
 _LOCK = threading.RLock()
@@ -574,6 +585,92 @@ class HostRegistry:
         if usb_status == "detected" and not re.fullmatch(
                 r"/dev/video[0-9]+", str(video_device or "")):
             raise ValidationError("detected USB source has no canonical /dev/videoN device")
+        v4l2_evidence: dict[str, Any] = {}
+        if usb_status == "detected":
+            try:
+                configured_mode = validate_mode_request(dict(usb.get("configured_mode") or {}))
+            except ValueError as exc:
+                raise ValidationError(
+                    f"detected USB source has invalid configured-mode evidence: {exc}"
+                ) from exc
+            raw_modes = usb.get("modes")
+            if (not isinstance(raw_modes, list) or not raw_modes
+                    or len(raw_modes) > MAX_V4L2_MODES):
+                raise ValidationError("detected USB source has an invalid bounded mode list")
+            parsed_modes: list[tuple[str, int, int, float]] = []
+            for mode in raw_modes:
+                if not isinstance(mode, dict) or set(mode) != {
+                        "fourcc", "width", "height", "fps"}:
+                    raise ValidationError("detected USB source has a malformed mode entry")
+                fourcc = mode.get("fourcc")
+                width = mode.get("width")
+                height = mode.get("height")
+                fps = mode.get("fps")
+                if (not isinstance(fourcc, str)
+                        or not re.fullmatch(r"[A-Za-z0-9]{1,4}", fourcc)
+                        or type(width) is not int or not 32 <= width <= 7680
+                        or type(height) is not int or not 32 <= height <= 4320
+                        or isinstance(fps, bool) or not isinstance(fps, (int, float))
+                        or not 0 < float(fps) <= 1000):
+                    raise ValidationError("detected USB source has a malformed mode entry")
+                parsed_modes.append((fourcc, width, height, float(fps)))
+            if len(parsed_modes) != len(set(parsed_modes)):
+                raise ValidationError("detected USB source has duplicate mode evidence")
+            capture_devices = usb.get("capture_devices")
+            if (not isinstance(capture_devices, list) or not capture_devices
+                    or len(capture_devices) > MAX_V4L2_DEVICES
+                    or any(not isinstance(device, str)
+                           or not re.fullmatch(r"/dev/video[0-9]+", device)
+                           for device in capture_devices)
+                    or len(capture_devices) != len(set(capture_devices))
+                    or video_device not in capture_devices):
+                raise ValidationError("detected USB source has invalid capture-node evidence")
+            enumerated_devices = usb.get("enumerated_devices")
+            if (not isinstance(enumerated_devices, list) or not enumerated_devices
+                    or len(enumerated_devices) > MAX_V4L2_DEVICES
+                    or any(not isinstance(device, str)
+                           or not re.fullmatch(r"/dev/video[0-9]+", device)
+                           for device in enumerated_devices)
+                    or len(enumerated_devices) != len(set(enumerated_devices))
+                    or not set(capture_devices).issubset(enumerated_devices)):
+                raise ValidationError("detected USB source has invalid enumerated-node evidence")
+            requested_device = usb.get("requested_device")
+            requested_device_origin = usb.get("requested_device_origin")
+            if (not isinstance(requested_device, str)
+                    or not re.fullmatch(r"/dev/video[0-9]+", requested_device)
+                    or requested_device_origin not in {"default", "saved", "explicit"}
+                    or type(usb.get("device_reconciled")) is not bool
+                    or usb["device_reconciled"] != (requested_device != video_device)
+                    or (requested_device_origin == "explicit"
+                        and requested_device != video_device)
+                    or configured_mode.get("device") != video_device):
+                raise ValidationError("detected USB source mode/device evidence is inconsistent")
+            supported = usb.get("configured_mode_supported")
+            if type(supported) is not bool \
+                    or supported != supports_mode(parsed_modes, configured_mode):
+                raise ValidationError("detected USB configured-mode verdict is inconsistent")
+            enumeration_bytes = usb.get("enumeration_bytes")
+            enumeration_sha256 = usb.get("enumeration_sha256")
+            if (type(enumeration_bytes) is not int
+                    or not 1 <= enumeration_bytes <= MAX_V4L2_ENUMERATION_BYTES
+                    or not isinstance(enumeration_sha256, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", enumeration_sha256)
+                    or usb.get("enumeration_complete") is not True):
+                raise ValidationError("detected USB enumeration envelope is invalid")
+            v4l2_evidence = {
+                "configured_mode": configured_mode,
+                "configured_mode_supported": supported,
+                "modes": [dict(mode) for mode in raw_modes],
+                "enumerated_devices": list(enumerated_devices),
+                "capture_devices": list(capture_devices),
+                "enumeration_bytes": enumeration_bytes,
+                "enumeration_sha256": enumeration_sha256,
+                "enumeration_complete": True,
+            }
+            if selected == "v4l2" and not supported:
+                raise ValidationError(
+                    "selected V4L2 source does not enumerate the exact configured mode"
+                )
         source = _SOURCE_TO_RUNTIME[selected]
         capabilities = dict(probe.get("capabilities") or {})
         hsb_ip = hsb.get("ip")
@@ -599,38 +696,99 @@ class HostRegistry:
         def mutate(hosts: list[dict[str, Any]]) -> dict[str, Any]:
             current = self.resolve(expected_uuid, hosts=hosts)
             readiness = dict(current.get("readiness") or {})
+            previous_sources = dict(readiness.get("source_evidence") or {})
+            hsb_evidence = {
+                "detection_status": hsb_status,
+                **({"bridge_address": hsb_ip, "camera_port": sensor_number}
+                   if hsb_status == "detected" else {}),
+                "smoke_status": (
+                    "not_tested" if hsb_status == "detected" else "unavailable"
+                ),
+                "validation": {
+                    "status": ("not_tested" if hsb_status == "detected" else "unavailable"),
+                    "policy": PHYSICAL_SOURCE_POLICY,
+                },
+            }
+            v4l2_source_evidence = {
+                "detection_status": usb_status,
+                **v4l2_evidence,
+                "smoke_status": (
+                    "not_tested" if usb_status == "detected" else "unavailable"
+                ),
+                "validation": {
+                    "status": ("not_tested" if usb_status == "detected" else "unavailable"),
+                    "policy": PHYSICAL_SOURCE_POLICY,
+                },
+            }
+
+            def probe_contract(value: Any) -> dict[str, Any]:
+                value = dict(value) if isinstance(value, dict) else {}
+                value.pop("smoke_status", None)
+                value.pop("validation", None)
+                return value
+
+            new_physical = {"hsb": hsb_evidence, "v4l2": v4l2_source_evidence}
+            source_facts_changed = (
+                readiness.get("selected_source") != probe["selected_source"]
+                or previous_sources.get("selected") != probe["selected_source"]
+                or any(
+                    probe_contract(previous_sources.get(name)) != probe_contract(value)
+                    for name, value in new_physical.items()
+                )
+            )
+            for name, value in new_physical.items():
+                previous = previous_sources.get(name)
+                previous = dict(previous) if isinstance(previous, dict) else {}
+                if not source_facts_changed:
+                    if isinstance(previous.get("smoke_status"), str):
+                        value["smoke_status"] = previous["smoke_status"]
+                    if isinstance(previous.get("validation"), dict):
+                        value["validation"] = dict(previous["validation"])
+                    continue
+                previous_validation = previous.get("validation")
+                if (isinstance(previous_validation, dict)
+                        and previous_validation.get("status") in {"ready", "stale"}):
+                    value["validation"] = dict(previous_validation)
+                    if value["validation"].get("status") == "ready":
+                        value["validation"].update({
+                            "status": "stale",
+                            "stale_reason": (
+                                "physical source detection or configured mode changed; "
+                                "run both physical baselines again"
+                            ),
+                        })
+
+            synthetic_evidence = previous_sources.get("synthetic")
+            synthetic_evidence = (
+                dict(synthetic_evidence)
+                if isinstance(synthetic_evidence, dict)
+                else {"smoke_status": "not_tested"}
+            )
+            source_evidence = {
+                "selected": probe["selected_source"],
+                "hsb": hsb_evidence,
+                "v4l2": v4l2_source_evidence,
+                "synthetic": synthetic_evidence,
+            }
             readiness.update({
                 "connectivity": "ready",
                 "source_probe": "completed",
                 "selected_source": probe["selected_source"],
-                "source_evidence": {
-                    "selected": probe["selected_source"],
-                    "hsb": {
-                        "detection_status": hsb_status,
-                        "smoke_status": (
-                            "not_tested" if hsb_status == "detected" else "unavailable"
-                        ),
-                        "validation": {
-                            "status": ("not_tested" if hsb_status == "detected"
-                                       else "unavailable"),
-                            "policy": PHYSICAL_SOURCE_POLICY,
-                        },
-                    },
-                    "v4l2": {
-                        "detection_status": usb_status,
-                        "smoke_status": (
-                            "not_tested" if usb_status == "detected" else "unavailable"
-                        ),
-                        "validation": {
-                            "status": ("not_tested" if usb_status == "detected"
-                                       else "unavailable"),
-                            "policy": PHYSICAL_SOURCE_POLICY,
-                        },
-                    },
-                    "synthetic": {"smoke_status": "not_tested"},
-                },
+                "source_evidence": source_evidence,
                 "rt_kernel": bool(capabilities.get("rt_kernel")),
             })
+            readiness["qualification_scope"] = derive_qualification_scope(readiness)
+            validated_sources = ["synthetic"] if synthetic_smoke_ready(readiness) else []
+            selected_evidence = source_evidence.get(probe["selected_source"])
+            selected_validation = (
+                selected_evidence.get("validation")
+                if isinstance(selected_evidence, dict) else None
+            )
+            if (probe["selected_source"] in {"hsb", "v4l2"}
+                    and isinstance(selected_validation, dict)
+                    and selected_validation.get("status") == "ready"):
+                validated_sources.append(probe["selected_source"])
+            readiness["validated_sources"] = validated_sources
             current.update({
                 "source": source,
                 "capabilities": capabilities,
@@ -643,6 +801,14 @@ class HostRegistry:
                 current["expander"] = sensor_number
             if video_device:
                 current["video_device"] = video_device
+            if video_device and v4l2_evidence.get("configured_mode_supported") is True:
+                configured = v4l2_evidence["configured_mode"]
+                current.update({
+                    "video_format": configured["fourcc"],
+                    "video_width": configured["width"],
+                    "video_height": configured["height"],
+                    "video_fps": configured["fps"],
+                })
             return current
         with DeviceOperationLease(self.path, device_operation_keys(current), timeout=0.25):
             return self._mutate(mutate)

@@ -1,7 +1,10 @@
-# Field release checklist
+# Field-wide release checklist
 
 Record the completed, device-identifying attestation privately using
 [platform-release-evidence.md](platform-release-evidence.md); never commit the filled template.
+These are field-wide exit gates after the limited pilot, not prerequisites that must all be closed
+before inviting pilot colleagues. Pilot entry and the evidence colleagues must return are defined
+in [limited-field-pilot.md](limited-field-pilot.md).
 
 - [ ] Controller CI passes on Windows, macOS, and Linux for Python 3.11 through 3.14.
 - [ ] All dashboard Python/JavaScript tests run under one documented runner without import exits.
@@ -18,17 +21,22 @@ Record the completed, device-identifying attestation privately using
       application identities in both topologies.
 - [ ] Each available selected HSB/V4L2 source passes explicit physical-path validation using one
       single-process and one distributed baseline, at least three complete 2,000-sample repeats
-      each, raw-summary recomputation, consistent graphics state, and current immutable identities.
+      each, raw-summary recomputation, matching registered GDM expectation with fresh pre/post
+      observations, and current immutable identities.
 - [ ] HSB evidence records locked/bounded per-run PTP while source-timestamp → memory remains
       labeled experimental and sensor readout is compared; V4L2 source-side timing stays
       unavailable and Critical Host Path is compared.
 - [ ] Requested/effective mismatch, invalid records, K1/K3 activation failure, and unlocked clocks
       fail visibly in negative tests.
 - [ ] A clean Windows/macOS/Linux controller onboards a fresh target using only documented inputs.
-- [ ] A result-bundle v2 ZIP extracts into exactly one top-level directory, validates every
+- [ ] Native Windows runs the clean-room setup and a real-browser dashboard session; automated
+      Python/Node CI is recorded separately and is not accepted as that evidence.
+- [ ] A result-bundle v3 ZIP extracts into exactly one top-level directory, validates every
       checksum, preserves the dependency lock byte-for-byte, contains provenance/schema/raw
       evidence plus separate historical-row and current-readiness snapshots and active physical
-      evidence, and excludes addresses and SSH aliases; the client also verifies a flat v1 fixture.
+      evidence with exact semantic bindings, and excludes addresses and SSH aliases; the client
+      also verifies flat v1 and wrapped v2 compatibility fixtures, and the read-only tail report
+      emits the outer ZIP SHA-256.
 - [ ] Determinism comparison points use at least three repeats, default 2,000-sample fixed-N
       capture, and one changed independent variable; reduced sample demos are labeled exploratory.
 - [ ] Applied benchmark runs document asynchronous acceptance; `benchmark status` and
@@ -36,6 +44,10 @@ Record the completed, device-identifying attestation privately using
       make no target call, and return nonzero for timeout, driver failure, or stoppage.
 - [ ] No standalone deploy/build/smoke command left registered readiness pointing to a stale
       downstream identity.
+- [ ] Each physical launch recomputes a privacy-safe HSB bridge/camera-port or V4L2 endpoint
+      fingerprint before any service mutation, binds it into the sidecar/row/readiness/evidence
+      chain, detects a replacement at the same IP or node, and treats serial-less USB identity as
+      explicitly port-bound rather than unique hardware identity.
 - [ ] Deployment/application identity changes and missing/tampered physical artifacts mark active
       physical validation stale; source/cabling changes clear active source readiness and require
       a new probe and validation.

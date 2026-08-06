@@ -1,0 +1,14 @@
+{
+  "application_id": "critical-path",
+  "source": "roce",
+  "transport": "auto",
+  "kernel": "roi",
+  "load": false,
+  "show_camera": false,
+  "show_depth": false,
+  "knobs": "",
+  "mps": false,
+  "hsb_digital_gain": 4,
+  "exposure": -1,
+  "analog_gain": -1
+}

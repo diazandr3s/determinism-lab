@@ -14,6 +14,13 @@ loopback are unsupported. Python 3.15 and later are unqualified until added to t
 Windows select 3.11–3.14 explicitly instead of using `py -3`. Node 22 exercises the vendored
 JavaScript/DOM contract in CI, not a real-browser end-to-end or visual-layout test.
 
+For the current limited field pilot, native Windows clean-room setup and a real-browser session are
+explicitly deferred to a participating colleague: collecting that evidence is a pilot objective,
+not a completed pilot-entry gate. Windows remains implementation- and CI-supported, but the
+deferred evidence must be collected before a field-wide qualification claim. See
+[limited-field-pilot.md](limited-field-pilot.md) for pilot entry and handoff, and
+[release-checklist.md](release-checklist.md) for field-wide exit.
+
 ## Measured targets
 
 | Platform descriptor | Qualification | Engine label | Image mode | Notes |

@@ -21,12 +21,14 @@ from labctl.request_schema import (  # noqa: E402
     application_support_contract,
     validate_run_request,
 )
+from labctl.v4l2 import DEFAULT_V4L2_MODE  # noqa: E402
 
 CATALOG_PATH = ROOT / "catalog" / "catalog.json"
 DEPENDENCY_LOCK = ROOT / "catalog" / "dependency-lock.json"
 INDEX = ROOT / "dashboard" / "web" / "index.html"
 CORE = ROOT / "dashboard" / "web" / "js" / "core.js"
 GENERATED = ROOT / "dashboard" / "web" / "js" / "catalog.generated.js"
+BENCHMARK_CONFIGS = ROOT / "configs" / "benchmark"
 
 
 class CatalogContractTest(unittest.TestCase):
@@ -88,6 +90,42 @@ class CatalogContractTest(unittest.TestCase):
             {**inactive, "source": "v4l2"}, **common))
         self.assertIn("depth-anything-v3", validate_run_request(
             {**inactive, "load": True}, **common))
+
+    def test_reviewed_benchmark_templates_match_the_typed_request_contract(self):
+        applications = self.catalog["applications"]
+        topologies, legacy = application_contract(
+            applications, self.catalog["default_application_id"])
+        common = {
+            "application_topologies": topologies,
+            "legacy_application_ids": legacy,
+            "application_support": application_support_contract(applications),
+            "ai_models": tuple(
+                model["id"]
+                for workload in self.catalog["workloads"]
+                for model in workload.get("models", [])
+            ),
+        }
+        templates = {
+            path.stem: json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(BENCHMARK_CONFIGS.glob("*.json"))
+        }
+        self.assertTrue(templates)
+        for name, request in templates.items():
+            with self.subTest(template=name):
+                self.assertEqual(validate_run_request(request, **common), "")
+
+        for source in ("hsb", "v4l2"):
+            single = templates[f"physical-{source}-single"]
+            distributed = templates[f"physical-{source}-distributed"]
+            self.assertEqual(
+                {key: value for key, value in single.items() if key != "application_id"},
+                {key: value for key, value in distributed.items() if key != "application_id"},
+            )
+        v4l2 = templates["physical-v4l2-single"]
+        self.assertEqual(v4l2["video_format"], DEFAULT_V4L2_MODE["fourcc"])
+        self.assertEqual(v4l2["video_width"], DEFAULT_V4L2_MODE["width"])
+        self.assertEqual(v4l2["video_height"], DEFAULT_V4L2_MODE["height"])
+        self.assertEqual(float(v4l2["video_fps"]), DEFAULT_V4L2_MODE["fps"])
 
     def test_validator_rejects_unsupported_metric_kind(self):
         candidate = copy.deepcopy(self.catalog)

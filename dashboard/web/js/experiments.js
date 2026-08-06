@@ -95,7 +95,9 @@ function refresh(hostId) {
   const gdmState = h.graphics_enabled === true ? "active"
     : h.graphics_enabled === false ? "inactive" : "unknown";
   const gdmActive = gdmState === "active";
-  const gdmControllable = gdmState !== "unknown" && ds !== "unreachable";
+  // Unknown is recoverable: when the host itself is reachable, clicking an unknown switch makes
+  // the explicit safe choice to start GDM, whose terminal state the server then verifies.
+  const gdmControllable = h.reachable === true && ds !== "unreachable";
   const gfxOff = gdmState === "inactive";
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
@@ -155,9 +157,12 @@ function refresh(hostId) {
         `${gdmControllable ? "" : "disabled"} ` +
         `onclick="toggleGraphics(${hostId})" data-tip="` +
         (!gdmControllable
-          ? `The GDM desktop service state is unknown, so this control is disabled until a fresh ` +
-            `host probe reports active or inactive. This also provides no evidence that a display ` +
-            `server or viewer is ready.`
+          ? `The host is unreachable, so the GDM service cannot be controlled. The unknown state ` +
+            `provides no evidence that a display server or viewer is ready.`
+          : gdmState === "unknown"
+          ? `The GDM service state is unknown. Clicking makes an explicit Start GDM request; the ` +
+            `server accepts it only after systemctl reports the terminal active state. This does ` +
+            `not prove that X/Wayland, a remote desktop, or Holoviz is ready.`
           : `Starts or stops the GDM desktop service on this machine. The displayed state comes ` +
             `from systemctl is-active gdm; it does not prove that X/Wayland, a remote desktop, or ` +
             `Holoviz is ready, and it does not identify which GPU renders them.&#10;` +

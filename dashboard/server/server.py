@@ -437,6 +437,7 @@ class Handler(BaseHTTPRequestHandler):
                 }, 409)
             lifecycle = ("sudo -n systemctl start gdm" if want_on
                          else "sudo -n systemctl stop gdm")
+            expected_state = "active" if want_on else "inactive"
             cmd = (
                 "machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } "
                 "| tr -d '[:space:]'); "
@@ -447,6 +448,10 @@ class Handler(BaseHTTPRequestHandler):
                 f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{fingerprint}\" ] || "
                 "{ echo 'target fingerprint mismatch; refusing graphics mutation' >&2; exit 42; }; "
                 + lifecycle
+                + "; observed=$(systemctl is-active gdm 2>/dev/null || true); "
+                + "printf 'graphics_state=%s\\n' \"$observed\"; "
+                + f"[ \"$observed\" = \"{expected_state}\" ] || "
+                + "{ echo 'GDM state verification failed' >&2; exit 43; }"
             )
             try:
                 alias = control.validate_ssh_target(alias)
@@ -460,9 +465,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False,
                                    "error": (result.stderr or result.stdout or
                                              "graphics action failed").strip()[-2000:]}, 502)
+            observed_match = re.search(
+                r"^graphics_state=(active|inactive)$", result.stdout or "", re.MULTILINE)
+            if not observed_match or observed_match.group(1) != expected_state:
+                return self._json({
+                    "ok": False,
+                    "error": "graphics action returned no matching GDM state attestation",
+                }, 502)
+            observed_at = time.time()
             with _lock:
                 state[host_id]["graphics"] = want_on
-            return self._json({"ok": True, "accepted": True})
+                state[host_id]["graphics_observed_at"] = observed_at
+                state[host_id]["graphics_observation_source"] = "control_verified"
+            return self._json({
+                "ok": True,
+                "accepted": True,
+                "graphics_enabled": want_on,
+                "graphics_observed_at": observed_at,
+                "observation_source": "control_verified",
+            })
 
         if host_id not in HOSTS or action not in ("start", "restart", "stop"):
             return self._json({"ok": False,
@@ -783,7 +804,12 @@ class Handler(BaseHTTPRequestHandler):
             BENCH.stop()
             return self._json({"ok": True})
         if action == "clear_results_all":
-            BENCH.clear_results()
+            with _device_operation_lease(sorted(HOSTS)):
+                platform_profile.invalidate_physical_result_evidence(
+                    sorted(HOSTS),
+                    "benchmark results and retained raw evidence were cleared",
+                )
+                BENCH.clear_results()
             return self._json({"ok": True})
         if host_id not in HOSTS:
             return self._json({"ok": False, "error": "unknown host"}, 400)
@@ -803,9 +829,44 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("samples", BENCHMARK_DEFAULT_SAMPLES),
                 )
                 label = validate_benchmark_label(body.get("label", ""))
+                if ("graphics_expected" in body
+                        and type(body.get("graphics_expected")) is not bool):
+                    return self._json({
+                        "ok": False, "error": "graphics_expected must be a boolean",
+                    }, 400)
+                with _lock:
+                    observed_graphics = state[host_id].get("graphics")
+                    observed_at = state[host_id].get("graphics_observed_at")
+                    observation_source = state[host_id].get("graphics_observation_source")
+                observation_age = (
+                    time.time() - observed_at
+                    if (not isinstance(observed_at, bool)
+                        and isinstance(observed_at, (int, float))
+                        and math.isfinite(observed_at))
+                    else None
+                )
+                if (type(observed_graphics) is not bool or observation_age is None
+                        or not 0 <= observation_age <= collector.bench.GRAPHICS_OBSERVATION_MAX_AGE
+                        or observation_source not in
+                        collector.bench.GRAPHICS_ATTESTATION_SOURCES):
+                    return self._json({
+                        "ok": False,
+                        "error": (
+                            "current GDM state is not freshly verified; wait for the host probe "
+                            "or use benchmark graphics, then register again"
+                        ),
+                    }, 409)
+                graphics_expected = body.get("graphics_expected", observed_graphics)
+                if graphics_expected != observed_graphics:
+                    return self._json({
+                        "ok": False,
+                        "error": (
+                            "requested GDM expectation does not match the current verified state"
+                        ),
+                    }, 409)
                 with _device_operation_lease([host_id]):
                     exp = BENCH.register(host_id, config, label,
-                                         repeats, samples)
+                                         repeats, samples, graphics_expected)
             except (TypeError, ValueError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
             return self._json({"ok": True, "experiment": exp})
@@ -837,6 +898,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if action == "clear_results":
             with _device_operation_lease([host_id]):
+                platform_profile.invalidate_physical_result_evidence(
+                    [host_id],
+                    "benchmark results and retained raw evidence were cleared",
+                )
                 BENCH.clear_results(host_id)
             return self._json({"ok": True})
         if action == "validate_source":
@@ -974,10 +1039,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({
                     "ok": False, "error": f"unknown host {host_id}"
                 }, 400)
+        status = BENCH.status_snapshot(host_id)
+        graphics = None
+        if host_id is not None:
+            with _lock:
+                host_state = state[host_id]
+                graphics = {
+                    "enabled": host_state.get("graphics"),
+                    "observed_at": host_state.get("graphics_observed_at"),
+                    "source": host_state.get("graphics_observation_source"),
+                }
+            observed_at = graphics["observed_at"]
+            age = (
+                time.time() - observed_at
+                if (not isinstance(observed_at, bool)
+                    and isinstance(observed_at, (int, float))
+                    and math.isfinite(observed_at))
+                else None
+            )
+            graphics["fresh"] = bool(
+                type(graphics["enabled"]) is bool
+                and age is not None
+                and 0 <= age <= collector.bench.GRAPHICS_OBSERVATION_MAX_AGE
+                and graphics["source"] in collector.bench.GRAPHICS_ATTESTATION_SOURCES
+            )
         return self._json({
             "ok": True,
             "schema": BENCHMARK_STATUS_SCHEMA,
-            **BENCH.status_snapshot(host_id),
+            **status,
+            "graphics": graphics,
         })
 
     def _logs(self, host_id, body):

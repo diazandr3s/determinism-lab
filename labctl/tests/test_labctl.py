@@ -29,16 +29,72 @@ from labctl.evidence import validate_smoke_evidence
 from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
 from labctl.registry import HostRegistry, RegistryFileLock
 from labctl.ssh import CompletedRemote, OpenSSH, SSHOptions
+from labctl.source_validation import synthetic_smoke_ready
 from labctl.util import validate_ssh_target
-from labctl.workflow import LabWorkflow
+from labctl.v4l2 import parse_v4l2_modes
+from labctl.workflow import LabWorkflow, _leased_target_operation
 
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
+def v4l2_probe_stdout(*, device="/dev/video2", devices=None, rates=(30.0,),
+                      candidates=None, successes=None, failures=0):
+    devices = (device,) if devices is None else tuple(devices)
+    candidates = len(devices) if candidates is None else candidates
+    successes = len(devices) if successes is None else successes
+    intervals = "".join(
+        f"\t\tInterval: Discrete {1 / rate:.3f}s ({rate:.3f} fps)\n"
+        for rate in rates
+    )
+    payload = "".join(
+        f"FMTS {current}\n"
+        "\t[0]: 'MJPG' (Motion-JPEG, compressed)\n"
+        "\t\tSize: Discrete 1920x1080\n"
+        f"{intervals}"
+        "ENDFMTS\n"
+        for current in devices
+    ).encode()
+    return (
+        "labctl_usb_status=detected\n"
+        f"labctl_usb_candidates={candidates}\n"
+        f"labctl_usb_successes={successes}\n"
+        f"labctl_usb_failures={failures}\n"
+        f"labctl_usb_formats_bytes={len(payload)}\n"
+        f"labctl_usb_formats_sha256={hashlib.sha256(payload).hexdigest()}\n"
+        f"labctl_usb_formats_b64={base64.b64encode(payload).decode()}\n"
+    )
+
+
+def v4l2_probe_evidence(*, device="/dev/video4", requested_device="/dev/video0",
+                        fps=30.0, supported=True, requested_device_origin="default"):
+    return {
+        "status": "detected",
+        "device": device,
+        "requested_device": requested_device,
+        "requested_device_origin": requested_device_origin,
+        "device_reconciled": device != requested_device,
+        "enumerated_devices": [device],
+        "capture_devices": [device],
+        "configured_mode": {
+            "device": device, "fourcc": "MJPG", "width": 1920,
+            "height": 1080, "fps": fps,
+        },
+        "configured_mode_supported": supported,
+        "modes": [{
+            "fourcc": "MJPG", "width": 1920, "height": 1080,
+            "fps": fps if supported else (60.0 if fps != 60.0 else 30.0),
+        }],
+        "enumeration_bytes": 128,
+        "enumeration_sha256": "7" * 64,
+        "enumeration_complete": True,
+    }
+
+
 class FakeSSH:
     def __init__(self, *, hsb=False, usb=False, image=False, hsb_json=None,
-                 nvidia_runtime=True, v4l2_ctl=True):
+                 nvidia_runtime=True, v4l2_ctl=True,
+                 usb_devices=("/dev/video2",), v4l2_rates=(30.0,)):
         self.options = SSHOptions()
         self.hsb = hsb
         self.usb = usb
@@ -46,6 +102,8 @@ class FakeSSH:
         self.hsb_json = hsb_json
         self.nvidia_runtime = nvidia_runtime
         self.v4l2_ctl = v4l2_ctl
+        self.usb_devices = tuple(usb_devices)
+        self.v4l2_rates = tuple(v4l2_rates)
         self.calls = []
 
     def run(self, target, command, **kwargs):
@@ -107,7 +165,8 @@ class FakeSSH:
                     "",
                 )
             if self.usb:
-                return CompletedRemote(0, "labctl_usb_status=detected\nlabctl_usb_device=/dev/video2\n", "")
+                return CompletedRemote(0, v4l2_probe_stdout(
+                    devices=self.usb_devices, rates=self.v4l2_rates), "")
             return CompletedRemote(0, "labctl_usb_status=not_detected\n", "")
         if command.startswith("docker image inspect"):
             return CompletedRemote(0 if self.image else 1, "", "")
@@ -390,15 +449,105 @@ class RegistryTests(unittest.TestCase):
             "probed_at": "now",
             "capabilities": {"sources": ["v4l2", "synthetic"]},
             "hsb": {"status": "not_detected"},
-            "usb": {"status": "detected", "device": "/dev/video4"},
+            "usb": v4l2_probe_evidence(),
         })
         self.assertEqual(updated["source"], "v4l2")
         self.assertEqual(updated["video_device"], "/dev/video4")
+        self.assertEqual(updated["video_format"], "MJPG")
+        self.assertEqual(updated["video_width"], 1920)
+        self.assertEqual(updated["video_height"], 1080)
+        self.assertEqual(updated["video_fps"], 30.0)
         self.assertEqual(updated["readiness"]["source_probe"], "completed")
         self.assertEqual(
             updated["readiness"]["source_evidence"]["v4l2"]["smoke_status"],
             "not_tested",
         )
+        self.assertTrue(
+            updated["readiness"]["source_evidence"]["v4l2"]
+            ["configured_mode_supported"]
+        )
+        self.assertEqual(
+            updated["readiness"]["source_evidence"]["v4l2"]["modes"][0]["fps"],
+            30.0,
+        )
+
+    def test_probe_update_rejects_an_unenumerated_selected_v4l2_rate(self):
+        host = self.registry.add(alias="a", name="A")
+        probe = {
+            "selected_source": "v4l2",
+            "probed_at": "now",
+            "capabilities": {"sources": ["v4l2", "synthetic"]},
+            "hsb": {"status": "not_detected"},
+            "usb": v4l2_probe_evidence(supported=False),
+        }
+        with self.assertRaisesRegex(ValidationError, "does not enumerate the exact"):
+            self.registry.set_probe(str(host["device_uuid"]), probe)
+        saved = self.registry.resolve(str(host["device_uuid"]))
+        self.assertNotEqual(saved["readiness"].get("source_probe"), "completed")
+
+    def test_probe_update_rejects_a_silently_reconciled_explicit_video_node(self):
+        host = self.registry.add(alias="a", name="A")
+        probe = {
+            "selected_source": "v4l2",
+            "probed_at": "now",
+            "capabilities": {"sources": ["v4l2", "synthetic"]},
+            "hsb": {"status": "not_detected"},
+            "usb": v4l2_probe_evidence(
+                device="/dev/video4", requested_device="/dev/video9",
+                requested_device_origin="explicit",
+            ),
+        }
+        with self.assertRaisesRegex(ValidationError, "mode/device evidence is inconsistent"):
+            self.registry.set_probe(str(host["device_uuid"]), probe)
+
+    def test_exact_probe_record_preserves_synthetic_smoke_and_stales_changed_physical_evidence(self):
+        host = self.registry.add(alias="a", name="A")
+
+        def probe_for(fps):
+            return {
+                "selected_source": "v4l2", "probed_at": "now",
+                "capabilities": {"sources": ["v4l2", "synthetic"]},
+                "hsb": {"status": "not_detected"},
+                "usb": v4l2_probe_evidence(
+                    device="/dev/video4", requested_device="/dev/video4", fps=fps,
+                ),
+            }
+
+        self.registry.set_probe(str(host["device_uuid"]), probe_for(30.0))
+
+        def seed(readiness):
+            readiness.update({
+                "status": "ready",
+                "smoke": {"single_process": "ready", "distributed": "ready", "load": True},
+                "qualification_scope": "physical_and_synthetic",
+                "validated_sources": ["synthetic", "v4l2"],
+            })
+            readiness["source_evidence"]["synthetic"] = {"smoke_status": "ready"}
+            readiness["source_evidence"]["v4l2"]["validation"] = {
+                "status": "ready", "evidence_sha256": "8" * 64,
+            }
+            return True
+
+        self.registry.mutate_readiness(str(host["device_uuid"]), seed)
+        unchanged = self.registry.set_probe(
+            str(host["device_uuid"]), probe_for(30.0))["readiness"]
+        self.assertTrue(synthetic_smoke_ready(unchanged))
+        self.assertEqual(
+            unchanged["source_evidence"]["v4l2"]["validation"]["status"], "ready")
+        self.assertEqual(unchanged["qualification_scope"], "physical_and_synthetic")
+
+        changed = self.registry.set_probe(
+            str(host["device_uuid"]), probe_for(60.0))["readiness"]
+        self.assertTrue(synthetic_smoke_ready(changed))
+        self.assertEqual(changed["status"], "ready")
+        self.assertEqual(
+            changed["source_evidence"]["v4l2"]["validation"]["status"], "stale")
+        self.assertIn(
+            "configured mode changed",
+            changed["source_evidence"]["v4l2"]["validation"]["stale_reason"],
+        )
+        self.assertEqual(changed["qualification_scope"], "synthetic_only")
+        self.assertEqual(changed["validated_sources"], ["synthetic"])
 
     def test_probe_update_rejects_failed_or_inconsistent_fallback(self):
         host = self.registry.add(alias="a", name="A")
@@ -768,6 +917,118 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(usb["selected_source"], "v4l2")
         synthetic = self.workflow(FakeSSH()).probe("device")
         self.assertEqual(synthetic["selected_source"], "synthetic")
+
+    def test_probe_returns_complete_bounded_exact_v4l2_mode_evidence(self):
+        result = self.workflow(FakeSSH(usb=True)).probe("device")
+        usb = result["usb"]
+        self.assertEqual(usb["status"], "detected")
+        self.assertEqual(usb["device"], "/dev/video2")
+        self.assertEqual(usb["requested_device"], "/dev/video0")
+        self.assertEqual(usb["requested_device_origin"], "default")
+        self.assertTrue(usb["device_reconciled"])
+        self.assertEqual(usb["enumerated_devices"], ["/dev/video2"])
+        self.assertEqual(usb["capture_devices"], ["/dev/video2"])
+        self.assertEqual(usb["configured_mode"], {
+            "device": "/dev/video2", "fourcc": "MJPG", "width": 1920,
+            "height": 1080, "fps": 30.0,
+        })
+        self.assertTrue(usb["configured_mode_supported"])
+        self.assertEqual(usb["modes"], [{
+            "fourcc": "MJPG", "width": 1920, "height": 1080, "fps": 30.0,
+        }])
+        self.assertTrue(usb["enumeration_complete"])
+        self.assertRegex(usb["enumeration_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_probe_requires_the_exact_enumerated_discrete_v4l2_rate(self):
+        workflow = self.workflow(FakeSSH(usb=True, v4l2_rates=(60.0,)))
+        thirty = workflow.probe("device", video_fps=30.0)
+        self.assertFalse(thirty["usb"]["configured_mode_supported"])
+        sixty = workflow.probe("device", video_fps=60.0)
+        self.assertTrue(sixty["usb"]["configured_mode_supported"])
+        self.assertEqual(sixty["usb"]["configured_mode"]["fps"], 60.0)
+
+    def test_probe_refuses_to_guess_between_multiple_capture_nodes(self):
+        # The conventional /dev/video0 default is not saved/verified intent and therefore cannot
+        # silently choose one camera when another capture-capable node exists.
+        fake = FakeSSH(usb=True, usb_devices=("/dev/video0", "/dev/video2"))
+        ambiguous = self.workflow(fake).probe("device")
+        self.assertEqual(ambiguous["usb"]["status"], "ambiguous_capture_nodes")
+        self.assertEqual(
+            ambiguous["usb"]["capture_devices"], ["/dev/video0", "/dev/video2"])
+        self.assertEqual(ambiguous["selected_source"], "synthetic")
+
+        unavailable = self.workflow(FakeSSH(
+            usb=True, usb_devices=("/dev/video2",),
+        )).probe("device", video_device="/dev/video9")
+        self.assertEqual(
+            unavailable["usb"]["status"], "configured_capture_node_unavailable")
+        self.assertEqual(unavailable["usb"]["requested_device_origin"], "explicit")
+        self.assertEqual(unavailable["selected_source"], "synthetic")
+
+        selected = self.workflow(FakeSSH(
+            usb=True, usb_devices=("/dev/video2", "/dev/video4"),
+        )).probe("device", video_device="/dev/video4")
+        self.assertEqual(selected["usb"]["status"], "detected")
+        self.assertEqual(selected["usb"]["device"], "/dev/video4")
+        self.assertEqual(selected["usb"]["requested_device_origin"], "explicit")
+
+        saved = self.workflow(FakeSSH(
+            usb=True, usb_devices=("/dev/video2", "/dev/video4"),
+        )).probe(
+            "device", video_device="/dev/video2", video_device_origin="saved")
+        self.assertEqual(saved["usb"]["device"], "/dev/video2")
+        self.assertEqual(saved["usb"]["requested_device_origin"], "saved")
+
+    def test_probe_rejects_partial_video_node_enumeration_as_incomplete(self):
+        class PartialEnumeration(FakeSSH):
+            def run(self, target, command, **kwargs):
+                if "labctl_step=usb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(
+                        0,
+                        "labctl_usb_status=probe_failed\n"
+                        "labctl_usb_reason=format_enumeration_incomplete\n"
+                        "labctl_usb_candidates=2\n"
+                        "labctl_usb_successes=1\n"
+                        "labctl_usb_failures=1\n",
+                        "",
+                    )
+                return super().run(target, command, **kwargs)
+
+        fake = PartialEnumeration(usb=True)
+        result = self.workflow(fake).probe("device")
+        self.assertEqual(result["usb"]["status"], "probe_failed")
+        self.assertEqual(result["usb"]["reason"], "format_enumeration_incomplete")
+        self.assertEqual(result["selected_source"], "synthetic")
+        # The remote half must also refuse mixed success/failure before emitting a detected
+        # envelope.
+        command = next(value for _target, value, _kwargs in fake.calls
+                       if "labctl_step=usb" in value)
+        self.assertIn('if [ "$failures" -gt 0 ]', command)
+        self.assertIn("format_enumeration_incomplete", command)
+
+        class ContradictoryEnvelope(FakeSSH):
+            def run(self, target, command, **kwargs):
+                if "labctl_step=usb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(0, v4l2_probe_stdout(
+                        devices=("/dev/video2",), candidates=2, successes=1,
+                        failures=1,
+                    ), "")
+                return super().run(target, command, **kwargs)
+
+        contradictory = self.workflow(ContradictoryEnvelope(usb=True)).probe("device")
+        self.assertEqual(contradictory["usb"]["status"], "invalid_probe_response")
+        self.assertEqual(contradictory["selected_source"], "synthetic")
+
+    def test_v4l2_parser_accepts_only_literal_discrete_size_and_interval(self):
+        self.assertEqual(parse_v4l2_modes(
+            "[0]: 'MJPG'\n"
+            "  Size: Stepwise 640x480 - 1920x1080 with step 2/2\n"
+            "    Interval: Discrete 0.033s (30.000 fps)\n"
+            "  Size: Discrete 1920x1080\n"
+            "    Interval: Stepwise 0.017s - 1.000s (30.000 fps)\n"
+        ), [])
 
     def test_probe_never_selects_video_node_without_format_enumerator(self):
         fake = FakeSSH(usb=True, v4l2_ctl=False)
@@ -1288,9 +1549,11 @@ class WorkflowTests(unittest.TestCase):
                     ),
                 }}
 
+            @_leased_target_operation
             def deploy(self, target, *, apply, **_kwargs):
                 return {"status": "deployed", "applied": True}
 
+            @_leased_target_operation
             def build_image(self, target, **kwargs):
                 return {"status": "built", "applied": True,
                         "identity": {"image_id": "sha256:" + "c" * 64}}
@@ -1315,11 +1578,13 @@ class WorkflowTests(unittest.TestCase):
                     },
                 }
 
+            @_leased_target_operation
             def build_apps(self, target, **kwargs):
                 return {"status": "built", "applied": True, "identities": {
                     "single_process": "a" * 64, "distributed": "b" * 64,
                 }}
 
+            @_leased_target_operation
             def build_engines(self, target, **kwargs):
                 return {"status": "built", "applied": True, "identities": {
                     model: {"path": f"/work/models/da3_{model}_igpu.engine",
@@ -1327,6 +1592,7 @@ class WorkflowTests(unittest.TestCase):
                     for model in ("DA3-SMALL", "DA3-BASE")
                 }}
 
+            @_leased_target_operation
             def smoke(self, target, **kwargs):
                 return {"ok": True, "applied": True, "topologies": [
                     {"topology": "single_process", "evidence": {"git_dirty": False}},
@@ -1356,6 +1622,10 @@ class WorkflowTests(unittest.TestCase):
             saved["readiness"]["engine_paths"]["DA3-BASE"],
             "/work/models/da3_DA3-BASE_igpu.engine",
         )
+        self.assertEqual(saved["readiness"]["validated_sources"], ["synthetic"])
+        self.assertEqual(saved["readiness"]["lifecycle"]["last_action"], "onboard")
+        self.assertNotIn("pending_action", saved["readiness"]["lifecycle"])
+        self.assertNotIn("pending_validation_restore", saved["readiness"]["lifecycle"])
 
         # HSB PTP is qualified per result row.  It must not make an otherwise qualified platform
         # permanently unpromotable merely because onboarding uses a synthetic safety smoke.
@@ -1380,6 +1650,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(
             hsb_saved["readiness"]["source_evidence"]["hsb"]["validation"]["status"],
             "not_tested",
+        )
+        self.assertEqual(
+            hsb_saved["readiness"]["source_evidence"]["v4l2"]["validation"]["status"],
+            "unavailable",
+        )
+        self.assertEqual(hsb_saved["readiness"]["validated_sources"], ["synthetic"])
+        self.assertNotIn("pending_action", hsb_saved["readiness"]["lifecycle"])
+        self.assertNotIn(
+            "pending_validation_restore", hsb_saved["readiness"]["lifecycle"],
         )
         self.assertEqual(hsb_saved["readiness"]["family"], "igx-thor-t5000")
         self.assertEqual(hsb_saved["readiness"]["platform_qualification"], "qualified")
@@ -2055,6 +2334,7 @@ class DashboardClientTests(unittest.TestCase):
         return {
             "ok": True, "schema": "determinism-lab/benchmark-status/v1",
             "host_id": None, "active": active, "phase": phase, "run": run,
+            "graphics": None,
             "queue": {"experiments": 1, "planned_points": 3},
             "results": {
                 "total": 1, "comparison-grade": 1, "experimental": 0,
@@ -2067,6 +2347,10 @@ class DashboardClientTests(unittest.TestCase):
         client = DashboardClient("http://127.0.0.1:8000")
         payload = self.benchmark_status_payload()
         payload["host_id"] = 7
+        payload["graphics"] = {
+            "enabled": False, "observed_at": 123.0,
+            "source": "host_probe", "fresh": True,
+        }
         with mock.patch.object(
                 client, "request", return_value=(json.dumps(payload).encode(), "application/json")
         ) as request:
@@ -2287,6 +2571,20 @@ class DashboardClientTests(unittest.TestCase):
                     client.benchmark_register(1, {}, label, 1, 2000)
             post.assert_not_called()
 
+    def test_benchmark_registration_carries_only_typed_graphics_expectation(self):
+        client = DashboardClient("http://127.0.0.1:8000")
+        with mock.patch.object(client, "post_json", return_value={"ok": True}) as post:
+            client.benchmark_register(7, {"source": "sim"}, "headless", 4, 10_000, False)
+        post.assert_called_once_with("/benchmark", {
+            "action": "register", "host_id": 7, "config": {"source": "sim"},
+            "label": "headless", "repeats": 4, "samples": 10_000,
+            "graphics_expected": False,
+        })
+        with mock.patch.object(client, "post_json") as post, \
+                self.assertRaisesRegex(LabctlError, "graphics_expected"):
+            client.benchmark_register(7, {}, "", 1, 2000, "false")
+        post.assert_not_called()
+
     def test_bundle_verifier_accepts_flat_v1_and_wrapped_v2(self):
         v1 = self.valid_bundle("determinism-lab/result-bundle/v1")
         DashboardClient._verify_bundle(v1)
@@ -2374,7 +2672,7 @@ class DashboardClientTests(unittest.TestCase):
             DashboardClient._verify_bundle(self.valid_bundle(
                 "determinism-lab/result-bundle/v1", root
             ))
-        with self.assertRaisesRegex(LabctlError, "v2 must use exactly one"):
+        with self.assertRaisesRegex(LabctlError, "v2/v3 must use exactly one"):
             DashboardClient._verify_bundle(self.valid_bundle(
                 "determinism-lab/result-bundle/v2"
             ))
@@ -2406,6 +2704,259 @@ class DashboardClientTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    @staticmethod
+    def _seed_physical_lifecycle_readiness(registry, host):
+        image_identity = {
+            "image_id": "sha256:" + "c" * 64,
+            "gpu_mode": "dgpu", "cuda_arch": "120",
+        }
+
+        def seed(readiness):
+            readiness.update({
+                "status": "ready",
+                "selected_source": "hsb",
+                "qualification_scope": "physical_and_synthetic",
+                "validated_sources": ["synthetic", "hsb"],
+                "source_evidence": {
+                    "hsb": {"detection_status": "detected", "validation": {
+                        "status": "ready", "evidence_path": "fixture.json",
+                    }},
+                    "synthetic": {"smoke_status": "ready"},
+                },
+                "smoke": {
+                    "single_process": "ready", "distributed": "ready", "load": True,
+                },
+                "image_identity": image_identity,
+                "image_mode": "dgpu",
+            })
+            return True
+
+        registry.mutate_readiness(str(host["device_uuid"]), seed)
+        return image_identity
+
+    def test_applied_lifecycle_preinvalidates_before_target_work_and_survives_crash(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            registry = HostRegistry(root / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            self._seed_physical_lifecycle_readiness(registry, host)
+            observed = {}
+
+            class CrashingWorkflow(LabWorkflow):
+                @_leased_target_operation
+                def build_image(self, target, *, apply):
+                    observed.update(self.registry.resolve(target)["readiness"])
+                    raise RuntimeError("simulated target-side crash")
+
+            workflow = CrashingWorkflow(REPO, FakeSSH(), registry)
+            with self.assertRaisesRegex(RuntimeError, "target-side crash"):
+                workflow.build_image("device", apply=True)
+            self.assertEqual(
+                observed["source_evidence"]["hsb"]["validation"]["status"], "stale")
+            self.assertEqual(observed["lifecycle"]["pending_action"], "build-image")
+            persisted = registry.resolve("device")["readiness"]
+            self.assertEqual(
+                persisted["source_evidence"]["hsb"]["validation"]["status"], "stale")
+            self.assertEqual(persisted["qualification_scope"], "synthetic_only")
+            self.assertEqual(persisted["validated_sources"], ["synthetic"])
+            self.assertEqual(persisted["lifecycle"]["pending_action"], "build-image")
+
+    def test_verified_noop_lifecycle_restores_only_its_pending_validation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            registry = HostRegistry(root / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            image_identity = self._seed_physical_lifecycle_readiness(registry, host)
+            observed = {}
+
+            class NoopWorkflow(LabWorkflow):
+                @_leased_target_operation
+                def build_image(self, target, *, apply):
+                    observed.update(self.registry.resolve(target)["readiness"])
+                    return {
+                        "status": "already_verified", "identity": image_identity,
+                        "gpu_mode": "dgpu", "cuda_arch": "120",
+                    }
+
+            workflow = NoopWorkflow(REPO, FakeSSH(), registry)
+            result = workflow.build_image("device", apply=True)
+            self.assertEqual(
+                observed["source_evidence"]["hsb"]["validation"]["status"], "stale")
+            pending_host = registry.resolve("device")
+            updated = _record_lifecycle_readiness(
+                registry, workflow, pending_host, "build-image", result)
+            readiness = updated["readiness"]
+            self.assertEqual(
+                readiness["source_evidence"]["hsb"]["validation"]["status"], "ready")
+            self.assertEqual(readiness["qualification_scope"], "physical_and_synthetic")
+            self.assertEqual(readiness["validated_sources"], ["synthetic", "hsb"])
+            self.assertNotIn("pending_action", readiness["lifecycle"])
+
+    def test_lifecycle_preinvalidation_preserves_an_already_stale_pointer(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry = HostRegistry(pathlib.Path(raw) / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            image_identity = self._seed_physical_lifecycle_readiness(registry, host)
+            prior_validation = {
+                "status": "stale",
+                "evidence_path": "fixture.json",
+                "stale_reason": "prior GPU identity drift",
+            }
+
+            def make_stale(readiness):
+                readiness["source_evidence"]["hsb"]["validation"] = dict(
+                    prior_validation
+                )
+                readiness["qualification_scope"] = "synthetic_only"
+                readiness["validated_sources"] = ["synthetic"]
+                return None
+
+            registry.mutate_readiness(str(host["device_uuid"]), make_stale)
+            observed = {}
+
+            class NoopWorkflow(LabWorkflow):
+                @_leased_target_operation
+                def build_image(self, target, *, apply):
+                    observed.update(self.registry.resolve(target)["readiness"])
+                    return {
+                        "status": "already_verified", "identity": image_identity,
+                        "gpu_mode": "dgpu", "cuda_arch": "120",
+                    }
+
+            workflow = NoopWorkflow(REPO, FakeSSH(), registry)
+            result = workflow.build_image("device", apply=True)
+            self.assertEqual(
+                observed["source_evidence"]["hsb"]["validation"], prior_validation,
+            )
+            self.assertEqual(
+                observed["lifecycle"]["pending_validation_restore"]["validations"],
+                {},
+            )
+            updated = _record_lifecycle_readiness(
+                registry, workflow, registry.resolve("device"), "build-image", result,
+            )
+            readiness = updated["readiness"]
+            self.assertEqual(
+                readiness["source_evidence"]["hsb"]["validation"], prior_validation,
+            )
+            self.assertEqual(readiness["qualification_scope"], "synthetic_only")
+            self.assertEqual(readiness["validated_sources"], ["synthetic"])
+
+    def test_noop_lifecycle_does_not_restore_a_pointer_changed_after_snapshot(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry = HostRegistry(pathlib.Path(raw) / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            image_identity = self._seed_physical_lifecycle_readiness(registry, host)
+
+            class NoopWorkflow(LabWorkflow):
+                @_leased_target_operation
+                def build_image(self, target, *, apply):
+                    return {
+                        "status": "already_verified", "identity": image_identity,
+                        "gpu_mode": "dgpu", "cuda_arch": "120",
+                    }
+
+            workflow = NoopWorkflow(REPO, FakeSSH(), registry)
+            result = workflow.build_image("device", apply=True)
+
+            def alter_pointer(readiness):
+                readiness["source_evidence"]["hsb"]["validation"][
+                    "evidence_path"
+                ] = "different.json"
+                return None
+
+            registry.mutate_readiness(str(host["device_uuid"]), alter_pointer)
+            updated = _record_lifecycle_readiness(
+                registry, workflow, registry.resolve("device"), "build-image", result,
+            )
+            validation = updated["readiness"]["source_evidence"]["hsb"]["validation"]
+            self.assertEqual(validation["status"], "stale")
+            self.assertEqual(validation["evidence_path"], "different.json")
+            self.assertNotIn("pending_lifecycle_token", validation)
+
+    def test_verified_noop_engine_build_restores_its_exact_ready_pointer(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry = HostRegistry(pathlib.Path(raw) / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            self._seed_physical_lifecycle_readiness(registry, host)
+            identities = {
+                model: {
+                    "path": f"/work/models/{model}.engine",
+                    "engine_sha256": marker * 64,
+                }
+                for model, marker in (("DA3-SMALL", "d"), ("DA3-BASE", "e"))
+            }
+
+            def seed_engines(readiness):
+                readiness["engine_identities"] = identities
+                return None
+
+            registry.mutate_readiness(str(host["device_uuid"]), seed_engines)
+
+            class NoopWorkflow(LabWorkflow):
+                @_leased_target_operation
+                def build_engines(self, target, *, apply):
+                    return {
+                        "status": "already_verified",
+                        "identities": identities,
+                        "gpu_target": "dgpu",
+                    }
+
+            workflow = NoopWorkflow(REPO, FakeSSH(), registry)
+            result = workflow.build_engines("device", apply=True)
+            updated = _record_lifecycle_readiness(
+                registry, workflow, registry.resolve("device"), "build-engines", result,
+            )
+            readiness = updated["readiness"]
+            self.assertEqual(
+                readiness["source_evidence"]["hsb"]["validation"]["status"],
+                "ready",
+            )
+            self.assertEqual(readiness["qualification_scope"], "physical_and_synthetic")
+            self.assertEqual(readiness["validated_sources"], ["synthetic", "hsb"])
+            self.assertNotIn("pending_action", readiness["lifecycle"])
+
+    def test_noop_restore_keeps_selected_synthetic_validation_unique(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry = HostRegistry(pathlib.Path(raw) / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t7000")
+            image_identity = self._seed_physical_lifecycle_readiness(registry, host)
+
+            def select_synthetic(readiness):
+                readiness["selected_source"] = "synthetic"
+                readiness["qualification_scope"] = "synthetic"
+                readiness["validated_sources"] = ["synthetic"]
+                return None
+
+            registry.mutate_readiness(str(host["device_uuid"]), select_synthetic)
+
+            class NoopWorkflow(LabWorkflow):
+                @_leased_target_operation
+                def build_image(self, target, *, apply):
+                    return {
+                        "status": "already_verified", "identity": image_identity,
+                        "gpu_mode": "dgpu", "cuda_arch": "120",
+                    }
+
+            workflow = NoopWorkflow(REPO, FakeSSH(), registry)
+            result = workflow.build_image("device", apply=True)
+            updated = _record_lifecycle_readiness(
+                registry, workflow, registry.resolve("device"), "build-image", result,
+            )
+            readiness = updated["readiness"]
+            self.assertEqual(
+                readiness["source_evidence"]["hsb"]["validation"]["status"],
+                "ready",
+            )
+            self.assertEqual(readiness["qualification_scope"], "synthetic")
+            self.assertEqual(readiness["validated_sources"], ["synthetic"])
+
     def test_benchmark_status_and_wait_resolve_only_local_host_scope(self):
         with tempfile.TemporaryDirectory() as raw:
             registry_path = pathlib.Path(raw) / "registry.json"
@@ -2637,7 +3188,14 @@ class CliTests(unittest.TestCase):
             ):
                 self.assertEqual(main([*common, "--apply"]), 0)
             register.assert_called_once_with(
-                int(host["host_id"]), {"source": "sim"}, "boundary", 20, 50000)
+                int(host["host_id"]), {"source": "sim"}, "boundary", 20, 50000, None)
+
+            with mock.patch.object(
+                    DashboardClient, "benchmark_register", return_value={"ok": True}
+            ) as register, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([*common, "--graphics-state", "disabled", "--apply"]), 0)
+            register.assert_called_once_with(
+                int(host["host_id"]), {"source": "sim"}, "boundary", 20, 50000, False)
 
     def test_benchmark_config_schema_matches_in_preview_and_apply(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -2734,6 +3292,59 @@ class CliTests(unittest.TestCase):
                            "--name", "Device", "--apply"])
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(registry.read_text())[0]["device_uuid"])
+
+    def test_probe_cli_checks_and_records_one_explicit_v4l2_mode(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            registry = HostRegistry(registry_path)
+            host = registry.add(alias="device", name="Device")
+            probe_result = {
+                "schema": "determinism-lab/capability-probe/v1",
+                "selected_source": "v4l2", "probed_at": "now",
+                "capabilities": {"sources": ["v4l2", "synthetic"]},
+                "hsb": {"status": "not_detected"},
+                "usb": v4l2_probe_evidence(
+                    device="/dev/video4", requested_device="/dev/video4", fps=60.0,
+                    requested_device_origin="explicit",
+                ),
+            }
+            argv = [
+                "--registry", str(registry_path), "probe", "device",
+                "--video-device", "/dev/video4", "--video-format", "MJPG",
+                "--video-width", "1920", "--video-height", "1080",
+                "--video-fps", "60", "--record", "--apply",
+            ]
+            with mock.patch.object(
+                    LabWorkflow, "probe", return_value=probe_result) as probe, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(argv), 0)
+            probe.assert_called_once_with(
+                "device", target_fingerprint_sha256=None,
+                video_device="/dev/video4", video_format="MJPG",
+                video_width=1920, video_height=1080, video_fps=60.0,
+                video_device_origin="explicit",
+            )
+            saved = registry.resolve(str(host["device_uuid"]))
+            self.assertEqual(saved["video_device"], "/dev/video4")
+            self.assertEqual(saved["video_fps"], 60.0)
+            self.assertTrue(
+                saved["readiness"]["source_evidence"]["v4l2"]
+                ["configured_mode_supported"]
+            )
+
+    def test_probe_cli_rejects_a_partial_v4l2_mode_contract_before_ssh(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            HostRegistry(registry_path).add(alias="device", name="Device")
+            stderr = io.StringIO()
+            with mock.patch.object(LabWorkflow, "probe") as probe, \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(main([
+                    "--registry", str(registry_path), "probe", "device",
+                    "--video-format", "MJPG",
+                ]), 2)
+            probe.assert_not_called()
+            self.assertIn("must be supplied together", stderr.getvalue())
 
     def test_corrupt_registry_never_falls_through_to_raw_ssh_target(self):
         with tempfile.TemporaryDirectory() as raw:

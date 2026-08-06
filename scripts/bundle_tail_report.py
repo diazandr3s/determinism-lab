@@ -4,12 +4,13 @@
 The dashboard intentionally reports p99 as its highest standard percentile. A 10,000-sample
 diagnostic can also support an observed p99.9, but that value must come from the included fixed-N
 wire records rather than interpolation over the JSON summary. This reader verifies the whole ZIP,
-supports flat v1 and wrapped v2 layouts, and never contacts a measured target.
+supports flat v1 plus wrapped v2/v3 layouts, and never contacts a measured target.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -26,6 +27,8 @@ sys.path.insert(0, str(ROOT / "dashboard" / "server"))
 import metrics_wire  # noqa: E402
 from labctl.api import DashboardClient, _result_bundle_layout  # noqa: E402
 from labctl.errors import LabctlError  # noqa: E402
+from labctl.graphics_attestation import verified_graphics_attestation_error  # noqa: E402
+from labctl.source_validation import RESULT_QUALIFICATION_POLICY_VERSION  # noqa: E402
 
 
 MAX_BUNDLE_BYTES = 300 * 1024 * 1024
@@ -73,6 +76,26 @@ def _matching_stat(recorded: Any, calculated: dict[str, Any], label: str) -> Non
         expected = calculated[calculated_key]
         if expected is None or abs(observed - float(expected)) > 0.0015:
             raise LabctlError(f"{label} raw {key} does not match summary.json")
+
+
+def _validated_graphics_attestation(row: dict[str, Any], *, required: bool) -> dict | None:
+    attestation = row.get("graphics_attestation")
+    error = verified_graphics_attestation_error(row)
+    if error is None:
+        return dict(attestation)
+    reasons = row.get("qualification_reasons") or []
+    reflected_invalid = row.get("qualification") == "invalid" and error in reasons
+    if reflected_invalid:
+        if not isinstance(attestation, dict):
+            return None
+        reflected = dict(attestation)
+        reflected["validation_error"] = error
+        return reflected
+    # Pre-policy rows may lack the structured contract entirely; their raw tails remain useful
+    # diagnostics but are never promoted by this tool.
+    if not required and attestation is None:
+        return None
+    raise LabctlError(error)
 
 
 def _validate_zip_bounds(infos: list[zipfile.ZipInfo]) -> None:
@@ -162,11 +185,22 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
             DashboardClient._verify_bundle(body)
             archive_root, members = _result_bundle_layout(archive.infolist())
             try:
+                manifest = json.loads(archive.read(members["manifest.json"]))
                 rows = json.loads(archive.read(members["summary.json"]))
             except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise LabctlError(f"result bundle summary is invalid: {exc}") from exc
+            if not isinstance(manifest, dict):
+                raise LabctlError("result bundle manifest must be a JSON object")
             if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
                 raise LabctlError("result bundle summary must be an array of result objects")
+            bundle_schema = manifest.get("schema")
+            manifest_policy = manifest.get("qualification_policy_version")
+            if bundle_schema == "determinism-lab/result-bundle/v3" and (
+                    manifest_policy != RESULT_QUALIFICATION_POLICY_VERSION
+                    or type(manifest_policy) is not int):
+                raise LabctlError(
+                    "result bundle v3 qualification policy version is unsupported"
+                )
 
             for row in rows:
                 raw_files = row.get("raw_files")
@@ -251,6 +285,20 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                 if not isinstance(reasons, list) or any(not isinstance(reason, str)
                                                         for reason in reasons):
                     raise LabctlError("result row qualification_reasons must be a string array")
+                policy_version = row.get("qualification_policy_version")
+                if bundle_schema == "determinism-lab/result-bundle/v3":
+                    if policy_version != manifest_policy or type(policy_version) is not int:
+                        raise LabctlError(
+                            "result bundle v3 row qualification policy does not match manifest"
+                        )
+                elif policy_version is None:
+                    # Only genuine v1/v2 archives retain the historical diagnostic path. A v3
+                    # archive cannot self-downgrade a row to bypass current GDM attestation.
+                    policy_version = manifest_policy if type(manifest_policy) is int else 0
+                if type(policy_version) is not int or policy_version < 0:
+                    raise LabctlError("result row qualification policy version is invalid")
+                graphics_attestation = _validated_graphics_attestation(
+                    row, required=policy_version >= 6)
                 output_rows.append({
                     "label": row.get("label") or "",
                     "repeat": row.get("repeat"),
@@ -259,7 +307,7 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                     "graphics_enabled": row.get("graphics_enabled"),
                     "qualification": row.get("qualification"),
                     "qualification_reasons": reasons,
-                    "graphics_attestation": row.get("graphics_attestation"),
+                    "graphics_attestation": graphics_attestation,
                     "critical_host_path": critical_stats,
                     "ai_accepted_work": ai_stats,
                 })
@@ -272,13 +320,14 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
     return {
         "schema": "determinism-lab/tail-report/v1",
         "bundle": path.name,
+        "bundle_sha256": hashlib.sha256(body).hexdigest(),
         "archive_root": archive_root,
         "rows": output_rows,
         "note": (
             "Observed p99.9 requires at least 10000 samples per row and is a raw-tail "
             "diagnostic; it does not replace the bundle qualification decision. "
-            "graphics_enabled is the row's recorded pre-capture GDM service state unless a "
-            "verified graphics_attestation is also present."
+            "Policy-v6 rows bind graphics_enabled to verified pre/post GDM observations; older "
+            "rows carry only the legacy recorded pre-capture state."
         ),
     }
 
@@ -301,14 +350,19 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     print(f"Bundle: {report['bundle']} ({report['archive_root'] or 'flat v1'})")
+    print(f"SHA-256: {report['bundle_sha256']}")
     for row in report["rows"]:
         critical = row["critical_host_path"]
         graphics = row["graphics_enabled"]
+        graphics_attestation = row["graphics_attestation"] or {}
         reasons = "; ".join(row["qualification_reasons"])
         print(
             f"{row['label'] or row['run_id']} r{row['repeat']} "
             f"{row['topology'] or '?'} "
             f"recorded_gdm={'active' if graphics is True else 'inactive' if graphics is False else 'unknown'} "
+            f"gdm_attestation={
+                'invalid' if graphics_attestation.get('validation_error') else
+                graphics_attestation.get('status') or 'legacy'} "
             f"qualification={row['qualification'] or 'unknown'}"
         )
         if reasons:

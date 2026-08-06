@@ -1,0 +1,19 @@
+{
+  "application_id": "critical-path",
+  "source": "sim",
+  "sim_transport": "memory",
+  "sim_width": 1920,
+  "sim_height": 1080,
+  "sim_bytes": 8294400,
+  "sim_fps": 60,
+  "sim_chunk": 8192,
+  "kernel": "roi",
+  "bodies": 65536,
+  "load": true,
+  "ai_model": "DA3-BASE",
+  "ai_size": 714,
+  "show_camera": false,
+  "show_depth": false,
+  "knobs": "",
+  "mps": false
+}

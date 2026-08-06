@@ -3,6 +3,9 @@
 A benchmark request is the JSON object replayed as the dashboard's application start request. It
 describes what the target should run. It does **not** contain the host, label, repeat count, sample
 count, or an API `action`; those are registration arguments supplied by `labctl`.
+GDM desktop state is also registration metadata, supplied with
+`--graphics-state enabled|disabled`; it is verified around capture and is never forwarded as an
+application option.
 
 Use real JSON types: booleans such as `false`, integer numbers without quotes, and strings for enum
 values. Unknown fields are rejected locally/server-side; they are not an extension mechanism and
@@ -162,8 +165,9 @@ and `mps` to `false` and `knobs` to the empty string. Register each for at least
 Preview performs the full server-side check; apply repeats it under the device lease before
 writing evidence. Imported JSON, a label, or browser selection alone cannot grant readiness. All
 rows must belong to the current immutable device, reproduce exactly from retained raw records,
-match current deployment/image/application/GPU/clock readiness, and carry one consistent observed
-graphics-enabled state. HSB additionally requires `ptp_locked: true` with integer offset magnitude
+match current deployment/image/application/GPU/clock readiness, and carry one registered GDM
+expectation with fresh matching pre/post observations. HSB additionally requires `ptp_locked: true`
+with integer offset magnitude
 below 10,000 ns on every row. Applying the result changes source-path scope to
 `physical_and_synthetic`; it does not change row qualification or promote HSB cross-clock or V4L2
 unavailable source-side metrics.

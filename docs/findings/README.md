@@ -22,7 +22,7 @@ Status meanings:
 | [hsb_transport_power_cycle.md](hsb_transport_power_cycle.md) | Superseded | Plateau came from re-reading a stopped file |
 | [how_each_span_is_measured.md](how_each_span_is_measured.md) | Superseded | Historical diagnosis only; stamp locations and HSB absolute-latency conclusions are obsolete |
 | [ptp_topology_stage0.md](ptp_topology_stage0.md) | Historical | Early topology observations before the two-host result |
-| [dashboard_footprint_on_measured_hosts.md](dashboard_footprint_on_measured_hosts.md) | **Current** | Controller stays off measured hosts and quiet capture suppresses SSH activity |
+| [dashboard_footprint_on_measured_hosts.md](dashboard_footprint_on_measured_hosts.md) | **Current** | Quiet capture suspends continuous tails/probes but retains one fixed-N remote SSH reader; its separate effect is not yet isolated |
 
 The durable lesson is that `t1−t0` alone cannot prove physical latency. PTP evidence helps diagnose
 the clock relationship but does not promote the current HSB observation; comparison-grade

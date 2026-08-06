@@ -111,17 +111,20 @@ artifact so both past measurement context and present device state remain visibl
    ordering before arithmetic.
 7. Fixed-sample benchmark capture uses effective FPS to derive its deadline, snapshots both role
    files after settle, and preserves the AI cumulative admission-counter interval alongside its
-   accepted latency samples.
+   accepted latency samples. The registered GDM expectation is checked against a fresh local
+   host-probe/control observation before quiet mode and a newer observation after quiet mode;
+   unknown, stale, changed, or unverifiable state invalidates the row.
 8. An explicit physical-source validation may promote current source-path coverage using two
    raw-backed topology baselines; it does not alter any stored result or metric qualification.
-9. A result-bundle v2 ZIP wraps summaries, manifest/schema/provenance, raw records when available,
+9. A result-bundle v3 ZIP wraps summaries, manifest/schema/provenance, raw records when available,
    historical-row readiness, current readiness and verified physical evidence, and checksums in
-   one top-level directory. Its dependency-lock member retains the repository file's exact byte
+   one top-level directory. Its manifest semantically binds current readiness to the exact embedded
+   physical-evidence bytes. Its dependency-lock member retains the repository file's exact byte
    identity. Parsed engine-build metadata in the readiness snapshot was captured and validated
    during onboarding; export performs no target I/O and does not embed the original device
    `.build.json` byte streams. On-demand target logs are diagnostic input and are not included in a
    shareable result bundle. The client verifier retains read compatibility with the earlier flat
-   v1 layout.
+   v1 and wrapped v2 layouts.
 
 Requested/effective mismatches fail before a row is accepted. Missing metadata is invalid rather
 than converted to zero or an unsigned sentinel.

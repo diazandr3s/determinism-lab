@@ -1,0 +1,14 @@
+{
+  "application_id": "critical-path",
+  "source": "v4l2",
+  "kernel": "roi",
+  "load": false,
+  "show_camera": false,
+  "show_depth": false,
+  "knobs": "",
+  "mps": false,
+  "video_format": "MJPG",
+  "video_width": 1920,
+  "video_height": 1080,
+  "video_fps": 30
+}

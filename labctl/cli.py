@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -14,7 +15,7 @@ from typing import Any
 from . import __version__
 from .api import DashboardClient, validate_benchmark_registration
 from .errors import HostNotFound, LabctlError, ValidationError
-from .registry import HostRegistry
+from .registry import DeviceOperationLease, HostRegistry, device_operation_keys
 from .request_schema import (
     BENCHMARK_DEFAULT_SAMPLES,
     BENCHMARK_WAIT_DEFAULT_POLL,
@@ -27,8 +28,14 @@ from .request_schema import (
     validate_run_request,
 )
 from .ssh import OpenSSH, SSHOptions
-from .source_validation import derive_qualification_scope, invalidate_physical_validation
+from .source_validation import (
+    clear_lifecycle_physical_invalidation,
+    derive_qualification_scope,
+    invalidate_physical_validation,
+    restore_lifecycle_physical_validation,
+)
 from .util import print_payload
+from .v4l2 import DEFAULT_V4L2_MODE, recorded_capture_device
 from .workflow import LabWorkflow
 
 
@@ -103,6 +110,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     probe = sub.add_parser("probe", help="probe HSB, then USB, then select synthetic fallback")
     probe.add_argument("host", help="registry ID/UUID/name/alias, or an SSH target")
+    probe.add_argument(
+        "--video-device", help="explicit /dev/videoN when more than one node enumerates modes")
+    probe.add_argument("--video-format", help="exact V4L2 FOURCC to verify, e.g. MJPG")
+    probe.add_argument("--video-width", type=int, help="exact V4L2 width to verify")
+    probe.add_argument("--video-height", type=int, help="exact V4L2 height to verify")
+    probe.add_argument("--video-fps", type=float, help="exact discrete V4L2 fps to verify")
     probe.add_argument("--record", action="store_true", help="record capability/source in registry")
     _add_apply(probe)
 
@@ -182,6 +195,10 @@ def build_parser() -> argparse.ArgumentParser:
     register.add_argument("--repeats", type=int, default=1, help="repeat count (1..20)")
     register.add_argument("--samples", type=int, default=BENCHMARK_DEFAULT_SAMPLES,
                           help="fixed sample count (100..50000)")
+    register.add_argument(
+        "--graphics-state", choices=("enabled", "disabled"),
+        help="bind the experiment to the current verified GDM state",
+    )
     _add_apply(register)
     run = benchmark_sub.add_parser("run")
     run_selector = run.add_mutually_exclusive_group()
@@ -288,6 +305,23 @@ def _validate_benchmark_config(
     return normalized
 
 
+def _restore_unchanged_physical_validation(
+    readiness: dict[str, Any], action: str, pending_lifecycle: dict[str, Any],
+) -> None:
+    """Reactivate only pointers captured by this exact verified no-op attempt."""
+    if pending_lifecycle.get("pending_action") != action:
+        return
+    snapshot = pending_lifecycle.get("pending_validation_restore") or {}
+    expected_reason = (
+        f"standalone {action} started; successful completion was not yet recorded"
+    )
+    if not isinstance(snapshot, dict) or snapshot.get("reason") != expected_reason:
+        return
+    restore_lifecycle_physical_validation(
+        readiness, snapshot,
+    )
+
+
 def _record_lifecycle_readiness(
     registry: HostRegistry,
     workflow: LabWorkflow,
@@ -329,8 +363,23 @@ def _record_lifecycle_readiness(
 
     def mutate(readiness: dict[str, Any]) -> bool | None:
         lifecycle = dict(readiness.get("lifecycle") or {})
+        pending_lifecycle = dict(lifecycle)
+        pending_matches = lifecycle.get("pending_action") == action
         lifecycle.update({"last_action": action, "updated_at": now})
+        if pending_matches:
+            lifecycle.pop("pending_action", None)
+            lifecycle.pop("pending_started_at", None)
+            lifecycle.pop("pending_validation_restore", None)
         readiness["lifecycle"] = lifecycle
+
+        def finish(value: bool | None) -> bool | None:
+            if pending_matches:
+                clear_lifecycle_physical_invalidation(
+                    readiness,
+                    pending_lifecycle.get("pending_validation_restore") or {},
+                )
+            return value
+
         family = str(host.get("family") or "unknown")
         if family in {"", "auto"}:
             family = "unknown"
@@ -347,7 +396,9 @@ def _record_lifecycle_readiness(
             stale_applications(readiness, "deployment changed")
             stale_smoke(readiness, "deployment changed")
             invalidate_physical_validation(readiness, "deployment changed")
-            return mark_incomplete(readiness, "applications and smoke must match the deployment")
+            return finish(mark_incomplete(
+                readiness, "applications and smoke must match the deployment",
+            ))
 
         if action == "build-image":
             new_identity = dict(result.get("identity") or {})
@@ -362,10 +413,13 @@ def _record_lifecycle_readiness(
                 stale_engines(readiness, "container image changed")
                 stale_smoke(readiness, "container image changed")
                 invalidate_physical_validation(readiness, "container image changed")
-                return mark_incomplete(
-                    readiness, "applications, engines, and smoke must match the image"
-                )
-            return None
+                return finish(mark_incomplete(
+                    readiness, "applications, engines, and smoke must match the image",
+                ))
+            _restore_unchanged_physical_validation(
+                readiness, action, pending_lifecycle,
+            )
+            return finish(None)
 
         if action == "build-apps":
             readiness["applications"] = {
@@ -377,7 +431,9 @@ def _record_lifecycle_readiness(
             readiness["cuda_arch"] = result.get("cuda_arch")
             stale_smoke(readiness, "application binaries changed")
             invalidate_physical_validation(readiness, "application binaries changed")
-            return mark_incomplete(readiness, "smoke must match the application binaries")
+            return finish(mark_incomplete(
+                readiness, "smoke must match the application binaries",
+            ))
 
         if action == "build-engines":
             new_identities = dict(result.get("identities") or {})
@@ -394,8 +450,13 @@ def _record_lifecycle_readiness(
             if changed:
                 stale_smoke(readiness, "engine artifacts changed")
                 invalidate_physical_validation(readiness, "engine artifacts changed")
-                return mark_incomplete(readiness, "smoke must match the engine artifacts")
-            return None
+                return finish(mark_incomplete(
+                    readiness, "smoke must match the engine artifacts",
+                ))
+            _restore_unchanged_physical_validation(
+                readiness, action, pending_lifecycle,
+            )
+            return finish(None)
 
         if action == "smoke":
             evidence = {
@@ -430,9 +491,10 @@ def _record_lifecycle_readiness(
                 and readiness.get("source_probe") in {"completed", "ready"}
             )
             if not complete:
-                return mark_incomplete(
-                    readiness, "full load smoke and all current lifecycle identities are required"
-                )
+                return finish(mark_incomplete(
+                    readiness,
+                    "full load smoke and all current lifecycle identities are required",
+                ))
             readiness.pop("stale_reason", None)
             readiness["qualification_scope"] = derive_qualification_scope(readiness)
             readiness["status"] = (
@@ -441,7 +503,7 @@ def _record_lifecycle_readiness(
                 and readiness.get("clock_lock") == "ready" and source_clean
                 else "experimental"
             )
-            return True
+            return finish(True)
 
         raise AssertionError(action)
 
@@ -534,11 +596,48 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "probe":
             target, host = _resolve_or_target(registry, args.host)
+            explicit_mode = (
+                args.video_format, args.video_width, args.video_height, args.video_fps,
+            )
+            if any(value is not None for value in explicit_mode) \
+                    and not all(value is not None for value in explicit_mode):
+                raise ValidationError(
+                    "--video-format, --video-width, --video-height, and --video-fps "
+                    "must be supplied together"
+                )
+            video = {
+                "device": str((host or {}).get("video_device")
+                              or DEFAULT_V4L2_MODE["device"]),
+                "fourcc": str((host or {}).get("video_format")
+                              or DEFAULT_V4L2_MODE["fourcc"]),
+                "width": (host or {}).get("video_width", DEFAULT_V4L2_MODE["width"]),
+                "height": (host or {}).get("video_height", DEFAULT_V4L2_MODE["height"]),
+                "fps": (host or {}).get("video_fps", DEFAULT_V4L2_MODE["fps"]),
+            }
+            device_origin = (
+                "explicit" if args.video_device is not None
+                else "saved" if recorded_capture_device(
+                    (host or {}).get("video_device"), (host or {}).get("readiness"))
+                else "default"
+            )
+            if args.video_device is not None:
+                video["device"] = args.video_device
+            if all(value is not None for value in explicit_mode):
+                video.update({
+                    "fourcc": args.video_format,
+                    "width": args.video_width,
+                    "height": args.video_height,
+                    "fps": args.video_fps,
+                })
             result = workflow.probe(
                 target,
                 target_fingerprint_sha256=(
                     str((host or {}).get("target_fingerprint_sha256") or "") or None
                 ),
+                video_device=video["device"], video_format=video["fourcc"],
+                video_width=video["width"], video_height=video["height"],
+                video_fps=video["fps"],
+                video_device_origin=device_origin,
             )
             if args.record:
                 if host is None:
@@ -562,94 +661,102 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValidationError(
                     "registered device has no bound target fingerprint; run `labctl onboard`"
                 )
-            if args.command == "deploy":
-                result = workflow.deploy(
-                    target, apply=args.apply, target_fingerprint_sha256=fingerprint)
-            elif args.command == "build-image":
-                result = workflow.build_image(
-                    target, apply=args.apply, allow_network=args.allow_network,
-                    approve_replace=args.approve_image_replace, gpu_mode=args.gpu_mode,
-                    cuda_arch=workflow.image_cuda_arch(
-                        str((host or {}).get("family", "")), args.cuda_arch
-                    ),
-                    force=args.force,
-                    approve_unmarked_takeover=args.approve_unmarked_takeover,
-                    target_fingerprint_sha256=fingerprint,
-                )
-            elif args.command == "build-apps":
-                have_hololink, cuda_arch = workflow.application_build_options(
-                    str((host or {}).get("family", "")), args.hololink, args.cuda_arch
-                )
-                result = workflow.build_apps(
-                    target, apply=args.apply, jobs=args.jobs,
-                    have_hololink=have_hololink, cuda_arch=cuda_arch,
-                    approve_unmarked_takeover=args.approve_unmarked_takeover,
-                    target_fingerprint_sha256=fingerprint,
-                )
-            elif args.command == "build-engines":
-                result = workflow.build_engines(
-                    target, apply=args.apply, allow_network=args.allow_network,
-                    gpu_target=args.gpu_target, force=args.force,
-                    approve_unmarked_takeover=args.approve_unmarked_takeover,
-                    target_fingerprint_sha256=fingerprint,
-                )
-            else:
-                host_id = (args.host_id if args.host_id is not None
-                           else (int(host["host_id"]) if host else None))
-                if host_id is None:
-                    raise ValidationError("smoke needs a registered host or --host-id")
-                device_uuid = args.device_uuid or (
-                    str(host["device_uuid"]) if host else None
-                )
-                if device_uuid is None:
-                    raise ValidationError(
-                        "smoke on an unregistered target also needs --device-uuid"
+            operation_lease = (
+                DeviceOperationLease(registry.path, device_operation_keys(host), timeout=0.25)
+                if args.apply and host is not None else contextlib.nullcontext()
+            )
+            # Hold one outer lease through both the target mutation and its readiness commit. The
+            # workflow's inner lease is deliberately reentrant for this owner. No second process
+            # can publish a newer pending operation between those two halves.
+            with operation_lease:
+                if args.command == "deploy":
+                    result = workflow.deploy(
+                        target, apply=args.apply, target_fingerprint_sha256=fingerprint)
+                elif args.command == "build-image":
+                    result = workflow.build_image(
+                        target, apply=args.apply, allow_network=args.allow_network,
+                        approve_replace=args.approve_image_replace, gpu_mode=args.gpu_mode,
+                        cuda_arch=workflow.image_cuda_arch(
+                            str((host or {}).get("family", "")), args.cuda_arch
+                        ),
+                        force=args.force,
+                        approve_unmarked_takeover=args.approve_unmarked_takeover,
+                        target_fingerprint_sha256=fingerprint,
                     )
-                readiness = dict((host or {}).get("readiness") or {})
-                image_id = args.image_id or str(
-                    (readiness.get("image_identity") or {}).get("image_id") or ""
-                )
-                deployment_hash = args.deployment_manifest_sha256 or str(
-                    (readiness.get("deployment_identity") or {}).get(
-                        "content_manifest_sha256"
-                    ) or ""
-                )
-                default_engine = (readiness.get("engine_identities") or {}).get("DA3-BASE") or {}
-                default_binaries = readiness.get("application_identities") or {}
-                result = workflow.smoke(target, host_id=host_id, apply=args.apply,
-                                        device_uuid=device_uuid, frames=args.frames,
-                                        approve_unmarked_takeover=(
-                                            args.approve_unmarked_takeover),
-                                        target_fingerprint_sha256=(
-                                            str((host or {}).get("target_fingerprint_sha256") or "")
-                                            or None
-                                        ),
-                                        load=args.load, image_id=image_id,
-                                        deployment_manifest_sha256=deployment_hash,
-                                        engine_path=args.engine or default_engine.get("path"),
-                                        engine_sha256=(args.engine_sha256
-                                                       or default_engine.get("engine_sha256")),
-                                        binary_identities={
-                                            "single_process": (args.single_binary_sha256
-                                                               or default_binaries.get("single_process")),
-                                            "distributed": (args.distributed_binary_sha256
-                                                            or default_binaries.get("distributed")),
-                                        },
-                                        clock_attestation=(
-                                            readiness.get("clock_lock_attestation") or {}
-                                        ))
-            if host is not None and args.apply:
-                updated = _record_lifecycle_readiness(
-                    registry, workflow, host, args.command, result,
-                    load=bool(getattr(args, "load", False)),
-                )
-                result["registered_readiness"] = {
-                    "device_uuid": updated["device_uuid"],
-                    "status": (updated.get("readiness") or {}).get("status"),
-                    "last_action": ((updated.get("readiness") or {}).get("lifecycle") or {}).get(
-                        "last_action"
-                    ),
-                }
+                elif args.command == "build-apps":
+                    have_hololink, cuda_arch = workflow.application_build_options(
+                        str((host or {}).get("family", "")), args.hololink, args.cuda_arch
+                    )
+                    result = workflow.build_apps(
+                        target, apply=args.apply, jobs=args.jobs,
+                        have_hololink=have_hololink, cuda_arch=cuda_arch,
+                        approve_unmarked_takeover=args.approve_unmarked_takeover,
+                        target_fingerprint_sha256=fingerprint,
+                    )
+                elif args.command == "build-engines":
+                    result = workflow.build_engines(
+                        target, apply=args.apply, allow_network=args.allow_network,
+                        gpu_target=args.gpu_target, force=args.force,
+                        approve_unmarked_takeover=args.approve_unmarked_takeover,
+                        target_fingerprint_sha256=fingerprint,
+                    )
+                else:
+                    host_id = (args.host_id if args.host_id is not None
+                               else (int(host["host_id"]) if host else None))
+                    if host_id is None:
+                        raise ValidationError("smoke needs a registered host or --host-id")
+                    device_uuid = args.device_uuid or (
+                        str(host["device_uuid"]) if host else None
+                    )
+                    if device_uuid is None:
+                        raise ValidationError(
+                            "smoke on an unregistered target also needs --device-uuid"
+                        )
+                    readiness = dict((host or {}).get("readiness") or {})
+                    image_id = args.image_id or str(
+                        (readiness.get("image_identity") or {}).get("image_id") or ""
+                    )
+                    deployment_hash = args.deployment_manifest_sha256 or str(
+                        (readiness.get("deployment_identity") or {}).get(
+                            "content_manifest_sha256"
+                        ) or ""
+                    )
+                    default_engine = (
+                        (readiness.get("engine_identities") or {}).get("DA3-BASE") or {}
+                    )
+                    default_binaries = readiness.get("application_identities") or {}
+                    result = workflow.smoke(
+                        target, host_id=host_id, apply=args.apply,
+                        device_uuid=device_uuid, frames=args.frames,
+                        approve_unmarked_takeover=args.approve_unmarked_takeover,
+                        target_fingerprint_sha256=(
+                            str((host or {}).get("target_fingerprint_sha256") or "") or None
+                        ),
+                        load=args.load, image_id=image_id,
+                        deployment_manifest_sha256=deployment_hash,
+                        engine_path=args.engine or default_engine.get("path"),
+                        engine_sha256=(args.engine_sha256
+                                       or default_engine.get("engine_sha256")),
+                        binary_identities={
+                            "single_process": (args.single_binary_sha256
+                                               or default_binaries.get("single_process")),
+                            "distributed": (args.distributed_binary_sha256
+                                            or default_binaries.get("distributed")),
+                        },
+                        clock_attestation=(readiness.get("clock_lock_attestation") or {}),
+                    )
+                if host is not None and args.apply:
+                    updated = _record_lifecycle_readiness(
+                        registry, workflow, host, args.command, result,
+                        load=bool(getattr(args, "load", False)),
+                    )
+                    result["registered_readiness"] = {
+                        "device_uuid": updated["device_uuid"],
+                        "status": (updated.get("readiness") or {}).get("status"),
+                        "last_action": (
+                            (updated.get("readiness") or {}).get("lifecycle") or {}
+                        ).get("last_action"),
+                    }
             print_payload(result, as_json=args.json)
             return 0
 
@@ -697,15 +804,19 @@ def main(argv: list[str] | None = None) -> int:
             if args.benchmark_action == "register":
                 host = registry.resolve(args.host)
                 config = _validate_benchmark_config(repo, _load_config(args), host)
+                graphics_expected = (
+                    None if args.graphics_state is None else args.graphics_state == "enabled"
+                )
                 if not args.apply:
                     result = {"status": "dry_run", "host_id": host["host_id"],
                               "config": config, "label": args.label,
                               "repeats": args.repeats, "samples": args.samples,
+                              "graphics_expected": graphics_expected,
                               "applied": False}
                 else:
                     result = client.benchmark_register(
                         int(host["host_id"]), config, args.label,
-                        args.repeats, args.samples,
+                        args.repeats, args.samples, graphics_expected,
                     )
             elif args.benchmark_action == "run":
                 host_id = None

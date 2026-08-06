@@ -49,6 +49,10 @@ class FakeSelf:
 
 server.BENCH = FakeBench()
 server.HOSTS = {1: ("a", "r"), 2: ("b", "r")}
+for host_id in server.HOSTS:
+    server.state[host_id]["graphics"] = False
+    server.state[host_id]["graphics_observed_at"] = server.time.time()
+    server.state[host_id]["graphics_observation_source"] = "host_probe"
 
 
 class FakeProfile:
@@ -67,6 +71,10 @@ server.platform_profile.profiles = lambda: fake_profiles
 server.platform_profile.record_physical_source_validation = lambda hid, device_uuid, evidence: {
     "source": evidence["source"], "qualification_scope": "physical_and_synthetic",
 }
+invalidated = []
+server.platform_profile.invalidate_physical_result_evidence = (
+    lambda host_ids, reason: invalidated.append((list(host_ids), reason)) or list(host_ids)
+)
 fs = FakeSelf()
 call = lambda hid, body: server.Handler._benchmark(fs, hid, body)
 
@@ -95,6 +103,7 @@ print("ok  stop does not need a host")
 code, out = call(0, {"action": "clear_results_all"})
 assert code == 200 and out["ok"], out
 assert server.BENCH.calls[-1] == ("clear_results", None)
+assert invalidated[-1][0] == [1, 2]
 print("ok  clear_results_all clears every host")
 
 # Per-host actions still refuse an unknown host.
@@ -120,8 +129,20 @@ for body, wanted in (
     assert code == 400 and wanted in out["error"], (body, code, out)
     assert server.BENCH.calls == before, (body, server.BENCH.calls)
 code, out = call(1, {"action": "register", "config": {}, "repeats": 20, "samples": 50000})
-assert code == 200 and server.BENCH.calls[-1][-2:] == (20, 50000), server.BENCH.calls[-1]
+assert code == 200 and server.BENCH.calls[-1][-3:] == (20, 50000, False), \
+    server.BENCH.calls[-1]
 print("ok  register/update reject count coercion and clamping at the public API")
+
+before = list(server.BENCH.calls)
+code, out = call(1, {
+    "action": "register", "config": {}, "graphics_expected": True,
+})
+assert code == 409 and "does not match" in out["error"] and server.BENCH.calls == before, out
+server.state[1]["graphics_observed_at"] = server.time.time() - 60
+code, out = call(1, {"action": "register", "config": {}})
+assert code == 409 and "freshly verified" in out["error"] and server.BENCH.calls == before, out
+server.state[1]["graphics_observed_at"] = server.time.time()
+print("ok  registration binds a fresh matching GDM observation")
 
 # Labels are untrusted exported data. Reject non-text, controls, invalid Unicode and unbounded
 # values before either registry mutation path sees them.

@@ -49,9 +49,17 @@ from labctl.source_validation import (  # noqa: E402
     PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
     PHYSICAL_SOURCE_POLICY,
     PHYSICAL_SOURCE_POLICY_VERSION,
+    RESULT_QUALIFICATION_POLICY_VERSION,
     canonical_sha256,
     readiness_environment_sha256,
     synthetic_smoke_ready,
+)
+from labctl.graphics_attestation import (  # noqa: E402
+    GRAPHICS_ATTESTATION_SCHEMA,
+    GRAPHICS_ATTESTATION_SOURCES,
+    GRAPHICS_OBSERVATION_MAX_AGE,
+    GRAPHICS_POST_OBSERVATION_TIMEOUT,
+    verified_graphics_attestation_error,
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -121,10 +129,16 @@ SPAN_AGGREGATIONS = {
 # from the registry when it draws the table, which is what makes a rename relabel old rows.
 LABEL_VERSION = 2
 STORE_SCHEMA_VERSION = 2
-QUALIFICATION_POLICY_VERSION = 5
+QUALIFICATION_POLICY_VERSION = RESULT_QUALIFICATION_POLICY_VERSION
 MIN_P99_SAMPLES = 1000
 MAX_BUNDLE_RAW_FILE_BYTES = 32 * 1024 * 1024
+MAX_BUNDLE_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+# Keep enough room for summaries, readiness evidence, the manifest, and checksum helpers while
+# raw members are copied under the Bench lock.  The exact aggregate is checked again after every
+# generated member exists, but this early bound prevents a crafted result store from first
+# retaining nearly the entire archive allowance as raw byte strings.
+RESULT_BUNDLE_METADATA_RESERVE_BYTES = 16 * 1024 * 1024
 STATUS_POINT_MAX_CHARS = 256
 STATUS_MESSAGE_MAX_CHARS = 512
 PHYSICAL_SOURCE_MIN_REPEATS = 3
@@ -395,6 +409,10 @@ def _environment_reasons(row):
     """Return row-wide invalid and experimental reasons shared by every measured metric."""
     invalid = []
     experimental = []
+    attestation = row.get("graphics_attestation")
+    graphics_error = verified_graphics_attestation_error(row)
+    if graphics_error:
+        invalid.append(graphics_error)
     if row.get("manifest_status") != "verified":
         invalid.append("effective sidecar provenance is not verified")
     if row.get("aborted"):
@@ -478,11 +496,36 @@ def _environment_reasons(row):
     elif effective.get("gpu_target") != expected_gpu_target:
         invalid.append("effective GPU target does not match current device readiness")
     if clocks.get("locked") is True and clocks.get("evidence_status") == "verified":
+        row_clock_attestation = clocks.get("attestation") or {}
+        current_clock_attestation = readiness.get("clock_lock_attestation") or {}
         require_equal(
             "measurement GPU",
             effective.get("gpu_uuid"),
-            (clocks.get("attestation") or {}).get("gpu_uuid"),
+            row_clock_attestation.get("gpu_uuid"),
         )
+        require_equal(
+            "current clock-lock GPU",
+            effective.get("gpu_uuid"),
+            current_clock_attestation.get("gpu_uuid"),
+        )
+        # Bind the complete stable lock contract, while deliberately excluding boot/time evidence:
+        # the service can correctly reapply the same reviewed profile after a reboot.
+        for label, row_field, current_field in (
+            ("clock-lock backend", "backend", "backend"),
+            ("clock-lock profile", "profile", "profile"),
+            ("clock-lock GPU index", "gpu_index", "nvsmi_index"),
+            ("clock-lock SM target", "target_sm_mhz", "target_sm_mhz"),
+            ("clock-lock memory target", "target_mem_mhz", "target_mem_mhz"),
+        ):
+            if current_field not in current_clock_attestation:
+                invalid.append(f"readiness has no verified {label} identity")
+            elif row_field not in row_clock_attestation:
+                invalid.append(f"capture has no verified {label} identity")
+            elif (row_clock_attestation.get(row_field)
+                  != current_clock_attestation.get(current_field)):
+                invalid.append(
+                    f"effective {label} identity does not match current device readiness"
+                )
 
     if effective.get("load"):
         model = effective.get("ai_model")
@@ -835,7 +878,8 @@ class Bench:
 
     def __init__(self, launch, host_state, store_dir, host_name=None,
                  quiet=None, read_records=None, host_identity=None, sensitive_values=None,
-                 operation_lease=None, current_readiness=None):
+                 operation_lease=None, current_readiness=None,
+                 graphics_attestation_required=False):
         self._launch = launch
         self._host_state = host_state
         # (begin, end) for suspending this host's live stream, and a reader for the finished run
@@ -848,6 +892,7 @@ class Bench:
             lambda hid: {"device_uuid": f"host-id:{hid}", "name": self._host_name(hid)})
         self._sensitive_values = sensitive_values or (lambda: ())
         self._current_readiness = current_readiness or (lambda _hid: {})
+        self._graphics_attestation_required = bool(graphics_attestation_required)
         self._operation_lease = operation_lease
         self._active_operation_lease = None
         self.dir = Path(store_dir)
@@ -1074,11 +1119,21 @@ class Bench:
             return lbl
         return f"{self._host_name(host_id)}-{(exp or {}).get('seq') or 1}"
 
-    def register(self, host_id, config, label="", repeats=1, samples=DEFAULT_SAMPLES):
+    def register(self, host_id, config, label="", repeats=1, samples=DEFAULT_SAMPLES,
+                 graphics_expected=None):
         if not isinstance(config, dict):
             raise ValueError("experiment config must be a JSON object")
         label = validate_benchmark_label(label)
         identity = self._identity(host_id)
+        if graphics_expected is None:
+            observed = (self._host_state(host_id) or {}).get("graphics_enabled")
+            graphics_expected = observed if type(observed) is bool else None
+        if graphics_expected is not None and type(graphics_expected) is not bool:
+            raise ValueError("graphics_expected must be a boolean")
+        if self._graphics_attestation_required and type(graphics_expected) is not bool:
+            raise ValueError(
+                "current GDM state is unknown; wait for the host probe and register again"
+            )
         try:
             repeat_count = max(1, min(20, int(repeats or 1)))
             sample_count = max(100, min(50000, int(samples or DEFAULT_SAMPLES)))
@@ -1106,6 +1161,9 @@ class Bench:
             "repeats": repeat_count,
             "samples": sample_count,
             "config": dict(config),
+            # A benchmark compares against the desktop state intended at registration. This is
+            # deliberately metadata, not an application run-request field.
+            "graphics_expected": graphics_expected,
             "device_uuid": identity["device_uuid"],
             "host_name": identity["name"],
             # WHEN it was registered. The queue survives an aggregator restart, so a point can sit
@@ -1448,6 +1506,10 @@ class Bench:
 
             topology = None
             for row in selected_rows:
+                if row.get("qualification_policy_version") != QUALIFICATION_POLICY_VERSION:
+                    raise ValueError(
+                        "physical result qualification policy is not current"
+                    )
                 if any(not isinstance(row.get(field), dict) for field in (
                         "effective_config", "clocks", "provenance", "activation", "spans",
                         "metric_diagnostics")):
@@ -1481,6 +1543,9 @@ class Bench:
                     raise ValueError("one experiment produced mixed effective topologies")
                 if effective.get("effective_source") != source:
                     raise ValueError("result effective source does not match current selected source")
+                if row.get("graphics_expected") != exp.get("graphics_expected"):
+                    raise ValueError(
+                        "physical result GDM expectation does not match its experiment")
                 if type(row.get("graphics_enabled")) is not bool:
                     raise ValueError("physical result has no explicit graphics-enabled evidence")
                 graphics_states.add(row["graphics_enabled"])
@@ -1539,6 +1604,8 @@ class Bench:
                     "manifest_status": row.get("manifest_status"),
                     "clocks": row.get("clocks") or {},
                     "graphics_enabled": row.get("graphics_enabled"),
+                    "graphics_expected": row.get("graphics_expected"),
+                    "graphics_attestation": row.get("graphics_attestation") or {},
                     "provenance": row.get("provenance") or {},
                     "capture_summary": recomputed,
                     "metric_qualifications": qualifications,
@@ -1618,6 +1685,93 @@ class Bench:
 
     # -- driver --------------------------------------------------------------------------------
 
+    @staticmethod
+    def _graphics_before(exp, st):
+        """Build a pre-capture GDM observation without performing target I/O."""
+        expected = exp.get("graphics_expected")
+        observed = st.get("graphics_enabled")
+        observed_at = st.get("graphics_observed_at")
+        source = st.get("graphics_observation_source")
+        attestation = {
+            "schema": GRAPHICS_ATTESTATION_SCHEMA,
+            "expected": expected,
+            "before": observed,
+            "before_observed_at": observed_at,
+            "before_source": source,
+            "capture_started_at": None,
+            "capture_ended_at": None,
+            "after": None,
+            "after_observed_at": None,
+            "after_source": None,
+            "status": "unverified",
+        }
+        if type(expected) is not bool:
+            attestation["status"] = "missing-expectation"
+            return attestation, "experiment has no registered GDM expectation; re-register it"
+        if type(observed) is not bool:
+            attestation["status"] = "unknown-before"
+            return attestation, "current GDM state is unknown"
+        if (isinstance(observed_at, bool) or not isinstance(observed_at, (int, float))
+                or not math.isfinite(observed_at)
+                or not 0 <= time.time() - observed_at <= GRAPHICS_OBSERVATION_MAX_AGE):
+            attestation["status"] = "stale-before"
+            return attestation, "current GDM observation is stale"
+        if source not in GRAPHICS_ATTESTATION_SOURCES:
+            attestation["status"] = "unknown-source-before"
+            return attestation, "current GDM observation has no verification source"
+        if observed != expected:
+            attestation["status"] = "mismatch-before"
+            return attestation, (
+                "current GDM state does not match the experiment expectation; "
+                "set it explicitly and re-register"
+            )
+        attestation["status"] = "before-verified"
+        return attestation, ""
+
+    def _await_graphics_after(self, host_id, attestation, not_before):
+        """Wait only on controller-local state for a new post-capture host-probe observation."""
+        if attestation.get("status") != "before-verified":
+            return attestation
+        before_at = max(attestation["before_observed_at"], not_before)
+        capture_ended_at = attestation.get("capture_ended_at")
+        if (isinstance(capture_ended_at, bool)
+                or not isinstance(capture_ended_at, (int, float))
+                or not math.isfinite(capture_ended_at)):
+            attestation["status"] = "missing-capture-end"
+            return attestation
+        expected = attestation["expected"]
+        deadline = capture_ended_at + GRAPHICS_POST_OBSERVATION_TIMEOUT
+        last = {}
+        while not self._stop.is_set():
+            last = self._host_state(host_id) or {}
+            observed_at = last.get("graphics_observed_at")
+            if (not isinstance(observed_at, bool)
+                    and isinstance(observed_at, (int, float))
+                    and math.isfinite(observed_at) and observed_at > before_at):
+                observed = last.get("graphics_enabled")
+                source = last.get("graphics_observation_source")
+                attestation.update({
+                    "after": observed,
+                    "after_observed_at": observed_at,
+                    "after_source": source,
+                })
+                if type(observed) is not bool:
+                    attestation["status"] = "unknown-after"
+                elif observed_at - capture_ended_at > GRAPHICS_POST_OBSERVATION_TIMEOUT:
+                    attestation["status"] = "post-observation-too-late"
+                elif source not in GRAPHICS_ATTESTATION_SOURCES:
+                    attestation["status"] = "unknown-source-after"
+                elif observed != expected:
+                    attestation["status"] = "mismatch-after"
+                else:
+                    attestation["status"] = "verified"
+                return attestation
+            if time.time() >= deadline:
+                break
+            time.sleep(0.1)
+        attestation["status"] = "post-observation-timeout"
+        return attestation
+
     def start(self, host_ids, exp_ids=None):
         """Run the queues of `host_ids`, in the order given, as ONE run.
 
@@ -1646,6 +1800,17 @@ class Bench:
             if not points:
                 return False, ("none of the selected experiments are still registered"
                                if wanted is not None else "no experiments registered")
+            if self._graphics_attestation_required:
+                checked = set()
+                for host_id, exp, _repeat in points:
+                    key = (host_id, exp["id"])
+                    if key in checked:
+                        continue
+                    checked.add(key)
+                    _attestation, error = self._graphics_before(
+                        exp, self._host_state(host_id) or {})
+                    if error:
+                        return False, f"experiment {exp['id']} cannot start: {error}"
             expected_identities = {}
             for host_id, exp, _repeat in points:
                 expected_identities.setdefault(host_id, exp.get("device_uuid"))
@@ -1717,7 +1882,7 @@ class Bench:
         except Exception as exc:  # a crashed driver must not look like a finished one
             import traceback
             traceback.print_exc()
-            self._set(active=False, phase="failed", message=f"driver error: {exc}")
+            self._set(phase="failed", message=f"driver error: {exc}")
         finally:
             for host_id in {p[0] for p in points}:
                 self._captures.pop(host_id, None)
@@ -1729,27 +1894,60 @@ class Bench:
             # after the driver had given up on a LATER host, which is the AI antagonist loading a
             # GPU indefinitely with nobody watching. That is the exact failure the loop was written
             # to prevent, defeated by where it was written.
+            stop_errors = []
             for host_id in sorted(primed):
-                try:
-                    self._launch(host_id, "stop", {})
-                except Exception:  # noqa: BLE001 - a failed stop must not lose the results
-                    import traceback
-                    traceback.print_exc()
-            try:
+                stop_error = self._launch_checked(host_id, "stop", {})
+                if stop_error:
+                    stop_errors.append(f"host {host_id}: {stop_error}")
+            if stop_errors:
+                # A completed capture is not a completed benchmark lifecycle if its workload may
+                # still be consuming the measured device. Preserve any rows already committed,
+                # but make the terminal status unambiguously failed while it is still active so a
+                # waiter cannot observe success before teardown has been accounted for.
                 with self._lock:
                     if self.run:
-                        self.run["active"] = False
+                        prior = (self.run.get("message")
+                                 if self.run.get("phase") in ("failed", "stopped") else "")
+                        teardown = "final device stop failed: " + "; ".join(stop_errors)
+                        self.run.update(
+                            phase="failed",
+                            message=f"{prior}; {teardown}" if prior else teardown,
+                        )
+            save_error = None
+            try:
+                # Keep the public run active through its final durable write. A status waiter that
+                # observes inactive may immediately export or clear results, so publishing that
+                # terminal bit before this write creates a real lifecycle race (and made test
+                # cleanup intermittently remove the store while this thread was still writing).
+                with self._lock:
                     self._save()
+            except Exception as exc:  # preserve an explicit terminal failure for status/wait
+                import traceback
+                traceback.print_exc()
+                save_error = exc
             finally:
                 if self._active_operation_lease is not None:
                     self._active_operation_lease.__exit__(None, None, None)
                     self._active_operation_lease = None
+                # Inactive means all target stops, persistence, and lease cleanup are complete.
+                # No remote or durable work may follow this publication.
+                with self._lock:
+                    if self.run:
+                        if save_error is not None:
+                            persistence = f"final result persistence failed: {save_error}"
+                            prior = (self.run.get("message")
+                                     if self.run.get("phase") == "failed" else "")
+                            self.run.update(
+                                phase="failed",
+                                message=f"{prior}; {persistence}" if prior else persistence,
+                            )
+                        self.run["active"] = False
 
     def _drive_inner(self, points, primed):
         dead = set()   # hosts whose priming failed; their remaining points are skipped
         for i, (host_id, exp, repeat) in enumerate(points):
             if self._stop.is_set():
-                self._set(active=False, phase="stopped", message="stopped by user")
+                self._set(phase="stopped", message="stopped by user")
                 return
             # RESOLVED, not the stored label: the UI matches its live row against this
             # string, and an auto-labelled point stores "".
@@ -1783,6 +1981,13 @@ class Bench:
                                              f"priming launch failed: {launch_error}")
                         continue
                     if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
+                        # _wait_live also returns False when Stop interrupts it. On the final (or
+                        # only) point, treating that as an ordinary launch failure lets the loop
+                        # fall through to its unconditional "done" state and erase the user's
+                        # stop. A stop is a run-level terminal state, not a failed result row.
+                        if self._stop.is_set():
+                            self._set(phase="stopped", message="stopped by user")
+                            return
                         # SKIP THIS HOST, do not abandon the run.
                         #
                         # It used to `return`, which threw away every remaining point on every
@@ -1803,6 +2008,9 @@ class Bench:
                                      f"restart launch failed: {launch_error}")
                 continue
             if not self._wait_live(host_id, prev_run, LAUNCH_TIMEOUT_WARM):
+                if self._stop.is_set():
+                    self._set(phase="stopped", message="stopped by user")
+                    return
                 self._record_failure(host_id, exp, repeat, "the app never went live")
                 continue
 
@@ -1826,8 +2034,22 @@ class Bench:
                     break
                 time.sleep(0.25)
             if self._stop.is_set():
-                self._set(active=False, phase="stopped", message="stopped by user")
+                self._set(phase="stopped", message="stopped by user")
                 return
+
+            # Re-read the controller-local host observation immediately before quiet mode. The
+            # expectation was fixed when the experiment was registered; this proves the desktop
+            # still matches it at the capture boundary without adding target I/O here.
+            st = self._host_state(host_id) or {}
+            graphics_attestation, graphics_error = self._graphics_before(exp, st)
+            if self._graphics_attestation_required and graphics_error:
+                self._record_failure(
+                    host_id, exp, repeat,
+                    f"GDM pre-capture attestation failed: {graphics_error}",
+                    state_at_failure=st,
+                    graphics_attestation=graphics_attestation,
+                )
+                continue
 
             # ---- QUIET CAPTURE -------------------------------------------------------------
             #
@@ -1854,6 +2076,19 @@ class Bench:
                 # LIVE CAPTURE, the original path. Kept for a Bench constructed without the quiet
                 # hooks -- the unit tests, and anything embedding this module without an ssh way
                 # to read a run file back.
+                graphics_attestation["capture_started_at"] = time.time()
+                if (graphics_attestation.get("status") == "before-verified"
+                        and graphics_attestation["capture_started_at"]
+                            - graphics_attestation["before_observed_at"]
+                            > GRAPHICS_OBSERVATION_MAX_AGE):
+                    graphics_attestation["status"] = "stale-at-capture-start"
+                    self._record_failure(
+                        host_id, exp, repeat,
+                        "GDM pre-capture observation became stale at capture start",
+                        state_at_failure=st,
+                        graphics_attestation=graphics_attestation,
+                    )
+                    continue
                 self._captures[host_id] = cap
                 t_end = time.time() + capture_timeout
                 while not cap.done and time.time() < t_end and not self._stop.is_set():
@@ -1869,9 +2104,16 @@ class Bench:
                 # this the bar freezes one short and reads 1999/2000 forever.
                 self._set(captured=len(cap.data["compute"]))
                 self._captures.pop(host_id, None)
-                self._record(host_id, exp, repeat, run_id, cap, state_snapshot=st)
+                graphics_attestation["capture_ended_at"] = time.time()
+                graphics_attestation = self._await_graphics_after(
+                    host_id, graphics_attestation,
+                    graphics_attestation["capture_ended_at"])
+                self._record(
+                    host_id, exp, repeat, run_id, cap, state_snapshot=st,
+                    graphics_attestation=graphics_attestation,
+                )
                 if self._stop.is_set():
-                    self._set(active=False, phase="stopped", message="stopped by user")
+                    self._set(phase="stopped", message="stopped by user")
                     return
                 continue
 
@@ -1884,22 +2126,50 @@ class Bench:
             # than a per-frame fact, so a value taken seconds earlier is the same value.
             clocks_at_start = dict((self._host_state(host_id) or {}).get("clocks") or {})
             recs = []
+            quiet_ended_at = None
+            graphics_capture_error = ""
             try:
                 self._quiet_begin(host_id)
+                graphics_attestation["capture_started_at"] = time.time()
+                if (graphics_attestation.get("status") == "before-verified"
+                        and graphics_attestation["capture_started_at"]
+                            - graphics_attestation["before_observed_at"]
+                            > GRAPHICS_OBSERVATION_MAX_AGE):
+                    graphics_attestation["status"] = "stale-at-capture-start"
+                    graphics_capture_error = (
+                        "GDM pre-capture observation became stale while entering quiet mode"
+                    )
                 self._set(message="measuring with critical and AI streams down")
                 # Exactly one SSH read. The collector-side callback waits on the target until the
                 # file contains the requested post-settle count, then transfers both role files in
                 # that same command. No repeated whole-file copies perturb the measured host.
-                recs = self._read_run(host_id, exp["samples"], fps, capture_timeout)
-                cap = Capture(run_id, exp["samples"], budget_ms=budget_ms,
-                              require_ai=require_ai, effective_source=effective_source)
-                cap.fps = fps
-                if recs:
-                    self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
-                self._set(captured=len(cap.data["compute"]))
+                if not graphics_capture_error:
+                    recs = self._read_run(host_id, exp["samples"], fps, capture_timeout)
+                    graphics_attestation["capture_ended_at"] = time.time()
             finally:
                 self._quiet_end(host_id)
+                quiet_ended_at = time.time()
             self._set(message="")
+
+            if graphics_capture_error:
+                self._record_failure(
+                    host_id, exp, repeat, graphics_capture_error,
+                    state_at_failure=st,
+                    graphics_attestation=graphics_attestation,
+                )
+                continue
+
+            graphics_attestation = self._await_graphics_after(
+                host_id, graphics_attestation, quiet_ended_at)
+
+            # Decode only after the post-capture observation. Large fixed-N files must not consume
+            # the bounded 20-second GDM verification interval or keep collector probes quiet.
+            cap = Capture(run_id, exp["samples"], budget_ms=budget_ms,
+                          require_ai=require_ai, effective_source=effective_source)
+            cap.fps = fps
+            if recs:
+                self._fill_from_records(cap, recs, exp["samples"], finish_short=False)
+            self._set(captured=len(cap.data["compute"]))
 
             self._set(phase="reading")
             if not recs:
@@ -1924,9 +2194,9 @@ class Bench:
                     cap.finish("timed out before reaching the sample target")
             self._set(captured=len(cap.data["compute"]))
             self._record(host_id, exp, repeat, run_id, cap, clocks=clocks_at_start,
-                         state_snapshot=st)
+                         state_snapshot=st, graphics_attestation=graphics_attestation)
             if self._stop.is_set():
-                self._set(active=False, phase="stopped", message="stopped by user")
+                self._set(phase="stopped", message="stopped by user")
                 return
 
         # Stopping the devices is _drive's `finally`, not here: it has to happen on the paths that
@@ -1936,7 +2206,7 @@ class Bench:
         # the table with reasons on them. Calling the whole run failed because one device was
         # unplugged would misdescribe the other devices' results, which are perfectly good.
         note = (f"; {len(dead)} device(s) skipped — see the failed rows" if dead else "")
-        self._set(active=False, phase="done", index=len(points),
+        self._set(phase="done", index=len(points),
                   message=f"finished; {len(primed)} device(s) stopped{note}")
 
     # -- quiet capture -------------------------------------------------------------------------
@@ -2087,7 +2357,8 @@ class Bench:
             time.sleep(0.5)
         return False
 
-    def _record(self, host_id, exp, repeat, run_id, cap, clocks=None, state_snapshot=None):
+    def _record(self, host_id, exp, repeat, run_id, cap, clocks=None, state_snapshot=None,
+                graphics_attestation=None):
         # Bind the row to the manifest that was verified before capture. The live host can move to
         # another run while files are transferring; rereading it here would attach new provenance
         # to old samples.
@@ -2113,7 +2384,13 @@ class Bench:
             # deliberately suspended for the capture window.
             "clocks": (clocks if clocks is not None else (st.get("clocks") or {})),
             "source": st.get("source"), "gpu": st.get("gpu"),
-            "graphics_enabled": st.get("graphics_enabled"),
+            "graphics_expected": exp.get("graphics_expected"),
+            "graphics_enabled": (
+                graphics_attestation.get("before")
+                if isinstance(graphics_attestation, dict)
+                else st.get("graphics_enabled")
+            ),
+            "graphics_attestation": copy.deepcopy(graphics_attestation),
             "provenance": dict(st.get("provenance") or {}),
             "readiness": dict(st.get("readiness") or {}),
             "activation": dict(st.get("activation") or {}),
@@ -2143,7 +2420,8 @@ class Bench:
                         pass
                 raise
 
-    def _record_failure(self, host_id, exp, repeat, why, state_at_failure=None):
+    def _record_failure(self, host_id, exp, repeat, why, state_at_failure=None,
+                        graphics_attestation=None):
         st = state_at_failure or {}
         identity = self._identity(host_id)
         with self._lock:
@@ -2160,7 +2438,13 @@ class Bench:
                    "manifest_error": st.get("manifest_error"),
                    "spans": {}, "gaps": 0, "deadline_miss_pct": None, "seconds": 0.0,
                    "samples_target": exp["samples"], "short": True, "aborted": why,
-                   "clocks": {}, "source": None, "gpu": None, "graphics_enabled": None,
+                   "clocks": {}, "source": None, "gpu": None,
+                   "graphics_expected": exp.get("graphics_expected"),
+                   "graphics_enabled": (
+                       graphics_attestation.get("before")
+                       if isinstance(graphics_attestation, dict) else None
+                   ),
+                   "graphics_attestation": copy.deepcopy(graphics_attestation),
                    "provenance": dict(st.get("provenance") or {}),
                    "readiness": dict(st.get("readiness") or {}), "raw_files": []}
             row["metric_qualifications"] = qualify_metrics(row)
@@ -2339,6 +2623,11 @@ class Bench:
                 if host_id is None or row.get("host_id") == host_id
             ])
 
+        return self._export_rows_from_snapshot(snapshot)
+
+    def _export_rows_from_snapshot(self, snapshot):
+        """Qualify/redact one already closed row generation."""
+
         # Resolve the current display name once per device for this generation.  In particular,
         # do not let a concurrent registry rename make CSV labels disagree with JSON host_name.
         host_names = {}
@@ -2351,6 +2640,61 @@ class Bench:
                     host_names[hid] = row.get("host_name") or f"host {hid}"
             row["host_name"] = host_names[hid]
         return [self._redact(self._with_qualification(row)) for row in snapshot]
+
+    def _bundle_snapshot(self, host_id=None):
+        """Close result rows and every referenced raw byte string under the same lock."""
+        with self._lock:
+            snapshot = copy.deepcopy([
+                row for row in self.results
+                if host_id is None or row.get("host_id") == host_id
+            ])
+            raw_payloads = {}
+            raw_payload_bytes = 0
+            raw_root_unresolved = self.dir / "raw"
+            if raw_root_unresolved.is_symlink():
+                raise ValueError("raw evidence directory must not be a symbolic link")
+            raw_root = raw_root_unresolved.resolve()
+            for row in snapshot:
+                raw_files = row.get("raw_files") or []
+                if (not isinstance(raw_files, list)
+                        or any(not isinstance(rel, str) for rel in raw_files)):
+                    raise ValueError("result row has malformed raw evidence paths")
+                for rel in raw_files:
+                    path = Path(rel)
+                    if (path.is_absolute() or len(path.parts) != 2 or path.parts[0] != "raw"
+                            or ".." in path.parts):
+                        raise ValueError(f"result row has unsafe raw evidence path {rel!r}")
+                    unresolved = self.dir / path
+                    if unresolved.is_symlink():
+                        raise ValueError(f"raw evidence {rel!r} must not be a symbolic link")
+                    candidate = unresolved.resolve()
+                    try:
+                        candidate.relative_to(raw_root)
+                    except ValueError as exc:
+                        raise ValueError("raw evidence escapes the benchmark store") from exc
+                    if not candidate.is_file():
+                        raise ValueError(f"referenced raw evidence {rel!r} is missing")
+                    size = candidate.stat().st_size
+                    if size <= 0 or size > MAX_BUNDLE_RAW_FILE_BYTES:
+                        raise ValueError(
+                            f"raw evidence file {candidate.name} has an invalid bundle size")
+                    payload = candidate.read_bytes()
+                    if len(payload) != size or len(payload) > MAX_BUNDLE_RAW_FILE_BYTES:
+                        raise ValueError(f"raw evidence {rel!r} changed while it was read")
+                    logical_name = "raw/" + candidate.name
+                    prior = raw_payloads.get(logical_name)
+                    if prior is None:
+                        if (raw_payload_bytes + len(payload)
+                                > MAX_BUNDLE_UNCOMPRESSED_BYTES
+                                - RESULT_BUNDLE_METADATA_RESERVE_BYTES):
+                            raise ValueError(
+                                "raw evidence leaves insufficient room in the 256 MiB bundle"
+                            )
+                        raw_payloads[logical_name] = payload
+                        raw_payload_bytes += len(payload)
+                    elif prior != payload:
+                        raise ValueError("raw evidence bundle names collide")
+        return self._export_rows_from_snapshot(snapshot), raw_payloads
 
     def csv(self, host_id=None, *, rows=None):
         # Apply the same recursive policy as JSON and bundle exports before flattening. Config and
@@ -2367,7 +2711,11 @@ class Bench:
                 "ai_admission_window", "ai_cumulative_drops_start",
                 "ai_cumulative_drops_end", "ai_evidence_prefix_records", "sample_window",
                 "clocks_locked",
-                "clocks_sm_mhz", "source", "gpu", "graphics_enabled"]
+                "clocks_sm_mhz", "source", "gpu", "graphics_expected",
+                "graphics_enabled", "graphics_attestation_status",
+                "graphics_before", "graphics_before_observed_at", "graphics_before_source",
+                "graphics_capture_started_at", "graphics_capture_ended_at",
+                "graphics_after", "graphics_after_observed_at", "graphics_after_source"]
         cfg_keys = sorted({k for r in rows for k in (r.get("config") or {})})
         cols += [f"cfg_{k}" for k in cfg_keys]
         metric_stats = {
@@ -2393,6 +2741,20 @@ class Bench:
                              f"{flat['host']}-{r.get('seq') or 1}")
             flat["clocks_locked"] = (r.get("clocks") or {}).get("locked")
             flat["clocks_sm_mhz"] = (r.get("clocks") or {}).get("sm_mhz")
+            graphics_attestation = r.get("graphics_attestation") or {}
+            flat["graphics_attestation_status"] = graphics_attestation.get("status")
+            flat["graphics_before"] = graphics_attestation.get("before")
+            flat["graphics_before_observed_at"] = graphics_attestation.get(
+                "before_observed_at")
+            flat["graphics_before_source"] = graphics_attestation.get("before_source")
+            flat["graphics_capture_started_at"] = graphics_attestation.get(
+                "capture_started_at")
+            flat["graphics_capture_ended_at"] = graphics_attestation.get(
+                "capture_ended_at")
+            flat["graphics_after"] = graphics_attestation.get("after")
+            flat["graphics_after_observed_at"] = graphics_attestation.get(
+                "after_observed_at")
+            flat["graphics_after_source"] = graphics_attestation.get("after_source")
             flat["qualification_reasons"] = "; ".join(r.get("qualification_reasons") or [])
             for k in cfg_keys:
                 flat[f"cfg_{k}"] = (r.get("config") or {}).get(k)
@@ -2441,7 +2803,7 @@ class Bench:
 
     def result_bundle(self, host_id=None):
         """Return a provenance-complete, redacted ZIP for sharing between field teams."""
-        rows = self.export_rows(host_id)
+        rows, raw_payloads = self._bundle_snapshot(host_id)
         created_unix_s = int(time.time())
         files = {}
         files["summary.json"] = (json.dumps(rows, indent=2, sort_keys=True) + "\n").encode()
@@ -2478,6 +2840,7 @@ class Bench:
 
         readiness_snapshots = []
         physical_evidence_files = []
+        readiness_evidence_bindings = []
         exported_host_ids = ({host_id} if host_id is not None
                              else {row.get("host_id") for row in rows})
         for current_host_id in sorted(value for value in exported_host_ids
@@ -2491,16 +2854,55 @@ class Bench:
             current_name = f"readiness/{token}/current.json"
             files[current_name] = (json.dumps(self._redact({
                 "device_uuid": device_uuid,
+                "target_fingerprint_sha256": current.get("target_fingerprint_sha256"),
                 "readiness": readiness,
             }), indent=2, sort_keys=True) + "\n").encode()
             readiness_snapshots.append(current_name)
             physical = current.get("physical_evidence")
+            sources = readiness.get("source_evidence")
+            selected_source = readiness.get("selected_source")
+            source_state = sources.get(selected_source) if isinstance(sources, dict) else None
+            validation = (source_state or {}).get("validation") if isinstance(
+                source_state, dict) else None
+            validation_ready = (
+                selected_source in {"hsb", "v4l2"}
+                and isinstance(validation, dict)
+                and validation.get("status") == "ready"
+            )
+            scope_ready = readiness.get("qualification_scope") == "physical_and_synthetic"
+            if validation_ready != scope_ready:
+                raise ValueError("current physical readiness claim is inconsistent")
+            if scope_ready and not isinstance(physical, dict):
+                raise ValueError("current physical readiness has no verified evidence artifact")
             if isinstance(physical, dict):
+                validation = validation if isinstance(validation, dict) else {}
                 evidence_name = f"readiness/{token}/physical-source-evidence.json"
-                files[evidence_name] = (
-                    json.dumps(self._redact(physical), indent=2, sort_keys=True) + "\n"
-                ).encode()
+                evidence_payload = current.get("physical_evidence_bytes")
+                if not isinstance(evidence_payload, bytes):
+                    evidence_payload = (
+                        json.dumps(physical, indent=2, sort_keys=True) + "\n"
+                    ).encode()
+                try:
+                    decoded_physical = json.loads(evidence_payload)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError("current physical evidence bytes are invalid JSON") from exc
+                if decoded_physical != physical:
+                    raise ValueError("current physical evidence bytes disagree with parsed evidence")
+                evidence_sha256 = hashlib.sha256(evidence_payload).hexdigest()
+                if (validation.get("status") != "ready"
+                        or validation.get("evidence_sha256") != evidence_sha256):
+                    raise ValueError(
+                        "current readiness does not bind the exact physical evidence bytes"
+                    )
+                files[evidence_name] = evidence_payload
                 physical_evidence_files.append(evidence_name)
+                readiness_evidence_bindings.append({
+                    "device_uuid": device_uuid,
+                    "source": readiness.get("selected_source"),
+                    "current_readiness": current_name,
+                    "physical_evidence": evidence_name,
+                    "evidence_sha256": evidence_sha256,
+                })
 
         run_sidecars = []
         for index, row in enumerate(rows):
@@ -2521,24 +2923,12 @@ class Bench:
 
         copied_raw = []
         bundle_bytes = sum(len(data) for data in files.values())
-        for row in rows:
-            for rel in row.get("raw_files") or []:
-                candidate = (self.dir / rel).resolve()
-                try:
-                    candidate.relative_to(self.dir.resolve())
-                except ValueError:
-                    continue
-                if candidate.is_file():
-                    size = candidate.stat().st_size
-                    if size > MAX_BUNDLE_RAW_FILE_BYTES:
-                        raise ValueError(
-                            f"raw evidence file {candidate.name} exceeds the 32 MiB bundle limit")
-                    if bundle_bytes + size > MAX_BUNDLE_UNCOMPRESSED_BYTES:
-                        raise ValueError("result bundle exceeds the 256 MiB uncompressed limit")
-                    name = "raw/" + candidate.name
-                    files[name] = candidate.read_bytes()
-                    bundle_bytes += size
-                    copied_raw.append(name)
+        for name, payload in sorted(raw_payloads.items()):
+            if bundle_bytes + len(payload) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                raise ValueError("result bundle exceeds the 256 MiB uncompressed limit")
+            files[name] = payload
+            bundle_bytes += len(payload)
+            copied_raw.append(name)
         validated_engine_build_snapshots = any(
             (row.get("readiness") or {}).get("status") == "ready"
             and isinstance(identity, dict) and isinstance(identity.get("build"), dict)
@@ -2547,7 +2937,7 @@ class Bench:
             for identity in ((row.get("readiness") or {}).get("engine_identities") or {}).values()
         )
         manifest = {
-            "schema": "determinism-lab/result-bundle/v2",
+            "schema": "determinism-lab/result-bundle/v3",
             "archive_root": archive_root,
             "created_unix_s": created_unix_s,
             "result_count": len(rows),
@@ -2575,6 +2965,10 @@ class Bench:
             },
             "current_readiness_snapshots": sorted(readiness_snapshots),
             "physical_source_evidence": sorted(physical_evidence_files),
+            "readiness_evidence_bindings": sorted(
+                readiness_evidence_bindings,
+                key=lambda binding: (binding["device_uuid"], binding["source"]),
+            ),
             "raw_omission": (None if copied_raw else
                              "raw records predate local capture or the run failed before capture"),
             "engine_build_metadata": {
@@ -2602,37 +2996,24 @@ class Bench:
             },
         }
         files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-        files["verify_checksums.py"] = b'''#!/usr/bin/env python3
-import hashlib
-from pathlib import Path
-
-root = Path(__file__).resolve().parent
-failed = []
-for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
-    digest, name = line.split("  ", 1)
-    path = root / name
-    actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
-    if actual != digest:
-        failed.append(f"{name}: expected {digest}, got {actual}")
-if failed:
-    raise SystemExit("checksum verification FAILED\\n" + "\\n".join(failed))
-print("all bundle checksums verified")
-'''
         raw_note = manifest["raw_omission"] or "Raw wire-v3 records are included under raw/."
         files["README.txt"] = (f"""Determinism Lab result bundle
 ================================
 
-Schema: determinism-lab/result-bundle/v2
+Schema: determinism-lab/result-bundle/v3
 Wire version: {metrics_wire.VERSION}
+
+Safe verification (before extracting):
+  Treat this ZIP and every member as untrusted data. Do not execute code from a result bundle.
+  From a trusted checkout of the Determinism Lab release, run:
+    <python> scripts/bundle_tail_report.py <this-bundle.zip>
+  That repository-local verifier applies bounded ZIP, checksum, readiness-evidence, and raw-record
+  validation and prints the outer bundle SHA-256 for handoff comparison.
 
 Archive layout:
   Every member is contained by the single top-level directory recorded as archive_root in
-  manifest.json. Run verification commands from inside that extracted directory.
-
-Verify after extracting:
-  Linux: sha256sum -c SHA256SUMS
-  macOS: shasum -a 256 -c SHA256SUMS
-  Windows/Linux/macOS: python verify_checksums.py
+  manifest.json. SHA256SUMS is data for the trusted repository verifier; it detects member
+  corruption but is not an independent signature or proof of who created the bundle.
 
 Qualification:
   Start with each row's metric_qualifications object: every metric has its own status, reasons,
@@ -2681,6 +3062,11 @@ historical state captured at measurement time; the current snapshot records late
         checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                             for name, data in sorted(files.items()))
         files["SHA256SUMS"] = checksums.encode()
+
+        if any(len(data) > MAX_BUNDLE_MEMBER_BYTES for data in files.values()):
+            raise ValueError("result bundle member exceeds the 64 MiB uncompressed limit")
+        if sum(len(data) for data in files.values()) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            raise ValueError("result bundle exceeds the 256 MiB uncompressed limit")
 
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:

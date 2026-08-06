@@ -32,6 +32,7 @@ import control  # noqa: E402
 import metrics_wire  # noqa: E402
 import platform_profile as profile  # noqa: E402
 import server  # noqa: E402
+from labctl.api import DashboardClient  # noqa: E402
 from labctl.errors import ValidationError  # noqa: E402
 from labctl.registry import RegistryFileLock  # noqa: E402
 
@@ -104,10 +105,30 @@ def qualified_row(source="sim", samples=2000, load=False):
                     },
                 },
             },
+            "clock_lock_attestation": {
+                "backend": "nvidia-smi", "profile": "rtx-pro-6000-v1",
+                "nvsmi_index": 1, "gpu_uuid": gpu_uuid,
+                "target_sm_mhz": 2325, "target_mem_mhz": 13365,
+            },
         },
         "clocks": {
             "locked": True, "evidence_status": "verified",
-            "attestation": {"gpu_uuid": gpu_uuid},
+            "attestation": {
+                "backend": "nvidia-smi", "profile": "rtx-pro-6000-v1",
+                "gpu_index": 1, "gpu_uuid": gpu_uuid,
+                "target_sm_mhz": 2325, "target_mem_mhz": 13365,
+            },
+        },
+        "graphics_expected": False,
+        "graphics_enabled": False,
+        "graphics_attestation": {
+            "schema": bench.GRAPHICS_ATTESTATION_SCHEMA,
+            "expected": False, "before": False, "after": False,
+            "before_observed_at": 1.0,
+            "capture_started_at": 1.2, "capture_ended_at": 1.8,
+            "after_observed_at": 2.0,
+            "before_source": "host_probe", "after_source": "host_probe",
+            "status": "verified",
         },
         "sample_window": "post-settle-role-fixed-n",
         "ai_admission_drops": 0 if load else None,
@@ -716,9 +737,10 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
             self.assertTrue({"manifest.json", "summary.json", "summary.csv",
                              "metric_schema.json", "catalog/catalog.json",
                              "catalog/dependency-lock.json", "README.txt",
-                             "verify_checksums.py", "SHA256SUMS"}.issubset(names))
+                             "SHA256SUMS"}.issubset(names))
+            self.assertNotIn("verify_checksums.py", names)
             manifest = json.loads(read_bundle_member(archive, root, "manifest.json"))
-            self.assertEqual(manifest["schema"], "determinism-lab/result-bundle/v2")
+            self.assertEqual(manifest["schema"], "determinism-lab/result-bundle/v3")
             self.assertEqual(manifest["archive_root"], root)
             summary = json.loads(read_bundle_member(archive, root, "summary.json"))
             dirty = next(row for row in summary if row["label"] == "dirty deployment")
@@ -734,9 +756,13 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
             self.assertIn("compute_qualification", csv_text.splitlines()[0])
             self.assertIn("transport_qualification_reasons", csv_text.splitlines()[0])
             self.assertIn("ai_admission_drop_pct", csv_text.splitlines()[0])
+            self.assertIn("graphics_capture_started_at", csv_text.splitlines()[0])
+            self.assertIn("graphics_after_source", csv_text.splitlines()[0])
             schema = json.loads(read_bundle_member(archive, root, "metric_schema.json"))
             self.assertIn("ai_admission_drops", schema["quality_fields"])
             readme = read_bundle_member(archive, root, "README.txt").decode()
+            self.assertIn("Do not execute code from a result bundle", readme)
+            self.assertIn("scripts/bundle_tail_report.py", readme)
             self.assertIn("always an experimental cross-clock", readme)
             self.assertIn("2000 samples", readme)
             self.assertIn("Original\n  byte-for-byte device .build.json files", readme)
@@ -779,7 +805,7 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         self.assertFalse(metadata["original_device_files_included"])
         self.assertFalse(metadata["validated_onboarding_snapshots_included"])
 
-    def test_bundle_extracts_into_one_directory_and_portable_verifier_runs(self):
+    def test_bundle_extracts_into_one_directory_without_executable_members(self):
         store = pathlib.Path(tempfile.mkdtemp())
         lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
         with tempfile.TemporaryDirectory() as raw:
@@ -789,12 +815,10 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
             children = list(destination.iterdir())
             self.assertEqual(len(children), 1)
             self.assertTrue(children[0].is_dir())
-            completed = subprocess.run(
-                [sys.executable, str(children[0] / "verify_checksums.py")],
-                cwd=children[0], capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertIn("all bundle checksums verified", completed.stdout)
+            self.assertFalse(any(
+                path.suffix in {".py", ".ps1", ".bat", ".cmd", ".sh", ".exe"}
+                for path in children[0].rglob("*") if path.is_file()
+            ))
 
     def test_bundle_members_share_one_atomic_result_snapshot(self):
         """A clear/append racing ZIP construction cannot mix result generations."""
@@ -832,6 +856,58 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         self.assertEqual([row["label"] for row in summary], ["point-0", "point-1"])
         self.assertEqual([row["label"] for row in csv_rows], ["point-0", "point-1"])
         self.assertEqual(manifest["result_count"], 2)
+
+    def test_bundle_raw_bytes_share_the_closed_snapshot_even_if_source_is_deleted(self):
+        """Clearing raw files after the lock closes cannot create a torn export."""
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        raw_files = lab._persist_raw("race", {"critical": [valid_record()]})
+        raw_path = lab.dir / raw_files[0]
+        expected = raw_path.read_bytes()
+        lab.results.append({
+            "host_id": 1, "device_uuid": "device", "host_name": "Bench",
+            "label": "raw-generation", "config": {}, "spans": {},
+            "raw_files": raw_files,
+        })
+        original_export = lab._export_rows_from_snapshot
+
+        def delete_after_raw_snapshot(snapshot):
+            raw_path.unlink()
+            return original_export(snapshot)
+
+        with mock.patch.object(
+                lab, "_export_rows_from_snapshot", side_effect=delete_after_raw_snapshot):
+            payload = lab.result_bundle()
+        self.assertFalse(raw_path.exists())
+        DashboardClient._verify_bundle(payload)
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            root, names = wrapped_bundle_members(archive)
+            logical_name = "raw/" + pathlib.Path(raw_files[0]).name
+            self.assertIn(logical_name, names)
+            self.assertEqual(read_bundle_member(archive, root, logical_name), expected)
+
+    def test_bundle_enforces_early_raw_and_final_aggregate_size_bounds(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        raw_dir = lab.dir / "raw"
+        raw_dir.mkdir(parents=True)
+        (raw_dir / "a.bin").write_bytes(b"a" * 50)
+        (raw_dir / "b.bin").write_bytes(b"b" * 50)
+        lab.results.append({
+            "host_id": 1, "device_uuid": "device", "host_name": "Bench",
+            "label": "bounded", "config": {}, "spans": {},
+            "raw_files": ["raw/a.bin", "raw/b.bin"],
+        })
+        with mock.patch.object(bench, "MAX_BUNDLE_UNCOMPRESSED_BYTES", 100), \
+                mock.patch.object(bench, "RESULT_BUNDLE_METADATA_RESERVE_BYTES", 20), \
+                mock.patch.object(bench, "MAX_BUNDLE_RAW_FILE_BYTES", 100), \
+                self.assertRaisesRegex(ValueError, "insufficient room"):
+            lab.result_bundle()
+
+        lab.results[0]["raw_files"] = []
+        with mock.patch.object(bench, "MAX_BUNDLE_UNCOMPRESSED_BYTES", 100), \
+                self.assertRaisesRegex(ValueError, "uncompressed limit"):
+            lab.result_bundle()
 
     def test_state_write_failure_rolls_back_in_memory_mutation_and_fails_loud(self):
         store = pathlib.Path(tempfile.mkdtemp())
@@ -1121,6 +1197,34 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
                 if field == "image_id":
                     stale["effective_config"]["image_digest"] = value
                 self.assertEqual(bench.qualify_result(stale)[0], "invalid")
+
+    def test_clock_contract_accepts_index_zero_and_nullable_memory_but_rejects_drift(self):
+        row = qualified_row()
+        current = row["readiness"]["clock_lock_attestation"]
+        captured = row["clocks"]["attestation"]
+        current.update({
+            "backend": "devfreq", "profile": "thor-1242-v1", "nvsmi_index": 0,
+            "target_sm_mhz": 1242, "target_mem_mhz": None,
+        })
+        captured.update({
+            "backend": "devfreq", "profile": "thor-1242-v1", "gpu_index": 0,
+            "target_sm_mhz": 1242, "target_mem_mhz": None,
+        })
+        self.assertEqual(bench.qualify_result(row), ("comparison-grade", []))
+
+        for field, value in (
+            ("gpu_uuid", "GPU-00000000-0000-0000-0000-000000000000"),
+            ("nvsmi_index", 1),
+            ("target_sm_mhz", 999),
+            ("profile", "different-profile"),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(row)
+                changed["readiness"]["clock_lock_attestation"][field] = value
+                qualification, reasons = bench.qualify_result(changed)
+                self.assertEqual(qualification, "invalid")
+                self.assertTrue(any("GPU" in reason or "clock-lock" in reason
+                                    for reason in reasons), reasons)
 
     def test_distributed_ai_is_topology_local_and_not_cross_topology_comparison_grade(self):
         row = qualified_row(load=True)

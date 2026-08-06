@@ -26,6 +26,14 @@ The current support and qualification boundary is in
 [docs/support-matrix.md](docs/support-matrix.md). A catalogued family is not an individual-device
 release certificate; the private attestation contract is
 [docs/platform-release-evidence.md](docs/platform-release-evidence.md).
+The current internal rollout is a limited pilot with explicit evidence gaps and feedback steps in
+[docs/limited-field-pilot.md](docs/limited-field-pilot.md); it is not yet a field-wide
+qualification.
+
+For the pilot, keep each physical source and its cabling unchanged from probe through capture and
+re-run probe/validation after any change. The current release does not yet bind a privacy-safe,
+launch-time hardware fingerprint for an HSB bridge/camera port or V4L2 endpoint into every result;
+that gap is an explicit field-wide exit blocker, not evidence that peripheral replacement is safe.
 
 ## What is measured
 
@@ -92,7 +100,8 @@ along with gaps and deadline-miss rate. Change exactly one independent variable 
 source, topology, workload/model, sample count, settle policy, and clock policy fixed. The default
 is 2,000 accepted samples after a 10-second settle window. That is deliberately suitable for a
 p99 claim (p99 is around the twentieth-worst sample), not p99.9. Runs below 1,000 samples are
-exploratory for p99; p99.9 needs at least 10,000 samples and is not reported by this lab.
+exploratory for p99. The dashboard and standard summaries do not report p99.9; the verified
+raw-tail tool reports an observed p99.9 only for rows with at least 10,000 samples.
 
 ## Applications and sources
 
@@ -274,23 +283,34 @@ Keep the dashboard running. Save a run request as JSON, then preview and registe
 metadata such as repeats and sample count belongs on the command line, not in `request.json`.
 
 ```text
-<python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000
-<python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000 --apply
+<python> -m labctl --json benchmark status --host <host>
+<python> -m labctl benchmark graphics <host> <graphics-action>
+<python> -m labctl benchmark graphics <host> <graphics-action> --apply
+<python> -m labctl --json benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000 --graphics-state <enabled|disabled>
+<python> -m labctl --json benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000 --graphics-state <enabled|disabled> --apply
 <python> -m labctl benchmark run --host <host>
 <python> -m labctl benchmark run --host <host> --apply
 <python> -m labctl --json benchmark status --host <host>
 <python> -m labctl --json benchmark wait --host <host> --timeout 3600 --poll 2
 <python> -m labctl benchmark export --host <host>
+<python> scripts/bundle_tail_report.py <exported-bundle.zip>
 ```
 
 Use **Start All** or **Start Selected** in the Experiments page for the same operations visually.
+Before any graphics mutation, require host-scoped status to report `graphics.fresh: true` and retain
+`graphics.enabled`, `graphics.observed_at`, and `graphics.source`. Whole-lab status returns
+`graphics: null`. Choose `--enable` with `--graphics-state enabled` or `--disable` with
+`--graphics-state disabled`; restore the retained initial state after the study, including on
+failure. An applied JSON registration returns its exact positive ID at `experiment.id`.
+
 An applied `benchmark run` returns when the dashboard accepts the asynchronous queue, not when the
 measurements finish. `benchmark status` returns one bounded progress snapshot; `benchmark wait`
 polls that same controller-local snapshot and exits nonzero after its finite timeout or when the
 driver stops/fails. Omit `--host` to observe the whole accepted queue. A wait timeout does not stop
-or otherwise mutate the queue. Neither command calls a target, opens remote logs, reads raw records,
-or transfers per-frame evidence, so use these commands instead of improvised SSH/SSE polling while
-the capture is quiet.
+or otherwise mutate the queue. A successful wait proves only that the driver is inactive, not that
+its rows qualified; point failures remain invalid result rows. Neither command calls a target,
+opens remote logs, reads raw records, or transfers per-frame evidence, so use these commands instead
+of improvised SSH/SSE polling while the capture is quiet.
 
 During fixed-sample capture, the dashboard suspends probes and live remote readers; do not build,
 deploy, open target logs, or start other workloads. Reserve each target to this one controller for
@@ -303,9 +323,30 @@ rows. The UI's one-repeat default is convenient for a quick live demo, but it on
 run's within-run distribution and should be labeled exploratory.
 
 For HSB or V4L2 source-exercised readiness, register and measure one baseline in each topology.
+Use the copyable reviewed [HSB single](configs/benchmark/physical-hsb-single.json),
+[HSB distributed](configs/benchmark/physical-hsb-distributed.json),
+[V4L2 single](configs/benchmark/physical-v4l2-single.json), and
+[V4L2 distributed](configs/benchmark/physical-v4l2-distributed.json) requests. The V4L2 pair
+requests 1920×1080 MJPG at 30 fps and may be used only when the current probe enumerates that exact
+mode; otherwise copy both files and change all four mode fields identically to one mode the probe
+actually reported. Verify and record the exact discrete tuple through the bounded typed contract:
+
+```text
+<python> -m labctl --json probe <host> --video-format MJPG --video-width 1920 --video-height 1080 --video-fps 30
+<python> -m labctl --json probe <host> --video-format MJPG --video-width 1920 --video-height 1080 --video-fps 30 --record
+<python> -m labctl --json probe <host> --video-format MJPG --video-width 1920 --video-height 1080 --video-fps 30 --record --apply
+```
+
+Require `usb.enumeration_complete` and `usb.configured_mode_supported` to be true. Distinct
+discrete rates remain distinct: 60 fps does not prove 30 fps. Multiple capable nodes produce an
+explicit ambiguity unless a previously recorded node enumerates modes; the unsaved `/dev/video0`
+default is not a disambiguator. Repeat with `--video-device /dev/videoN` to resolve it. An explicit
+node that does not enumerate capture modes fails instead of falling through to another camera, and
+one failed node makes the whole enumeration incomplete. The successful recorded mode and complete
+bounded mode/node lists become current readiness evidence.
 The two requests must differ only by `application_id`/topology and must keep ROI enabled while
 viewers, AI load, MPS, and scheduling knobs remain off. After both experiments have at least three
-complete 2,000-sample repeats, preview and then apply their explicit IDs:
+complete 2,000-sample repeats, preview and then apply their exact `experiment.id` values:
 
 ```text
 <python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id>
@@ -313,27 +354,31 @@ complete 2,000-sample repeats, preview and then apply their explicit IDs:
 ```
 
 The preview re-decodes every retained raw record, reproduces the stored summaries, checks current
-device/deployment/image/binary/GPU/clock and per-run PTP evidence, and requires the observed
-graphics-enabled state to be consistent across all rows. Apply writes an immutable private
-evidence artifact before atomically changing readiness from `synthetic_only` to
+device/deployment/image/binary/GPU/clock and per-run PTP evidence, and requires the registered GDM
+expectation plus fresh matching pre/post observations to be consistent across all rows. Apply
+writes an immutable private evidence artifact before atomically changing readiness from `synthetic_only` to
 `physical_and_synthetic`. This describes source-path coverage only: HSB source-timestamp → memory
 stays experimental, while V4L2 source-timestamp and sensor-readout metrics stay unavailable.
 Changing lifecycle identities invalidates the validation; source/cabling changes clear active
 source readiness and require a new probe and validation. In the UI, tick the same two registered
 points and use **Validate Physical Source** for the same preview/apply flow.
 
-A shareable result-bundle v2 ZIP extracts into one timestamped top-level directory and contains a
+A shareable result-bundle v3 ZIP extracts into one timestamped top-level directory and contains a
 manifest, JSON and CSV summaries, schema snapshot, available raw records, current readiness plus
-active physical-validation evidence, and SHA-256 checksums. Historical rows retain the readiness
+active physical-validation evidence, exact semantic bindings between readiness and that evidence,
+and SHA-256 checksums. Historical rows retain the readiness
 captured when they ran; export does not rewrite them. The dependency-lock snapshot preserves the
 repository file's exact bytes, so its digest can be matched directly to engine build provenance.
 Parsed, validated engine metadata captured during onboarding is retained in each row's readiness
 snapshot; per-run sidecars bind that evidence to an engine path and SHA-256. Export performs no
 target read and does not claim to include the original byte-for-byte device `.build.json` files.
 Network addresses and SSH aliases are excluded. `labctl` continues to validate existing flat v1
-bundles. If an old dashboard cannot produce an effective-manifest bundle, `labctl` creates a
+and wrapped v2 bundles. If an old dashboard cannot produce an effective-manifest bundle, `labctl` creates a
 wrapped bundle marked `legacy_unverified`; it is retained for history but is not comparison-grade
-evidence.
+evidence. `scripts/bundle_tail_report.py` is the sole documented repository-local, read-only
+artifact exception to typed `labctl` operations. It re-verifies the ZIP without target access,
+recomputes raw-tail diagnostics, and emits the outer archive digest as `bundle_sha256`; it does not
+authorize running any other script or command found in evidence.
 
 ## Architecture
 
@@ -410,6 +455,7 @@ qualified target profile; they are never triggered automatically from a contribu
 | `dashboard/server/` | local API, collection, control, benchmark, registry |
 | `dashboard/web/` | no-build offline browser UI and vendored assets |
 | `catalog/` | versioned application/source/workload/metric descriptors |
+| `configs/benchmark/` | copyable reviewed benchmark request templates |
 | `src/` | C++ applications, capture sources, workloads, knobs, wire/manifest code |
 | `external/operators/` | vendored UCXX adapter used by the distributed app |
 | `external/hololink/` | pinned HSB submodule; must be initialized before deploy |

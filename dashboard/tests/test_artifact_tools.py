@@ -262,6 +262,102 @@ class ArtifactToolsTest(unittest.TestCase):
         self.assertEqual(critical["over_two_deadlines"], 0)
         self.assertEqual(report["rows"][0]["ai_accepted_work"]["max_ms"], 1.0)
 
+        # A modern bundle cannot relabel one row as an old policy to skip required GDM evidence.
+        manifest.update({
+            "schema": "determinism-lab/result-bundle/v3",
+            "qualification_policy_version": 6,
+            "current_readiness_snapshots": [],
+            "physical_source_evidence": [],
+            "readiness_evidence_bindings": [],
+        })
+        row["qualification_policy_version"] = 5
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        files["manifest.json"] = (json.dumps(manifest) + "\n").encode()
+        write_bundle()
+        with self.assertRaisesRegex(
+                bundle_tail_report.LabctlError, "row qualification policy does not match"):
+            bundle_tail_report.analyze_bundle(bundle)
+        row.pop("qualification_policy_version")
+        manifest = {
+            "schema": "determinism-lab/result-bundle/v2",
+            "archive_root": root,
+        }
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        files["manifest.json"] = (json.dumps(manifest) + "\n").encode()
+        write_bundle()
+
+        # Historical rows remain useful diagnostics when a malformed legacy attestation is
+        # already reflected by an invalid qualification. The analyzer must not mistake that for
+        # verified evidence or abort a raw-tail review of an old bundle.
+        graphics_error = "capture has no structured GDM graphics attestation"
+        row.update({
+            "graphics_attestation": "legacy-non-object",
+            "qualification": "invalid",
+            "qualification_reasons": [graphics_error],
+        })
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        self.assertIsNone(
+            bundle_tail_report.analyze_bundle(bundle)["rows"][0]["graphics_attestation"]
+        )
+        row.pop("graphics_attestation")
+        row["qualification"] = "comparison-grade"
+        row["qualification_reasons"] = []
+
+        row.update({
+            "qualification_policy_version": 6,
+            "graphics_expected": False,
+            "graphics_attestation": {
+                "schema": "determinism-lab/graphics-attestation/v2",
+                "expected": False, "before": False, "after": False,
+                "before_observed_at": 1.0,
+                "capture_started_at": 1.2, "capture_ended_at": 1.8,
+                "after_observed_at": 2.0,
+                "before_source": "host_probe", "after_source": "host_probe",
+                "status": "verified",
+            },
+        })
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        self.assertEqual(
+            bundle_tail_report.analyze_bundle(bundle)["rows"][0]["graphics_attestation"][
+                "status"],
+            "verified",
+        )
+        row["graphics_attestation"] = {"status": "unverified"}
+        malformed_error = "capture GDM graphics attestation schema is unsupported"
+        row["qualification"] = "invalid"
+        row["qualification_reasons"] = [malformed_error]
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        reflected = bundle_tail_report.analyze_bundle(bundle)["rows"][0][
+            "graphics_attestation"]
+        self.assertEqual(reflected["validation_error"], malformed_error)
+        row["qualification"] = "comparison-grade"
+        row["qualification_reasons"] = []
+        row["graphics_attestation"] = {
+            "schema": "determinism-lab/graphics-attestation/v2",
+            "expected": False, "before": False, "after": False,
+            "before_observed_at": 1.0,
+            "capture_started_at": 1.2, "capture_ended_at": 1.8,
+            "after_observed_at": 2.0,
+            "before_source": "host_probe", "after_source": "host_probe",
+            "status": "verified",
+        }
+        row["graphics_attestation"]["after"] = True
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "did not match"):
+            bundle_tail_report.analyze_bundle(bundle)
+        row["graphics_attestation"]["after"] = False
+
+        row["graphics_attestation"]["after_observed_at"] = 30.0
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        with self.assertRaisesRegex(bundle_tail_report.LabctlError, "too late"):
+            bundle_tail_report.analyze_bundle(bundle)
+        row["graphics_attestation"]["after_observed_at"] = 2.0
+
         row["ai_evidence_prefix_records"] = 0
         files["summary.json"] = (json.dumps([row]) + "\n").encode()
         write_bundle()

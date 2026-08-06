@@ -35,6 +35,14 @@ from labctl.request_schema import (  # noqa: E402
     resolve_application_id,
     validate_run_request as validate_shared_run_request,
 )
+from labctl.v4l2 import (  # noqa: E402
+    MAX_V4L2_ENUMERATION_BYTES,
+    MAX_V4L2_MODES,
+    choose_capture_device as _choose_v4l2_capture_device,
+    mode_dicts as _v4l2_mode_dicts,
+    parse_v4l2_modes_by_node as _parse_v4l2_modes_by_node,
+    supports_mode as _supports_v4l2_mode,
+)
 
 DEFAULT_AI_MODEL = descriptor_catalog.default_ai_model_id()
 
@@ -414,52 +422,26 @@ for d in /sys/class/video4linux/video*; do
   [ -e "$d/name" ] || continue
   echo "node=/dev/${d##*/}|$(cat "$d/name" 2>/dev/null)"
 done
-for n in /dev/video*; do
-  [ -e "$n" ] || continue
-  echo "FMTS $n"
-  v4l2-ctl --device="$n" --list-formats-ext 2>/dev/null || true
-  echo "ENDFMTS"
-done
-command -v v4l2-ctl >/dev/null && echo "v4l2ctl=yes" || echo "v4l2ctl=no"
+if command -v v4l2-ctl >/dev/null; then
+  tmp=$(mktemp)
+  trap 'rm -f "${tmp:-}"' EXIT
+  for n in /dev/video*; do
+    [ -c "$n" ] || continue
+    if v4l2-ctl --device="$n" --list-formats-ext >"$tmp" 2>/dev/null; then
+      echo "FMTS $n"
+      cat "$tmp"
+      echo "ENDFMTS"
+    else
+      echo "FMTFAIL $n"
+    fi
+  done
+  rm -f "$tmp"
+  tmp=
+  echo "v4l2ctl=yes"
+else
+  echo "v4l2ctl=no"
+fi
 """
-
-
-def _parse_v4l2_modes(text):
-    """(fourcc, width, height, max_fps) triples out of `v4l2-ctl --list-formats-ext`.
-
-    The format lines look like    [1]: 'MJPG' (Motion-JPEG, compressed)
-    sizes like                    Size: Discrete 1920x1080
-    and intervals like            Interval: Discrete 0.033s (30.000 fps)
-
-    Only the FASTEST interval per size is kept: a mode is usable at its best rate, and the slower
-    ones are the same mode throttled.
-    """
-    modes, fourcc, size = [], None, None
-    for line in text.splitlines():
-        m = re.search(r"\[\d+\]:\s*'(\w+)'", line)
-        if m:
-            candidate = m.group(1)
-            fourcc, size = (candidate if re.fullmatch(r"[A-Za-z0-9]{1,4}", candidate)
-                            else None), None
-            continue
-        m = re.search(r"Size:\s*\w+\s*(\d+)x(\d+)", line)
-        if m:
-            candidate = (int(m.group(1)), int(m.group(2)))
-            size = candidate if 32 <= candidate[0] <= 7680 and 32 <= candidate[1] <= 4320 else None
-            continue
-        m = re.search(r"\(([\d.]+)\s*fps\)", line)
-        if m and fourcc and size:
-            fps = float(m.group(1))
-            if not math.isfinite(fps) or not 0 < fps <= 1000:
-                continue
-            for i, (f, w, h, old) in enumerate(modes):
-                if (f, w, h) == (fourcc,) + size:
-                    if fps > old:
-                        modes[i] = (f, w, h, fps)
-                    break
-            else:
-                modes.append((fourcc, size[0], size[1], fps))
-    return modes
 
 
 def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", want_fps=0,
@@ -474,9 +456,9 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
       the wrong one does not fail; it quietly makes the webcam the slowest thing in the pipeline,
       i.e. the front-end becomes what the lab is measuring.
 
-    Returns (rc, dict) with `nodes`, `capture` (the first node that enumerates any capture mode),
-    `card`, `modes`, and `supported` -- True/False/None where None means v4l2-ctl was unavailable
-    and the question could not be asked.
+    Returns (rc, dict) with `nodes`, an unambiguous `capture`, `card`, `modes`, and `supported` --
+    True/False/None where None means v4l2-ctl was unavailable, enumeration was incomplete or
+    ambiguous, and the question could not be answered safely.
     """
     try:
         guard = target_fingerprint_guard(target_fingerprint_sha256)
@@ -487,7 +469,12 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
 
-    nodes, per_node, cur = [], {}, None
+    if len(p.stdout.encode("utf-8")) > MAX_V4L2_ENUMERATION_BYTES + 64 * 1024:
+        return 1, {"error": "camera enumeration exceeded the bounded response limit"}
+    if p.returncode != 0:
+        return p.returncode, {"error": f"camera probe exited {p.returncode}"}
+
+    nodes, failed_nodes = [], []
     have_tool = "v4l2ctl=yes" in p.stdout
     for line in p.stdout.splitlines():
         if line.startswith("node="):
@@ -495,41 +482,34 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
             if re.fullmatch(r"/dev/video[0-9]+", dev) and len(name) <= 120 \
                     and all(32 <= ord(character) < 127 for character in name):
                 nodes.append({"device": dev, "name": name})
-        elif line.startswith("FMTS "):
-            candidate = line[5:].strip()
-            cur = candidate if re.fullmatch(r"/dev/video[0-9]+", candidate) else None
-            if cur is not None:
-                per_node[cur] = []
-        elif line.startswith("ENDFMTS"):
-            cur = None
-        elif cur is not None:
-            per_node[cur].append(line)
+        elif line.startswith("FMTFAIL "):
+            candidate = line[8:].strip()
+            if re.fullmatch(r"/dev/video[0-9]+", candidate):
+                failed_nodes.append(candidate)
 
-    modes_by_node = {d: _parse_v4l2_modes("\n".join(v)) for d, v in per_node.items()}
-    # The capture node is the one that enumerates modes. Prefer the configured device when it does
-    # -- an operator who chose a node deliberately should not be silently moved off it.
-    capture = ""
-    if want_device and modes_by_node.get(want_device):
-        capture = want_device
-    else:
-        for d in sorted(modes_by_node):
-            if modes_by_node[d]:
-                capture = d
-                break
+    modes_by_node = _parse_v4l2_modes_by_node(p.stdout)
+    capture_devices = sorted(device for device, modes in modes_by_node.items() if modes)
+    capture = "" if failed_nodes or not have_tool else _choose_v4l2_capture_device(
+        modes_by_node, want_device or None)
 
     modes = modes_by_node.get(capture, [])
+    if len(modes) > MAX_V4L2_MODES:
+        return 1, {"error": "camera mode enumeration exceeded the bounded mode limit"}
     supported = None
-    if have_tool and capture:
-        supported = any(f == want_fmt and w == want_w and h == want_h and fps + 0.5 >= want_fps
-                        for f, w, h, fps in modes) if (want_fmt and want_w and want_h) else None
+    if have_tool and capture and not failed_nodes:
+        supported = _supports_v4l2_mode(modes, {
+            "fourcc": want_fmt, "width": want_w, "height": want_h, "fps": want_fps,
+        }) if (want_fmt and want_w and want_h and want_fps) else None
     card = next((n["name"] for n in nodes if n["device"] == capture), "")
     return p.returncode, {
         "nodes": nodes, "capture": capture, "card": card, "v4l2ctl": have_tool,
+        "capture_devices": capture_devices,
+        "failed_nodes": sorted(set(failed_nodes)),
+        "incomplete": bool(failed_nodes),
+        "ambiguous": bool(not failed_nodes and not capture and len(capture_devices) > 1),
         # Sorted by pixels then rate, so the head of the list is the most capable mode -- what an
         # operator wants to see when the configured one is not available.
-        "modes": [{"fourcc": f, "width": w, "height": h, "fps": fps}
-                  for f, w, h, fps in sorted(modes, key=lambda m: (m[1] * m[2], m[3]),
-                                             reverse=True)][:12],
+        "modes": _v4l2_mode_dicts(modes)[:12],
         "supported": supported,
     }
 

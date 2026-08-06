@@ -1,6 +1,7 @@
 """Physical-source readiness promotion is explicit, raw-backed, and metric-honest."""
 
 import copy
+import hashlib
 import io
 import json
 import pathlib
@@ -18,6 +19,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import bench  # noqa: E402
 import platform_profile  # noqa: E402
+from labctl.api import DashboardClient  # noqa: E402
 
 
 IMAGE_ID = "sha256:" + "c" * 64
@@ -61,7 +63,11 @@ def ready(source="hsb"):
             "DA3-BASE": {"engine_sha256": "2" * 64},
         },
         "clock_lock": "ready",
-        "clock_lock_attestation": {"gpu_uuid": GPU_UUID},
+        "clock_lock_attestation": {
+            "backend": "nvidia-smi", "profile": "rtx-pro-6000-v1",
+            "nvsmi_index": 1, "gpu_uuid": GPU_UUID,
+            "target_sm_mhz": 2325, "target_mem_mhz": 13365,
+        },
         "source_clean": "ready",
         "smoke": {"single_process": "ready", "distributed": "ready", "load": True},
     }
@@ -146,10 +152,28 @@ def add_rows(lab, experiment, topology, readiness, *, graphics_enabled=True, sou
             "manifest_error": None,
             "clocks": {
                 "locked": True, "evidence_status": "verified",
-                "attestation": {"gpu_uuid": GPU_UUID},
+                "attestation": {
+                    "backend": "nvidia-smi", "profile": "rtx-pro-6000-v1",
+                    "gpu_index": 1, "gpu_uuid": GPU_UUID,
+                    "target_sm_mhz": 2325, "target_mem_mhz": 13365,
+                },
             },
             "source": "roce" if source == "hsb" else "v4l2", "gpu": "dgpu",
+            "graphics_expected": graphics_enabled,
             "graphics_enabled": graphics_enabled,
+            "graphics_attestation": {
+                "schema": bench.GRAPHICS_ATTESTATION_SCHEMA,
+                "expected": graphics_enabled,
+                "before": graphics_enabled,
+                "after": graphics_enabled,
+                "before_observed_at": 1_722_427_200.0 + repeat,
+                "capture_started_at": 1_722_427_200.1 + repeat,
+                "capture_ended_at": 1_722_427_200.3 + repeat,
+                "after_observed_at": 1_722_427_200.5 + repeat,
+                "before_source": "host_probe",
+                "after_source": "host_probe",
+                "status": "verified",
+            },
             "provenance": {}, "readiness": copy.deepcopy(readiness), "activation": {},
             "fps": 60.0 if source == "hsb" else 30.0,
             "raw_files": lab._persist_raw(run_id, {"critical": records}),
@@ -174,10 +198,11 @@ class PhysicalSourceValidationTest(unittest.TestCase):
             },
         )
         self.single = self.lab.register(
-            1, config("critical-path"), "hsb single", repeats=3, samples=2000)
+            1, config("critical-path"), "hsb single", repeats=3, samples=2000,
+            graphics_expected=True)
         self.distributed = self.lab.register(
             1, config("critical-path-distributed"), "hsb distributed",
-            repeats=3, samples=2000)
+            repeats=3, samples=2000, graphics_expected=True)
         add_rows(self.lab, self.single, "single", self.readiness, graphics_enabled=True)
         add_rows(self.lab, self.distributed, "distributed", self.readiness,
                  graphics_enabled=True)
@@ -215,10 +240,11 @@ class PhysicalSourceValidationTest(unittest.TestCase):
             },
         )
         single = v4l2.register(
-            1, config("critical-path", "v4l2"), "v4l2 single", repeats=3, samples=2000)
+            1, config("critical-path", "v4l2"), "v4l2 single", repeats=3, samples=2000,
+            graphics_expected=True)
         distributed = v4l2.register(
             1, config("critical-path-distributed", "v4l2"), "v4l2 distributed",
-            repeats=3, samples=2000)
+            repeats=3, samples=2000, graphics_expected=True)
         add_rows(v4l2, single, "single", v4l2_readiness, source="v4l2")
         add_rows(v4l2, distributed, "distributed", v4l2_readiness, source="v4l2")
         evidence = v4l2.validate_physical_source(
@@ -246,7 +272,7 @@ class PhysicalSourceValidationTest(unittest.TestCase):
         # Desktop state is an observed comparison axis rather than a hardcoded headless
         # requirement.
         self.lab.results[-1]["graphics_enabled"] = False
-        with self.assertRaisesRegex(ValueError, "graphics-enabled state differs"):
+        with self.assertRaisesRegex(ValueError, "graphics|GDM"):
             self.validate()
 
     def test_incomplete_repeat_set_and_stale_identity_are_rejected(self):
@@ -259,6 +285,20 @@ class PhysicalSourceValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deployment manifest"):
             self.lab.validate_physical_source(
                 1, [self.single["id"], self.distributed["id"]], changed)
+
+        changed_gpu = copy.deepcopy(self.readiness)
+        changed_gpu["clock_lock_attestation"]["gpu_uuid"] = (
+            "GPU-99999999-8888-7777-6666-555555555555"
+        )
+        with self.assertRaisesRegex(ValueError, "current clock-lock GPU"):
+            self.lab.validate_physical_source(
+                1, [self.single["id"], self.distributed["id"]], changed_gpu)
+
+        old_policy = self.lab.results[0]["qualification_policy_version"]
+        self.lab.results[0]["qualification_policy_version"] = old_policy - 1
+        with self.assertRaisesRegex(ValueError, "qualification policy is not current"):
+            self.validate()
+        self.lab.results[0]["qualification_policy_version"] = old_policy
 
     def test_atomic_artifact_reference_and_startup_staleness(self):
         evidence = self.validate()
@@ -310,20 +350,62 @@ class PhysicalSourceValidationTest(unittest.TestCase):
                 "validated environment",
                 source_stale["source_evidence"]["hsb"]["validation"]["stale_reason"])
 
+    def test_record_rejects_stale_qualification_and_catalog_policies(self):
+        evidence = self.validate()
+        evidence["target_fingerprint_sha256"] = "9" * 64
+        private_root = self.root / "policy-repo"
+        registry = private_root / "dashboard" / "registry.json"
+        evidence_root = private_root / "results" / "readiness" / "physical"
+        entry = platform_profile.HostEntry(
+            host_id=1, name="Fixture", alias="fixture", family="igx-thor-t7000",
+            source="roce", setup_complete=True, device_uuid=self.device_uuid,
+            target_fingerprint_sha256="9" * 64,
+            readiness=copy.deepcopy(self.readiness),
+        )
+        with mock.patch.object(platform_profile, "REPO_ROOT", private_root), \
+                mock.patch.object(platform_profile, "REGISTRY_PATH", registry), \
+                mock.patch.object(platform_profile, "PHYSICAL_EVIDENCE_ROOT", evidence_root):
+            platform_profile.save_registry([entry])
+            stale_policy = copy.deepcopy(evidence)
+            stale_policy["qualification_policy_version"] -= 1
+            with self.assertRaisesRegex(ValueError, "qualification policy"):
+                platform_profile.record_physical_source_validation(
+                    1, self.device_uuid, stale_policy)
+
+            stale_catalog = copy.deepcopy(evidence)
+            stale_catalog["catalog_sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "catalog"):
+                platform_profile.record_physical_source_validation(
+                    1, self.device_uuid, stale_catalog)
+
     def test_bundle_carries_post_run_readiness_separately(self):
         evidence = self.validate()
+        evidence["target_fingerprint_sha256"] = "9" * 64
+        evidence_payload = (json.dumps(evidence, indent=2, sort_keys=True) + "\n").encode()
+        evidence_sha256 = hashlib.sha256(evidence_payload).hexdigest()
         promoted = copy.deepcopy(self.readiness)
         promoted["qualification_scope"] = "physical_and_synthetic"
+        promoted["source_evidence"]["hsb"]["validation"] = (
+            platform_profile.validation_reference(
+                evidence,
+                evidence_path="results/readiness/physical/fixture.json",
+                evidence_sha256=evidence_sha256,
+            )
+        )
         lab = bench.Bench(
-            lambda *_: None, lambda _hid: {}, self.root / "export",
+            lambda *_: None, lambda _hid: {}, self.lab.dir,
             current_readiness=lambda _hid: {
                 "device_uuid": self.device_uuid,
+                "target_fingerprint_sha256": "9" * 64,
                 "readiness": promoted,
                 "physical_evidence": evidence,
+                "physical_evidence_bytes": evidence_payload,
             },
         )
         lab.results.extend(copy.deepcopy(self.lab.results))
-        with zipfile.ZipFile(io.BytesIO(lab.result_bundle(1))) as archive:
+        bundle = lab.result_bundle(1)
+        DashboardClient._verify_bundle(bundle)
+        with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             manifest_name = next(
                 name for name in archive.namelist() if name.endswith("/manifest.json")
             )
@@ -332,9 +414,30 @@ class PhysicalSourceValidationTest(unittest.TestCase):
             manifest = json.loads(read("manifest.json"))
             self.assertEqual(len(manifest["current_readiness_snapshots"]), 1)
             self.assertEqual(len(manifest["physical_source_evidence"]), 1)
+            self.assertEqual(len(manifest["readiness_evidence_bindings"]), 1)
             current = json.loads(read(manifest["current_readiness_snapshots"][0]))
             self.assertEqual(
                 current["readiness"]["qualification_scope"], "physical_and_synthetic")
+
+    def test_bundle_refuses_an_unbound_current_physical_readiness_claim(self):
+        promoted = copy.deepcopy(self.readiness)
+        promoted["qualification_scope"] = "physical_and_synthetic"
+        promoted["source_evidence"]["hsb"]["validation"] = {
+            "status": "ready", "evidence_sha256": "e" * 64,
+        }
+        lab = bench.Bench(
+            lambda *_: None, lambda _hid: {}, self.lab.dir,
+            current_readiness=lambda _hid: {
+                "device_uuid": self.device_uuid,
+                "target_fingerprint_sha256": "9" * 64,
+                "readiness": promoted,
+                "physical_evidence": None,
+                "physical_evidence_bytes": None,
+            },
+        )
+        lab.results.extend(copy.deepcopy(self.lab.results))
+        with self.assertRaisesRegex(ValueError, "no verified evidence artifact"):
+            lab.result_bundle(1)
 
 
 if __name__ == "__main__":

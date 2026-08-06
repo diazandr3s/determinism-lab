@@ -13,9 +13,16 @@ from typing import Any, Mapping
 
 
 PHYSICAL_SOURCE_EVIDENCE_SCHEMA = "determinism-lab/physical-source-evidence/v1"
-PHYSICAL_SOURCE_POLICY = "physical-baseline-2topology-3x2000/v1"
-PHYSICAL_SOURCE_POLICY_VERSION = 1
+PHYSICAL_SOURCE_POLICY = "physical-baseline-2topology-3x2000/v2"
+PHYSICAL_SOURCE_POLICY_VERSION = 2
+# Shared by the benchmark qualifier and readiness loader so an evidence pointer created under an
+# older row/catalog interpretation cannot remain active merely because its JSON is intact.
+RESULT_QUALIFICATION_POLICY_VERSION = 6
 PHYSICAL_SOURCES = frozenset({"hsb", "v4l2"})
+LIFECYCLE_VALIDATION_SNAPSHOT_SCHEMA = (
+    "determinism-lab/lifecycle-validation-snapshot/v1"
+)
+_LIFECYCLE_VALIDATION_TOKEN_FIELD = "pending_lifecycle_token"
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -115,6 +122,128 @@ def invalidate_physical_validation(readiness: dict[str, Any], reason: str) -> No
         "synthetic_only" if selected in PHYSICAL_SOURCES and synthetic_smoke_ready(readiness)
         else derive_qualification_scope(readiness)
     )
+    readiness["validated_sources"] = (
+        ["synthetic"] if synthetic_smoke_ready(readiness) else []
+    )
+
+
+def begin_lifecycle_physical_invalidation(
+    readiness: dict[str, Any], reason: str, token: str,
+) -> dict[str, Any]:
+    """Stale only physical pointers that are ready when one lifecycle attempt begins.
+
+    The returned snapshot is persisted beside the pending action.  A verified no-op may restore
+    only an exact stale representation of one of these pointers, carrying this attempt's token.
+    Already-stale pointers retain their original reason and are deliberately absent from the
+    snapshot.
+    """
+    if (not isinstance(token, str) or len(token) != 32
+            or any(character not in "0123456789abcdef" for character in token)):
+        raise ValueError("lifecycle validation token must be 32 lowercase hex")
+    if not isinstance(reason, str) or not reason:
+        raise ValueError("lifecycle validation reason must be non-empty")
+
+    sources = dict(_mapping(readiness.get("source_evidence")))
+    snapshots: dict[str, dict[str, Any]] = {}
+    for source in sorted(PHYSICAL_SOURCES):
+        current = dict(_mapping(sources.get(source)))
+        validation = dict(_mapping(current.get("validation")))
+        # A later lifecycle attempt supersedes an abandoned pending action, but must not change
+        # the audit reason of the already-stale pointer that action left behind.
+        validation.pop(_LIFECYCLE_VALIDATION_TOKEN_FIELD, None)
+        if validation.get("status") == "ready":
+            snapshots[source] = dict(validation)
+            validation.update({
+                "status": "stale",
+                "stale_reason": reason,
+                _LIFECYCLE_VALIDATION_TOKEN_FIELD: token,
+            })
+        if validation:
+            current["validation"] = validation
+            sources[source] = current
+    readiness["source_evidence"] = sources
+    readiness["qualification_scope"] = derive_qualification_scope(readiness)
+    readiness["validated_sources"] = (
+        ["synthetic"] if synthetic_smoke_ready(readiness) else []
+    )
+    return {
+        "schema": LIFECYCLE_VALIDATION_SNAPSHOT_SCHEMA,
+        "token": token,
+        "reason": reason,
+        "validations": snapshots,
+    }
+
+
+def restore_lifecycle_physical_validation(
+    readiness: dict[str, Any], snapshot: Mapping[str, Any],
+) -> bool:
+    """Restore only pointers exactly invalidated by the matching lifecycle attempt."""
+    snapshot = _mapping(snapshot)
+    token = snapshot.get("token")
+    reason = snapshot.get("reason")
+    originals = _mapping(snapshot.get("validations"))
+    if (snapshot.get("schema") != LIFECYCLE_VALIDATION_SNAPSHOT_SCHEMA
+            or not isinstance(token, str) or len(token) != 32
+            or any(character not in "0123456789abcdef" for character in token)
+            or not isinstance(reason, str) or not reason):
+        return False
+
+    sources = dict(_mapping(readiness.get("source_evidence")))
+    restored = False
+    for source in sorted(PHYSICAL_SOURCES):
+        original = originals.get(source)
+        if not isinstance(original, Mapping) or original.get("status") != "ready":
+            continue
+        original = dict(original)
+        expected_stale = dict(original)
+        expected_stale.update({
+            "status": "stale",
+            "stale_reason": reason,
+            _LIFECYCLE_VALIDATION_TOKEN_FIELD: token,
+        })
+        current = dict(_mapping(sources.get(source)))
+        validation = dict(_mapping(current.get("validation")))
+        if validation != expected_stale:
+            continue
+        current["validation"] = original
+        sources[source] = current
+        restored = True
+
+    if restored:
+        readiness["source_evidence"] = sources
+        readiness["qualification_scope"] = derive_qualification_scope(readiness)
+        selected = readiness.get("selected_source")
+        validated_sources = ["synthetic"] if synthetic_smoke_ready(readiness) else []
+        selected_state = _mapping(sources.get(selected))
+        selected_validation = _mapping(selected_state.get("validation"))
+        if (selected in PHYSICAL_SOURCES
+                and selected_validation.get("status") == "ready"):
+            validated_sources.append(selected)
+        readiness["validated_sources"] = validated_sources
+    return restored
+
+
+def clear_lifecycle_physical_invalidation(
+    readiness: dict[str, Any], snapshot: Mapping[str, Any],
+) -> None:
+    """Remove this completed attempt's private token without changing stale audit state."""
+    snapshot = _mapping(snapshot)
+    token = snapshot.get("token")
+    if not isinstance(token, str):
+        return
+    sources = dict(_mapping(readiness.get("source_evidence")))
+    changed = False
+    for source in sorted(PHYSICAL_SOURCES):
+        current = dict(_mapping(sources.get(source)))
+        validation = dict(_mapping(current.get("validation")))
+        if validation.get(_LIFECYCLE_VALIDATION_TOKEN_FIELD) != token:
+            continue
+        validation.pop(_LIFECYCLE_VALIDATION_TOKEN_FIELD, None)
+        current["validation"] = validation
+        sources[source] = current
+        changed = True
+    if changed:
+        readiness["source_evidence"] = sources
 
 
 def validation_reference(evidence: Mapping[str, Any], *, evidence_path: str,

@@ -69,8 +69,11 @@ That leaves three honest options, in increasing order of work:
 For the length of a benchmark point's capture window that host's live stream comes down entirely:
 the `tail -f` is killed, the 5 s host probe stands down, and so does `latest_run` — which is the
 same class of 5 s ssh burst and was easy to overlook because it is not the GPU query. The samples
-are then read out of the run file in one `cat`, and the spans are computed with the same
-arithmetic the live reader uses.
+are collected by one fixed-N remote reader: it keeps a single SSH shell open, polls file size and
+target time at 1 Hz until the requested window is complete, then transfers that window. The spans
+are computed with the same arithmetic the live reader uses. This removes the continuous live tail
+and periodic probes, but it does not eliminate SSH during capture; the remaining reader's own
+perturbation has not been isolated or quantified separately.
 
 Verified on the bench by counting real `tail` processes on the device through a driven point:
 

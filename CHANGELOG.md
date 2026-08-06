@@ -5,7 +5,12 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 ## Unreleased
 
 - Add bounded, read-only loopback benchmark status and finite `labctl benchmark wait` operations
-  so agents can follow asynchronous queues without target probes, logs, SSE scraping, or raw reads.
+  so agents can follow asynchronous queues without target probes, logs, SSE scraping, or raw reads;
+  reject unknown/non-terminal inactive phases, and publish terminal inactivity only after verified
+  target stops, result persistence, and lease cleanup.
+- Add bounded, digest-checked V4L2 mode enumeration to the typed capability probe, require an exact
+  discrete rate, expose explicit multi-node ambiguity, and preserve unrelated smoke evidence when
+  a post-onboarding probe is recorded.
 - Treat the optional DMI product UUID as non-fatal when binding launches to target hardware, so
   Arm devices without that sysfs field reach the explicit fingerprint check under `pipefail`.
 - Avoid awk's reserved `index` built-in name in the launch-time clock attestation filter.
@@ -13,10 +18,18 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
   loopback port variables reach the guarded shell instead of becoming empty strings.
 - Replace the complete Hololink receiver timestamp pair at the repository-owned post-receiver t1
   boundary without weakening duplicate-key rejection for unrelated metadata.
-- Preserve byte-exact dependency-lock provenance in exports and wrap result-bundle v2 members in
-  one directory while retaining strict read compatibility with flat v1 bundles.
+- Preserve byte-exact dependency-lock provenance, wrap exports in one directory, and introduce
+  result-bundle v3 semantic readiness/evidence bindings while retaining strict read compatibility
+  with flat v1 and wrapped v2 bundles; exports contain data only and direct recipients to the
+  trusted repository verifier instead of embedding executable code.
 - Distinguish onboarding-captured engine metadata from original target `.build.json` byte streams
   in result manifests and bundle documentation.
+- Bind each benchmark to an explicit GDM expectation, verify the service state after typed
+  controls and on both sides of quiet capture, and invalidate stale/mismatched attestations.
+- Keep standalone lifecycle evidence fail-closed across crashes and restore a physical-readiness
+  pointer after a verified no-op only when that exact action originally invalidated it.
+- Add verified raw rare-tail diagnostics plus a limited-field-pilot runbook that explicitly
+  defers native Windows clean-room/real-browser evidence.
 
 ### Added
 

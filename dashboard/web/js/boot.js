@@ -72,7 +72,12 @@ function registerExperiment(hostId) {
    * The label comes back from the SERVER, not from `f.label` -- left blank the server generates
    * one from the config, and echoing the empty string would confirm a name that is not the row's.
    */
-  benchPost(hostId, {action: "register", config, label: f.label, repeats: 1, samples: 2000})
+  const observedGraphics = last[hostId] && last[hostId].graphics_enabled;
+  const registration = {
+    action: "register", config, label: f.label, repeats: 1, samples: 2000
+  };
+  if (typeof observedGraphics === "boolean") registration.graphics_expected = observedGraphics;
+  benchPost(hostId, registration)
     .then(res => {
       const name = (res && res.experiment && res.experiment.label) || f.label || "experiment";
       toast(`Registered on ${hostName(hostId)}`, name + " · " + describeCfg(config),
@@ -448,7 +453,7 @@ function setBodies(hostId, value, commit) {
 // disconnect a remote desktop; it does not by itself prove that any GPU has become compute-only.
 async function toggleGraphics(hostId) {
   const h = last[hostId] || {}, u = ui[hostId];
-  const enable = h.graphics_enabled === false;  // currently off -> turn back on
+  const enable = h.graphics_enabled !== true;  // inactive or unknown -> explicit recovery start
   if (!enable) { u.desired.cam = false; u.desired.depth = false; }
   try {
     await apiJson("/control", {host_id: hostId, action: "graphics", enabled: enable});

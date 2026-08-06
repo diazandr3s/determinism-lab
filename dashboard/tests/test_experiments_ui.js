@@ -132,6 +132,11 @@ assert(!/removeExp\([^"]*[^;&]"[a-z]/i.test(body.innerHTML),
 console.log("ok  a label with quotes does not break the remove handler");
 console.log("ok  registered points list above");
 
+R({1: {bench: {queue: [Object.assign(q(12, "gdm-axis", 1), {graphics_expected: true})],
+                    results: [], run: null}}});
+assert(/GDM active/.test(body.innerHTML),
+       "registered rows must expose their immutable expected GDM axis");
+
 // Exactly two selected points on one device enable the preview/apply physical validation action.
 vm.runInContext('selectedExps.clear(); selectedExps.add("1:31"); selectedExps.add("1:32")', ctx);
 R({1: {bench: {queue: [q(31, "single", 3), q(32, "distributed", 3)],
@@ -171,6 +176,11 @@ const res = {
   ai_admission_drops: 7, ai_input_attempts: 2007, ai_admission_drop_pct: 0.35,
   ai_acceptance_pct: 99.65, ai_admission_window: "first-accepted-post-snapshot",
   config: {kernel: "roi"},
+  graphics_expected: false, graphics_enabled: false,
+  graphics_attestation: {
+    status: "verified", before_observed_at: 1, capture_started_at: 2,
+    capture_ended_at: 3, after_observed_at: 4,
+  },
   qualification: "experimental", qualification_reasons: ["fixture comparison warning"],
   metric_qualifications: {
     photon_to_memory: {status: "unavailable", reasons: ["no source timestamp"]},
@@ -208,6 +218,8 @@ assert(/AI admission: 7 dropped of 2007 inputs/.test(h),
 assert(/Source Timestamp → Memory/.test(h) && /Sensor Readout/.test(h),
        "results headers must come from all catalog span descriptors");
 assert(/EXPERIMENTAL/.test(h), "overall result qualification must be visible");
+assert(/GDM INACTIVE · VERIFIED/.test(h) && /capture: 2 → 3/.test(h),
+       "result rows must expose observed GDM state and capture attestation");
 assert(!/regedit"[^>]*>/.test(h.split("</table>")[0].replace(/disabled/g, "")) ||
        /disabled/.test(h.split("</table>")[0]),
        "editing must be disabled while a run is active");
@@ -440,9 +452,10 @@ assert(/gdmstate unknown">unknown</.test(unknownGdm) &&
        /aria-label="GDM desktop unknown"/.test(unknownGdm),
        "unknown GDM must remain distinct from active and inactive");
 assert(!/class="swi tip on/.test(unknownGdm), "unknown GDM must not paint the switch active");
-assert(/class="swi tip\s+unknown" disabled/.test(unknownGdm) &&
-       /disabled until a fresh host probe/.test(unknownGdm),
-       "unknown GDM must not guess which service action to take");
+assert(/class="swi tip\s+unknown"/.test(unknownGdm) &&
+       !/class="swi tip\s+unknown" disabled/.test(unknownGdm) &&
+       /explicit Start GDM request/.test(unknownGdm),
+       "reachable unknown GDM must offer an explicit verified recovery start");
 
 const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
   {index: 0, name: "Thor iGPU", util: 1}, {index: 1, name: "RTX dGPU", util: 2}

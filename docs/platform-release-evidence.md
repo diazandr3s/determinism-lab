@@ -42,15 +42,18 @@ DA3_SMALL_engine_sha256:
 DA3_BASE_engine_sha256:
 clock_attestation_profile:
 controller_matrix_run_url:
+native_windows_clean_room_artifact:  # required for field-wide; may be deferred for limited pilot
+real_browser_session_artifacts:      # Windows/macOS/Linux scope recorded explicitly
 synthetic_single_load_smoke_artifact:
 synthetic_distributed_load_smoke_artifact:
 physical_HSB_smoke_artifact:   # unavailable/not-tested with reason is allowed
 physical_V4L2_smoke_artifact:  # unavailable/not-tested with reason is allowed
 selected_physical_source:      # HSB, V4L2, or unavailable
-physical_validation_policy:    # physical-baseline-2topology-3x2000/v1
+physical_validation_policy:    # physical-baseline-2topology-3x2000/v2
 physical_validation_artifact:  # immutable checksummed private readiness artifact
 physical_validation_scope:     # physical_and_synthetic, synthetic_only, or none
 physical_metric_caveat:        # preserve HSB experimental / V4L2 unavailable semantics
+gdm_attestation_policy:        # determinism-lab/graphics-attestation/v2 for comparison rows
 exceptions_and_expiry:
 ```
 

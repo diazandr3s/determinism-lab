@@ -55,6 +55,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from labctl.errors import ValidationError  # noqa: E402
 from labctl.registry import DeviceOperationLease  # noqa: E402
+from labctl.v4l2 import recorded_capture_device  # noqa: E402
 
 WINDOW = 2000
 CHART = 600
@@ -429,6 +430,9 @@ state = defaultdict(
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
+        "graphics_observed_at": None,  # wall time of an actual host probe/control verification
+        "graphics_observation_source": None,
+        "reachable": None,
         "ai_inline": False,    # compatibility: did a legacy critical stream carry ai_ns?
         "ai_accepted": 0,     # accepted records in the independent AI stream this run
         "ai_admission_drops": 0,  # latest native cumulative admission-drop counter
@@ -1054,8 +1058,12 @@ def detect_camera(host_id, alias, persist=True):
             current = PROFILES.get(host_id)
             if current is None or current.device_uuid != expected_device_uuid:
                 return
+            # A class default or hand-edited node is not enough to choose between cameras. Only a
+            # complete typed labctl probe may turn the configured node into a disambiguator.
+            trusted_device = recorded_capture_device(
+                current.video_device, current.readiness)
             rc, f = control.ssh_probe_camera(
-                current.alias, current.video_device, current.video_width,
+                current.alias, trusted_device, current.video_width,
                 current.video_height, current.video_format, current.video_fps,
                 current.target_fingerprint_sha256)
     except ValidationError as exc:
@@ -1085,9 +1093,14 @@ def detect_camera(host_id, alias, persist=True):
         if state[host_id].get("_device_uuid") != expected_device_uuid:
             return
         state[host_id]["camera"] = {
-            "status": "ok" if capture else "failed",
+            "status": (
+                "ok" if capture else "incomplete" if f.get("incomplete")
+                else "ambiguous" if f.get("ambiguous") else "failed"
+            ),
             "device": capture, "card": f.get("card"), "nodes": f.get("nodes") or [],
             "modes": f.get("modes") or [], "supported": f.get("supported"),
+            "capture_devices": f.get("capture_devices") or [],
+            "failed_nodes": f.get("failed_nodes") or [],
             "v4l2ctl": f.get("v4l2ctl"), "at": time.time(),
         }
 
@@ -1146,8 +1159,8 @@ def host_probe(alias, nvsmi_index, target_fingerprint_sha256=""):
       resident, i.e. the AI branch's duty cycle -- the number that revealed the antagonist only
       reaches ~10%. Power vs its cap gives a second, independent read on how hard it is working.
 
-    Returns (graphics_on|None, gpu_dict). graphics_on is None only when the ssh itself failed,
-    which the caller treats as "host unreachable".
+    Returns (graphics_on|None, gpu_dict). graphics_on is None when SSH fails or GDM reports a
+    state other than exact active/inactive; reachability travels independently in gpu_dict.
     """
     # Third line: is the MPS control daemon up? Like gdm this is host state the dashboard should
     # reflect rather than assume, so the button can show what is actually true.
@@ -1195,10 +1208,12 @@ def host_probe(alias, nvsmi_index, target_fingerprint_sha256=""):
             capture_output=True, text=True, timeout=12,
         ).stdout.strip().splitlines()
     except (subprocess.SubprocessError, OSError):
-        return None, {}
+        return None, None
     if not out:
-        return None, {}
-    graphics = out[0].strip() == "active"
+        return None, None
+    graphics_state = out[0].strip()
+    graphics = (True if graphics_state == "active" else
+                False if graphics_state == "inactive" else None)
     mps_daemon = any(l.strip() == "mps:on" for l in out)
     distributed_built = any(l.strip() == "dist:yes" for l in out)
     rt_kernel = any(l.strip() == "rt:yes" for l in out)
@@ -1338,11 +1353,58 @@ def host_probe(alias, nvsmi_index, target_fingerprint_sha256=""):
                       attestation=attested_profile if locked else None)
 
     gpu["_gpus"] = gpus
+    gpu["_reachable"] = True
     gpu['_mps'] = mps_daemon
     gpu['_dist'] = distributed_built
     gpu['_clocks'] = clocks
     gpu['_rt'] = rt_kernel
     return graphics, gpu
+
+
+def _store_host_probe(host_id, device_uuid, attempted, graphics, gpu, observed_at=None):
+    """Commit one actual probe; a quiet-race skip deliberately preserves prior evidence."""
+    with _lock:
+        st = state[host_id]
+        if st.get("_device_uuid") != _worker_device_uuid(device_uuid):
+            return False
+        if not attempted:
+            return True
+        # GDM is the first fact read by the compound remote probe. Use the controller time from
+        # before that command started, not its completion time: later nvidia-smi/clock queries can
+        # consume most of the SSH timeout, and must not make an old GDM read look post-capture.
+        probe_observed_at = (
+            observed_at if (not isinstance(observed_at, bool)
+                            and isinstance(observed_at, (int, float))
+                            and math.isfinite(observed_at) and observed_at >= 0)
+            else time.time()
+        )
+        previous_at = st.get("graphics_observed_at")
+        graphics_is_newest = not (
+            not isinstance(previous_at, bool)
+            and isinstance(previous_at, (int, float))
+            and math.isfinite(previous_at)
+            and previous_at >= probe_observed_at
+        )
+        # A completed probe can wait to publish while a graphics control acquires the device
+        # lease. Never let that older observation overwrite the control's newer verified state.
+        if graphics_is_newest:
+            st["graphics"] = graphics
+            st["graphics_observed_at"] = probe_observed_at
+            st["graphics_observation_source"] = (
+                "host_probe" if type(graphics) is bool else
+                "host_probe_unknown_gdm" if (gpu or {}).get("_reachable") else
+                "host_probe_failed"
+            )
+        st["reachable"] = bool((gpu or {}).get("_reachable"))
+        gpu_clean = {k: v for k, v in (gpu or {}).items()
+                     if k not in ("_mps", "_gpus", "_dist", "_clocks", "_reachable")}
+        st["gpu"] = gpu_clean
+        st["mps_daemon"] = (gpu or {}).get("_mps")
+        st["gpus"] = (gpu or {}).get("_gpus") or []
+        st["distributed_built"] = (gpu or {}).get("_dist")
+        st["clocks"] = (gpu or {}).get("_clocks") or {}
+        st["rt_kernel"] = (gpu or {}).get("_rt") if gpu is not None else None
+    return True
 
 
 def run_poller(host_id, alias, rdir, switch, device_uuid=None):
@@ -1386,7 +1448,11 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
         # same experiment); it is not a supported operating mode, because without it the UI
         # loses GPU utilisation, the clock-lock state and the UNLOCKED flag that says a result
         # is not comparable.
+        graphics_probe_attempted = False
+        graphics_probe_started_at = None
         if GPU_POLL_ENABLED and _reserve_remote_activity(host_id):
+            graphics_probe_attempted = True
+            graphics_probe_started_at = time.time()
             try:
                 with _target_operation_lease(
                         host_id, _worker_device_uuid(device_uuid)):
@@ -1406,20 +1472,15 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
         # NOT already thinking about cabling, and a button is only ever pressed by somebody who is.
         if not _worker_state_current(host_id, device_uuid):
             return
-        maybe_detect_source(host_id, alias, reachable=(g is not None))
-        with _lock:
-            st = state[host_id]
-            if st.get("_device_uuid") != _worker_device_uuid(device_uuid):
-                return
-            st["graphics"] = g
-            gpu_clean = {k: v for k, v in (gpu or {}).items()
-                         if k not in ("_mps", "_gpus", "_dist", "_clocks")}
-            st["gpu"] = gpu_clean
-            st["mps_daemon"] = (gpu or {}).get("_mps")
-            st["gpus"] = (gpu or {}).get("_gpus") or []
-            st["distributed_built"] = (gpu or {}).get("_dist")
-            st["clocks"] = (gpu or {}).get("_clocks") or {}
-            st["rt_kernel"] = (gpu or {}).get("_rt") if gpu is not None else None
+        if graphics_probe_attempted:
+            maybe_detect_source(
+                host_id, alias, reachable=bool((gpu or {}).get("_reachable")))
+        # A quiet-mode race can deny this probe after the outer quiet check. Retain the last
+        # verified observation in that case; "probe skipped" is not evidence of "unknown".
+        if not _store_host_probe(
+                host_id, device_uuid, graphics_probe_attempted, g, gpu,
+                graphics_probe_started_at):
+            return
         time.sleep(5)
 
 
@@ -2025,6 +2086,8 @@ def host_view(host_id):
             "source": metrics_wire.SOURCE_NAMES.get(cfg.get("source"), "?"),
             "gpu": metrics_wire.GPU_NAMES.get(cfg.get("gpu_target"), "?"),
             "graphics_enabled": st["graphics"],
+            "graphics_observed_at": st.get("graphics_observed_at"),
+            "graphics_observation_source": st.get("graphics_observation_source"),
             "fps": cfg.get("fps"),
             "deadline_ms": cfg.get("deadline_ms"),
             "effective_config": dict(cfg),
@@ -2094,6 +2157,7 @@ def _new_bench():
         ],
         operation_lease=_benchmark_operation_lease,
         current_readiness=platform_profile.current_readiness_evidence,
+        graphics_attestation_required=True,
         store_dir=benchmark_store_dir(platform_profile.REGISTRY_PATH),
     )
 
@@ -2233,10 +2297,9 @@ def snapshot():
                     if (int(st.get("ai_accepted") or 0)
                         + int(st.get("ai_admission_drops") or 0)) else 0.0),
                 "graphics_enabled": st["graphics"],
-                # The graphics poll doubles as a host liveness check: it returns None only when
-                # the ssh itself failed, i.e. the host is unreachable (distinct from "reachable
-                # but the measurement app is not running").
-                "reachable": st["graphics"] is not None,
+                "graphics_observed_at": st.get("graphics_observed_at"),
+                "graphics_observation_source": st.get("graphics_observation_source"),
+                "reachable": st.get("reachable") is True,
                 "gpu_load": st["gpu"],
                 "gpus": st["gpus"],
                 # Clock-lock state of the measurement GPU. Surfaced because an unlocked GPU

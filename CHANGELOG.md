@@ -11,6 +11,10 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
   loopback port variables reach the guarded shell instead of becoming empty strings.
 - Replace the complete Hololink receiver timestamp pair at the repository-owned post-receiver t1
   boundary without weakening duplicate-key rejection for unrelated metadata.
+- Preserve byte-exact dependency-lock provenance in exports and wrap result-bundle v2 members in
+  one directory while retaining strict read compatibility with flat v1 bundles.
+- Distinguish onboarding-captured engine metadata from original target `.build.json` byte streams
+  in result manifests and bundle documentation.
 
 ### Added
 

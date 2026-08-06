@@ -1962,8 +1962,12 @@ class Bench:
     def result_bundle(self, host_id=None):
         """Return a provenance-complete, redacted ZIP for sharing between field teams."""
         rows = self.export_rows(host_id)
+        created_unix_s = int(time.time())
         files = {}
         files["summary.json"] = (json.dumps(rows, indent=2, sort_keys=True) + "\n").encode()
+        archive_root = time.strftime(
+            "determinism-lab-result-bundle-%Y%m%dT%H%M%SZ-", time.gmtime(created_unix_s)
+        ) + hashlib.sha256(files["summary.json"]).hexdigest()[:12]
         files["summary.csv"] = self.csv(rows=rows).encode()
         files["metric_schema.json"] = (json.dumps({
             "wire_version": metrics_wire.VERSION,
@@ -1990,9 +1994,7 @@ class Bench:
         files["catalog/catalog.json"] = (
             json.dumps(descriptor_catalog.canonical_catalog(), indent=2, sort_keys=True) + "\n"
         ).encode()
-        files["catalog/dependency-lock.json"] = (
-            json.dumps(descriptor_catalog.dependency_lock(), indent=2, sort_keys=True) + "\n"
-        ).encode()
+        files["catalog/dependency-lock.json"] = descriptor_catalog.dependency_lock_bytes()
 
         run_sidecars = []
         for index, row in enumerate(rows):
@@ -2031,9 +2033,17 @@ class Bench:
                     files[name] = candidate.read_bytes()
                     bundle_bytes += size
                     copied_raw.append(name)
+        validated_engine_build_snapshots = any(
+            (row.get("readiness") or {}).get("status") == "ready"
+            and isinstance(identity, dict) and isinstance(identity.get("build"), dict)
+            and bool(identity["build"])
+            for row in rows
+            for identity in ((row.get("readiness") or {}).get("engine_identities") or {}).values()
+        )
         manifest = {
-            "schema": "determinism-lab/result-bundle/v1",
-            "created_unix_s": int(time.time()),
+            "schema": "determinism-lab/result-bundle/v2",
+            "archive_root": archive_root,
+            "created_unix_s": created_unix_s,
             "result_count": len(rows),
             "qualification_policy_version": QUALIFICATION_POLICY_VERSION,
             "qualification_counts": {
@@ -2053,13 +2063,27 @@ class Bench:
             "raw_files": sorted(copied_raw),
             "effective_sidecars": sorted(run_sidecars),
             "catalog_snapshots": ["catalog/catalog.json", "catalog/dependency-lock.json"],
+            "catalog_snapshot_sha256": {
+                name: hashlib.sha256(files[name]).hexdigest()
+                for name in ("catalog/catalog.json", "catalog/dependency-lock.json")
+            },
             "raw_omission": (None if copied_raw else
                              "raw records predate local capture or the run failed before capture"),
             "engine_build_metadata": {
-                "included": [],
-                "omission": ("TensorRT .build.json files live on measurement devices and are not "
-                             "read during export; engine path and SHA-256 remain in each verified "
-                             "effective sidecar."),
+                "original_device_files_included": False,
+                "validated_onboarding_snapshots_included": validated_engine_build_snapshots,
+                "snapshot_location": (
+                    "summary.json rows[].readiness.engine_identities.<model>.build"
+                ),
+                "run_binding_location": (
+                    "runs/*/effective-sidecar.json effective_config.engine_path and "
+                    "effective_config.engine_sha256"
+                ),
+                "note": (
+                    "Export performs no target I/O. Parsed TensorRT build metadata was captured "
+                    "and validated during onboarding when present; original byte-for-byte target "
+                    ".build.json files are not embedded."
+                ),
             },
             "legacy_unverified_results": sum(bool(r.get("legacy_unverified")) for r in rows),
             "redaction": {
@@ -2090,11 +2114,16 @@ print("all bundle checksums verified")
         files["README.txt"] = (f"""Determinism Lab result bundle
 ================================
 
-Schema: determinism-lab/result-bundle/v1
+Schema: determinism-lab/result-bundle/v2
 Wire version: {metrics_wire.VERSION}
 
+Archive layout:
+  Every member is contained by the single top-level directory recorded as archive_root in
+  manifest.json. Run verification commands from inside that extracted directory.
+
 Verify after extracting:
-  Linux/macOS: sha256sum -c SHA256SUMS
+  Linux: sha256sum -c SHA256SUMS
+  macOS: shasum -a 256 -c SHA256SUMS
   Windows/Linux/macOS: python verify_checksums.py
 
 Qualification:
@@ -2125,6 +2154,12 @@ Sampling:
 Raw data:
   {raw_note}
 
+Engine provenance:
+  Export does not contact a measurement target. When onboarding-captured, validated TensorRT
+  build metadata is present in summary.json under each row's readiness.engine_identities model
+  entry. Per-run effective sidecars bind a load run to its engine path and SHA-256. Original
+  byte-for-byte device .build.json files are not included.
+
 Privacy:
   Structured address fields, IPv4 literals, and current registered aliases/addresses are
   redacted. Review free-form labels and errors before sharing outside the intended field team.
@@ -2139,7 +2174,7 @@ and dependency-lock snapshots are under catalog/.
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, data in sorted(files.items()):
-                info = zipfile.ZipInfo(name, time.localtime()[:6])
+                info = zipfile.ZipInfo(f"{archive_root}/{name}", time.localtime()[:6])
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = 0o600 << 16
                 archive.writestr(info, data)

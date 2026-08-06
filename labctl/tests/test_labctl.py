@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import base64
 import email.message
+import hashlib
 import io
 import json
 import os
@@ -15,12 +16,13 @@ import tarfile
 import tempfile
 import unittest
 import uuid
+import warnings
 import zipfile
 from unittest import mock
 
 import agent.sync_skills as sync_skills
 import tools.check_docs as check_docs
-from labctl.api import DashboardClient, _DashboardHTTPError
+from labctl.api import DashboardClient, _DashboardHTTPError, _result_bundle_layout
 from labctl.cli import main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
@@ -2048,14 +2050,45 @@ class DashboardClientTests(unittest.TestCase):
                     client.benchmark_graphics(host_id, enabled)
             post.assert_not_called()
 
+    @staticmethod
+    def bundle(entries):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            iterable = entries.items() if isinstance(entries, dict) else entries
+            for name, data in iterable:
+                archive.writestr(name, data)
+        return output.getvalue()
+
+    @classmethod
+    def valid_bundle(cls, schema, root=""):
+        manifest_value = {"schema": schema}
+        if root:
+            manifest_value["archive_root"] = root
+        files = {
+            "manifest.json": json.dumps(manifest_value).encode(),
+            "summary.json": b"[]\n",
+        }
+        files["SHA256SUMS"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+            for name, data in sorted(files.items())
+        ).encode()
+        prefix = f"{root}/" if root else ""
+        return cls.bundle({prefix + name: data for name, data in files.items()})
+
     def test_legacy_export_becomes_explicitly_unverified_bundle(self):
         with tempfile.TemporaryDirectory() as raw:
             destination = pathlib.Path(raw) / "bundle.zip"
             LegacyClient([{"p99": 3.0}]).export_bundle(destination)
-            with __import__("zipfile").ZipFile(destination) as archive:
-                manifest = json.loads(archive.read("manifest.json"))
+            with zipfile.ZipFile(destination) as archive:
+                roots = {pathlib.PurePosixPath(name).parts[0]
+                         for name in archive.namelist()}
+                self.assertEqual(len(roots), 1)
+                root = roots.pop()
+                manifest = json.loads(archive.read(f"{root}/manifest.json"))
+                self.assertEqual(manifest["schema"], "determinism-lab/result-bundle/v2")
+                self.assertEqual(manifest["archive_root"], root)
                 self.assertEqual(manifest["verification"], "legacy_unverified")
-                self.assertIn("SHA256SUMS", archive.namelist())
+                self.assertIn(f"{root}/SHA256SUMS", archive.namelist())
 
     def test_primary_session_token_meta_and_header(self):
         class Response:
@@ -2147,34 +2180,110 @@ class DashboardClientTests(unittest.TestCase):
                     client.benchmark_register(1, {}, label, 1, 2000)
             post.assert_not_called()
 
-    def test_bundle_verifier_rejects_missing_mismatch_and_path_traversal(self):
-        def bundle(files):
-            output = io.BytesIO()
-            with zipfile.ZipFile(output, "w") as archive:
-                for name, data in files.items():
-                    archive.writestr(name, data)
-            return output.getvalue()
+    def test_bundle_verifier_accepts_flat_v1_and_wrapped_v2(self):
+        v1 = self.valid_bundle("determinism-lab/result-bundle/v1")
+        DashboardClient._verify_bundle(v1)
+        with zipfile.ZipFile(io.BytesIO(v1)) as archive:
+            self.assertEqual(_result_bundle_layout(archive.infolist())[0], "")
 
+        root = "determinism-lab-result-bundle-20260806T120000Z"
+        v2 = self.valid_bundle(
+            "determinism-lab/result-bundle/v2",
+            root,
+        )
+        DashboardClient._verify_bundle(v2)
+        with zipfile.ZipFile(io.BytesIO(v2)) as archive:
+            resolved_root, members = _result_bundle_layout(archive.infolist())
+        self.assertEqual(resolved_root, root)
+        self.assertEqual(set(members), {"manifest.json", "summary.json", "SHA256SUMS"})
+
+    def test_bundle_verifier_rejects_missing_mismatch_and_path_traversal(self):
         manifest = b'{"schema":"determinism-lab/result-bundle/v1"}'
         with self.assertRaises(LabctlError):
-            DashboardClient._verify_bundle(bundle({"manifest.json": manifest}))
-        mismatch = bundle({
+            DashboardClient._verify_bundle(self.bundle({"manifest.json": manifest}))
+        mismatch = self.bundle({
             "manifest.json": manifest,
             "SHA256SUMS": b"0" * 64 + b"  manifest.json\n",
         })
         with self.assertRaisesRegex(LabctlError, "mismatch"):
             DashboardClient._verify_bundle(mismatch)
         traversal_payload = b"bad"
-        traversal = bundle({
+        traversal = self.bundle({
             "manifest.json": manifest,
             "../secret": traversal_payload,
             "SHA256SUMS": (
-                f"{__import__('hashlib').sha256(manifest).hexdigest()}  manifest.json\n"
-                f"{__import__('hashlib').sha256(traversal_payload).hexdigest()}  ../secret\n"
+                f"{hashlib.sha256(manifest).hexdigest()}  manifest.json\n"
+                f"{hashlib.sha256(traversal_payload).hexdigest()}  ../secret\n"
             ).encode(),
         })
         with self.assertRaisesRegex(LabctlError, "unsafe path"):
             DashboardClient._verify_bundle(traversal)
+
+        backslash = self.bundle({
+            "manifest.json": manifest,
+            "bad\\path": b"bad",
+            "SHA256SUMS": f"{hashlib.sha256(manifest).hexdigest()}  manifest.json\n".encode(),
+        })
+        with self.assertRaisesRegex(LabctlError, "unsafe path"):
+            DashboardClient._verify_bundle(backslash)
+
+    def test_bundle_verifier_rejects_duplicate_mixed_and_multi_root_layouts(self):
+        manifest = b'{"schema":"determinism-lab/result-bundle/v1"}'
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            duplicate = self.bundle([
+                ("manifest.json", manifest),
+                ("manifest.json", manifest),
+                ("SHA256SUMS", b""),
+            ])
+        with self.assertRaisesRegex(LabctlError, "duplicate paths"):
+            DashboardClient._verify_bundle(duplicate)
+
+        mixed = self.bundle({
+            "manifest.json": manifest,
+            "wrapped/manifest.json": manifest,
+            "SHA256SUMS": b"",
+        })
+        with self.assertRaisesRegex(LabctlError, "mixes flat and wrapped"):
+            DashboardClient._verify_bundle(mixed)
+
+        root = "determinism-lab-result-bundle-20260806T120000Z"
+        valid_v2 = {
+            f"{root}/manifest.json": json.dumps({
+                "schema": "determinism-lab/result-bundle/v2", "archive_root": root,
+            }).encode(),
+            f"{root}/SHA256SUMS": b"",
+        }
+        with self.assertRaisesRegex(LabctlError, "one top-level directory"):
+            DashboardClient._verify_bundle(self.bundle({**valid_v2, "outside.txt": b"bad"}))
+        with self.assertRaisesRegex(LabctlError, "one top-level directory"):
+            DashboardClient._verify_bundle(self.bundle({
+                **valid_v2, "another-root/summary.json": b"[]",
+            }))
+
+    def test_bundle_verifier_rejects_schema_layout_mismatches(self):
+        root = "determinism-lab-result-bundle-20260806T120000Z"
+        with self.assertRaisesRegex(LabctlError, "v1 must use the flat"):
+            DashboardClient._verify_bundle(self.valid_bundle(
+                "determinism-lab/result-bundle/v1", root
+            ))
+        with self.assertRaisesRegex(LabctlError, "v2 must use exactly one"):
+            DashboardClient._verify_bundle(self.valid_bundle(
+                "determinism-lab/result-bundle/v2"
+            ))
+        wrong_manifest = json.dumps({
+            "schema": "determinism-lab/result-bundle/v2",
+            "archive_root": "different-bundle-root",
+        }).encode()
+        wrong_sums = (
+            f"{hashlib.sha256(wrong_manifest).hexdigest()}  manifest.json\n"
+        ).encode()
+        wrong_declared_root = self.bundle({
+            f"{root}/manifest.json": wrong_manifest,
+            f"{root}/SHA256SUMS": wrong_sums,
+        })
+        with self.assertRaisesRegex(LabctlError, "archive_root"):
+            DashboardClient._verify_bundle(wrong_declared_root)
 
     def test_invalid_download_does_not_replace_existing_bundle(self):
         class BrokenClient(DashboardClient):

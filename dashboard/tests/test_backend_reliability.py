@@ -5,6 +5,7 @@ import base64
 import contextlib
 import copy
 import csv
+import hashlib
 import io
 import json
 import pathlib
@@ -37,6 +38,24 @@ from labctl.registry import RegistryFileLock  # noqa: E402
 
 def valid_record(frame=1):
     return (frame, 1_000_000, 1_100_000, 1_150_000, 1_250_000, 200_000, 0, 1_050_000)
+
+
+def wrapped_bundle_members(archive):
+    """Return the v2 archive root and its root-relative member names."""
+    physical = archive.namelist()
+    roots = {pathlib.PurePosixPath(name).parts[0] for name in physical}
+    if len(roots) != 1:
+        raise AssertionError(f"bundle does not have exactly one root: {roots!r}")
+    root = roots.pop()
+    logical = {
+        pathlib.PurePosixPath(*pathlib.PurePosixPath(name).parts[1:]).as_posix()
+        for name in physical
+    }
+    return root, logical
+
+
+def read_bundle_member(archive, root, name):
+    return archive.read(f"{root}/{name}")
 
 
 def qualified_row(source="sim", samples=2000, load=False):
@@ -74,7 +93,16 @@ def qualified_row(source="sim", samples=2000, load=False):
                 "single_process": binary_sha, "distributed": "f" * 64,
             },
             "engine_identities": {
-                "DA3-BASE": {"path": engine_path, "engine_sha256": engine_sha},
+                "DA3-BASE": {
+                    "path": engine_path,
+                    "engine_sha256": engine_sha,
+                    "build": {
+                        "engine_sha256": engine_sha,
+                        "dependency_lock_sha256": hashlib.sha256(
+                            (REPO_ROOT / "catalog" / "dependency-lock.json").read_bytes()
+                        ).hexdigest(),
+                    },
+                },
             },
         },
         "clocks": {
@@ -636,42 +664,89 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         lab.results.append(dirty_row)
         payload = lab.result_bundle()
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            names = set(archive.namelist())
+            root, names = wrapped_bundle_members(archive)
             self.assertTrue({"manifest.json", "summary.json", "summary.csv",
                              "metric_schema.json", "catalog/catalog.json",
                              "catalog/dependency-lock.json", "README.txt",
                              "verify_checksums.py", "SHA256SUMS"}.issubset(names))
-            self.assertEqual(json.loads(archive.read("manifest.json"))["schema"],
-                             "determinism-lab/result-bundle/v1")
-            summary = json.loads(archive.read("summary.json"))
+            manifest = json.loads(read_bundle_member(archive, root, "manifest.json"))
+            self.assertEqual(manifest["schema"], "determinism-lab/result-bundle/v2")
+            self.assertEqual(manifest["archive_root"], root)
+            summary = json.loads(read_bundle_member(archive, root, "summary.json"))
             dirty = next(row for row in summary if row["label"] == "dirty deployment")
             self.assertEqual(dirty["qualification"], "experimental")
             self.assertTrue(any("Git state" in reason
                                 for reason in dirty["qualification_reasons"]))
-            self.assertEqual(json.loads(archive.read("manifest.json"))[
-                "qualification_policy_version"], bench.QUALIFICATION_POLICY_VERSION)
+            self.assertEqual(manifest["qualification_policy_version"],
+                             bench.QUALIFICATION_POLICY_VERSION)
             self.assertIn("metric_qualifications", dirty)
             self.assertEqual(dirty["metric_qualifications"]["critical_compute"]["status"],
                              "experimental")
-            csv_text = archive.read("summary.csv").decode()
+            csv_text = read_bundle_member(archive, root, "summary.csv").decode()
             self.assertIn("compute_qualification", csv_text.splitlines()[0])
             self.assertIn("transport_qualification_reasons", csv_text.splitlines()[0])
             self.assertIn("ai_admission_drop_pct", csv_text.splitlines()[0])
-            schema = json.loads(archive.read("metric_schema.json"))
+            schema = json.loads(read_bundle_member(archive, root, "metric_schema.json"))
             self.assertIn("ai_admission_drops", schema["quality_fields"])
-            readme = archive.read("README.txt").decode()
+            readme = read_bundle_member(archive, root, "README.txt").decode()
             self.assertIn("always an experimental cross-clock", readme)
             self.assertIn("2000 samples", readme)
+            self.assertIn("Original\n  byte-for-byte device .build.json files", readme)
+            lock_bytes = read_bundle_member(archive, root, "catalog/dependency-lock.json")
+            expected_lock = (REPO_ROOT / "catalog" / "dependency-lock.json").read_bytes()
+            self.assertEqual(lock_bytes, expected_lock)
+            lock_sha = hashlib.sha256(lock_bytes).hexdigest()
+            self.assertEqual(manifest["catalog_snapshot_sha256"][
+                "catalog/dependency-lock.json"], lock_sha)
+            self.assertEqual(dirty["readiness"]["engine_identities"]["DA3-BASE"]["build"][
+                "dependency_lock_sha256"], lock_sha)
+            engine_metadata = manifest["engine_build_metadata"]
+            self.assertFalse(engine_metadata["original_device_files_included"])
+            self.assertTrue(engine_metadata["validated_onboarding_snapshots_included"])
+            self.assertIn("readiness.engine_identities", engine_metadata["snapshot_location"])
+            self.assertIn("no target I/O", engine_metadata["note"])
             for name in ("summary.json", "summary.csv"):
-                text = archive.read(name).decode()
+                text = read_bundle_member(archive, root, name).decode()
                 self.assertNotIn("secret-host", text)
                 self.assertNotIn("10.22.33.44", text)
                 self.assertIn("[redacted-", text)
-            sums = archive.read("SHA256SUMS").decode().splitlines()
+            sums = read_bundle_member(archive, root, "SHA256SUMS").decode().splitlines()
             self.assertTrue(any(line.endswith("  summary.json") for line in sums))
+            self.assertFalse(any(f"  {root}/" in line for line in sums))
             for line in sums:
                 digest, name = line.split("  ", 1)
-                self.assertEqual(digest, __import__("hashlib").sha256(archive.read(name)).hexdigest())
+                self.assertEqual(
+                    digest, hashlib.sha256(read_bundle_member(archive, root, name)).hexdigest()
+                )
+
+    def test_bundle_truthfully_reports_absent_onboarding_engine_snapshots(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        lab.results.append({"host_id": 1, "device_uuid": "device", "host_name": "Box",
+                            "label": "legacy", "config": {}, "spans": {}})
+        with zipfile.ZipFile(io.BytesIO(lab.result_bundle())) as archive:
+            root, _ = wrapped_bundle_members(archive)
+            manifest = json.loads(read_bundle_member(archive, root, "manifest.json"))
+        metadata = manifest["engine_build_metadata"]
+        self.assertFalse(metadata["original_device_files_included"])
+        self.assertFalse(metadata["validated_onboarding_snapshots_included"])
+
+    def test_bundle_extracts_into_one_directory_and_portable_verifier_runs(self):
+        store = pathlib.Path(tempfile.mkdtemp())
+        lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
+        with tempfile.TemporaryDirectory() as raw:
+            destination = pathlib.Path(raw)
+            with zipfile.ZipFile(io.BytesIO(lab.result_bundle())) as archive:
+                archive.extractall(destination)
+            children = list(destination.iterdir())
+            self.assertEqual(len(children), 1)
+            self.assertTrue(children[0].is_dir())
+            completed = subprocess.run(
+                [sys.executable, str(children[0] / "verify_checksums.py")],
+                cwd=children[0], capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("all bundle checksums verified", completed.stdout)
 
     def test_bundle_members_share_one_atomic_result_snapshot(self):
         """A clear/append racing ZIP construction cannot mix result generations."""
@@ -700,9 +775,12 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         with mock.patch.object(lab, "csv", side_effect=race_after_snapshot):
             payload = lab.result_bundle()
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            summary = json.loads(archive.read("summary.json"))
-            csv_rows = list(csv.DictReader(io.StringIO(archive.read("summary.csv").decode())))
-            manifest = json.loads(archive.read("manifest.json"))
+            root, _ = wrapped_bundle_members(archive)
+            summary = json.loads(read_bundle_member(archive, root, "summary.json"))
+            csv_rows = list(csv.DictReader(io.StringIO(
+                read_bundle_member(archive, root, "summary.csv").decode()
+            )))
+            manifest = json.loads(read_bundle_member(archive, root, "manifest.json"))
         self.assertEqual([row["label"] for row in summary], ["point-0", "point-1"])
         self.assertEqual([row["label"] for row in csv_rows], ["point-0", "point-1"])
         self.assertEqual(manifest["result_count"], 2)
@@ -786,7 +864,8 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         self.assertEqual(parsed["label"], "'=1+1")
         self.assertEqual(parsed["cfg_note"], "'  +cmd")
         with zipfile.ZipFile(io.BytesIO(lab.result_bundle())) as archive:
-            summary = json.loads(archive.read("summary.json"))
+            root, _ = wrapped_bundle_members(archive)
+            summary = json.loads(read_bundle_member(archive, root, "summary.json"))
         self.assertEqual(summary[0]["label"], "=1+1")
         self.assertEqual(summary[0]["host_name"], "@field-box")
 

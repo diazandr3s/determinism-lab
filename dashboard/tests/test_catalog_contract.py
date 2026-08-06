@@ -319,6 +319,11 @@ class CatalogContractTest(unittest.TestCase):
             self.assertNotRegex(script, r"git clone(?:\s+--depth\s+1)?\s+https?://")
             self.assertNotIn("resolve/main", script)
 
+    def test_dependency_lock_raw_accessor_preserves_validated_file_bytes(self):
+        raw = DEPENDENCY_LOCK.read_bytes()
+        self.assertEqual(descriptor_catalog.dependency_lock_bytes(), raw)
+        self.assertEqual(descriptor_catalog.dependency_lock(), json.loads(raw))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

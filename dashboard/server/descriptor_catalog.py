@@ -555,8 +555,28 @@ def canonical_catalog():
 
 
 @lru_cache(maxsize=1)
+def _dependency_lock_artifact():
+    """Return one validated parsed/raw snapshot of the immutable dependency lock.
+
+    Engine build metadata hashes the repository file's exact bytes.  Consumers that need a
+    shareable provenance artifact must therefore use the bytes from the same read that was
+    validated, rather than serializing the parsed object into a different byte representation.
+    """
+    raw = DEPENDENCY_LOCK_PATH.read_bytes()
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"dependency-lock.json is not valid UTF-8 JSON: {exc}") from exc
+    return validate_dependency_lock(value), raw
+
+
 def dependency_lock():
-    return validate_dependency_lock(_read_object(DEPENDENCY_LOCK_PATH))
+    return _dependency_lock_artifact()[0]
+
+
+def dependency_lock_bytes():
+    """Return the validated dependency lock without changing its byte identity."""
+    return _dependency_lock_artifact()[1]
 
 
 def load_artifacts():

@@ -292,10 +292,16 @@ Use at least three repeats for a determinism claim and compare the same statisti
 rows. The UI's one-repeat default is convenient for a quick live demo, but it only describes that
 run's within-run distribution and should be labeled exploratory.
 
-A shareable result bundle contains manifest, JSON and CSV summaries, schema snapshot, available raw
-records, and SHA-256 checksums. Network addresses and SSH aliases are excluded. If an old dashboard
-cannot produce an effective-manifest bundle, `labctl` creates a wrapper marked
-`legacy_unverified`; it is retained for history but is not comparison-grade evidence.
+A shareable result-bundle v2 ZIP extracts into one timestamped top-level directory and contains a
+manifest, JSON and CSV summaries, schema snapshot, available raw records, and SHA-256 checksums.
+The dependency-lock snapshot preserves the repository file's exact bytes, so its digest can be
+matched directly to engine build provenance. Parsed, validated engine metadata captured during
+onboarding is retained in each row's readiness snapshot; per-run sidecars bind that evidence to an
+engine path and SHA-256. Export performs no target read and does not claim to include the original
+byte-for-byte device `.build.json` files. Network addresses and SSH aliases are excluded. `labctl`
+continues to validate existing flat v1 bundles. If an old dashboard cannot produce an
+effective-manifest bundle, `labctl` creates a wrapped bundle marked `legacy_unverified`; it is
+retained for history but is not comparison-grade evidence.
 
 ## Architecture
 

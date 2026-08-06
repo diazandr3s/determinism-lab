@@ -95,9 +95,13 @@ sensor-readout duration (`tm - t0`) is the comparison-grade physical-source metr
 7. Fixed-sample benchmark capture uses effective FPS to derive its deadline, snapshots both role
    files after settle, and preserves the AI cumulative admission-counter interval alongside its
    accepted latency samples.
-8. A result bundle snapshots summaries, manifest/schema/provenance, raw records when available,
-   embedded readiness evidence, and checksums. On-demand target logs are diagnostic input and are
-   not included in a shareable result bundle.
+8. A result-bundle v2 ZIP wraps summaries, manifest/schema/provenance, raw records when available,
+   embedded readiness evidence, and checksums in one top-level directory. Its dependency-lock
+   member retains the repository file's exact byte identity. Parsed engine-build metadata in the
+   readiness snapshot was captured and validated during onboarding; export performs no target I/O
+   and does not embed the original device `.build.json` byte streams. On-demand target logs are
+   diagnostic input and are not included in a shareable result bundle. The client verifier retains
+   read compatibility with the earlier flat v1 layout.
 
 Requested/effective mismatches fail before a row is accepted. Missing metadata is invalid rather
 than converted to zero or an unsigned sentinel.

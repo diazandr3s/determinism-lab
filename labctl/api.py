@@ -26,6 +26,64 @@ from .request_schema import (
 
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_RESULT_BUNDLE_V1 = "determinism-lab/result-bundle/v1"
+_RESULT_BUNDLE_V2 = "determinism-lab/result-bundle/v2"
+
+
+def _result_bundle_layout(
+    infos: list[zipfile.ZipInfo],
+) -> tuple[str, dict[str, str]]:
+    """Validate member paths and map logical bundle names to physical ZIP names.
+
+    The empty returned root identifies the legacy flat v1 layout. A non-empty root identifies a
+    candidate wrapped v2 layout; callers still validate the manifest schema against that layout.
+    Keeping this resolver independent from checksum verification lets read-only bundle analysis
+    use exactly the same path and layout contract as downloads.
+    """
+    if not infos or len(infos) > 100_000:
+        raise LabctlError("result bundle has an invalid entry count")
+    names = [info.filename for info in infos]
+    if len(names) != len(set(names)):
+        raise LabctlError("result bundle contains duplicate paths")
+    for info in infos:
+        path = pathlib.PurePosixPath(info.filename)
+        if (not info.filename or "\\" in info.filename or path.is_absolute()
+                or ".." in path.parts or info.is_dir()
+                or path.as_posix() != info.filename):
+            raise LabctlError(f"result bundle contains unsafe path {info.filename!r}")
+
+    if "manifest.json" in names:
+        if any(
+            len(pathlib.PurePosixPath(name).parts) == 2
+            and pathlib.PurePosixPath(name).parts[1] == "manifest.json"
+            for name in names
+        ):
+            raise LabctlError("result bundle mixes flat and wrapped archive layouts")
+        return "", {name: name for name in names}
+
+    manifest_candidates = [
+        info.filename for info in infos
+        if len(pathlib.PurePosixPath(info.filename).parts) == 2
+        and pathlib.PurePosixPath(info.filename).parts[1] == "manifest.json"
+    ]
+    if len(manifest_candidates) != 1:
+        raise LabctlError(
+            "result bundle must contain one manifest at the archive root or "
+            "inside one top-level directory"
+        )
+    archive_root = pathlib.PurePosixPath(manifest_candidates[0]).parts[0]
+    logical_names = {}
+    for name in names:
+        parts = pathlib.PurePosixPath(name).parts
+        if len(parts) < 2 or parts[0] != archive_root:
+            raise LabctlError(
+                "result bundle v2 members do not share one top-level directory"
+            )
+        logical = pathlib.PurePosixPath(*parts[1:]).as_posix()
+        if logical in logical_names:
+            raise LabctlError("result bundle contains duplicate logical paths")
+        logical_names[logical] = name
+    return archive_root, logical_names
 
 
 class _DashboardHTTPError(LabctlError):
@@ -203,43 +261,55 @@ class DashboardClient:
         try:
             with zipfile.ZipFile(io.BytesIO(body)) as archive:
                 infos = archive.infolist()
-                if not infos or len(infos) > 100_000:
-                    raise LabctlError("result bundle has an invalid entry count")
-                names = [info.filename for info in infos]
-                if len(names) != len(set(names)):
-                    raise LabctlError("result bundle contains duplicate paths")
-                for info in infos:
-                    path = pathlib.PurePosixPath(info.filename)
-                    if (not info.filename or "\\" in info.filename or path.is_absolute()
-                            or ".." in path.parts):
-                        raise LabctlError(f"result bundle contains unsafe path {info.filename!r}")
+                # v1 bundles were flat at the ZIP root. v2 wraps every file in exactly one
+                # directory so extraction cannot scatter files into the caller's working tree.
+                # Resolve physical ZIP names to logical bundle-root-relative names before
+                # interpreting either schema; never guess around a mixed or multi-root layout.
+                archive_root, logical_names = _result_bundle_layout(infos)
+                manifest_name = logical_names["manifest.json"]
+
                 required = {"manifest.json", "SHA256SUMS"}
-                missing = sorted(required - set(names))
+                missing = sorted(required - set(logical_names))
                 if missing:
                     raise LabctlError("result bundle is missing " + ", ".join(missing))
                 corrupt = archive.testzip()
                 if corrupt:
                     raise LabctlError(f"result bundle has corrupt ZIP data in {corrupt}")
                 try:
-                    manifest = json.loads(archive.read("manifest.json"))
+                    manifest = json.loads(archive.read(manifest_name))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise LabctlError(f"result bundle manifest is invalid: {exc}") from exc
-                if not isinstance(manifest, dict) or manifest.get("schema") != (
-                    "determinism-lab/result-bundle/v1"
-                ):
+                schema = manifest.get("schema") if isinstance(manifest, dict) else None
+                if schema not in {_RESULT_BUNDLE_V1, _RESULT_BUNDLE_V2}:
                     raise LabctlError("result bundle manifest schema is unsupported")
+                if schema == _RESULT_BUNDLE_V1 and archive_root:
+                    raise LabctlError("result bundle v1 must use the flat archive layout")
+                if schema == _RESULT_BUNDLE_V2 and not archive_root:
+                    raise LabctlError(
+                        "result bundle v2 must use exactly one top-level directory"
+                    )
+                if schema == _RESULT_BUNDLE_V2 and manifest.get("archive_root") != archive_root:
+                    raise LabctlError(
+                        "result bundle v2 archive_root does not match its top-level directory"
+                    )
                 try:
-                    checksum_lines = archive.read("SHA256SUMS").decode("utf-8").splitlines()
+                    checksum_lines = archive.read(
+                        logical_names["SHA256SUMS"]
+                    ).decode("utf-8").splitlines()
                 except UnicodeDecodeError as exc:
                     raise LabctlError("result bundle SHA256SUMS is not UTF-8") from exc
                 declared: dict[str, str] = {}
                 for line in checksum_lines:
                     digest, separator, name = line.partition("  ")
+                    checksum_path = pathlib.PurePosixPath(name)
                     if (not separator or not _SHA256_RE.fullmatch(digest)
-                            or name not in names or name == "SHA256SUMS" or name in declared):
+                            or not name or "\\" in name or checksum_path.is_absolute()
+                            or ".." in checksum_path.parts or checksum_path.as_posix() != name
+                            or name not in logical_names or name == "SHA256SUMS"
+                            or name in declared):
                         raise LabctlError(f"result bundle has invalid checksum line {line!r}")
                     declared[name] = digest
-                expected_names = set(names) - {"SHA256SUMS"}
+                expected_names = set(logical_names) - {"SHA256SUMS"}
                 if set(declared) != expected_names:
                     absent = sorted(expected_names - set(declared))
                     raise LabctlError(
@@ -247,7 +317,7 @@ class DashboardClient:
                         + (": " + ", ".join(absent[:5]) if absent else "")
                     )
                 for name, expected in declared.items():
-                    actual = hashlib.sha256(archive.read(name)).hexdigest()
+                    actual = hashlib.sha256(archive.read(logical_names[name])).hexdigest()
                     if actual != expected:
                         raise LabctlError(
                             f"result bundle checksum mismatch for {name}: "
@@ -316,11 +386,17 @@ class DashboardClient:
         except json.JSONDecodeError as exc:
             raise LabctlError("legacy benchmark export was not valid JSON") from exc
         summary = (json.dumps(results, indent=2, sort_keys=True) + "\n").encode()
+        exported_at = datetime.now(timezone.utc)
+        archive_root = (
+            "determinism-lab-result-bundle-" + exported_at.strftime("%Y%m%dT%H%M%SZ-")
+            + hashlib.sha256(summary).hexdigest()[:12]
+        )
         manifest = (json.dumps({
-            "schema": "determinism-lab/result-bundle/v1",
+            "schema": _RESULT_BUNDLE_V2,
+            "archive_root": archive_root,
             "verification": "legacy_unverified",
             "reason": "dashboard did not expose an effective-manifest bundle",
-            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "exported_at": exported_at.isoformat(),
             "host_id": host_id,
         }, indent=2, sort_keys=True) + "\n").encode()
         sums = (
@@ -329,7 +405,7 @@ class DashboardClient:
         ).encode()
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("manifest.json", manifest)
-            archive.writestr("summary.json", summary)
-            archive.writestr("SHA256SUMS", sums)
+            archive.writestr(f"{archive_root}/manifest.json", manifest)
+            archive.writestr(f"{archive_root}/summary.json", summary)
+            archive.writestr(f"{archive_root}/SHA256SUMS", sums)
         return self._write_verified_bundle(destination, output.getvalue())

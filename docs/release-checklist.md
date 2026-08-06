@@ -21,8 +21,9 @@ Record the completed, device-identifying attestation privately using
 - [ ] Requested/effective mismatch, invalid records, K1/K3 activation failure, and unlocked clocks
       fail visibly in negative tests.
 - [ ] A clean Windows/macOS/Linux controller onboards a fresh target using only documented inputs.
-- [ ] A result bundle validates checksums, contains provenance/schema/raw evidence, and excludes
-      addresses and SSH aliases.
+- [ ] A result-bundle v2 ZIP extracts into exactly one top-level directory, validates every
+      checksum, preserves the dependency lock byte-for-byte, contains provenance/schema/raw
+      evidence, and excludes addresses and SSH aliases; the client also verifies a flat v1 fixture.
 - [ ] Determinism comparison points use at least three repeats, default 2,000-sample fixed-N
       capture, and one changed independent variable; reduced sample demos are labeled exploratory.
 - [ ] No standalone deploy/build/smoke command left registered readiness pointing to a stale

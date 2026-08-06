@@ -31,6 +31,8 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 - Native Windows path/subprocess portability and browser runtime CDN dependency.
 - Stale agent deployment sequence, service names, UI button names, and documentation references.
 - Fail-open USB node discovery and stale standalone lifecycle identities used by later smoke runs.
+- Fresh-target application builds now keep their writable build mount outside the read-only
+  source mount, avoiding an OCI mountpoint failure before the first build tree exists.
 
 ## 0.1.0 - 2026-08-06
 

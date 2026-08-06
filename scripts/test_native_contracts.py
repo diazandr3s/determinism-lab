@@ -970,6 +970,8 @@ def test_static_fail_closed_contracts() -> None:
     require('f"CUDA_ARCH={shlex.quote(cuda_arch)}' in workflow
             and '-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH' in app_builder
             and '--gpus all --runtime=nvidia -e CUDA_VISIBLE_DEVICES=0' in app_builder
+            and '-v "$root:/work:ro" -v "$candidate:/build" -w /build' in app_builder
+            and '$candidate:/work/build' not in app_builder
             and 'platform was not recognised safely' in workflow,
             "labctl build does not apply or fail closed on the resolved GPU architecture")
 

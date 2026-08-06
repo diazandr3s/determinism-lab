@@ -117,11 +117,13 @@ APPROVE_UNMARKED_TAKEOVER="$APPROVE_UNMARKED_TAKEOVER" \
 candidate_name=${candidate##*/}
 cmake_hololink=OFF
 [ "$HAVE_HOLOLINK" = 1 ] && cmake_hololink=ON
+# Keep the writable build mount outside the read-only source mount. On a fresh deployment
+# /work/build does not exist, and runc cannot create that nested mountpoint through /work:ro.
 docker run --rm --gpus all --runtime=nvidia -e CUDA_VISIBLE_DEVICES=0 \
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
-  -v "$root:/work:ro" -v "$candidate:/work/build" -w /work/build \
+  -v "$root:/work:ro" -v "$candidate:/build" -w /build \
   "$IMAGE_ID" sh -lc \
-  "cmake -S /work/src -B /work/build -DHAVE_HOLOLINK=$cmake_hololink -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH && cmake --build /work/build -j $JOBS"
+  "cmake -S /work/src -B /build -DHAVE_HOLOLINK=$cmake_hololink -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH && cmake --build /build -j $JOBS"
 
 # A build container receives reviewed source read-only. Recheck it anyway before publication so
 # mount/runtime surprises cannot silently relabel a binary with an earlier source identity.

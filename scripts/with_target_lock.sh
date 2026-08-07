@@ -61,7 +61,10 @@ flock -w "$lock_timeout" 9 || {
 }
 printf 'pid=%s command=%s\n' "$$" "${1##*/}" >&9
 export DETERMINISM_LIFECYCLE_LOCK_FD=9
-"$@" &
+# Bash redirects stdin from /dev/null for an asynchronous command when job control is off unless
+# the command has an explicit stdin redirection.  Custom-app configs are streamed over SSH, so
+# preserving fd 0 here is part of the lock adapter's contract, not an implementation detail.
+"$@" <&0 &
 child_pid=$!
 forward_signal() {
   kill -TERM "$child_pid" 2>/dev/null || true

@@ -541,6 +541,41 @@ class CustomAppContractTests(unittest.TestCase):
         self.assertFalse((self.root / "cleanup-launched").exists())
         self.assertFalse(incoming.exists())
 
+    def test_target_lock_explicitly_preserves_streamed_stdin_for_background_child(self):
+        script = ROOT / "scripts/with_target_lock.sh"
+        source = script.read_text(encoding="utf-8")
+        self.assertIn('"$@" <&0 &', source)
+        if os.name == "nt" or not pathlib.Path("/proc/self/fd").is_dir():
+            self.skipTest("target lock runtime contract requires Linux /proc")
+        if shutil.which("bash") is None or shutil.which("flock") is None:
+            self.skipTest("target lock runtime contract requires bash and flock")
+        probe = subprocess.run(
+            ["stat", "-c", "%a", str(self.root)],
+            check=False, capture_output=True, text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("target lock runtime contract requires GNU stat")
+
+        home = self.root / "target-home"
+        target = home / "determinism-lab"
+        target.mkdir(parents=True)
+        home.chmod(0o755)
+        target.chmod(0o755)
+        captured = self.root / "captured-config"
+        payload = b"exact streamed config bytes\n"
+        result = subprocess.run(
+            [
+                "bash", str(script), "bash", "-c", 'cat > "$1"', "fixture",
+                str(captured),
+            ],
+            input=payload,
+            check=False,
+            capture_output=True,
+            env={**os.environ, "HOME": str(home)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(captured.read_bytes(), payload)
+
     def test_dirty_target_identity_is_not_approvable(self):
         with self.assertRaisesRegex(ValidationError, "clean and committed"):
             self.bind(source_dirty=True)

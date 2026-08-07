@@ -96,8 +96,13 @@ the config from post-patch bytes and imply those bytes were reviewed.
 ## 6. Use the shared runtime
 
 Implement only the confirmed endpoints with `src/common/host_span.hpp` for C++ or
-`labctl.host_span` for Python. Do not copy or invent a wire format. Preserve entity/tensor ownership,
-sample IDs, scheduling, and the application's natural completion semantics.
+`labctl.host_span` for Python. For a separate C++ repository, use the exact reviewed Determinism
+Lab checkout as a pinned, read-only include dependency and record its commit plus header SHA-256;
+do not retype or modify the ABI. A native Python wrapper exposes the deployed
+`$HOME/determinism-lab` root on `PYTHONPATH`; a managed wrapper mounts the deployed `labctl`
+package read-only and sets container `PYTHONPATH`, as the checked-in example does. Do not install
+an unpinned replacement package. Preserve entity/tensor ownership, sample IDs, scheduling, and the
+application's natural completion semantics.
 
 Consume the runner's `DETERMINISM_LAB_HOST_SPAN_PATH`,
 `DETERMINISM_LAB_HOST_SPAN_MAX_RECORDS`, `DETERMINISM_LAB_HOST_SPAN_IDS`,

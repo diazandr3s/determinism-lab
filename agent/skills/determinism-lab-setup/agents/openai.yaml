@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rebuild Lab Apps"
+  short_description: "Deploy and rebuild a registered target"
+  default_prompt: "Use $determinism-lab-setup to inspect, deploy, and rebuild both reference applications on this already registered target, with preview before every supported mutation."

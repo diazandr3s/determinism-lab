@@ -1,0 +1,4 @@
+interface:
+  display_name: "Build DA3 Engines"
+  short_description: "Build and verify pinned target AI engines"
+  default_prompt: "Use $determinism-lab-build-engines to inspect and build the approved DA3 engines for this registered target, preserving exact provenance and approval boundaries."

@@ -10,6 +10,7 @@ skill. Use Python 3.11–3.14 as described in the repository README.
 |---|---|---|
 | Prepare a controller | `determinism-lab-start-here` | Controller doctor passes; loopback UI is ready and supervised |
 | Add or refresh a target | `determinism-lab-onboard` | Immutable device identity and component readiness report |
+| Assess an unfamiliar platform | `determinism-lab-platform-profile` | Bounded owner review packet and explicit experimental path; no inferred profile |
 | Retry deployment/build | `determinism-lab-setup` | Current checksummed deployment and both application identities |
 | Retry AI engines | `determinism-lab-build-engines` | SMALL/BASE provenance matches image and target |
 | Retry smoke | `determinism-lab-smoke-test` | Exact critical and valid DA3-BASE evidence in both topologies |
@@ -17,8 +18,9 @@ skill. Use Python 3.11–3.14 as described in the repository README.
 | Add a user app | `determinism-lab-instrument-app` | Reviewed host-span semantics, approval-bound finite target artifact, and observe-only dashboard report |
 | Diagnose a failure | `determinism-lab-troubleshoot` | First failing layer identified with evidence preserved |
 
-The normal reference-app path uses `start-here`, `onboard`, and `benchmark`. Setup, engine, and
-smoke skills are focused recovery entry points. A custom app uses the instrumentation skill and
+The normal reference-app path uses `start-here`, `onboard`, and `benchmark`; an unrecognized
+target inserts `platform-profile` before applied onboarding. Setup, engine, and smoke skills are
+focused recovery entry points. A custom app uses the instrumentation skill and
 typed `labctl custom-app run` path for an app the owner has already built and committed in an
 eligible, clean target Git workspace. Phase 1 is synthetic-only; it does not enter the reference
 physical-source, benchmark, or export flow without separately reviewed adapters.
@@ -41,9 +43,12 @@ rather than requiring those details in the initial prompt. Physical custom launc
 until a reviewed adapter can produce and validate source-open receipts; reference applications
 continue to support HSB/V4L2.
 
-When target preflight reports `unknown`, the agent may inventory facts but must stop if no reviewed
-platform profile matches. It asks the platform owner for reviewed GPU mode/target, Hololink, and
-CUDA-architecture build values and never infers or copies them from another x86 device.
+When target preflight reports `unknown`, the agent routes to `determinism-lab-platform-profile`.
+It inventories bounded facts and asks the platform owner for reviewed GPU mode/target, Hololink,
+and CUDA-architecture build values; it never infers or copies them from another x86 device. With
+those values, it may preview explicit unlocked experimental onboarding. A reusable qualified
+catalog profile still requires private hardware evidence, a stable recognition rule, reviewed
+clock targets, CI, and maintainer approval.
 
 Every command supporting `--apply` is first run without it. Network use, target downloads, sudo or
 service changes, managed-root takeover, image replacement, legacy workload takeover, legacy
@@ -78,6 +83,14 @@ Onboard a target:
 ```text
 Onboard my T7000 at field@192.0.2.20 as "Demo T7000" using V4L2.
 Inspect it first and ask for any approval you need.
+```
+
+Assess an unfamiliar x86 target:
+
+```text
+Assess and set up the NVIDIA x86 target field@192.0.2.20 as "Lab x86".
+Discover facts first. Do not infer platform build or clock values; prepare the questions
+the platform owner must answer and keep it experimental until qualified.
 ```
 
 Qualify a source:

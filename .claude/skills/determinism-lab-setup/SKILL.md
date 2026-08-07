@@ -1,6 +1,6 @@
 ---
 name: determinism-lab-setup
-description: Deploy the complete repository build inputs and rebuild both Holoscan application topologies on a registered target.
+description: Re-deploy repository inputs or rebuild both reference Holoscan topologies on an already registered target; for a fresh/new device use determinism-lab-onboard instead.
 ---
 
 # Canonical skill adapter

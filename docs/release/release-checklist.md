@@ -9,10 +9,14 @@ in [limited-field-pilot.md](../limited-field-pilot.md).
 - [ ] Controller CI passes on Windows, macOS, and Linux for Python 3.11 through 3.14.
 - [ ] All dashboard Python/JavaScript tests run under one documented runner without import exits.
 - [ ] Skill adapter, catalog, link/reference, wire, syntax, and offline-asset checks pass.
-- [ ] The custom-app skill is forward-tested from the short “add my Holoscan app” prompt and
-      produces a bounded inventory, owner-confirmed v1 plan, a separate branch/worktree for every
-      edited repository, and a no-overwrite run config plus exact `config_sha256` from validated
-      pre-patch bytes before any edit.
+- [x] A clean-context agent given only the short “add my Holoscan app” prompt selected the
+      instrumentation skill, passed controller checks, produced the bounded inventory and exact
+      unconfirmed endpoint/clock/correlation/producer/outcome proposal, asked one grouped semantic
+      confirmation, and stopped without editing or contacting a target.
+- [x] The approved continuation is separately proven by validators, isolated-branch/worktree
+      implementation, no-overwrite run config plus exact `config_sha256` from validated pre-patch
+      bytes, and the real T7000 fixture route below. Every edited repository still requires its own
+      branch/worktree; a different app's endpoint semantics always require its owner's confirmation.
 - [ ] C++ `src/common/host_span.hpp` and Python `labctl.host_span` pass cross-language ABI,
       incomplete/truncated/CRC/duplicate/cardinality/outcome, single-producer, and no-overwrite
       tests; the finite runner binds plan/config/executable/device/artifact plus Git revision,
@@ -49,13 +53,16 @@ in [limited-field-pilot.md](../limited-field-pilot.md).
       catalog commit/diff, approved plan, `config_sha256`, and response-verified artifact/sidecar
       SHA-256 values. Network/hardware identifiers are redacted; the logical lab device UUID
       remains as required provenance.
-- [ ] **PENDING until the release owner runs it:** T7000 prepares the checked-in plan for
-      `host-span-holoscan-example`, uses an owner-managed Git checkout and
-      `examples/host-span-holoscan-python/run-in-container.sh`, completes custom-app dry-run/exact
-      apply with `runtime_kind: "managed-hololink-container"` and the exact readiness image ID,
-      publishes a finite artifact plus response hashes, and renders `example_source_to_sink` after
-      dashboard restart/hard reload. Record this only as a real Holoscan path diagnostic, never a
-      performance benchmark; report A/B, physical-source, benchmark, and export gates separately.
+- [x] **Limited-pilot release-owner route, candidate `4b109e7`:** T7000 prepared the checked-in
+      `host-span-holoscan-example` plan, used an owner-managed clean Git checkout and
+      `examples/host-span-holoscan-python/run-in-container.sh`, completed exact-preview/apply with
+      `runtime_kind: "managed-hololink-container"` and the readiness image ID, and published a
+      final 300-record artifact with zero invalid/dropped records plus response-verified hashes.
+      Dashboard restart exposed the exact catalog application and SSE collector metric; timeout
+      cleanup left no temporary config, runtime directory, or container. Automated browser
+      contracts passed, while an actual native graphical browser confirmation remains with the
+      deferred Windows/pilot-browser gate below. This is a route diagnostic, not a performance
+      benchmark or cross-device baseline.
 - [ ] Linux static contracts pass: `bash -n scripts/*.sh`,
       `<python> scripts/test_native_contracts.py`, and
       `<python> scripts/test_engine_contracts.py` (`<python>` follows the repository platform
@@ -70,6 +77,9 @@ in [limited-field-pilot.md](../limited-field-pilot.md).
       single-process and one distributed baseline, at least three complete 2,000-sample repeats
       each, raw-summary recomputation, matching registered GDM expectation with fresh pre/post
       observations, and current immutable identities.
+      T7000 V4L2 passed this gate for the limited pilot at candidate `4b109e7`: all six rows were
+      comparison-grade with zero invalid, aborted, or deadline-miss rows, and result-bundle v4
+      verification passed. Other platform/source claims remain open.
 - [ ] HSB evidence records locked/bounded per-run PTP while source-timestamp → memory remains
       labeled experimental and sensor readout is compared; V4L2 source-side timing stays
       unavailable and Critical Host Path is compared.

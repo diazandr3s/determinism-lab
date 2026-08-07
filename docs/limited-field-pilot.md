@@ -6,10 +6,12 @@ sources, benchmark capture, and evidence sharing on hardware the release team do
 Custom-application integration in this pilot means owner-reviewed, finite, observe-only host-span
 artifacts; it does not mean arbitrary application lifecycle or benchmark automation.
 
-The release commit must pass controller/dashboard matrices, Linux native/static contracts, skill
-and catalog checks, documentation links, sensitive-data checks, and qualified reference-hardware
-smoke. Each participating device must still pass its own doctors, onboarding, both-topology
-synthetic smoke, and any physical-source validation it claims.
+Limited-pilot entry requires the complete repository suite on the release owner's controller,
+Linux native/static contracts, skill and catalog checks, documentation links, sensitive-data
+checks, and qualified reference-hardware smoke. The configured Windows/macOS/Linux CI matrix must
+pass before merge or any field-wide claim; native Windows clean-room/browser execution remains a
+pilot evidence objective. Each participating device must still pass its own doctors, onboarding,
+both-topology synthetic smoke, and any physical-source validation it claims.
 
 Field-wide exit remains governed by the
 [maintainer checklist](release/release-checklist.md).
@@ -36,6 +38,45 @@ Field-wide exit remains governed by the
   HSB/V4L2 remain reference-application capabilities. The dashboard displays only the newest
   finalized artifact per device, while Run/Stop, benchmark registration, physical-source readiness
   promotion, and bundle export remain unsupported.
+
+## Release-owner qualification status
+
+Target implementation commit `4b109e7` passed the limited-pilot T7000 gate on 2026-08-07 in a
+newly created, owner-marked qualification home. The existing target `~/determinism-lab` and
+archived benchmark artifacts were not adopted, read, or modified. Private evidence records all
+device-identifying values; they are intentionally absent from this repository. The final
+documentation/test successor must rerun the same complete local repository suite; configured CI
+remains a pre-merge gate.
+
+- The checked-in custom Holoscan fixture completed repeated approval-bound runs. The final run
+  published 300 valid records with zero invalid or dropped records; the dashboard catalog and SSE
+  collector exposed `example_source_to_sink`. Deliberate timeout testing left no temporary config,
+  runtime directory, or container. An actual graphical browser interaction remains a pilot-user
+  evidence item; automated browser contracts passed.
+- A separate clean-context agent received only the short application prompt from the README. It
+  selected the correct skills, passed the bounded inventory and plan validation, proposed exact
+  endpoint semantics, and stopped at one grouped owner-confirmation question without edits or
+  target access.
+- Both reference applications and both pinned DA3 engines were built in the isolated home. Loaded
+  synthetic smoke passed in single-process and distributed topologies with current deployment,
+  image, executable, engine, device, and clock identities.
+- The exact V4L2 MJPG 1920x1080 at 30 fps endpoint was explicitly selected after bounded
+  multi-node enumeration. Single-process and distributed baselines each completed three 2,000
+  sample repeats. All six rows were comparison-grade, with zero invalid, aborted, or deadline-miss
+  rows; raw recomputation promoted readiness to `physical_and_synthetic`. The wrapped result-bundle
+  v4 passed the repository verifier and is retained privately.
+- A same-build DA3-BASE graphics A/B completed three 2,000-sample repeats per state. Both enabled
+  and disabled arms had zero deadline misses; this run did not reproduce the earlier rare tail or
+  support graphics as its cause. It is not p99.9 evidence: a follow-up needs at least 10,000 samples
+  in each row.
+- Graphics began disabled and was restored disabled. Reference workloads and qualification
+  containers were inactive at handoff. The existing active clock service matched the reviewed
+  T7000 profile through read-only runtime attestation; its unmarked service files were not changed.
+
+Together with a passing complete local branch suite, this evidence is sufficient for a supervised
+limited field pilot, not merge or field-wide release. Configured CI, native Windows
+clean-room/browser evidence, a clean-device managed clock installation, additional target
+families, and pilot-colleague application feedback remain open.
 
 ## Colleague handoff
 
@@ -93,12 +134,15 @@ controller/account or manual command. Externally reserve the target, restart the
 catalog generation, hard-reload the browser, and verify the exact application ID and newest
 finalized artifact.
 
-Before asking colleagues to diagnose their own app, the release owner should exercise
+The release owner has exercised
 `host-span-holoscan-example` from `examples/host-span-holoscan-python/` on T7000 using its checked-in
-plan and owner-managed target wrapper. This proves the real Holoscan custom route only; its
+plan and owner-managed target wrapper before asking colleagues to diagnose their own apps. This
+proves the real Holoscan custom route only; its
 catalog entry declares `runtime_kind: "managed-hololink-container"`, and its wrapper consumes the
 exact immutable image ID bound from current target readiness. Its experimental duration is not a
-performance benchmark or cross-device baseline. The current gate is tracked as pending in the
+performance benchmark or cross-device baseline. The release-owner route is complete for candidate
+`4b109e7`; colleagues should repeat it on their own targets and report the evidence listed below.
+The remaining field-wide gates are tracked in the
 [release checklist](release/release-checklist.md).
 
 ## Physical-source gate

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Onboard Lab Device"
+  short_description: "Safely set up a measured NVIDIA device"
+  default_prompt: "Use $determinism-lab-onboard to set up my measured NVIDIA device from its SSH target, infer recognized platform facts, preview every mutation, and ask only for missing identity or approvals."

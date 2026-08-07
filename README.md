@@ -58,6 +58,10 @@ for reviewed build values; do not infer them. Keep it experimental unless this e
 platform can be qualified.
 ```
 
+That prompt routes an unfamiliar family through `determinism-lab-platform-profile`, which prepares
+the bounded owner-review questions and then returns to onboarding with explicit values. Users do
+not need to know the profile fields in advance.
+
 ### 3. Qualify and benchmark a physical source
 
 ```text
@@ -136,12 +140,16 @@ passes:
 ```text
 <python> -m labctl --json doctor target <ssh-target>
 <python> -m labctl --json onboard <ssh-target> --name "<display-name>" --source <source>
-<python> -m labctl --json onboard <ssh-target> --name "<display-name>" --source <source> --apply --allow-network --approve-sudo
+<python> -m labctl --json onboard <ssh-target> --name "<display-name>" --source <source> --apply --approve-sudo
 ```
 
 Choose `auto`, `hsb`, `v4l2`, or `synthetic`; an explicit source fails closed. For a target already
 in the registry, omit `--name`. `host add` remains available only when you deliberately want a
-registry entry without onboarding.
+registry entry without onboarding. The apply example assumes the owner reviewed and approved the
+managed clock-service change. Add `--allow-network` only if the preview says locked image/engine
+inputs are not cached and the owner separately approves target downloads. Add image replacement,
+legacy takeover, or other approval flags only when that exact preview and owner decision require
+them.
 
 T7000, T5000, and DGX Spark have reviewed profiles. If preflight cannot match one, stop before
 onboarding and obtain platform-owner-reviewed build values for GPU mode/target, Hololink support,
@@ -150,17 +158,20 @@ owner supplies those exact values may an unknown platform preview unlocked, expe
 onboarding:
 
 ```text
-<python> -m labctl --json onboard <ssh-target> --source <source> --gpu-mode <igpu|dgpu> --gpu-target <label> --hololink <on|off> --cuda-arch <NNN>
-<python> -m labctl --json onboard <ssh-target> --source <source> --gpu-mode <igpu|dgpu> --gpu-target <label> --hololink <on|off> --cuda-arch <NNN> --apply --allow-network --allow-unlocked
+<python> -m labctl --json onboard <ssh-target> --name "<display-name>" --source <source> --gpu-mode <igpu|dgpu> --gpu-target <label> --hololink <on|off> --cuda-arch <NNN>
+<python> -m labctl --json onboard <ssh-target> --name "<display-name>" --source <source> --gpu-mode <igpu|dgpu> --gpu-target <label> --hololink <on|off> --cuda-arch <NNN> --apply --allow-unlocked
 ```
 
-Never copy those values. If preflight finds an existing unmarked `~/determinism-lab`, review its
+Omit `--name` only if the target is already registered, and add `--allow-network` only after the
+separate download approval described above. Never copy those values. If preflight finds an
+existing unmarked `~/determinism-lab`, review its
 bounded inventory with the device owner. Only when that exact directory is confirmed as the lab's
 managed root may the one-time apply add `--approve-target-root-takeover`. Image replacement,
 legacy workload/clock-file takeover, and target downloads remain separate approvals.
 
 Onboarding deploys a checksummed generation to `~/determinism-lab`, builds both reference apps and
-DA3 engines, configures clocks, and records both-topology synthetic load smoke in readiness.
+DA3 engines, configures and verifies a reviewed clock profile or records an explicitly unlocked
+experimental clock state, and records both-topology synthetic load smoke in readiness.
 
 ## Manual custom-application observation
 

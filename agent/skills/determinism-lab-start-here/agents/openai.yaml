@@ -1,0 +1,4 @@
+interface:
+  display_name: "Start Determinism Lab"
+  short_description: "Prepare this controller and open the dashboard"
+  default_prompt: "Use $determinism-lab-start-here to set up this computer as a Determinism Lab controller, inspect first, and ask only for approvals that are actually required."

@@ -124,8 +124,13 @@ every dry-run/apply. Do not regenerate the run configuration from post-patch sou
 Wire the Determinism Lab runtime into the application's normal build/import path:
 
 - C++: include `src/common/host_span.hpp` as `host_span.hpp` and use
-  `determinism_lab::host_span::Recorder` plus `monotonic_now_ns()`.
-- Python: import `Recorder`, `Reason`, and `monotonic_now_ns` from `labctl.host_span`.
+  `determinism_lab::host_span::Recorder` plus `monotonic_now_ns()`. For a separate repository,
+  add the exact reviewed Determinism Lab checkout as a pinned, read-only include dependency; do
+  not retype or modify the ABI header. Record its commit and header SHA-256 in the handoff.
+- Python: import `Recorder`, `Reason`, and `monotonic_now_ns` from `labctl.host_span`. A native
+  owner wrapper must add the deployed `$HOME/determinism-lab` root to `PYTHONPATH`; a managed
+  container wrapper must mount the deployed `labctl` package read-only and set its container
+  `PYTHONPATH`, as the checked-in example does. Do not install an unpinned replacement package.
 
 At finite-run startup, read these runner-provided values rather than hard-coding paths or IDs:
 
@@ -135,11 +140,20 @@ At finite-run startup, read these runner-provided values rather than hard-coding
 - `DETERMINISM_LAB_EXPECTED_SAMPLES`
 - `DETERMINISM_LAB_SAMPLE_START`
 - `DETERMINISM_LAB_RUN_ID`
+- `DETERMINISM_LAB_EFFECTIVE_SOURCE`
+- `DETERMINISM_LAB_SOURCE_BINDING_SHA256`
+- `DETERMINISM_LAB_APPROVAL_REQUEST_SHA256`
+- `DETERMINISM_LAB_RUNTIME_IMAGE_ID` for `managed-hololink-container`
 
 Create one recorder on the approved producer thread. For every expected sample and declared span,
 write exactly one `record`, `record_invalid`, or `record_dropped` outcome. Finalize the recorder
 before returning success. A crash, missing finalize, truncation, duplicate outcome, wrong wire ID,
 or incomplete sample range fails closed.
+
+Keep an instrumentation control in the application. The typed custom runner sets
+`DETERMINISM_LAB_INSTRUMENTATION=1`; the application's normal owner-controlled launcher must be
+able to omit it or set it to `0` for an instrumentation-disabled overhead A/B. A disabled launch
+does not publish a host-span artifact and therefore is not a custom-run dashboard result.
 
 ### 3. Add the observe-only catalog entries
 

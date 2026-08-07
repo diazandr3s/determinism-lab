@@ -1,0 +1,4 @@
+interface:
+  display_name: "Diagnose Lab Failure"
+  short_description: "Find the first failing lab stage safely"
+  default_prompt: "Use $determinism-lab-troubleshoot to diagnose the first failing Determinism Lab stage without deleting evidence or making unpreviewed target changes."

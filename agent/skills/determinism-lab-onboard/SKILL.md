@@ -1,6 +1,6 @@
 ---
 name: determinism-lab-onboard
-description: Safely onboard a fresh NVIDIA Linux target through discovery, deployment, builds, clock qualification, and two-topology smoke tests.
+description: Set up, add, onboard, or refresh a measured NVIDIA Linux device from an SSH target through discovery, deployment, builds, clock qualification, and two-topology smoke tests; use for prompts such as "set up my device at this IP."
 ---
 
 # Onboard a measured device
@@ -22,7 +22,9 @@ contracts and pass validated values only through documented `labctl` options.
 1. Collect only facts the prompt does not already provide: SSH alias or `user@IP`, display name,
    and intended source (`auto`, `hsb`, `v4l2`, or `synthetic`). T7000, T5000, and DGX Spark are
    recognized from target facts; an unknown compatible device is valid but experimental and
-   requires all build overrides. Never replace an explicit source request with `auto`.
+   requires all build overrides. Use `determinism-lab-platform-profile` to produce the bounded
+   owner review packet and obtain those values; never infer them. Never replace an explicit source
+   request with `auto`.
 2. For a new target, preview the complete workflow without registering it:
 
    ```text
@@ -75,22 +77,26 @@ contracts and pass validated values only through documented `labctl` options.
      to an earlier lab installation. A malformed marker, symlink, or non-directory is unsafe and
      cannot be approved away. Never inspect or adopt an archive directory.
 
-6. Apply only the approvals the user granted. The usual qualified command is:
+6. Apply only the approvals the user granted. After the owner reviews and approves the managed
+   clock-service change, the usual qualified command is:
 
    ```text
-   <python> -m labctl onboard <host-or-ssh-target> --source <source> --apply --allow-network --approve-sudo
+   <python> -m labctl onboard <host-or-ssh-target> --source <source> --apply --approve-sudo
    ```
 
    Retain `--name "<display-name>"` for the first applied onboarding of an unregistered target.
+   Add `--allow-network` only when the preview reports missing locked image/engine inputs and the
+   owner separately approves target downloads. Do not pre-populate it or any takeover/replacement
+   flag merely because a fresh target will probably need it.
    For an unrecognized device, also require `--gpu-mode <igpu|dgpu>`, `--gpu-target <label>`,
    `--hololink <on|off>`, and `--cuda-arch <compute-capability>`.
 
 The orchestration is idempotent: controller and target doctors; staged checksummed deploy; verified
 immutable image; only the explicit source probe, or HSB then format-enumerated V4L2 then synthetic
 fallback when the owner chose `auto`; both app
-binary identities; both approved DA3 engine identities; clock-service setup; and exact-count
-critical plus bounded valid DA3-BASE AI activation/drop smoke in single-process and distributed
-topology. It writes
+binary identities; both approved DA3 engine identities; reviewed clock-service setup or an
+explicitly unlocked experimental clock state; and exact-count critical plus bounded valid
+DA3-BASE AI activation/drop smoke in single-process and distributed topology. It writes
 `results/readiness/<device-uuid>.json` after every step. Each topology must produce exactly 180
 contiguous critical records. With load enabled it must also produce at least 30 and at most 180
 valid contiguous accepted-AI records; its cumulative admission-drop counter must be monotonic, and

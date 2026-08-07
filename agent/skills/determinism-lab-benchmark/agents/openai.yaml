@@ -1,0 +1,4 @@
+interface:
+  display_name: "Run Lab Benchmark"
+  short_description: "Capture and validate fixed-sample evidence"
+  default_prompt: "Use $determinism-lab-benchmark to run the standard fixed-sample comparison on my selected device and source, preserve graphics state, validate evidence, and export a verified bundle."

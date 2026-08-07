@@ -9,7 +9,9 @@ agent instructions; `.claude/skills/` contains generated discovery adapters only
 ## Required behavior
 
 - Read `agent/skills/determinism-lab-start-here/SKILL.md` for a new controller,
-  `agent/skills/determinism-lab-onboard/SKILL.md` for a new measured device, and
+  `agent/skills/determinism-lab-onboard/SKILL.md` for a new measured device,
+  `agent/skills/determinism-lab-platform-profile/SKILL.md` when that device is not a recognized
+  reviewed platform, and
   `agent/skills/determinism-lab-instrument-app/SKILL.md` when integrating another Holoscan app.
 - Run `<python> -m labctl doctor controller` before any target workflow.
 - Address targets through key-based OpenSSH. Host aliases, `IdentityFile`, non-default ports, and

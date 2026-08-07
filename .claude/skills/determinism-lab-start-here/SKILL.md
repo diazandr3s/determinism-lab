@@ -1,6 +1,6 @@
 ---
 name: determinism-lab-start-here
-description: Set up a Windows, macOS, or Linux controller and start the local offline Determinism Lab dashboard.
+description: Start here when a user asks to set up Determinism Lab, prepare this Windows/macOS/Linux controller, or launch the local offline dashboard; route measured-device setup to determinism-lab-onboard afterward.
 ---
 
 # Canonical skill adapter

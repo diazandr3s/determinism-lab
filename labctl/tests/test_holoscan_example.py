@@ -17,6 +17,22 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 EXAMPLE = REPO / "examples/host-span-holoscan-python"
 
 
+def git_index_mode(path: pathlib.Path) -> str:
+    """Return the portable executable-mode contract recorded by Git for one file."""
+    relative = path.relative_to(REPO).as_posix()
+    result = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "--stage", "--", relative],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    fields = result.stdout.strip().split()
+    if len(fields) != 4 or fields[3] != relative:
+        raise AssertionError(f"Git index returned no unique entry for {relative}")
+    return fields[0]
+
+
 class HoloscanExampleTests(unittest.TestCase):
     def test_plan_source_catalog_and_config_are_one_current_contract(self):
         plan = validate_plan_file(EXAMPLE / "instrumentation-plan.json", workspace=REPO)
@@ -40,8 +56,13 @@ class HoloscanExampleTests(unittest.TestCase):
     def test_wrapper_and_app_are_executable_finite_and_pinned(self):
         app = EXAMPLE / "app.py"
         wrapper = EXAMPLE / "run-in-container.sh"
-        self.assertTrue(app.stat().st_mode & 0o111)
-        self.assertTrue(wrapper.stat().st_mode & 0o111)
+        # Windows worktrees do not reliably materialize POSIX executable bits. The deployer uses
+        # the Git index as its portable source of truth and restores those bits on Linux targets.
+        self.assertEqual(git_index_mode(app), "100755")
+        self.assertEqual(git_index_mode(wrapper), "100755")
+        if os.name != "nt":
+            self.assertTrue(app.stat().st_mode & 0o111)
+            self.assertTrue(wrapper.stat().st_mode & 0o111)
         app_text = app.read_text(encoding="utf-8")
         wrapper_text = wrapper.read_text(encoding="utf-8")
         self.assertIn("CountCondition", app_text)

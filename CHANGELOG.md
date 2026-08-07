@@ -8,6 +8,9 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
   immutable pre-patch instrumentation plans, a shared cross-language host-span ABI, finite
   execution with exact identity/cardinality evidence, strict finalized-artifact ingestion, and
   dynamic observe-only dashboard metrics whose lifecycle and benchmark routes fail closed.
+- Add UI-facing prompts for every canonical skill and an unfamiliar-platform workflow that turns a
+  plain NVIDIA/x86 setup request into bounded discovery, owner-reviewed explicit overrides, and an
+  experimental onboarding path without inferred build or clock values.
 - Make the finite custom-application runner execute from its declared workspace, resolve PATH and
   workspace-relative executables without a shell, and retain only bounded stdout/stderr tails.
 - Replace the historical investigation notebook tree with a focused release documentation set,
@@ -38,6 +41,10 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
   pointer after a verified no-op only when that exact action originally invalidated it.
 - Add verified raw rare-tail diagnostics plus a limited-field-pilot runbook that explicitly
   defers native Windows clean-room/real-browser evidence.
+- Qualify candidate `4b109e7` on an isolated T7000 home: real custom Holoscan observation,
+  loaded two-topology synthetic smoke, exact V4L2 3x2000 validation and wrapped-bundle verification,
+  plus a same-build DA3 graphics A/B that did not reproduce the earlier rare tail. Device-bound
+  evidence remains private; field-wide and native Windows gates remain open.
 
 ### Added
 
@@ -67,6 +74,8 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 - Distributed requested/effective configuration drift, simulated chunk propagation, and sidecars.
 - Wire v3 parser agreement, invalid record rejection, quiet-capture lifecycle, and atomic state.
 - Native Windows path/subprocess portability and browser runtime CDN dependency.
+- Windows checkout tests now verify executable intent from the Git index and reserve worktree mode
+  assertions for POSIX, matching how deployment restores executable files on Linux targets.
 - Stale agent deployment sequence, service names, UI button names, and documentation references.
 - Fail-open USB node discovery and stale standalone lifecycle identities used by later smoke runs.
 - Fresh-target application builds now keep their writable build mount outside the read-only

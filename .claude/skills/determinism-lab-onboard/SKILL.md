@@ -1,6 +1,6 @@
 ---
 name: determinism-lab-onboard
-description: Safely onboard a fresh NVIDIA Linux target through discovery, deployment, builds, clock qualification, and two-topology smoke tests.
+description: Set up, add, onboard, or refresh a measured NVIDIA Linux device from an SSH target through discovery, deployment, builds, clock qualification, and two-topology smoke tests; use for prompts such as "set up my device at this IP."
 ---
 
 # Canonical skill adapter

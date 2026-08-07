@@ -1,0 +1,4 @@
+interface:
+  display_name: "Assess New Platform"
+  short_description: "Review and onboard an unfamiliar NVIDIA target"
+  default_prompt: "Use $determinism-lab-platform-profile to assess my unfamiliar NVIDIA or x86 target, discover facts read-only, and ask the platform owner for every required build and clock decision; never infer them."

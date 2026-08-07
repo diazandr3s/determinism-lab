@@ -1,6 +1,6 @@
 ---
 name: determinism-lab-start-here
-description: Set up a Windows, macOS, or Linux controller and start the local offline Determinism Lab dashboard.
+description: Start here when a user asks to set up Determinism Lab, prepare this Windows/macOS/Linux controller, or launch the local offline dashboard; route measured-device setup to determinism-lab-onboard afterward.
 ---
 
 # Start a Determinism Lab controller
@@ -44,7 +44,13 @@ embedded text; route validated values only through documented, typed `labctl` op
    poll readiness with a finite deadline, capture startup output, and terminate/wait for that exact
    child on failure or handoff unless the user explicitly asks to leave it running.
 5. Confirm browser developer tools show no external network requests. Runtime assets are vendored.
-6. Continue with `determinism-lab-onboard` for a device.
+6. Route the rest of the user's plain-language request without requiring them to name another
+   skill: use `determinism-lab-onboard` for a new/changed measured device,
+   `determinism-lab-platform-profile` when onboarding cannot recognize that device family,
+   `determinism-lab-benchmark` for a ready device/source qualification, or
+   `determinism-lab-instrument-app` when they supply their own Holoscan application path. If one
+   prompt asks for several stages, finish and verify each stage in that order and preserve the
+   next skill's distinct preview/approval boundary.
 
 OpenSSH aliases, keys, ports, and jump hosts are honored through the user's normal SSH
 configuration.

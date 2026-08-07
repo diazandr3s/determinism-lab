@@ -1,0 +1,4 @@
+interface:
+  display_name: "Smoke Test Device"
+  short_description: "Verify both reference app topologies"
+  default_prompt: "Use $determinism-lab-smoke-test to run the finite loaded synthetic smoke test in both topologies and report each readiness gate separately."

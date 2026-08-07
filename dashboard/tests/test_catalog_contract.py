@@ -48,6 +48,40 @@ class CatalogContractTest(unittest.TestCase):
         candidate = copy.deepcopy(self.catalog)
         self.assertIs(descriptor_catalog.validate_catalog(candidate), candidate)
 
+    def test_observe_only_host_span_application_extension_is_typed(self):
+        candidate = copy.deepcopy(self.catalog)
+        candidate["metrics"].append({
+            "id": "fixture_host_span", "wire_id": 1001,
+            "label": "Fixture Host Span", "kind": "span", "unit": "ns",
+            "clock_domain": "host", "state_field": "fixture_host_span",
+            "ui_key": "fx", "ui_color": "#8b5cf6", "ui_group": "pipeline",
+            "ui_subtitle": "approved fixture start → approved fixture end",
+            "chart_label": "fixture host span (ms)",
+            "observation_semantics": "Same-process host-monotonic start to completion.",
+            "default_qualification": {
+                "status": "experimental",
+                "interpretation": "owner-reviewed-host-span",
+                "reason": "Comparison remains experimental until instrumentation overhead is qualified."
+            },
+            "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+        })
+        candidate["applications"].append({
+            "id": "fixture-observer", "label": "Fixture Observer",
+            "topology": "single-process", "runner_adapter": "host-span-artifact",
+            "runtime_kind": "native",
+            "binary": "fixture_observer", "roles": ["measurement"],
+            "source_ids": ["synthetic"], "workload_ids": ["off"],
+            "metric_ids": ["fixture_host_span"],
+            "required_capabilities": ["nvidia-gpu", "holoscan-sdk"],
+            "smoke_scenarios": ["finite-host-span"],
+        })
+        self.assertIs(descriptor_catalog.validate_catalog(candidate), candidate)
+
+        bad = copy.deepcopy(candidate)
+        bad["applications"][-1]["roles"] = ["critical"]
+        with self.assertRaisesRegex(ValueError, "invalid roles"):
+            descriptor_catalog.validate_catalog(bad)
+
     def test_explicit_application_ids_scale_beyond_one_app_per_topology(self):
         applications = copy.deepcopy(self.catalog["applications"])
         third = copy.deepcopy(applications[1])
@@ -215,7 +249,7 @@ class CatalogContractTest(unittest.TestCase):
         wire_ids = [item["wire_id"] for item in metrics]
         self.assertEqual(len(wire_ids), len(set(wire_ids)))
         pipeline = [m for m in metrics if m.get("kind") == "span" and m.get("ui_group") == "pipeline"]
-        self.assertEqual(len(pipeline), 6)
+        self.assertGreaterEqual(len(pipeline), 6)
         self.assertTrue(all(m.get("ui_key") and m.get("state_field") for m in pipeline))
         self.assertEqual(len({m["ui_key"] for m in pipeline}), len(pipeline))
         self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9]+", m["ui_key"]) for m in pipeline))
@@ -249,6 +283,8 @@ class CatalogContractTest(unittest.TestCase):
         self.assertEqual(readout["source_qualification"]["v4l2"]["status"], "unavailable")
         self.assertEqual(readout["source_qualification"]["synthetic"]["status"], "unavailable")
         for app in self.catalog["applications"]:
+            if app["runner_adapter"] == "host-span-artifact":
+                continue
             self.assertIn("sensor_readout", app["metric_ids"])
 
         prep = metrics["frame_preparation"]

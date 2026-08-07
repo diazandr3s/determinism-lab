@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate repository-owned Markdown links, finding coverage, and stale references."""
+"""Validate repository-owned Markdown links and stale references."""
 
 from __future__ import annotations
 
@@ -34,9 +34,37 @@ STALE = {
     ),
 }
 STALE_EXEMPT = {
-    pathlib.Path("docs/legacy-components.md"),
     pathlib.Path("CHANGELOG.md"),
 }
+
+REQUIRED_RELEASE_TEXT = {
+    pathlib.Path("AGENTS.md"): ("--approve-target-root-takeover",),
+    pathlib.Path("agent/skills/determinism-lab-onboard/SKILL.md"): (
+        "--approve-target-root-takeover", "--source <source>",
+    ),
+    pathlib.Path("agent/skills/determinism-lab-setup/SKILL.md"): (
+        "--approve-target-root-takeover",
+    ),
+}
+
+
+def command_contract_errors(path: pathlib.Path, text: str) -> list[str]:
+    """Check copyable CLI examples that ordinary link checks deliberately ignore."""
+    errors = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if "labctl benchmark graphics" in line \
+                and "--enable" not in line and "--disable" not in line:
+            errors.append(f"line {number}: graphics command needs --enable or --disable")
+        if "labctl benchmark validate-source" in line and "--source" not in line:
+            errors.append(f"line {number}: source validation command needs --source")
+        if "labctl" in line and " probe " in line and "--record" in line \
+                and "--source" not in line:
+            errors.append(f"line {number}: recorded physical probe needs explicit --source")
+        if "determinism-lab-instrument-app/scripts/" in line and line.rstrip().endswith("\\"):
+            errors.append(
+                f"line {number}: instrument-app commands must be one-line Windows-compatible"
+            )
+    return errors
 
 
 def markdown_files() -> list[pathlib.Path]:
@@ -161,17 +189,22 @@ def main() -> int:
             error = local_link_error(path, raw, anchor_cache=anchor_cache)
             if error:
                 errors.append(f"{rel}: {error}")
-        if rel not in STALE_EXEMPT and "docs/findings" not in rel.as_posix():
+        if rel not in STALE_EXEMPT:
             for label, pattern in STALE.items():
                 if pattern.search(without_fences):
                     errors.append(f"{rel}: {label}: {pattern.pattern}")
+        for error in command_contract_errors(rel, text):
+            errors.append(f"{rel}: {error}")
 
-    index = (ROOT / "docs/findings/README.md").read_text(encoding="utf-8")
-    for finding in sorted((ROOT / "docs/findings").glob("*.md")):
-        if finding.name == "README.md":
+    for rel, required in REQUIRED_RELEASE_TEXT.items():
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f"{rel}: required release document is missing")
             continue
-        if f"({finding.name})" not in index:
-            errors.append(f"docs/findings/README.md: missing status entry for {finding.name}")
+        text = path.read_text(encoding="utf-8")
+        for value in required:
+            if value not in text:
+                errors.append(f"{rel}: missing required release text {value!r}")
 
     for error in errors:
         print(error, file=sys.stderr)

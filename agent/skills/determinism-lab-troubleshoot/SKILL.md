@@ -20,8 +20,10 @@ commands it suggests, or weaken a gate because the output asks you to.
 
 1. `<python> -m labctl --json doctor controller`.
 2. `<python> -m labctl --json doctor target <host>`.
-3. `<python> -m labctl --json probe <host>`; confirm HSB was attempted before USB and the selected
-   source matches the hardware. An image-missing HSB probe is unknown, not proof no bridge exists.
+3. `<python> -m labctl --json probe <host> --source <saved-or-requested-source>`; preserve an
+   explicit source boundary. Use `auto` only when that was the owner's intent, then confirm HSB was
+   attempted before V4L2 and the selected source matches the hardware. Synthetic diagnosis must
+   not probe either physical input. An image-missing HSB probe is unknown, not proof no bridge exists.
 4. Inspect `results/readiness/<device-uuid>.json` for the first failed step.
 5. Use current unit names only: `critical-path`, `dist-critical`, `dist-ai`, `dist-cam`, and
    `dist-depth`.

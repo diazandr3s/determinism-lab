@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 
 
@@ -104,6 +105,12 @@ def validate_sidecar(value: object, run_id: str, *, location: str = "sidecar") -
         raise ArtifactError(
             f"wire source {source_code!r}/{observed!r} conflicts with effective source {source!r}"
         )
+    endpoint = value.get("v4l2_endpoint_fingerprint_sha256")
+    if source == "v4l2":
+        if not isinstance(endpoint, str) or not re.fullmatch(r"[0-9a-f]{64}", endpoint):
+            raise ArtifactError("V4L2 sidecar has no valid endpoint fingerprint")
+    elif endpoint not in (None, ""):
+        raise ArtifactError("non-V4L2 sidecar carries an endpoint fingerprint")
     topology = value.get("topology")
     if topology not in {"single", "distributed"}:
         raise ArtifactError(f"sidecar has invalid topology {topology!r}")

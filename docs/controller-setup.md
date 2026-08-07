@@ -1,7 +1,8 @@
 # Controller setup
 
 The controller serves the web UI and reaches measured NVIDIA Linux devices through key-based
-OpenSSH. It does not need CUDA, Docker, Holoscan, Node, Bash, rsync, or pip packages.
+OpenSSH. It does not need CUDA, Docker, Holoscan, Node, Bash, rsync, or pip packages at runtime.
+Maintainers use Node 22 only for the standalone JavaScript/DOM release tests.
 
 Use Python 3.11, 3.12, 3.13, or 3.14. On Windows choose a supported interpreter explicitly with
 `py -3.14`, falling back to `py -3.13`, `py -3.12`, then `py -3.11`; do not use `py -3`, which may

@@ -392,6 +392,7 @@ class PhysicalSourceValidationTest(unittest.TestCase):
                 evidence_sha256=evidence_sha256,
             )
         )
+        promoted["validated_sources"] = ["synthetic", "hsb"]
         lab = bench.Bench(
             lambda *_: None, lambda _hid: {}, self.lab.dir,
             current_readiness=lambda _hid: {

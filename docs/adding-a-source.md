@@ -17,10 +17,12 @@ below without allowing the implementations to disagree.
    `dashboard/web/js/source.js`; its option value must be
    the runtime request value, not its display label or catalog ID. Add browser controls only for
    settings the descriptor schema cannot render safely.
-5. Extend `labctl probe` with a read-only probe and explicit selection order. The current order is
-   implemented code—HSB, then format-enumerated V4L2, then synthetic—not inferred from descriptor
-   priority. Distinguish `detected`, `not_detected`, `probe_unavailable`, `probe_failed`, and invalid
-   responses. A NIC, device filename, or character node alone is not detection.
+5. Extend `labctl probe` with a read-only probe and explicit selection behavior. `--source auto`
+   uses the implemented HSB, then format-enumerated V4L2, then synthetic order; a named source must
+   fail closed rather than fall through. Distinguish `detected`, `not_detected`,
+   `probe_unavailable`, `probe_failed`, ambiguity, and invalid responses. A NIC, device filename,
+   or character node alone is not detection. Preserve readiness independently for unchanged
+   sources.
 6. Define the clock domain, timestamp validity and ordering, fallback behavior, metric-level
    qualification, and effective-manifest fields. Missing timestamps must make the affected metric
    unavailable or invalid, never zero. Frame gaps, deadline misses, invalid/short capture state,
@@ -48,6 +50,7 @@ an observed receiver name such as `usb` back into the selector or launcher. The 
 ingest-setting tests above deliberately keep these vocabularies separate because most values
 overlap and a mix-up can silently measure a different front-end than the result label claims.
 
-Synthetic remains the final always-available fallback and must never masquerade as physical sensor
-latency. If selection ever becomes descriptor-driven, remove the explicit ordering code and add a
-single parity test rather than leaving two authorities in place.
+Synthetic remains the final always-available automatic fallback and must never masquerade as
+physical sensor latency. An explicitly requested source never falls back. If automatic selection
+becomes descriptor-driven, remove the explicit ordering code and add a single parity test rather
+than leaving two authorities in place.

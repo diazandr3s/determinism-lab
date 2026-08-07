@@ -1,0 +1,4 @@
+interface:
+  display_name: "Instrument Holoscan App"
+  short_description: "Plan safe host-span instrumentation changes"
+  default_prompt: "Use $determinism-lab-instrument-app to inventory this Holoscan application and propose a reviewable host-span instrumentation plan."

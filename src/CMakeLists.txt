@@ -100,9 +100,8 @@ add_subdirectory(apps/critical_path)
 # Holoscan FRAGMENTS, UCX via AppDriver -- and it measured ~86x worse than the single-process
 # build because AppDriver force-disables CUDA IPC on iGPU platforms. It was kept "for reference"
 # long after the UCXX version superseded it, which meant a third copy of the ingest chain that
-# every capability change had to keep compiling and that nothing ever ran. The finding it exists
-# to record is written down in docs/findings/distributed_ucx_findings.md, where it belongs; the code
-# is in git history if anyone needs to see the fragments version again.
+# every capability change had to keep compiling and that nothing ever ran. The current UCXX
+# process boundary is documented in docs/architecture.md; the fragments code remains in git history.
 
 # The SAME pipeline, split across processes joined by the holohub UCXX operators. Vendored under
 # external/operators/ so upstream's own include paths resolve unmodified.

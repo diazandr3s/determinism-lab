@@ -13,8 +13,8 @@ from typing import Any, Mapping
 
 
 PHYSICAL_SOURCE_EVIDENCE_SCHEMA = "determinism-lab/physical-source-evidence/v1"
-PHYSICAL_SOURCE_POLICY = "physical-baseline-2topology-3x2000/v2"
-PHYSICAL_SOURCE_POLICY_VERSION = 2
+PHYSICAL_SOURCE_POLICY = "physical-baseline-2topology-3x2000/v3"
+PHYSICAL_SOURCE_POLICY_VERSION = 3
 # Shared by the benchmark qualifier and readiness loader so an evidence pointer created under an
 # older row/catalog interpretation cannot remain active merely because its JSON is intact.
 RESULT_QUALIFICATION_POLICY_VERSION = 6
@@ -38,28 +38,39 @@ def canonical_sha256(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def readiness_environment(readiness: Mapping[str, Any]) -> dict[str, Any]:
+def readiness_environment(
+    readiness: Mapping[str, Any], physical_source: str | None = None,
+) -> dict[str, Any]:
     """Return only immutable/current fields that physical evidence is allowed to inherit.
 
     Mutable presentation and physical-validation fields are excluded so applying validation does
-    not invalidate its own digest.  Changes to deployment, image, binaries, engines, clocks,
-    selected source, platform, or mandatory synthetic smoke produce a different identity.
+    not invalidate its own digest. When ``physical_source`` is supplied, unrelated peripheral
+    probes and the currently selected source are excluded. This lets one device retain independent
+    HSB and V4L2 evidence while still binding each pointer to its own detection/configuration facts.
     """
     readiness = _mapping(readiness)
     sources = _mapping(readiness.get("source_evidence"))
+    if physical_source is not None and physical_source not in PHYSICAL_SOURCES:
+        raise ValueError(f"unsupported physical source {physical_source!r}")
     source_environment = {}
-    for source in ("hsb", "v4l2", "synthetic"):
+    included_sources = (
+        (physical_source, "synthetic")
+        if physical_source is not None else ("hsb", "v4l2", "synthetic")
+    )
+    for source in included_sources:
         state = dict(_mapping(sources.get(source)))
         # The pointer is derived from this environment, so including it would make applying a
         # pointer invalidate its own hash. Detection/smoke facts remain part of the identity.
         state.pop("validation", None)
         if state:
             source_environment[source] = state
-    if "selected" in sources:
+    if physical_source is not None:
+        source_environment["selected"] = physical_source
+    elif "selected" in sources:
         source_environment["selected"] = sources.get("selected")
     return {
         "status": readiness.get("status"),
-        "selected_source": readiness.get("selected_source"),
+        "selected_source": physical_source or readiness.get("selected_source"),
         "source_probe": readiness.get("source_probe"),
         "source_evidence": source_environment,
         "platform_qualification": readiness.get("platform_qualification"),
@@ -76,8 +87,10 @@ def readiness_environment(readiness: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def readiness_environment_sha256(readiness: Mapping[str, Any]) -> str:
-    return canonical_sha256(readiness_environment(readiness))
+def readiness_environment_sha256(
+    readiness: Mapping[str, Any], physical_source: str | None = None,
+) -> str:
+    return canonical_sha256(readiness_environment(readiness, physical_source))
 
 
 def synthetic_smoke_ready(readiness: Mapping[str, Any]) -> bool:
@@ -106,6 +119,18 @@ def derive_qualification_scope(readiness: Mapping[str, Any]) -> str:
     return "synthetic_only" if synthetic_smoke_ready(readiness) else "none"
 
 
+def current_validated_sources(readiness: Mapping[str, Any]) -> list[str]:
+    """Return every independently current source in stable UI/export order."""
+    readiness = _mapping(readiness)
+    sources = _mapping(readiness.get("source_evidence"))
+    validated = ["synthetic"] if synthetic_smoke_ready(readiness) else []
+    for source in ("hsb", "v4l2"):
+        validation = _mapping(_mapping(sources.get(source)).get("validation"))
+        if validation.get("status") == "ready":
+            validated.append(source)
+    return validated
+
+
 def invalidate_physical_validation(readiness: dict[str, Any], reason: str) -> None:
     """Mark active physical evidence stale while retaining its audit pointer."""
     selected = readiness.get("selected_source")
@@ -122,9 +147,25 @@ def invalidate_physical_validation(readiness: dict[str, Any], reason: str) -> No
         "synthetic_only" if selected in PHYSICAL_SOURCES and synthetic_smoke_ready(readiness)
         else derive_qualification_scope(readiness)
     )
-    readiness["validated_sources"] = (
-        ["synthetic"] if synthetic_smoke_ready(readiness) else []
-    )
+    readiness["validated_sources"] = current_validated_sources(readiness)
+
+
+def invalidate_physical_source_validation(
+    readiness: dict[str, Any], source: str, reason: str,
+) -> None:
+    """Stale one peripheral without discarding another independently proven path."""
+    if source not in PHYSICAL_SOURCES:
+        raise ValueError(f"unsupported physical source {source!r}")
+    sources = dict(_mapping(readiness.get("source_evidence")))
+    current = dict(_mapping(sources.get(source)))
+    validation = dict(_mapping(current.get("validation")))
+    if validation:
+        validation.update({"status": "stale", "stale_reason": reason})
+        current["validation"] = validation
+        sources[source] = current
+    readiness["source_evidence"] = sources
+    readiness["qualification_scope"] = derive_qualification_scope(readiness)
+    readiness["validated_sources"] = current_validated_sources(readiness)
 
 
 def begin_lifecycle_physical_invalidation(
@@ -163,9 +204,7 @@ def begin_lifecycle_physical_invalidation(
             sources[source] = current
     readiness["source_evidence"] = sources
     readiness["qualification_scope"] = derive_qualification_scope(readiness)
-    readiness["validated_sources"] = (
-        ["synthetic"] if synthetic_smoke_ready(readiness) else []
-    )
+    readiness["validated_sources"] = current_validated_sources(readiness)
     return {
         "schema": LIFECYCLE_VALIDATION_SNAPSHOT_SCHEMA,
         "token": token,
@@ -212,14 +251,7 @@ def restore_lifecycle_physical_validation(
     if restored:
         readiness["source_evidence"] = sources
         readiness["qualification_scope"] = derive_qualification_scope(readiness)
-        selected = readiness.get("selected_source")
-        validated_sources = ["synthetic"] if synthetic_smoke_ready(readiness) else []
-        selected_state = _mapping(sources.get(selected))
-        selected_validation = _mapping(selected_state.get("validation"))
-        if (selected in PHYSICAL_SOURCES
-                and selected_validation.get("status") == "ready"):
-            validated_sources.append(selected)
-        readiness["validated_sources"] = validated_sources
+        readiness["validated_sources"] = current_validated_sources(readiness)
     return restored
 
 
@@ -279,7 +311,4 @@ def apply_validation_reference(readiness: dict[str, Any], source: str,
     sources[source] = current
     readiness["source_evidence"] = sources
     readiness["qualification_scope"] = derive_qualification_scope(readiness)
-    readiness["validated_sources"] = [
-        item for item in ("synthetic", source)
-        if item == source or synthetic_smoke_ready(readiness)
-    ]
+    readiness["validated_sources"] = current_validated_sources(readiness)

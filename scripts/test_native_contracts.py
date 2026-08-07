@@ -169,12 +169,14 @@ int main(int argc, char** argv) {
         std::cout << "REJECTED V4L2 sidecar without FOURCC\n";
     }
     run.video_format = "MJPG";
+    run.v4l2_endpoint_fingerprint_sha256 = std::string(64, 'b');
     std::cout << determinism_lab::write_run_sidecar(argv[1], run) << "\n";
     run.source = 3;
     run.requested_source = "roce";
     run.effective_source = "hsb";
     run.transport = "roce";
     run.video_format.clear();
+    run.v4l2_endpoint_fingerprint_sha256.clear();
     run.sim_transport.clear();
     run.sim_chunk = 0;
     run.ptp_locked = true;
@@ -290,6 +292,7 @@ int main(int argc, char** argv) {
             elif data["effective_source"] == "v4l2":
                 require(data["transport"] == "v4l2" and data["sim_transport"] == ""
                         and data["video_format"] == "MJPG"
+                        and data["v4l2_endpoint_fingerprint_sha256"] == "b" * 64
                         and data["critical_sms"] == 0 and data["load_sms"] == 0,
                         "effective V4L2 FOURCC or inactive K3 allocation missing")
             else:
@@ -304,7 +307,8 @@ int main(int argc, char** argv) {
                         and data["tm_semantics"] == "hsb_payload_timestamp",
                         "HSB timestamp semantics are not explicit")
                 require(data["video_format"] == "" and data["critical_sms"] == 0
-                        and data["load_sms"] == 0,
+                        and data["load_sms"] == 0
+                        and data["v4l2_endpoint_fingerprint_sha256"] == "",
                         "non-V4L2/K3 inactive sidecar defaults are not exact")
             if data["load"]:
                 require(data["engine_sha256"] == "a" * 64
@@ -379,8 +383,10 @@ enum class LogLevel { TRACE, DEBUG, INFO, WARN, ERROR };
         valid_cases = [
             ["--source", "sim", "--exposure", "-1"],
             ["--source=sim", "--sim-fps=59.94", "--knobs=k1,k2"],
-            ["--source", "v4l2", "--gpu-target", "auto"],
+            ["--source", "v4l2", "--gpu-target", "auto",
+             "--v4l2-endpoint-fingerprint-sha256", "b" * 64],
             ["--source", "v4l2", "--video-format", "GREY",
+             "--v4l2-endpoint-fingerprint-sha256", "b" * 64,
              "--cuda-mps-requested", "0", "--cuda-mps-active", "0"],
             ["--source", "sim", "--validate-only",
              "--cuda-mps-requested", "1", "--cuda-mps-active", "1"],
@@ -413,6 +419,8 @@ enum class LogLevel { TRACE, DEBUG, INFO, WARN, ERROR };
             ["--source", "sim", "--ai-model", "DA3-BASE"],
             ["--source", "v4l2", "--video-format", "TOO-LONG"],
             ["--source", "v4l2", "--video-format", "YUY!"],
+            ["--source", "v4l2", "--v4l2-endpoint-fingerprint-sha256", "B" * 63],
+            ["--source", "v4l2", "--v4l2-endpoint-fingerprint-sha256", "B" * 64],
             ["--source", "sim", "--cuda-mps-requested", "yes",
              "--cuda-mps-active", "0"],
             ["--source", "sim", "--validate-only",
@@ -823,6 +831,13 @@ def test_static_fail_closed_contracts() -> None:
 
     require('Unknown option --' in single_options and 'Unknown option --' in distributed,
             "unknown long options are not fail-closed")
+    require(
+        'CONSUMER_SRC=(--source v4l2 --video-width "$VIDEO_WIDTH" '
+        '--video-height "$VIDEO_HEIGHT"' in launcher
+        and '--v4l2-endpoint-fingerprint-sha256 "$V4L2_ENDPOINT_FINGERPRINT_SHA256")'
+        in launcher,
+        "distributed V4L2 consumer roles do not receive the endpoint fingerprint",
+    )
     require('K4 is not implemented' in single_options and 'K4 is not implemented' in distributed,
             "K4 is not rejected in both topologies")
     require('validate_knob_config(knobs)' in (ROOT / "src/apps/critical_path/main.cpp").read_text(),
@@ -1006,6 +1021,7 @@ def test_static_fail_closed_contracts() -> None:
             and "run.cuda_mps_requested != run.cuda_mps_active" in sidecar
             and "run.critical_sms == 0 && run.load_sms == 0" in sidecar
             and 'string_field(json, "video_format", run.video_format)' in sidecar
+            and '"v4l2_endpoint_fingerprint_sha256"' in sidecar
             and "run.cuda_mps_requested = o.cuda_mps_requested" in single_main
             and "run.cuda_mps_requested = cfg.cuda_mps_requested" in distributed,
             "effective MPS/SM/V4L2 provenance is not shared, exact, and fail-closed")

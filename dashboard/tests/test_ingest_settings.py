@@ -18,8 +18,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
 import platform_profile as pp
 
 
-def ready(engine_target):
-    return {
+def ready(engine_target, *, v4l2=False):
+    readiness = {
         "status": "ready",
         "image_identity": {"image_id": "sha256:" + "c" * 64},
         "deployment_identity": {
@@ -39,6 +39,25 @@ def ready(engine_target):
             for model in pp.AI_MODELS
         },
     }
+    readiness["source_evidence"] = {
+        "hsb": {
+            "detection_status": "detected",
+        },
+    }
+    if v4l2:
+        readiness["source_evidence"].update({
+            "v4l2": {
+                "detection_status": "detected",
+                "endpoint_fingerprint_sha256": "6" * 64,
+                "enumeration_complete": True,
+                "modes": [
+                    {"fourcc": "MJPG", "width": 1920, "height": 1080, "fps": 30.0},
+                    {"fourcc": "MJPG", "width": 1920, "height": 1080, "fps": 29.97},
+                    {"fourcc": "YUYV", "width": 640, "height": 480, "fps": 5.0},
+                ],
+            },
+        })
+    return readiness
 
 
 pp.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
@@ -47,7 +66,7 @@ pp.save_registry([
                  setup_complete=True, readiness=ready("dgpu"),
                  target_fingerprint_sha256="7" * 64),
     pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True,
-                 readiness=ready("gb10"), target_fingerprint_sha256="8" * 64),
+                 readiness=ready("gb10", v4l2=True), target_fingerprint_sha256="8" * 64),
     pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True,
                  readiness=ready("gb10"), target_fingerprint_sha256="9" * 64),
 ])
@@ -199,7 +218,7 @@ pp.save_registry([
                  hsb_transport="sockets", setup_complete=True, readiness=ready("dgpu"),
                  target_fingerprint_sha256="7" * 64),
     pp.HostEntry(2, "Webcam", "fx-b", "dgx-spark", "v4l2", setup_complete=True,
-                 readiness=ready("gb10"), target_fingerprint_sha256="8" * 64),
+                 readiness=ready("gb10", v4l2=True), target_fingerprint_sha256="8" * 64),
     pp.HostEntry(3, "Sim", "fx-c", "dgx-spark", "sim", setup_complete=True,
                  readiness=ready("gb10"), target_fingerprint_sha256="9" * 64),
 ])   # PROFILES is a live view over the registry, so this is visible immediately
@@ -215,7 +234,7 @@ print("ok  a saved bridge transport survives, and a captured one still wins")
 # Measured on the bench: the IMX274 digital gain register pairs up, so brightness is
 # 2^floor(value/2) -- 0 and 1 are both unity, and the bring-up default of 4 is 4x the sensor floor.
 # That is what made a lit scene blow out, and why this needed to be a control rather than a
-# constant. See docs/findings/imx274_gain_and_exposure.md.
+# constant. See docs/benchmark-request.md#holoscan-sensor-bridge.
 e = go(1, {"digital_gain": 0})
 check(e.get("DIGITAL_GAIN") == "0",
       f"0 is the sensor floor and a REAL choice, not 'unset': {e.get('DIGITAL_GAIN')}")

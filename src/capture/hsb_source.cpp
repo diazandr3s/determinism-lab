@@ -133,8 +133,8 @@ std::string hsb_probe_transport(const std::string& ibv_name, uint32_t ibv_port)
     //
     // "Best" means PROVEN, not theoretically fastest. CoE is deliberately excluded from auto even
     // where the image ships it: on this bench the bridge has never emitted a single CoE frame
-    // (host stack verified end to end, MAC receives nothing, -110 ETIMEDOUT with hw_write_idx=0 --
-    // see docs/findings/capture_paths_and_hsb_findings.md). Auto-selecting it turned the Mini,
+    // (host stack verified end to end, MAC receives nothing, -110 ETIMEDOUT with hw_write_idx=0).
+    // Auto-selecting it turned the Mini,
     // which had been happily running sockets, into a machine that started up and received no frames.
     //
     // Availability in the BUILD is not evidence that a transport works on the WIRE, and auto is

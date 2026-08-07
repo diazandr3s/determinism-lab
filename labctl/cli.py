@@ -14,6 +14,8 @@ from typing import Any
 
 from . import __version__
 from .api import DashboardClient, validate_benchmark_registration
+from .custom_app import prepare_custom_run
+from .deploy import deployment_content_identity
 from .errors import HostNotFound, LabctlError, ValidationError
 from .registry import DeviceOperationLease, HostRegistry, device_operation_keys
 from .request_schema import (
@@ -68,6 +70,14 @@ def _add_clock_file_takeover(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_target_root_takeover(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--approve-target-root-takeover", action="store_true",
+        help=("one-time approval to adopt a nonempty ~/determinism-lab directory that has no "
+              "valid deployment-root ownership marker"),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="labctl",
@@ -102,14 +112,21 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("alias")
     add.add_argument("--name", required=True)
     add.add_argument("--family", default="auto")
-    add.add_argument("--source", choices=("auto", "hsb", "usb", "synthetic"), default="auto")
+    add.add_argument(
+        "--source", choices=("auto", "hsb", "v4l2", "usb", "synthetic"), default="auto",
+        help="preferred input source (usb is a legacy alias for v4l2)",
+    )
     _add_apply(add)
     remove = host_sub.add_parser("remove")
     remove.add_argument("host")
     _add_apply(remove)
 
-    probe = sub.add_parser("probe", help="probe HSB, then USB, then select synthetic fallback")
+    probe = sub.add_parser("probe", help="probe one requested source or use safe auto selection")
     probe.add_argument("host", help="registry ID/UUID/name/alias, or an SSH target")
+    probe.add_argument(
+        "--source", choices=("auto", "hsb", "v4l2", "synthetic"), default="auto",
+        help="auto probes HSB then V4L2; an explicit source never falls back",
+    )
     probe.add_argument(
         "--video-device", help="explicit /dev/videoN when more than one node enumerates modes")
     probe.add_argument("--video-format", help="exact V4L2 FOURCC to verify, e.g. MJPG")
@@ -121,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     deploy = sub.add_parser("deploy", help="stream the complete checksummed source manifest")
     deploy.add_argument("host")
+    _add_target_root_takeover(deploy)
     _add_apply(deploy)
 
     image = sub.add_parser("build-image", help="build the target Hololink container image")
@@ -170,19 +188,64 @@ def build_parser() -> argparse.ArgumentParser:
     onboard.add_argument("host")
     onboard.add_argument("--name", help="register this SSH target when it is not yet known")
     onboard.add_argument("--family", default="auto")
+    onboard.add_argument(
+        "--source", choices=("auto", "hsb", "v4l2", "synthetic"),
+        help="requested source; default reuses saved intent or auto on a new target",
+    )
     onboard.add_argument("--gpu-mode", choices=("auto", "igpu", "dgpu"), default="auto")
     onboard.add_argument("--gpu-target", help="engine filename architecture label")
     onboard.add_argument("--hololink", choices=("auto", "on", "off"), default="auto")
     onboard.add_argument("--cuda-arch", help="explicit CMake CUDA architecture for an unknown host")
     onboard.add_argument("--allow-network", action="store_true")
     onboard.add_argument("--approve-image-replace", action="store_true")
-    onboard.add_argument("--approve-sudo", action="store_true")
-    onboard.add_argument("--allow-unlocked", action="store_true")
+    clock_policy = onboard.add_mutually_exclusive_group()
+    clock_policy.add_argument("--approve-sudo", action="store_true")
+    clock_policy.add_argument("--allow-unlocked", action="store_true")
     onboard.add_argument("--rebuild-image", action="store_true")
     onboard.add_argument("--rebuild-engines", action="store_true")
     _add_unmarked_takeover(onboard)
     _add_clock_file_takeover(onboard)
+    _add_target_root_takeover(onboard)
     _add_apply(onboard)
+
+    custom = sub.add_parser(
+        "custom-app", help="run an approved observe-only custom application"
+    )
+    custom_sub = custom.add_subparsers(dest="custom_app_action", required=True)
+    custom_run = custom_sub.add_parser(
+        "run", help="run a finite app already built in a Git workspace on the target"
+    )
+    custom_run.add_argument("host", help="registered target name, alias, ID, or device UUID")
+    custom_run.add_argument("--config", type=pathlib.Path, required=True)
+    custom_run.add_argument(
+        "--config-sha256", required=True,
+        help="exact SHA-256 printed by scripts/run_instrumented_app.py prepare",
+    )
+    custom_run.add_argument(
+        "--remote-workspace", required=True,
+        help="Git workspace relative to the target user's home, for example apps/my-app",
+    )
+    custom_run.add_argument(
+        "--executable", required=True,
+        help="executable wrapper/binary relative to the remote workspace",
+    )
+    custom_run.add_argument(
+        "--source", choices=("synthetic",), default="synthetic",
+        help="phase-1 typed custom runs are synthetic-only",
+    )
+    custom_run.add_argument("--samples", type=int, default=300)
+    custom_run.add_argument("--sample-start", type=int, default=0)
+    custom_run.add_argument("--timeout", type=int, default=3600)
+    custom_run.add_argument(
+        "--approve-request-sha256",
+        help="exact approval digest printed by the dry-run for these config/argv/target inputs",
+    )
+    _add_unmarked_takeover(custom_run)
+    _add_apply(custom_run)
+    custom_run.add_argument(
+        "arguments", nargs="*",
+        help="typed application argv after `--` (required when an item begins with '-')",
+    )
 
     benchmark = sub.add_parser("benchmark", help="route benchmark actions to the local dashboard")
     benchmark_sub = benchmark.add_subparsers(dest="benchmark_action", required=True)
@@ -240,6 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="validate one physical baseline experiment per topology into readiness",
     )
     validate_source.add_argument("host")
+    validate_source.add_argument(
+        "--source", choices=("hsb", "v4l2"),
+        help="validate this detected source even when another source is currently selected",
+    )
     validate_source.add_argument(
         "--experiment-id", type=int, action="append", required=True,
         help="repeat exactly twice: single-process and distributed experiment IDs",
@@ -634,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_fingerprint_sha256=(
                     str((host or {}).get("target_fingerprint_sha256") or "") or None
                 ),
+                requested_source=args.source,
                 video_device=video["device"], video_format=video["fourcc"],
                 video_width=video["width"], video_height=video["height"],
                 video_fps=video["fps"],
@@ -671,7 +739,9 @@ def main(argv: list[str] | None = None) -> int:
             with operation_lease:
                 if args.command == "deploy":
                     result = workflow.deploy(
-                        target, apply=args.apply, target_fingerprint_sha256=fingerprint)
+                        target, apply=args.apply,
+                        approve_target_root_takeover=args.approve_target_root_takeover,
+                        target_fingerprint_sha256=fingerprint)
                 elif args.command == "build-image":
                     result = workflow.build_image(
                         target, apply=args.apply, allow_network=args.allow_network,
@@ -761,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "onboard":
+            requested_source = args.source
             try:
                 host = registry.resolve(args.host)
             except HostNotFound:
@@ -768,18 +839,59 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValidationError(
                         "host is not registered; pass --name to register it during onboarding"
                     )
+                requested_source = requested_source or "auto"
+                prospective = registry.preview_add(
+                    alias=args.host, name=args.name, family=args.family,
+                    source=requested_source,
+                )
+                host = {
+                    **prospective,
+                    "alias": prospective["alias"],
+                    "name": prospective["name"],
+                    "readiness": {},
+                }
+                preflight = workflow.onboard_preflight(
+                    host,
+                    requested_source=requested_source,
+                    allow_network=args.allow_network,
+                    approve_image_replace=args.approve_image_replace,
+                    approve_sudo=args.approve_sudo,
+                    allow_unlocked=args.allow_unlocked,
+                    gpu_mode=args.gpu_mode,
+                    gpu_target=args.gpu_target or "auto",
+                    hololink_mode=args.hololink,
+                    cuda_arch=args.cuda_arch,
+                    rebuild_image=args.rebuild_image,
+                    rebuild_engines=args.rebuild_engines,
+                    approve_unmarked_takeover=args.approve_unmarked_takeover,
+                    approve_clock_file_takeover=args.approve_clock_file_takeover,
+                    approve_target_root_takeover=args.approve_target_root_takeover,
+                )
+                preflight["registration"] = {
+                    "status": "would_register", "alias": args.host,
+                    "name": args.name, "family": prospective.get("family"),
+                    "source_preference": requested_source,
+                }
                 if not args.apply:
-                    result = {
-                        "status": "dry_run", "would_register": args.host,
-                        "name": args.name, "family": args.family,
-                        "then": "run the full onboarding sequence", "applied": False,
-                    }
+                    result = preflight
                     print_payload(result, as_json=args.json)
                     return 0
+                if preflight["blockers"]:
+                    raise ValidationError(
+                        "onboarding preflight failed: " + "; ".join(preflight["blockers"])
+                    )
+                if not args.approve_sudo and not args.allow_unlocked:
+                    raise ApprovalRequired(
+                        "choose --approve-sudo or explicitly accept --allow-unlocked"
+                    )
                 host = registry.add(
-                    alias=args.host, name=args.name, family=args.family, source="auto",
+                    alias=args.host, name=args.name, family=args.family,
+                    source=requested_source,
                     resolve_address=resolved_hostname,
                 )
+            requested_source = requested_source or str(
+                host.get("source_preference") or "auto"
+            )
             result = workflow.onboard(
                 host,
                 apply=args.apply,
@@ -787,6 +899,7 @@ def main(argv: list[str] | None = None) -> int:
                 approve_image_replace=args.approve_image_replace,
                 approve_sudo=args.approve_sudo,
                 allow_unlocked=args.allow_unlocked,
+                requested_source=requested_source,
                 gpu_mode=args.gpu_mode,
                 gpu_target=args.gpu_target or "auto",
                 hololink_mode=args.hololink,
@@ -795,9 +908,46 @@ def main(argv: list[str] | None = None) -> int:
                 rebuild_engines=args.rebuild_engines,
                 approve_unmarked_takeover=args.approve_unmarked_takeover,
                 approve_clock_file_takeover=args.approve_clock_file_takeover,
+                approve_target_root_takeover=args.approve_target_root_takeover,
             )
             print_payload(result, as_json=args.json)
             return 0
+
+        if args.command == "custom-app":
+            if args.custom_app_action != "run":
+                raise AssertionError(args.custom_app_action)
+            host = registry.resolve(args.host)
+            target = str(host["alias"])
+            source = args.source
+            forwarded = list(args.arguments)
+            if forwarded[:1] == ["--"]:
+                forwarded = forwarded[1:]
+            _files, _checksums, _total, local_content = deployment_content_identity(repo)
+            prepared = prepare_custom_run(
+                repo=repo,
+                target=target,
+                host=host,
+                config_path=args.config,
+                expected_config_sha256=args.config_sha256,
+                remote_workspace=args.remote_workspace,
+                executable=args.executable,
+                source=source,
+                samples=args.samples,
+                sample_start=args.sample_start,
+                timeout=args.timeout,
+                arguments=forwarded,
+                local_content_manifest_sha256=local_content,
+                approve_unmarked_takeover=args.approve_unmarked_takeover,
+            )
+            result = workflow.run_custom_app(
+                target,
+                prepared=prepared,
+                apply=args.apply,
+                approve_request_sha256=args.approve_request_sha256,
+                approve_unmarked_takeover=args.approve_unmarked_takeover,
+            )
+            print_payload(result, as_json=args.json)
+            return 0 if result.get("ok", True) else 1
 
         if args.command == "benchmark":
             client = DashboardClient(args.dashboard_url, args.session_token)
@@ -861,8 +1011,11 @@ def main(argv: list[str] | None = None) -> int:
                         or any(value <= 0 for value in experiment_ids)):
                     raise ValidationError(
                         "repeat --experiment-id exactly twice with two distinct positive IDs")
+                validate_kwargs: dict[str, object] = {"apply": bool(args.apply)}
+                if args.source is not None:
+                    validate_kwargs["source"] = args.source
                 result = client.benchmark_validate_source(
-                    int(host["host_id"]), experiment_ids, apply=bool(args.apply))
+                    int(host["host_id"]), experiment_ids, **validate_kwargs)
             elif args.benchmark_action == "export":
                 host_id = None if not args.host else int(registry.resolve(args.host)["host_id"])
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

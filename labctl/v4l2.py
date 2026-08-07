@@ -16,6 +16,7 @@ from typing import Any
 MAX_V4L2_ENUMERATION_BYTES = 128 * 1024
 MAX_V4L2_DEVICES = 256
 MAX_V4L2_MODES = 256
+V4L2_ENDPOINT_FINGERPRINT_SCHEMA = "determinism-lab/v4l2-endpoint-fingerprint/v1"
 DEFAULT_V4L2_MODE = {
     "device": "/dev/video0",
     "fourcc": "MJPG",
@@ -23,6 +24,58 @@ DEFAULT_V4L2_MODE = {
     "height": 1080,
     "fps": 30.0,
 }
+
+# This function runs entirely on the measured target. Only its SHA-256 result crosses SSH; card,
+# serial, USB topology and sysfs identifiers stay private. Keep the matching launcher function in
+# scripts/run_app.sh byte-for-byte equivalent and pin that agreement in native contract tests.
+V4L2_ENDPOINT_FINGERPRINT_SHELL = r'''v4l2_endpoint_fingerprint() {
+  local node="$1" leaf class device driver cursor depth key value
+  leaf=${node##*/}
+  case "$node" in /dev/video[0-9]*) ;; *) return 2 ;; esac
+  class="/sys/class/video4linux/$leaf"
+  test -c "$node" && test -d "$class" || return 3
+  device=$(readlink -f "$class/device") || return 3
+  driver=$(readlink -f "$class/device/driver" 2>/dev/null || true)
+  {
+    printf 'schema=determinism-lab/v4l2-endpoint-fingerprint/v1\n'
+    printf 'node=%s\n' "$node"
+    printf 'device=%s\n' "$device"
+    printf 'driver=%s\n' "${driver##*/}"
+    for key in name index; do
+      value=$(cat "$class/$key" 2>/dev/null || true)
+      printf '%s=%s\n' "$key" "$value"
+    done
+    cursor="$device"
+    depth=0
+    while test "$cursor" != / && test "$depth" -lt 12; do
+      printf 'ancestor[%s]=%s\n' "$depth" "${cursor##*/}"
+      for key in idVendor idProduct serial bInterfaceNumber interface busnum devpath; do
+        if test -f "$cursor/$key"; then
+          value=$(cat "$cursor/$key" 2>/dev/null || true)
+          printf 'ancestor[%s].%s=%s\n' "$depth" "$key" "$value"
+        fi
+      done
+      cursor=${cursor%/*}; test -n "$cursor" || cursor=/
+      depth=$((depth + 1))
+    done
+  } | LC_ALL=C sha256sum | cut -d' ' -f1
+}'''
+
+
+def parse_endpoint_fingerprints(text: str) -> dict[str, str]:
+    """Parse unique privacy-safe endpoint digests from a bounded probe envelope."""
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.startswith("FINGERPRINT "):
+            continue
+        parts = line.split()
+        if (len(parts) != 3 or not re.fullmatch(r"/dev/video[0-9]+", parts[1])
+                or not re.fullmatch(r"[0-9a-f]{64}", parts[2])):
+            raise ValueError("malformed V4L2 endpoint fingerprint evidence")
+        if parts[1] in result:
+            raise ValueError("duplicate V4L2 endpoint fingerprint evidence")
+        result[parts[1]] = parts[2]
+    return result
 
 
 def recorded_capture_device(video_device: Any, readiness: Any) -> str:

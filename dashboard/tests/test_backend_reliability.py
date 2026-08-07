@@ -447,6 +447,27 @@ class ManifestAndDeadlineTest(unittest.TestCase):
         cfg["video_format"] = "MJPG"
         self.assertEqual(collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[0],
                          "invalid")
+
+        # The sidecar remains additive v1: an older V4L2 artifact without the newer endpoint
+        # binding is viewable but unverified. A present malformed value is corrupt, while the
+        # current lowercase digest is verified.
+        cfg = self.manifest()
+        cfg.update(
+            source=0, effective_source="v4l2", requested_source="v4l2",
+            transport="v4l2", sim_transport="", video_format="MJPG",
+            t0_clock="absent", t0_semantics="absent",
+            tm_clock="absent", tm_semantics="absent",
+        )
+        self.assertEqual(
+            collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[0], "legacy")
+        cfg["v4l2_endpoint_fingerprint_sha256"] = ""
+        self.assertEqual(
+            collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[0], "invalid")
+        cfg["v4l2_endpoint_fingerprint_sha256"] = "f" * 64
+        self.assertEqual(
+            collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[:2],
+            ("verified", ""))
+
         cfg = self.manifest()
         cfg.pop("cuda_mps_active")
         self.assertEqual(collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[0],
@@ -740,7 +761,7 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
                              "SHA256SUMS"}.issubset(names))
             self.assertNotIn("verify_checksums.py", names)
             manifest = json.loads(read_bundle_member(archive, root, "manifest.json"))
-            self.assertEqual(manifest["schema"], "determinism-lab/result-bundle/v3")
+            self.assertEqual(manifest["schema"], "determinism-lab/result-bundle/v4")
             self.assertEqual(manifest["archive_root"], root)
             summary = json.loads(read_bundle_member(archive, root, "summary.json"))
             dirty = next(row for row in summary if row["label"] == "dirty deployment")
@@ -1599,6 +1620,29 @@ class InputAndCatalogTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             control.resolve_application({"application_id": "critical-path", "distributed": True})
 
+    def test_observe_only_adapter_cannot_stop_reference_units(self):
+        host_id = 253
+        old_registry = profile.REGISTRY_PATH
+        try:
+            profile.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
+            profile.save_registry([profile.HostEntry(
+                host_id, "Observer", "observer", "dgx-spark", "sim",
+                setup_complete=True, target_fingerprint_sha256="9" * 64,
+            )])
+            adapter = control.ApplicationAdapter(
+                "custom-observer", "host-span-artifact", False, launchable=False)
+            with mock.patch.object(control, "resolve_application", return_value=adapter), \
+                    mock.patch.object(control.subprocess, "Popen") as popen:
+                result = control.launch(
+                    host_id, "stop", {"application_id": "custom-observer"},
+                    {host_id: ("observer", "~/determinism-lab/results")},
+                    {host_id: {"starting_requested_at": 0}}, threading.Lock())
+            self.assertFalse(result["ok"])
+            self.assertIn("observe-only", result["error"])
+            popen.assert_not_called()
+        finally:
+            profile.REGISTRY_PATH = old_registry
+
     def test_catalog_load_validates_references(self):
         loaded = server.load_catalog()
         self.assertIn("catalog", loaded)
@@ -1986,7 +2030,7 @@ class HostApiLifecycleTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("name must be", payload["error"])
 
-    def test_material_host_updates_invalidate_readiness_but_rename_preserves_it(self):
+    def test_identity_updates_invalidate_readiness_but_run_dials_and_rename_preserve_it(self):
         ready = {
             "status": "ready", "image_identity": {"image_id": "sha256:" + "a" * 64},
             "source_probe": "completed", "selected_source": "synthetic",
@@ -2008,10 +2052,8 @@ class HostApiLifecycleTest(unittest.TestCase):
         code, payload = self.call({"op": "update", "host_id": 1, "sim_fps": 30.0})
         self.assertEqual((code, payload["ok"]), (200, True))
         entry = profile.load_registry()[0]
-        self.assertFalse(entry.setup_complete)
-        self.assertEqual(entry.readiness["status"], "needs_setup")
-        self.assertNotIn("source_evidence", entry.readiness)
-        self.assertEqual(entry.readiness["image_identity"], ready["image_identity"])
+        self.assertTrue(entry.setup_complete)
+        self.assertEqual(entry.readiness, ready)
 
         entry.setup_complete = True
         entry.readiness = ready
@@ -2022,6 +2064,95 @@ class HostApiLifecycleTest(unittest.TestCase):
         self.assertFalse(entry.setup_complete)
         self.assertEqual(entry.readiness["status"], "not_started")
         self.assertNotIn("image_identity", entry.readiness)
+
+    def test_source_selection_and_peripheral_changes_preserve_independent_readiness(self):
+        dual = {
+            "status": "ready",
+            "smoke": {"single_process": "ready", "distributed": "ready", "load": True},
+            "selected_source": "hsb",
+            "source_evidence": {
+                "selected": "hsb",
+                "synthetic": {"smoke_status": "ready"},
+                "hsb": {
+                    "detection_status": "detected", "bridge_address": "192.0.2.10",
+                    "camera_port": 0, "smoke_status": "ready",
+                    "validation": {"status": "ready", "evidence_sha256": "a" * 64},
+                },
+                "v4l2": {
+                    "detection_status": "detected", "smoke_status": "ready",
+                    "endpoint_fingerprint_sha256": "b" * 64,
+                    "configured_mode": {"device": "/dev/video0", "fourcc": "MJPG",
+                                        "width": 1920, "height": 1080, "fps": 30.0},
+                    "configured_mode_supported": True,
+                    "validation": {"status": "ready", "evidence_sha256": "c" * 64},
+                },
+            },
+            "qualification_scope": "physical_and_synthetic",
+            "validated_sources": ["synthetic", "hsb", "v4l2"],
+        }
+
+        selected = profile.HostEntry(
+            1, "One", "one", "dgx-spark", "v4l2", setup_complete=True,
+            readiness=copy.deepcopy(dual), source_preference="v4l2",
+        )
+        server._invalidate_readiness_for_host_updates(
+            selected, {"source", "source_preference"})
+        self.assertTrue(selected.setup_complete)
+        self.assertEqual(selected.readiness["selected_source"], "v4l2")
+        self.assertEqual(selected.readiness["validated_sources"],
+                         ["synthetic", "hsb", "v4l2"])
+        self.assertEqual(
+            selected.readiness["source_evidence"]["hsb"]["validation"]["status"],
+            "ready")
+
+        changed_v4l2 = profile.HostEntry(
+            1, "One", "one", "dgx-spark", "roce", setup_complete=True,
+            readiness=copy.deepcopy(dual), video_endpoint_fingerprint_sha256="b" * 64,
+        )
+        server._invalidate_readiness_for_host_updates(changed_v4l2, {"video_format"})
+        self.assertTrue(changed_v4l2.setup_complete)
+        self.assertEqual(changed_v4l2.readiness["validated_sources"],
+                         ["synthetic", "hsb"])
+        self.assertEqual(
+            changed_v4l2.readiness["source_evidence"]["hsb"]["validation"]["status"],
+            "ready")
+        self.assertEqual(
+            changed_v4l2.readiness["source_evidence"]["v4l2"]["detection_status"],
+            "needs_probe")
+        self.assertIsNone(changed_v4l2.video_endpoint_fingerprint_sha256)
+
+        changed_hsb = profile.HostEntry(
+            1, "One", "one", "dgx-spark", "roce", setup_complete=True,
+            readiness=copy.deepcopy(dual),
+        )
+        server._invalidate_readiness_for_host_updates(changed_hsb, {"hsb_ip"})
+        self.assertEqual(changed_hsb.readiness["validated_sources"],
+                         ["synthetic", "v4l2"])
+        self.assertEqual(
+            changed_hsb.readiness["source_evidence"]["v4l2"]["validation"]["status"],
+            "ready")
+        self.assertEqual(
+            changed_hsb.readiness["source_evidence"]["hsb"]["detection_status"],
+            "needs_probe")
+
+        mixed = profile.HostEntry(
+            1, "One", "one", "dgx-spark", "v4l2", setup_complete=True,
+            readiness=copy.deepcopy(dual), source_preference="v4l2",
+            video_endpoint_fingerprint_sha256="b" * 64,
+        )
+        server._invalidate_readiness_for_host_updates(
+            mixed, {"source", "source_preference", "video_format"})
+        self.assertTrue(mixed.setup_complete)
+        self.assertEqual(mixed.readiness["selected_source"], "v4l2")
+        self.assertEqual(mixed.readiness["source_evidence"]["selected"], "v4l2")
+        self.assertEqual(mixed.readiness["validated_sources"], ["synthetic", "hsb"])
+        self.assertEqual(
+            mixed.readiness["source_evidence"]["hsb"]["validation"]["status"],
+            "ready")
+        self.assertEqual(
+            mixed.readiness["source_evidence"]["v4l2"]["detection_status"],
+            "needs_probe")
+        self.assertIsNone(mixed.video_endpoint_fingerprint_sha256)
 
 
 if __name__ == "__main__":

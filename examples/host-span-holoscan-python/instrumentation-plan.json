@@ -1,0 +1,52 @@
+{
+  "schema": "determinism-lab/application-instrumentation-plan/v1",
+  "application": {
+    "id": "host-span-holoscan-example",
+    "root": "examples/host-span-holoscan-python",
+    "language": "python",
+    "topology": "single-process",
+    "build": {
+      "system": "python",
+      "target": "host_span_example"
+    }
+  },
+  "measurement": {
+    "record_contract": "determinism-lab/host-span/v1",
+    "clock": "host-monotonic",
+    "process_scope": "single-process",
+    "host_scope": "single-host",
+    "producer_model": "single-thread",
+    "producer_count": 1,
+    "producer_owner": "MeasuredSink.compute Holoscan scheduler thread",
+    "async_handoffs": "keyed-same-process",
+    "cuda_timing": "none",
+    "cardinality": "exactly-once-per-span-per-sample",
+    "outcome_policy": "valid-invalid-or-dropped-per-sample",
+    "instrumentation_control": "runtime-toggle",
+    "qualification_ceiling": "experimental-until-overhead-qualified"
+  },
+  "spans": [
+    {
+      "id": "example_source_to_sink",
+      "wire_id": 10001,
+      "label": "Example source emit to measured sink",
+      "clock": "host-monotonic",
+      "start": {
+        "path": "app.py",
+        "symbol": "TokenSource.compute",
+        "event": "Stable sample ID assigned immediately before graph emission",
+        "anchor": "start_ns = monotonic_now_ns()",
+        "source_sha256": "654f5d74d38b833fb85c21b1809396510e03b8108e11cf7a7b436f990eeb556a"
+      },
+      "end": {
+        "path": "app.py",
+        "symbol": "MeasuredSink.compute",
+        "event": "Matching token consumed after the finite deterministic host work",
+        "anchor": "end_ns = monotonic_now_ns()",
+        "source_sha256": "654f5d74d38b833fb85c21b1809396510e03b8108e11cf7a7b436f990eeb556a"
+      },
+      "correlation": "sample-id",
+      "completion_semantics": "host-event"
+    }
+  ]
+}

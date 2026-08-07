@@ -28,6 +28,13 @@ RUNNER_CONTRACTS = {
         "topology": "distributed",
         "roles": {"critical", "ai", "camviz", "depthviz"},
     },
+    # Custom-app phase 1: the application owner/agent starts a finite run using its reviewed
+    # command, then the dashboard ingests the finalized host-span artifact.  This adapter is
+    # intentionally not a licence for run_app.sh to execute an arbitrary catalog binary.
+    "host-span-artifact": {
+        "topology": "single-process",
+        "roles": {"measurement"},
+    },
 }
 SOURCE_ADAPTER_CONTRACTS = {
     "hsb": {
@@ -67,7 +74,9 @@ SUPPORTED_UI_GROUPS = {"pipeline"}
 SUPPORTED_SETTING_TYPES = {"enum", "integer", "number", "string"}
 SUPPORTED_WORKLOAD_KINDS = {"critical-kernel", "gpu-antagonist"}
 SUPPORTED_CAPABILITIES = {"nvidia-gpu", "holoscan-sdk", "ucxx", "hololink", "v4l2"}
-SUPPORTED_SMOKE_SCENARIOS = {"synthetic-baseline", "synthetic-ai-load"}
+SUPPORTED_SMOKE_SCENARIOS = {
+    "synthetic-baseline", "synthetic-ai-load", "finite-host-span",
+}
 SUPPORTED_AGGREGATIONS = {
     "n", "min", "mean", "p50", "p90", "p99", "max", "std", "abs_jitter",
 }
@@ -468,6 +477,14 @@ def validate_catalog(catalog):
             raise ValueError(f"application {app_id!r} has unsupported runner_adapter")
         if topology != contract["topology"]:
             raise ValueError(f"application {app_id!r} topology conflicts with runner_adapter")
+        runtime_kind = app.get("runtime_kind")
+        if runner_adapter == "host-span-artifact":
+            if runtime_kind not in {"native", "managed-hololink-container"}:
+                raise ValueError(
+                    f"application {app_id!r} has invalid custom runtime_kind")
+        elif runtime_kind is not None:
+            raise ValueError(
+                f"application {app_id!r} cannot declare custom runtime_kind")
         binary = app.get("binary")
         if not isinstance(binary, str) or not _BINARY_PATTERN.fullmatch(binary):
             raise ValueError(f"application {app_id!r} has invalid binary")
@@ -481,8 +498,10 @@ def validate_catalog(catalog):
                 or not required_capabilities <= set(capabilities)):
             raise ValueError(f"application {app_id!r} has invalid required_capabilities")
         smoke_scenarios = app.get("smoke_scenarios")
+        required_smoke = ("finite-host-span" if runner_adapter == "host-span-artifact"
+                          else "synthetic-baseline")
         if (not _string_list(smoke_scenarios, allowed=SUPPORTED_SMOKE_SCENARIOS)
-                or "synthetic-baseline" not in smoke_scenarios):
+                or required_smoke not in smoke_scenarios):
             raise ValueError(f"application {app_id!r} has invalid smoke_scenarios")
         for field, section in references:
             values = app.get(field)
@@ -491,7 +510,8 @@ def validate_catalog(catalog):
                            for value in values)
                     or len(values) != len(set(values))):
                 raise ValueError(f"application {app_id!r} has unresolved/invalid {field}")
-        if (gpu_workload_ids & set(app["workload_ids"])
+        if (runner_adapter != "host-span-artifact"
+                and gpu_workload_ids & set(app["workload_ids"])
                 and "synthetic-ai-load" not in smoke_scenarios):
             raise ValueError(
                 f"application {app_id!r} must smoke-test its GPU antagonist workload")

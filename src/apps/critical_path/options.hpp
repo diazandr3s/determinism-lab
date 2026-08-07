@@ -110,6 +110,7 @@ struct Options {
     int32_t video_height = 480;
     std::string video_format = "YUYV"; // fourcc; e.g. YUYV (uncompressed) or MJPG
     double video_fps = 30.0;
+    std::string v4l2_endpoint_fingerprint_sha256;
 
     // ---- synthetic front-end (--source sim) ----------------------------------------------------
     // Two dials, because they are the two things that decide what ingest costs: how much data, and

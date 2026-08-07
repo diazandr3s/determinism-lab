@@ -42,6 +42,7 @@ def check(cond, msg):
 # and the default happened to match".
 SETTINGS = {
     "source": "sim",
+    "source_preference": "synthetic",
     "hsb_ip": "203.0.113.9",
     "expander": 1,
     "hsb_transport": "sockets",
@@ -110,6 +111,8 @@ e = {x.host_id: x for x in pp.load_registry()}[1]
 check(e.hsb_transport == "auto", f"a missing hsb_transport must default to auto, got {e.hsb_transport!r}")
 check(e.sim_transport == "memory", "a missing sim_transport must default to memory")
 check(e.video_format == "MJPG", "a missing video_format must default to MJPG")
+check(e.source_preference == "auto",
+      f"a missing source_preference must default to auto, got {e.source_preference!r}")
 print("ok  a registry written before these fields existed still loads, with defaults")
 
 # --- the two `source` vocabularies are NOT the same, and must not be confused ------------------

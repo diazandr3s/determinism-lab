@@ -23,7 +23,7 @@ from unittest import mock
 import agent.sync_skills as sync_skills
 import tools.check_docs as check_docs
 from labctl.api import DashboardClient, _DashboardHTTPError, _result_bundle_layout
-from labctl.cli import _record_lifecycle_readiness, main
+from labctl.cli import _record_lifecycle_readiness, build_parser, main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
 from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
@@ -39,7 +39,8 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
 def v4l2_probe_stdout(*, device="/dev/video2", devices=None, rates=(30.0,),
-                      candidates=None, successes=None, failures=0):
+                      candidates=None, successes=None, failures=0,
+                      include_fingerprints=True):
     devices = (device,) if devices is None else tuple(devices)
     candidates = len(devices) if candidates is None else candidates
     successes = len(devices) if successes is None else successes
@@ -48,6 +49,10 @@ def v4l2_probe_stdout(*, device="/dev/video2", devices=None, rates=(30.0,),
         for rate in rates
     )
     payload = "".join(
+        (f"FINGERPRINT {current} "
+         f"{hashlib.sha256(('endpoint:' + current).encode()).hexdigest()}\n"
+         if include_fingerprints else "")
+        +
         f"FMTS {current}\n"
         "\t[0]: 'MJPG' (Motion-JPEG, compressed)\n"
         "\t\tSize: Discrete 1920x1080\n"
@@ -88,6 +93,7 @@ def v4l2_probe_evidence(*, device="/dev/video4", requested_device="/dev/video0",
         "enumeration_bytes": 128,
         "enumeration_sha256": "7" * 64,
         "enumeration_complete": True,
+        "endpoint_fingerprint_sha256": "6" * 64,
     }
 
 
@@ -112,6 +118,7 @@ class FakeSSH:
             image = "present" if self.image else "missing"
             return CompletedRemote(0, (
                 "labctl_kernel=6.8.0-rt\n"
+                "labctl_python=Python 3.12.7\n"
                 "labctl_tool_docker=yes\nlabctl_tool_tar=yes\n"
                 "labctl_tool_sha256sum=yes\nlabctl_tool_base64=yes\nlabctl_tool_git=yes\n"
                 "labctl_tool_bash=yes\nlabctl_tool_timeout=yes\n"
@@ -144,6 +151,8 @@ class FakeSSH:
                 "labctl_rdma=yes\nlabctl_ptp_active=yes\nlabctl_clock_service=yes\n"
                 "labctl_target_fingerprint_sha256=" + "9" * 64 + "\n"
             ), "")
+        if ".labctl-root-owner" in command:
+            return CompletedRemote(0, "labctl_target_root_state=absent\n", "")
         if "labctl_step=hsb" in command:
             if self.hsb_json is not None:
                 return CompletedRemote(0, (
@@ -188,6 +197,12 @@ def make_deploy_repo(root: pathlib.Path) -> None:
         "scripts/build_engines_transactional.sh": "#!/bin/sh\n",
         "scripts/build_engine_da3.sh": "#!/bin/sh\n",
         "scripts/smoke_test.py": "print('ok')\n",
+        "scripts/run_instrumented_app.py": "#!/usr/bin/env python3\nprint('runner')\n",
+        "labctl/__init__.py": "__version__ = 'test'\n",
+        "labctl/custom_app.py": "# custom application contract\n",
+        "labctl/host_span.py": "# host span\n",
+        "labctl/host_span_artifact.py": "# host span artifact\n",
+        "labctl/instrumentation_plan.py": "# instrumentation plan\n",
         "external/operators/ucxx_send_receive/CMakeLists.txt": "# operator\n",
         "external/hololink/docker/build.sh": "#!/bin/sh\n",
     }
@@ -457,6 +472,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(updated["video_width"], 1920)
         self.assertEqual(updated["video_height"], 1080)
         self.assertEqual(updated["video_fps"], 30.0)
+        self.assertEqual(updated["video_endpoint_fingerprint_sha256"], "6" * 64)
         self.assertEqual(updated["readiness"]["source_probe"], "completed")
         self.assertEqual(
             updated["readiness"]["source_evidence"]["v4l2"]["smoke_status"],
@@ -549,6 +565,73 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(changed["qualification_scope"], "synthetic_only")
         self.assertEqual(changed["validated_sources"], ["synthetic"])
 
+    def test_explicit_source_probe_preserves_unprobed_physical_validation(self):
+        host = self.registry.add(alias="a", name="A")
+        initial = {
+            "requested_source": "auto",
+            "selected_source": "hsb",
+            "probed_at": "first",
+            "capabilities": {"sources": ["hsb", "v4l2", "synthetic"]},
+            "hsb": {
+                "status": "detected", "ip": "192.0.2.10", "sensor_number": 0,
+            },
+            "usb": v4l2_probe_evidence(
+                device="/dev/video4", requested_device="/dev/video4",
+                requested_device_origin="saved",
+            ),
+        }
+        self.registry.set_probe(str(host["device_uuid"]), initial)
+
+        def seed(readiness):
+            readiness.update({
+                "status": "ready",
+                "smoke": {
+                    "single_process": "ready", "distributed": "ready", "load": True,
+                },
+            })
+            readiness["source_evidence"]["synthetic"] = {"smoke_status": "ready"}
+            for source, marker in (("hsb", "a"), ("v4l2", "b")):
+                readiness["source_evidence"][source]["validation"] = {
+                    "status": "ready", "evidence_sha256": marker * 64,
+                }
+            return True
+
+        self.registry.mutate_readiness(str(host["device_uuid"]), seed)
+        prior_hsb = dict(self.registry.resolve("a")["readiness"]["source_evidence"]["hsb"])
+        updated = self.registry.set_probe(str(host["device_uuid"]), {
+            "requested_source": "v4l2",
+            "selected_source": "v4l2",
+            "probed_at": "second",
+            "capabilities": {"sources": ["v4l2", "synthetic"]},
+            "hsb": {"status": "not_probed_by_request"},
+            "usb": v4l2_probe_evidence(
+                device="/dev/video4", requested_device="/dev/video4", fps=60.0,
+                requested_device_origin="saved",
+            ),
+        })
+        readiness = updated["readiness"]
+        self.assertEqual(readiness["source_evidence"]["hsb"], prior_hsb)
+        self.assertEqual(
+            readiness["source_evidence"]["v4l2"]["validation"]["status"], "stale",
+        )
+        self.assertEqual(readiness["validated_sources"], ["synthetic", "hsb"])
+        self.assertEqual(updated["source_preference"], "v4l2")
+
+        preserved = self.registry.set_probe(str(host["device_uuid"]), {
+            "requested_source": "synthetic",
+            "selected_source": "synthetic",
+            "probed_at": "third",
+            "capabilities": {"sources": ["synthetic"]},
+            "hsb": {"status": "not_probed_by_request"},
+            "usb": {"status": "not_probed_by_request"},
+        })
+        self.assertEqual(
+            preserved["readiness"]["source_evidence"]["hsb"], prior_hsb,
+        )
+        self.assertEqual(preserved["readiness"]["validated_sources"], ["synthetic", "hsb"])
+        self.assertEqual(preserved["source_preference"], "synthetic")
+        self.assertEqual(preserved["source"], "sim")
+
     def test_probe_update_rejects_failed_or_inconsistent_fallback(self):
         host = self.registry.add(alias="a", name="A")
         failures = (
@@ -581,6 +664,7 @@ class RegistryTests(unittest.TestCase):
         }]))
         host = self.registry.list()[0]
         self.assertEqual(host["source"], "v4l2")
+        self.assertEqual(host["source_preference"], "auto")
         self.assertTrue(host["setup_complete"])
         self.assertTrue(host["device_uuid"])
         self.assertEqual(host["future"], {"kept": True})
@@ -649,6 +733,7 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIn("external/hololink/docker/build.sh", names)
                 self.assertIn("external/operators/ucxx_send_receive/CMakeLists.txt", names)
                 self.assertIn(".labctl-manifest.sha256", names)
+                self.assertIn(".labctl-root-owner", names)
                 self.assertIn(".labctl-source-provenance", names)
                 self.assertIn(".labctl-modes", names)
                 manifest = archive.extractfile(".labctl-manifest.sha256").read().decode()
@@ -688,6 +773,15 @@ class DeploymentTests(unittest.TestCase):
             )
             self.assertTrue(result["applied"])
             self.assertTrue(fake.streamed.startswith(b"\x1f\x8b"))
+            self.assertNotIn("APPROVE_TARGET_ROOT_TAKEOVER=1", fake.calls[-1][1])
+
+            approved = FakeSSH()
+            LabWorkflow(root, approved, HostRegistry(root / "other-registry.json")).deploy(
+                "device", apply=True, approve_target_root_takeover=True,
+            )
+            self.assertIn(
+                "APPROVE_TARGET_ROOT_TAKEOVER=1", approved.calls[-1][1],
+            )
 
     def test_deploy_apply_rejects_unverifiable_source_provenance(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -861,7 +955,10 @@ class DeploymentTests(unittest.TestCase):
                 (target / name / "keep").write_text(name)
             result = subprocess.run(
                 ["bash", "-c", REMOTE_EXTRACT_COMMAND], input=summary.path.read_bytes(),
-                capture_output=True, env={**os.environ, "HOME": str(home)}, check=False,
+                capture_output=True,
+                env={**os.environ, "HOME": str(home),
+                     "APPROVE_TARGET_ROOT_TAKEOVER": "1"},
+                check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertFalse((target / "src/stale.cpp").exists())
@@ -869,6 +966,20 @@ class DeploymentTests(unittest.TestCase):
             for name in ("build", "models", "results"):
                 self.assertEqual((target / name / "keep").read_text(), name)
             self.assertTrue(list((target / ".labctl-generations").glob("*/src/stale.cpp")))
+            for name in (
+                ".labctl-root-owner", ".labctl-source-provenance",
+                ".labctl-deployment.json", ".labctl-modes", ".labctl-manifest.sha256",
+            ):
+                self.assertEqual(target.joinpath(name).stat().st_mode & 0o777, 0o644)
+
+            # The installed marker must make the exact second deployment a safe no-op without
+            # retaining the one-time takeover approval.
+            second = subprocess.run(
+                ["bash", "-c", REMOTE_EXTRACT_COMMAND], input=summary.path.read_bytes(),
+                capture_output=True, env={**os.environ, "HOME": str(home)}, check=False,
+            )
+            self.assertEqual(second.returncode, 0, second.stderr.decode())
+            self.assertIn(b"labctl_deployment_generation=unchanged", second.stdout)
 
     def test_failed_staged_transfer_does_not_touch_current_generation(self):
         if platform.system() != "Linux":
@@ -880,10 +991,126 @@ class DeploymentTests(unittest.TestCase):
             current.write_text("current\n")
             result = subprocess.run(
                 ["bash", "-c", REMOTE_EXTRACT_COMMAND], input=b"truncated",
-                capture_output=True, env={**os.environ, "HOME": str(home)}, check=False,
+                capture_output=True,
+                env={**os.environ, "HOME": str(home),
+                     "APPROVE_TARGET_ROOT_TAKEOVER": "1"},
+                check=False,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(current.read_text(), "current\n")
+            self.assertFalse((home / "determinism-lab/.labctl-generations").exists())
+            self.assertFalse((home / "determinism-lab/.labctl-operation.lock").exists())
+
+    def test_failed_first_transfer_leaves_absent_or_empty_root_retryable(self):
+        if platform.system() != "Linux":
+            return
+        with tempfile.TemporaryDirectory() as raw:
+            base = pathlib.Path(raw)
+            controller = base / "controller"
+            controller.mkdir()
+            make_deploy_repo(controller)
+            summary = build_archive(controller)
+            self.addCleanup(summary.path.unlink, missing_ok=True)
+
+            for root_existed in (False, True):
+                with self.subTest(root_existed=root_existed):
+                    home = base / ("existing-home" if root_existed else "absent-home")
+                    home.mkdir()
+                    target = home / "determinism-lab"
+                    if root_existed:
+                        target.mkdir()
+
+                    failed = subprocess.run(
+                        ["bash", "-c", REMOTE_EXTRACT_COMMAND], input=b"truncated",
+                        capture_output=True, env={**os.environ, "HOME": str(home)},
+                        check=False,
+                    )
+                    self.assertNotEqual(failed.returncode, 0)
+                    if root_existed:
+                        self.assertTrue(target.is_dir())
+                        self.assertEqual(list(target.iterdir()), [])
+                    else:
+                        self.assertFalse(target.exists())
+
+                    retry = subprocess.run(
+                        ["bash", "-c", REMOTE_EXTRACT_COMMAND],
+                        input=summary.path.read_bytes(), capture_output=True,
+                        env={**os.environ, "HOME": str(home)}, check=False,
+                    )
+                    self.assertEqual(retry.returncode, 0, retry.stderr.decode())
+                    self.assertTrue((target / ".labctl-root-owner").is_file())
+
+    def test_failed_stage_creation_cleans_bootstrap_and_allows_retry(self):
+        if platform.system() != "Linux":
+            return
+        with tempfile.TemporaryDirectory() as raw:
+            base = pathlib.Path(raw)
+            controller = base / "controller"
+            controller.mkdir()
+            make_deploy_repo(controller)
+            summary = build_archive(controller)
+            self.addCleanup(summary.path.unlink, missing_ok=True)
+
+            home = base / "home"
+            home.mkdir()
+            target = home / "determinism-lab"
+            shadow_bin = base / "shadow-bin"
+            shadow_bin.mkdir()
+            failing_mktemp = shadow_bin / "mktemp"
+            failing_mktemp.write_text("#!/bin/sh\nexit 88\n", encoding="utf-8")
+            failing_mktemp.chmod(0o755)
+            failed = subprocess.run(
+                ["bash", "-c", REMOTE_EXTRACT_COMMAND],
+                input=summary.path.read_bytes(), capture_output=True,
+                env={**os.environ, "HOME": str(home),
+                     "PATH": str(shadow_bin) + os.pathsep + os.environ["PATH"]},
+                check=False,
+            )
+            self.assertEqual(failed.returncode, 88, failed.stderr.decode())
+            self.assertFalse(target.exists())
+
+            retry = subprocess.run(
+                ["bash", "-c", REMOTE_EXTRACT_COMMAND],
+                input=summary.path.read_bytes(), capture_output=True,
+                env={**os.environ, "HOME": str(home)}, check=False,
+            )
+            self.assertEqual(retry.returncode, 0, retry.stderr.decode())
+            self.assertTrue((target / ".labctl-root-owner").is_file())
+
+    def test_deploy_rejects_root_marker_with_unterminated_suffix(self):
+        if platform.system() != "Linux":
+            return
+        with tempfile.TemporaryDirectory() as raw:
+            base = pathlib.Path(raw)
+            controller = base / "controller"
+            controller.mkdir()
+            make_deploy_repo(controller)
+            summary = build_archive(controller)
+            self.addCleanup(summary.path.unlink, missing_ok=True)
+
+            home = base / "home"
+            target = home / "determinism-lab"
+            target.mkdir(parents=True)
+            marker = target / ".labctl-root-owner"
+            marker.write_bytes(
+                b"schema=determinism-lab/deployment-root/v1\nforeign-without-newline"
+            )
+            marker.chmod(0o644)
+            sentinel = target / "keep.txt"
+            sentinel.write_text("user data\n", encoding="utf-8")
+
+            result = subprocess.run(
+                ["bash", "-c", REMOTE_EXTRACT_COMMAND],
+                input=summary.path.read_bytes(), capture_output=True,
+                env={**os.environ, "HOME": str(home)}, check=False,
+            )
+            self.assertEqual(result.returncode, 72, result.stderr.decode())
+            self.assertIn(b"marker is malformed or unsafe", result.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "user data\n")
+            self.assertEqual(
+                marker.read_bytes(),
+                b"schema=determinism-lab/deployment-root/v1\nforeign-without-newline",
+            )
 
 
 class WorkflowTests(unittest.TestCase):
@@ -917,6 +1144,74 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(usb["selected_source"], "v4l2")
         synthetic = self.workflow(FakeSSH()).probe("device")
         self.assertEqual(synthetic["selected_source"], "synthetic")
+
+    def test_explicit_probe_modes_do_not_touch_unrequested_sources(self):
+        synthetic_ssh = FakeSSH(hsb=True, usb=True, image=True)
+        synthetic = self.workflow(synthetic_ssh).probe(
+            "device", requested_source="synthetic",
+        )
+        self.assertEqual(synthetic["selected_source"], "synthetic")
+        self.assertEqual(synthetic["hsb"]["status"], "not_probed_by_request")
+        self.assertEqual(synthetic["usb"]["status"], "not_probed_by_request")
+        synthetic_commands = [command for _target, command, _kwargs in synthetic_ssh.calls]
+        self.assertEqual(len(synthetic_commands), 1)
+        self.assertFalse(any("labctl_step=hsb" in value for value in synthetic_commands))
+        self.assertFalse(any("labctl_step=usb" in value for value in synthetic_commands))
+
+        hsb_ssh = FakeSSH(hsb=True, usb=True, image=True)
+        hsb = self.workflow(hsb_ssh).probe("device", requested_source="hsb")
+        self.assertEqual(hsb["selected_source"], "hsb")
+        self.assertEqual(hsb["usb"]["status"], "not_probed_by_request")
+        hsb_commands = [command for _target, command, _kwargs in hsb_ssh.calls]
+        self.assertTrue(any("labctl_step=hsb" in value for value in hsb_commands))
+        self.assertFalse(any("labctl_step=usb" in value for value in hsb_commands))
+
+        v4l2_ssh = FakeSSH(hsb=True, usb=True, image=True)
+        v4l2 = self.workflow(v4l2_ssh).probe("device", requested_source="v4l2")
+        self.assertEqual(v4l2["selected_source"], "v4l2")
+        self.assertEqual(v4l2["hsb"]["status"], "not_probed_by_request")
+        v4l2_commands = [command for _target, command, _kwargs in v4l2_ssh.calls]
+        self.assertEqual(len(v4l2_commands), 2)
+        self.assertTrue(any("labctl_step=usb" in value for value in v4l2_commands))
+        self.assertFalse(any("labctl_step=hsb" in value for value in v4l2_commands))
+
+    def test_explicit_physical_probe_fails_closed_without_cross_source_fallback(self):
+        hsb_ssh = FakeSSH(hsb=False, usb=True)
+        with self.assertRaisesRegex(LabctlError, "requested HSB source"):
+            self.workflow(hsb_ssh).probe("device", requested_source="hsb")
+        self.assertFalse(any(
+            "labctl_step=usb" in command for _target, command, _kwargs in hsb_ssh.calls
+        ))
+
+        v4l2_ssh = FakeSSH(hsb=True, usb=False)
+        with self.assertRaisesRegex(LabctlError, "requested V4L2 source"):
+            self.workflow(v4l2_ssh).probe("device", requested_source="v4l2")
+        self.assertFalse(any(
+            "labctl_step=hsb" in command for _target, command, _kwargs in v4l2_ssh.calls
+        ))
+
+    def test_v4l2_probe_binds_selected_node_endpoint_fingerprint(self):
+        result = self.workflow(FakeSSH(usb=True)).probe(
+            "device", requested_source="v4l2",
+        )
+        self.assertEqual(
+            result["usb"]["endpoint_fingerprint_sha256"],
+            hashlib.sha256(b"endpoint:/dev/video2").hexdigest(),
+        )
+
+        class MissingFingerprint(FakeSSH):
+            def run(self, target, command, **kwargs):
+                if "labctl_step=usb" in command:
+                    self.calls.append((target, command, kwargs))
+                    return CompletedRemote(
+                        0, v4l2_probe_stdout(include_fingerprints=False), "",
+                    )
+                return super().run(target, command, **kwargs)
+
+        with self.assertRaisesRegex(LabctlError, "requested V4L2 source"):
+            self.workflow(MissingFingerprint(usb=True)).probe(
+                "device", requested_source="v4l2",
+            )
 
     def test_probe_returns_complete_bounded_exact_v4l2_mode_evidence(self):
         result = self.workflow(FakeSSH(usb=True)).probe("device")
@@ -1165,6 +1460,23 @@ class WorkflowTests(unittest.TestCase):
         result = self.workflow(FakeSSH(v4l2_ctl=False)).doctor_target("device")
         self.assertTrue(result["ok"])
         self.assertFalse(result["source_prerequisites"]["v4l2"]["ready"])
+
+    def test_target_doctor_reports_custom_app_python_and_git_separately(self):
+        result = self.workflow(FakeSSH()).doctor_target("device")
+        self.assertTrue(result["custom_app_prerequisites"]["ready"])
+
+        class OldPython(FakeSSH):
+            def run(self, target, command, **kwargs):
+                response = super().run(target, command, **kwargs)
+                response.stdout = response.stdout.replace(
+                    "labctl_python=Python 3.12.7", "labctl_python=Python 3.10.14"
+                )
+                return response
+
+        old = self.workflow(OldPython()).doctor_target("device")
+        self.assertTrue(old["ok"])
+        self.assertFalse(old["custom_app_prerequisites"]["ready"])
+        self.assertFalse(old["custom_app_prerequisites"]["python_3_11_through_3_14"])
 
     def test_mutating_workflows_are_dry_run_by_default(self):
         fake = FakeSSH()
@@ -1453,7 +1765,106 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any('run_app.sh" stop' in command and "SMOKE_MARKER=" in command
                             for _target, command, _kwargs in fake.calls))
 
-    def test_onboard_failure_is_visible_in_registry_without_setup_complete(self):
+    def test_onboard_preflight_is_live_read_only_and_reports_source_plan(self):
+        class PreflightWorkflow(LabWorkflow):
+            def __init__(self, *args, root_state="absent", **kwargs):
+                super().__init__(*args, **kwargs)
+                self.root_state = root_state
+                self.preflight_calls = []
+
+            def doctor_controller(self):
+                self.preflight_calls.append("controller")
+                return {"ok": True, "scope": "controller"}
+
+            def doctor_target(self, _target, **_kwargs):
+                self.preflight_calls.append("target")
+                return {
+                    "ok": True,
+                    "scope": "target",
+                    "facts": {
+                        "product": "NVIDIA IGX Thor Developer Kit Mini",
+                        "target_fingerprint_sha256": "9" * 64,
+                    },
+                    "source_prerequisites": {
+                        "hsb": {"ready": True, "missing_tools": []},
+                        "v4l2": {"ready": True, "required_tool": "v4l2-ctl"},
+                    },
+                }
+
+            def inspect_target_root(self, _target, **_kwargs):
+                self.preflight_calls.append("target_root")
+                return {"target_dir": "~/determinism-lab", "state": self.root_state}
+
+            def platform_build_profile(self, _family):
+                return {
+                    "gpu_mode": "igpu", "engine_target": "igpu",
+                    "hololink": True, "cuda_arch": "110",
+                }
+
+            def platform_qualification(self, _family):
+                return "qualified"
+
+            def platform_clock_profile(self, _family):
+                return {"profile": "fixture"}
+
+        with tempfile.TemporaryDirectory() as raw:
+            registry = HostRegistry(pathlib.Path(raw) / "registry.json")
+            host = registry.add(
+                alias="device", name="Device", family="igx-thor-t5000",
+            )
+            workflow = PreflightWorkflow(REPO, FakeSSH(), registry)
+            plan = workflow.onboard_preflight(
+                host, requested_source="v4l2", allow_network=False,
+                approve_image_replace=False, approve_sudo=False, allow_unlocked=True,
+                gpu_mode="auto", gpu_target="auto", hololink_mode="auto",
+                cuda_arch=None, rebuild_image=False, rebuild_engines=False,
+            )
+            self.assertEqual(plan["schema"], "determinism-lab/onboard-plan/v2")
+            self.assertEqual(workflow.preflight_calls, ["controller", "target", "target_root"])
+            self.assertTrue(plan["ok"])
+            self.assertTrue(plan["ready_to_apply"])
+            self.assertEqual(plan["source_plan"]["requested"], "v4l2")
+            self.assertEqual(
+                plan["source_plan"]["prerequisites"]["required_tool"], "v4l2-ctl",
+            )
+            self.assertIn("--apply", plan["required_approvals"])
+            self.assertNotIn("register target", plan["planned_mutations"])
+            self.assertEqual(registry.resolve("device")["readiness"], {})
+
+            workflow.root_state = "unmarked_nonempty"
+            blocked = workflow.onboard_preflight(
+                host, requested_source="synthetic", allow_network=False,
+                approve_image_replace=False, approve_sudo=False, allow_unlocked=True,
+                gpu_mode="auto", gpu_target="auto", hololink_mode="auto",
+                cuda_arch=None, rebuild_image=False, rebuild_engines=False,
+            )
+            self.assertTrue(any(
+                "approve-target-root-takeover" in blocker
+                for blocker in blocked["blockers"]
+            ))
+            approved = workflow.onboard_preflight(
+                host, requested_source="synthetic", allow_network=False,
+                approve_image_replace=False, approve_sudo=False, allow_unlocked=True,
+                gpu_mode="auto", gpu_target="auto", hololink_mode="auto",
+                cuda_arch=None, rebuild_image=False, rebuild_engines=False,
+                approve_target_root_takeover=True,
+            )
+            self.assertTrue(approved["ready_to_apply"])
+
+            workflow.root_state = "unsafe_marker_invalid"
+            unsafe = workflow.onboard_preflight(
+                host, requested_source="synthetic", allow_network=False,
+                approve_image_replace=False, approve_sudo=False, allow_unlocked=True,
+                gpu_mode="auto", gpu_target="auto", hololink_mode="auto",
+                cuda_arch=None, rebuild_image=False, rebuild_engines=False,
+                approve_target_root_takeover=True,
+            )
+            self.assertFalse(unsafe["ready_to_apply"])
+            self.assertTrue(any(
+                "unsafe_marker_invalid" in blocker for blocker in unsafe["blockers"]
+            ))
+
+    def test_onboard_preflight_failure_leaves_registry_readiness_unchanged(self):
         fake = FakeSSH()
         workflow = self.workflow(fake)
         host = workflow.registry.add(alias="device", name="Device", family="igx-thor-t5000")
@@ -1466,15 +1877,19 @@ class WorkflowTests(unittest.TestCase):
             )
         saved = workflow.registry.resolve(str(host["device_uuid"]))
         self.assertFalse(saved["setup_complete"])
-        self.assertEqual(saved["readiness"]["status"], "failed")
-        self.assertEqual(saved["readiness"]["steps"]["controller_doctor"], "failed")
-        self.assertIn("report", saved["readiness"])
+        self.assertEqual(saved["readiness"], {})
 
     def test_onboard_rejected_probe_never_becomes_source_ready(self):
         class ProbeFailureWorkflow(LabWorkflow):
             def platform_build_profile(self, _family):
                 return {"gpu_mode": "igpu", "engine_target": "igpu",
                         "hololink": True, "cuda_arch": "110"}
+
+            def platform_qualification(self, _family):
+                return "qualified"
+
+            def platform_clock_profile(self, _family):
+                return None
 
             def doctor_controller(self):
                 return {"ok": True}
@@ -1954,6 +2369,9 @@ class BuildProfileTests(unittest.TestCase):
 
             def platform_qualification(self, family):
                 return "qualified" if family == "igx-thor-t7000" else "experimental"
+
+            def platform_clock_profile(self, _family):
+                return None
 
             def doctor_controller(self): return {"ok": True}
             def doctor_target(self, target, **_kwargs):
@@ -2955,7 +3373,7 @@ class CliTests(unittest.TestCase):
                 "ready",
             )
             self.assertEqual(readiness["qualification_scope"], "synthetic")
-            self.assertEqual(readiness["validated_sources"], ["synthetic"])
+            self.assertEqual(readiness["validated_sources"], ["synthetic", "hsb"])
 
     def test_benchmark_status_and_wait_resolve_only_local_host_scope(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -3293,6 +3711,60 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(registry.read_text())[0]["device_uuid"])
 
+    def test_onboard_clock_policy_flags_are_mutually_exclusive(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_parser().parse_args([
+                "onboard", "device", "--approve-sudo", "--allow-unlocked",
+            ])
+
+    def test_unregistered_onboard_preflights_before_registry_mutation(self):
+        target_doctor = {
+            "ok": True,
+            "facts": {
+                "product": "Unrecognised fixture",
+                "target_fingerprint_sha256": "9" * 64,
+            },
+            "source_prerequisites": {},
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            common = [
+                "--json", "--registry", str(registry_path), "onboard", "new-device",
+                "--name", "New Device", "--source", "synthetic",
+                "--gpu-mode", "igpu", "--gpu-target", "fixture-gpu",
+                "--hololink", "off", "--cuda-arch", "121",
+            ]
+            with mock.patch.object(
+                    LabWorkflow, "doctor_controller", return_value={"ok": True}), \
+                    mock.patch.object(
+                        LabWorkflow, "doctor_target", return_value=target_doctor), \
+                    mock.patch.object(
+                        LabWorkflow, "inspect_target_root",
+                        return_value={"target_dir": "~/determinism-lab", "state": "absent"}), \
+                    mock.patch.object(
+                        LabWorkflow, "platform_build_profile", return_value=None), \
+                    mock.patch.object(
+                        LabWorkflow, "platform_qualification", return_value="experimental"), \
+                    mock.patch.object(
+                        LabWorkflow, "platform_clock_profile", return_value=None), \
+                    mock.patch.object(LabWorkflow, "deploy") as deploy:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(main([*common, "--allow-unlocked"]), 0)
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["schema"], "determinism-lab/onboard-plan/v2")
+                self.assertEqual(plan["registration"]["status"], "would_register")
+                self.assertIn("register target", plan["planned_mutations"])
+                self.assertFalse(registry_path.exists())
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(main([*common, "--approve-sudo", "--apply"]), 2)
+                self.assertIn("no clock profile", stderr.getvalue())
+                self.assertIn("allow-unlocked", stderr.getvalue())
+                self.assertFalse(registry_path.exists())
+                deploy.assert_not_called()
+
     def test_probe_cli_checks_and_records_one_explicit_v4l2_mode(self):
         with tempfile.TemporaryDirectory() as raw:
             registry_path = pathlib.Path(raw) / "registry.json"
@@ -3320,6 +3792,7 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(argv), 0)
             probe.assert_called_once_with(
                 "device", target_fingerprint_sha256=None,
+                requested_source="auto",
                 video_device="/dev/video4", video_format="MJPG",
                 video_width=1920, video_height=1080, video_fps=60.0,
                 video_device_origin="explicit",

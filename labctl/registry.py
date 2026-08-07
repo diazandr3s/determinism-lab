@@ -19,8 +19,8 @@ from typing import Any, Callable
 from .errors import HostNotFound, ValidationError
 from .source_validation import (
     PHYSICAL_SOURCE_POLICY,
+    current_validated_sources,
     derive_qualification_scope,
-    synthetic_smoke_ready,
 )
 from .util import atomic_write_json, load_json, validate_ssh_target, validate_slug
 from .v4l2 import (
@@ -44,6 +44,7 @@ _SOURCE_TO_RUNTIME = {
     "roce": "roce",
     "sim": "sim",
 }
+_SOURCE_PREFERENCES = frozenset({"auto", "hsb", "v4l2", "synthetic"})
 _LEGACY_FAMILY_KEYS = {
     "IGX Thor T7000": "igx-thor-t7000",
     "IGX Thor Mini": "igx-thor-t5000",
@@ -337,6 +338,14 @@ class HostRegistry:
                     )
                 target_fingerprints.add(fingerprint)
 
+            video_fingerprint = host.get("video_endpoint_fingerprint_sha256")
+            if video_fingerprint not in (None, "") and not re.fullmatch(
+                    r"[0-9a-f]{64}", str(video_fingerprint)):
+                raise ValidationError(
+                    f"registry row {index} video_endpoint_fingerprint_sha256 must be 64 "
+                    "lowercase hex"
+                )
+
             source = host.get("source", "roce")
             if source not in _SOURCE_TO_RUNTIME:
                 raise ValidationError(
@@ -347,6 +356,23 @@ class HostRegistry:
             if canonical_source != source:
                 host["source"] = canonical_source
                 migrated = True
+            source_preference = host.get("source_preference")
+            if source_preference in (None, ""):
+                # Older registries recorded only the currently selected runtime source. Preserve
+                # the old re-probe behaviour rather than guessing that an auto-selected source
+                # was explicit user intent.
+                host["source_preference"] = "auto"
+                migrated = True
+            else:
+                if source_preference == "usb":
+                    source_preference = "v4l2"
+                    host["source_preference"] = source_preference
+                    migrated = True
+                if source_preference not in _SOURCE_PREFERENCES:
+                    raise ValidationError(
+                        f"registry row {index} has unsupported source_preference "
+                        f"{source_preference!r}"
+                    )
             family = host.get("family", "")
             if family in _LEGACY_FAMILY_KEYS:
                 host["family"] = _LEGACY_FAMILY_KEYS[family]
@@ -442,6 +468,7 @@ class HostRegistry:
                 "alias": alias,
                 "family": "" if family in {"auto", "unknown"} else family,
                 "source": _SOURCE_TO_RUNTIME[source],
+                "source_preference": "v4l2" if source == "usb" else source,
                 "setup_complete": False,
                 "readiness": {},
             }
@@ -469,7 +496,7 @@ class HostRegistry:
         if family and family not in {"auto", "unknown"}:
             validate_slug(family, label="family")
         if source not in _SOURCE_TO_RUNTIME:
-            raise ValidationError("source must be auto, hsb, usb, or synthetic")
+            raise ValidationError("source must be auto, hsb, v4l2, usb, or synthetic")
         return alias, name, family, source
 
     def preview_add(self, *, alias: str, name: str, family: str = "",
@@ -482,7 +509,9 @@ class HostRegistry:
         return {
             "status": "dry_run", "alias": alias, "name": name,
             "family": "" if family in {"auto", "unknown"} else family,
-            "source": _SOURCE_TO_RUNTIME[source], "applied": False,
+            "source": _SOURCE_TO_RUNTIME[source],
+            "source_preference": "v4l2" if source == "usb" else source,
+            "applied": False,
         }
 
     def remove(self, identifier: str) -> dict[str, Any]:
@@ -558,24 +587,47 @@ class HostRegistry:
         selected = probe.get("selected_source")
         if selected not in _SOURCE_TO_RUNTIME:
             raise ValidationError(f"probe selected an unsupported source {selected!r}")
+        requested = probe.get("requested_source", "auto")
+        if requested not in _SOURCE_PREFERENCES:
+            raise ValidationError(f"probe requested an unsupported source {requested!r}")
         hsb = dict(probe.get("hsb") or {})
         usb = dict(probe.get("usb") or {})
         hsb_status = str(hsb.get("status") or "probe_failed")
         usb_status = str(usb.get("status") or "probe_failed")
-        if hsb_status not in {"detected", "not_detected"}:
-            raise ValidationError(
-                f"HSB capability probe is {hsb_status}; refusing an unproven fallback"
+        skipped = "not_probed_by_request"
+        if requested == "auto":
+            if hsb_status not in {"detected", "not_detected"}:
+                raise ValidationError(
+                    f"HSB capability probe is {hsb_status}; refusing an unproven fallback"
+                )
+            if hsb_status != "detected" and usb_status not in {
+                "detected", "not_detected", "probe_unavailable",
+            }:
+                raise ValidationError(
+                    f"USB capability probe is {usb_status}; refusing an unproven fallback"
+                )
+            expected_selected = (
+                "hsb" if hsb_status == "detected"
+                else "v4l2" if usb_status == "detected" else "synthetic"
             )
-        if hsb_status != "detected" and usb_status not in {
-            "detected", "not_detected", "probe_unavailable",
-        }:
-            raise ValidationError(
-                f"USB capability probe is {usb_status}; refusing an unproven fallback"
-            )
-        expected_selected = (
-            "hsb" if hsb_status == "detected"
-            else "v4l2" if usb_status == "detected" else "synthetic"
-        )
+        elif requested == "hsb":
+            if hsb_status != "detected" or usb_status != skipped:
+                raise ValidationError(
+                    "explicit HSB probe requires detected HSB evidence and no V4L2 probe"
+                )
+            expected_selected = "hsb"
+        elif requested == "v4l2":
+            if usb_status != "detected" or hsb_status != skipped:
+                raise ValidationError(
+                    "explicit V4L2 probe requires detected V4L2 evidence and no HSB probe"
+                )
+            expected_selected = "v4l2"
+        else:
+            if hsb_status != skipped or usb_status != skipped:
+                raise ValidationError(
+                    "synthetic selection must not carry physical-source probe evidence"
+                )
+            expected_selected = "synthetic"
         if selected != expected_selected:
             raise ValidationError(
                 f"probe selected {selected!r}, but validated evidence requires "
@@ -667,6 +719,13 @@ class HostRegistry:
                 "enumeration_sha256": enumeration_sha256,
                 "enumeration_complete": True,
             }
+            endpoint_fingerprint = usb.get("endpoint_fingerprint_sha256")
+            if not isinstance(endpoint_fingerprint, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", endpoint_fingerprint):
+                raise ValidationError(
+                    "detected USB source has no valid privacy-safe endpoint fingerprint"
+                )
+            v4l2_evidence["endpoint_fingerprint_sha256"] = endpoint_fingerprint
             if selected == "v4l2" and not supported:
                 raise ValidationError(
                     "selected V4L2 source does not enumerate the exact configured mode"
@@ -728,35 +787,45 @@ class HostRegistry:
                 return value
 
             new_physical = {"hsb": hsb_evidence, "v4l2": v4l2_source_evidence}
-            source_facts_changed = (
-                readiness.get("selected_source") != probe["selected_source"]
-                or previous_sources.get("selected") != probe["selected_source"]
-                or any(
-                    probe_contract(previous_sources.get(name)) != probe_contract(value)
-                    for name, value in new_physical.items()
-                )
-            )
+            source_evidence = dict(previous_sources)
             for name, value in new_physical.items():
                 previous = previous_sources.get(name)
                 previous = dict(previous) if isinstance(previous, dict) else {}
+                status = hsb_status if name == "hsb" else usb_status
+                if status == skipped:
+                    # An explicit source request is also an authorization boundary. Do not erase
+                    # or reinterpret evidence for a peripheral that was intentionally untouched.
+                    if not previous:
+                        source_evidence[name] = {
+                            "detection_status": skipped,
+                            "smoke_status": "not_tested",
+                            "validation": {
+                                "status": "not_tested", "policy": PHYSICAL_SOURCE_POLICY,
+                            },
+                        }
+                    continue
+                source_facts_changed = (
+                    probe_contract(previous) != probe_contract(value)
+                )
                 if not source_facts_changed:
                     if isinstance(previous.get("smoke_status"), str):
                         value["smoke_status"] = previous["smoke_status"]
                     if isinstance(previous.get("validation"), dict):
                         value["validation"] = dict(previous["validation"])
-                    continue
-                previous_validation = previous.get("validation")
-                if (isinstance(previous_validation, dict)
-                        and previous_validation.get("status") in {"ready", "stale"}):
-                    value["validation"] = dict(previous_validation)
-                    if value["validation"].get("status") == "ready":
-                        value["validation"].update({
-                            "status": "stale",
-                            "stale_reason": (
-                                "physical source detection or configured mode changed; "
-                                "run both physical baselines again"
-                            ),
-                        })
+                else:
+                    previous_validation = previous.get("validation")
+                    if (isinstance(previous_validation, dict)
+                            and previous_validation.get("status") in {"ready", "stale"}):
+                        value["validation"] = dict(previous_validation)
+                        if value["validation"].get("status") == "ready":
+                            value["validation"].update({
+                                "status": "stale",
+                                "stale_reason": (
+                                    f"{name} detection or configured mode changed; "
+                                    "run both physical baselines again"
+                                ),
+                            })
+                source_evidence[name] = value
 
             synthetic_evidence = previous_sources.get("synthetic")
             synthetic_evidence = (
@@ -764,12 +833,10 @@ class HostRegistry:
                 if isinstance(synthetic_evidence, dict)
                 else {"smoke_status": "not_tested"}
             )
-            source_evidence = {
+            source_evidence.update({
                 "selected": probe["selected_source"],
-                "hsb": hsb_evidence,
-                "v4l2": v4l2_source_evidence,
                 "synthetic": synthetic_evidence,
-            }
+            })
             readiness.update({
                 "connectivity": "ready",
                 "source_probe": "completed",
@@ -778,19 +845,10 @@ class HostRegistry:
                 "rt_kernel": bool(capabilities.get("rt_kernel")),
             })
             readiness["qualification_scope"] = derive_qualification_scope(readiness)
-            validated_sources = ["synthetic"] if synthetic_smoke_ready(readiness) else []
-            selected_evidence = source_evidence.get(probe["selected_source"])
-            selected_validation = (
-                selected_evidence.get("validation")
-                if isinstance(selected_evidence, dict) else None
-            )
-            if (probe["selected_source"] in {"hsb", "v4l2"}
-                    and isinstance(selected_validation, dict)
-                    and selected_validation.get("status") == "ready"):
-                validated_sources.append(probe["selected_source"])
-            readiness["validated_sources"] = validated_sources
+            readiness["validated_sources"] = current_validated_sources(readiness)
             current.update({
                 "source": source,
+                "source_preference": requested,
                 "capabilities": capabilities,
                 "last_probe": probe.get("probed_at"),
                 "readiness": readiness,
@@ -808,6 +866,9 @@ class HostRegistry:
                     "video_width": configured["width"],
                     "video_height": configured["height"],
                     "video_fps": configured["fps"],
+                    "video_endpoint_fingerprint_sha256": v4l2_evidence[
+                        "endpoint_fingerprint_sha256"
+                    ],
                 })
             return current
         with DeviceOperationLease(self.path, device_operation_keys(current), timeout=0.25):

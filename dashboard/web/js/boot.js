@@ -14,6 +14,10 @@
 function registerExperiment(hostId) {
   const u = ui[hostId], f = bform(hostId);
   const d = u.desired;
+  if (isArtifactObserverMode(hostId)) {
+    toast("Observe-only application", ARTIFACT_OBSERVER_EXPLANATION);
+    return;
+  }
   const ks = [];
   if (d.rtos) ks.push("k1");
   if (d.pin) ks.push("k2");
@@ -114,11 +118,19 @@ function refreshBench(hostId) {
   // its snapshot -- so "is a benchmark running" has to be asked of the whole lab.
   const active = Object.values(last).some(x => x && x.bench && x.bench.run && x.bench.run.active);
   const n = b.queue.length;
+  const observeOnly = isArtifactObserverMode(hostId);
   // Repaint key. Without it this row would be replaced 15 times a second and the inputs would be
   // untypeable -- the same failure that once made the measurement tabs unclickable.
-  const key = [n, active, activeHost].join("~");
+  const key = [n, active, activeHost, ui[hostId].desired.application_id, observeOnly].join("~");
   if (p.lastBenchKey === key) return;
   p.lastBenchKey = key;
+
+  // Registration belongs to the built-in launcher. A disabled copy plus an editable label still
+  // looked like a custom-app action, so the observer view omits the whole reference form.
+  if (observeOnly) {
+    document.getElementById(`bench-${hostId}`).innerHTML = "";
+    return;
+  }
 
   const dflt = b.default_samples ?? 2000;
 
@@ -132,7 +144,8 @@ function refreshBench(hostId) {
   // this row is here at all and not on the Experiments page with the rest of the queue.
   document.getElementById(`bench-${hostId}`).innerHTML =
     `<span class="benchgroup">` +
-      `<button class="btn tip" id="regbtn-${hostId}" ${active ? "disabled" : ""} ` +
+      `<button class="btn tip" id="regbtn-${hostId}" ` +
+        `${active ? "disabled" : ""} ` +
         `onclick="registerExperiment(${hostId})" ` +
         `data-tip="Adds the configuration currently staged in the controls above — not what is ` +
         `running. Dial in a configuration, register it, change one thing, register again: the ` +
@@ -365,7 +378,12 @@ function setApplication(hostId, value) {
     toast("Application unavailable", `Unknown catalog application: ${value}`);
     return;
   }
-  const d = ui[hostId].desired;
+  const u = ui[hostId];
+  const d = u.desired;
+  // An untrusted invalid artifact can force the observer view without supplying an application ID.
+  // A deliberate catalog selection dismisses that one artifact; the stable observation key keeps
+  // subsequent stream ticks from snapping the user back, while a new run will surface again.
+  u.forceArtifactObservation = false;
   d.application_id = app.id;
   d.distributed = app.topology === "distributed";
   refresh(hostId);
@@ -391,8 +409,8 @@ function setAiModel(hostId, value) {
 
 // Where the slider starts for a given kernel. ROI Mean is flat across the whole SM range (0.45–0.52
 // ms from 16 to 141 SMs), so the host's default is genuinely free there and leaves the most for the
-// antagonist, which is what the demo is about. N-Body has a measured floor instead — see
-// docs/findings/nbody_knee_sweep.md, and platform_profile.py for which hosts have one.
+// antagonist, which is what the demo is about. N-Body has a measured floor instead; see
+// docs/architecture.md#reviewed-platform-characteristics and platform_profile.py.
 function defaultSms(hostId, kernel) {
   const prof = profileOf(hostId);
   const geom = geomOf(hostId);
@@ -490,6 +508,10 @@ function toggle(hostId, which) {
 // and the selected application topology are all sent through the same validated request.
 async function apply(hostId) {
   const u = ui[hostId], h = last[hostId] || {};
+  if (isArtifactObserverMode(hostId)) {
+    toast("Observe-only application", ARTIFACT_OBSERVER_EXPLANATION);
+    return;
+  }
   const running = ["live", "starting", "restarting"].includes(displayStatus(hostId, h));
   u.pendingStop = false;
   u.pendingStart = true; u.pendingIsRestart = running;
@@ -507,6 +529,12 @@ async function apply(hostId) {
 
 async function stop(hostId) {
   const u = ui[hostId];
+  const observedApplicationId = (last[hostId] || {}).application_id;
+  if (isArtifactObserverMode(hostId) ||
+      isArtifactObserverApplication(observedApplicationId)) {
+    toast("Observe-only application", ARTIFACT_OBSERVER_EXPLANATION);
+    return;
+  }
   u.pendingStart = false;
   u.pendingStop = true; u.stopSince = Date.now();
   refresh(hostId);

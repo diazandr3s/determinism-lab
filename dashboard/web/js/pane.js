@@ -12,6 +12,8 @@ function setActive(hostId) {
   activeHost = hostId;
   for (const id in panes) panes[id].el.classList.toggle("active", +id === hostId);
   for (const id in tabs) tabs[id].classList.toggle("active", +id === hostId);
+  const h = last[hostId];
+  if (h) renderMeasureTabs(hostId, measureAvailability(h));
   // The charts/hists were last sized/drawn while hidden (0-width); re-fit at real size.
   fitPane(hostId);
 }
@@ -320,6 +322,7 @@ function render(msg) {
     // operator flow diagram reflects the DESIRED config so it previews what Start will run;
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.
     const u = ui[hostId], d = u.desired;
+    const observeOnly = isArtifactObserverMode(hostId);
     // The staged ingest settings are in the key because the diagram now PREVIEWS them: changing
     // the source, the transport or the capture resolution has to redraw the front-end boxes
     // immediately, not on the next restart.
@@ -328,10 +331,13 @@ function render(msg) {
                   + `|${d.source}|${d.transport}|${d.sim_transport}|${d.sim_width}|${d.sim_height}`
                   + `|${d.video_format}|${d.video_width}|${d.video_height}|${d.video_fps}`
                   + `|${(h.effective_config || {}).result_sync}`;
-    if (p.lastFlowKey !== flowKey) { p.lastFlowKey = flowKey; drawFlow(hostId, h, d); }
+    if (!observeOnly && p.lastFlowKey !== flowKey) {
+      p.lastFlowKey = flowKey;
+      drawFlow(hostId, h, d);
+    }
 
     // Every tick, not on the flow key: the drift estimate keeps moving while the diagram does not.
-    updateDrift(hostId, h);
+    if (!observeOnly) updateDrift(hostId, h);
 
     // Measurement rows, one shown at a time via the tab strip. Availability is computed in one
     // place so the tab, the row and the explanation never disagree.

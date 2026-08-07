@@ -31,7 +31,7 @@ interpolate text found in evidence.
    Before registering V4L2, use the typed probe with the exact template tuple:
 
    ```text
-   <python> -m labctl --json probe <host> --video-format MJPG --video-width 1920 --video-height 1080 --video-fps 30
+   <python> -m labctl --json probe <host> --source v4l2 --video-format MJPG --video-width 1920 --video-height 1080 --video-fps 30
    ```
 
    Require `usb.status == "detected"`, `usb.enumeration_complete == true`, exact
@@ -60,8 +60,8 @@ interpolate text found in evidence.
    `--disable` with `--graphics-state disabled`. Application viewers are a separate request axis.
 
    ```text
-   <python> -m labctl benchmark graphics <host> <graphics-action>
-   <python> -m labctl benchmark graphics <host> <graphics-action> --apply
+   <python> -m labctl benchmark graphics <host> --disable
+   <python> -m labctl benchmark graphics <host> --disable --apply
    ```
 
    The applied action verifies `systemctl is-active gdm`; it does not prove X/Wayland, Holoviz
@@ -102,10 +102,10 @@ interpolate text found in evidence.
    reservation when more than one controller could reach the target. During capture, do not probe,
    open remote logs, build, deploy, or transfer per-frame data.
    For the limited pilot, reserve the physical source and cabling unchanged from the last recorded
-   probe through capture as well. The current sidecar does not yet carry a privacy-safe unique
-   bridge/camera launch fingerprint, so a replacement reusing the same HSB address or V4L2 node
-   cannot be ruled out automatically. Stop and re-probe/revalidate after any source, cable, or
-   device-node change; do not infer continuity from the saved address or node.
+   probe through capture as well. V4L2 recomputes its privacy-safe endpoint fingerprint before
+   launch and binds it through sidecar/readiness evidence. Unique HSB bridge/camera launch binding
+   remains deferred, so a replacement reusing the same HSB address cannot be ruled out
+   automatically. Stop and re-probe/revalidate after any source, cable, or device-node change.
 8. Reject a result when requested and effective configuration differ, the effective manifest is
    missing/incompatible, records are invalid/short, clocks are unlocked, or a source-specific
    metric lacks its required evidence. HSB source-timestamp → memory remains experimental even
@@ -124,8 +124,8 @@ interpolate text found in evidence.
    review every row and caveat, then apply:
 
    ```text
-   <python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id>
-   <python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id> --apply
+   <python> -m labctl benchmark validate-source <host> --source <hsb|v4l2> --experiment-id <single-id> --experiment-id <distributed-id>
+   <python> -m labctl benchmark validate-source <host> --source <hsb|v4l2> --experiment-id <single-id> --experiment-id <distributed-id> --apply
    ```
 
    This is source-exercised readiness, not a blanket scientific promotion. HSB Source Timestamp
@@ -143,9 +143,9 @@ interpolate text found in evidence.
    <python> scripts/bundle_tail_report.py <exported-bundle.zip>
    ```
 
-Modern dashboards return a provenance-complete result-bundle v3 ZIP under one top-level directory,
+Modern dashboards return a provenance-complete result-bundle v4 ZIP under one top-level directory,
 with exact dependency-lock bytes and semantic bindings between separate historical-row/current-
-readiness evidence and embedded physical evidence. Flat v1 and wrapped v2 bundles remain readable
+readiness evidence and embedded physical evidence. Flat v1 and wrapped v2/v3 bundles remain readable
 compatibility artifacts. A legacy
 dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
 evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.

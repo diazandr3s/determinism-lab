@@ -750,7 +750,7 @@ function renderExperiments(hosts) {
         <th title="When this row was captured. The queue survives a dashboard restart and a point
 can be re-run days later, so 'which of these two numbers is the newer one' is not answerable from
 the rest of the row.">Measured</th>
-        ${MEASURES.map(metric => `<th title="${esc(metric.subtitle)}">${esc(metric.label)}` +
+        ${BENCHMARK_MEASURES.map(metric => `<th title="${esc(metric.subtitle)}">${esc(metric.label)}` +
           `<br><span class="unit">${M} ms</span></th>`).join("")}
         <th>Status</th>
       </tr></thead><tbody>` +
@@ -785,7 +785,7 @@ the rest of the row.">Measured</th>
         // the same vocabulary its span cells use, so the line reads consistently across.
         `<td class="na regwhen">${r.res ? esc(r.res.at || "—")
                                         : (running(r) ? "capturing…" : "n/a")}</td>` +
-        MEASURES.map(metric => cell(r, metric)).join("") +
+        BENCHMARK_MEASURES.map(metric => cell(r, metric)).join("") +
         `<td>${statusOf(r)}</td>` +
         `</tr>`).join("") +
       `</tbody></table></div>
@@ -857,12 +857,56 @@ function fitPane(hostId) {
   }
 }
 
-// Render the measurement tab strip for a host. `avail` maps key -> null when available, or a
-// reason string when not, so an unavailable measurement is dimmed rather than hidden -- the user
-// can still click it and read why.
+function measureApplicationKey(h) {
+  const app = h && applicationById(h.application_id);
+  if (app) return app.id;
+  return h && h.runner_adapter === "host-span-artifact" ? "__untrusted_artifact__" : "__reference__";
+}
+
+// Preserve the application's DECLARED order. Catalog order normally agrees, but custom app authors
+// own metric_ids and "first declared metric" is the deterministic observer default contract.
+function declaredMeasures(h) {
+  const app = h && applicationById(h.application_id);
+  if (!app) {
+    // An invalid custom manifest has no trusted metric identity, so drawing reference tabs would
+    // relabel rejected bytes. A legacy/unknown reference host keeps the stable reference surface.
+    return h && h.runner_adapter === "host-span-artifact" ? [] : BENCHMARK_MEASURES;
+  }
+  const byId = new Map(MEASURES.map(metric => [metric.metricId, metric]));
+  return (app.metric_ids || []).map(id => byId.get(id)).filter(Boolean);
+}
+
+function defaultMeasureForHost(h, measures) {
+  if (!measures.length) return null;
+  const app = h && applicationById(h.application_id);
+  if (!app || app.runner_adapter !== "host-span-artifact") {
+    const reference = measures.find(metric => metric.key === DEFAULT_REFERENCE_MEASURE_KEY);
+    if (reference) return reference.key;
+  }
+  return measures[0].key;
+}
+
+function selectedMeasureForHost(hostId, h = last[hostId]) {
+  const p = panes[hostId];
+  const measures = declaredMeasures(h);
+  if (!p || !measures.length) return null;
+  const supported = new Set(measures.map(metric => metric.key));
+  const appKey = measureApplicationKey(h);
+  const selections = p.measureByApplication || (p.measureByApplication = {});
+  let selected = selections[appKey];
+  if (!supported.has(selected)) selected = defaultMeasureForHost(h, measures);
+  selections[appKey] = selected;
+  return selected;
+}
+
+// Render only metrics the observed application declares. A declared metric whose source cannot
+// produce it remains visible and dimmed, so the user can still click it and read the exact reason.
 function renderMeasureTabs(hostId, avail) {
   const bar = document.getElementById(`mtabs-${hostId}`);
   if (!bar) return;
+  const h = last[hostId];
+  const measures = declaredMeasures(h);
+  const selected = selectedMeasureForHost(hostId, h);
   // Rebuild ONLY when the strip's content would actually change.
   //
   // This used to run on every stream tick, replacing the buttons several times a second. A mouse
@@ -871,17 +915,19 @@ function renderMeasureTabs(hostId, avail) {
   // unclickable by mouse while keyboard activation (Enter on a focused button) still worked,
   // because that is instantaneous. It also stole focus back to the first tab on every rebuild,
   // which looked like the page flashing.
-  const key = activeMeasure + "|" + MEASURES.map(m => avail[m.key] ? "0" : "1").join("");
+  const key = `${measureApplicationKey(h)}|${selected || ""}|` +
+    measures.map(m => `${m.key}:${avail[m.key] ? "0" : "1"}`).join("|");
   const p = panes[hostId];
   if (p && p.lastMeasureKey === key) { applyMeasure(hostId); return; }
   if (p) p.lastMeasureKey = key;
-  bar.innerHTML = MEASURES.map(m => {
+  bar.innerHTML = measures.map(m => {
     const off = avail[m.key] ? " dim" : "";
-    const on = m.key === activeMeasure ? " on" : "";
-    return `<button class="mtab${on}${off}" style="--measure-color:${m.color}" onclick="setMeasure('${m.key}')" ` +
-           `title="${off ? avail[m.key].replace(/"/g, "&quot;") : m.label}">` +
+    const on = m.key === selected ? " on" : "";
+    return `<button class="mtab${on}${off}" style="--measure-color:${m.color}" ` +
+           `onclick="setMeasure(${hostId},'${m.key}')" ` +
+           `title="${esc(off ? avail[m.key] : m.label)}">` +
            `<span class="mdot"></span>${m.label}</button>`;
-  }).join("") +
+  }).join("") + (measures.some(metric => metric.lockScale) ?
     // THE Y-LOCK, at the end of the tab strip rather than adrift at the bottom of the page.
     //
     // It belongs to the charts, so it goes with the control that chooses which chart you are
@@ -897,7 +943,7 @@ function renderMeasureTabs(hostId, avail) {
     `between devices does not rescale it -- otherwise two machines with very different latencies ` +
     `draw identical-looking curves.&#10;The other metric charts always auto-scale.">` +
     `<input type="checkbox" id="lockY-${hostId}" ${lockY ? "checked" : ""} ` +
-    `onchange="setLockY(this.checked)"> lock host-path y-axis</label>`;
+    `onchange="setLockY(this.checked)"> lock host-path y-axis</label>` : "");
   applyMeasure(hostId);
 }
 
@@ -911,11 +957,12 @@ function setLockY(on) {
 function applyMeasure(hostId) {
   const p = panes[hostId];
   if (!p) return;
+  const selected = selectedMeasureForHost(hostId);
   let becameVisible = false;
   for (const m of MEASURES) {
     const row = p.el.querySelector(`#mrow-${m.key}-${hostId}`);
     if (!row) continue;
-    const want = m.key === activeMeasure;
+    const want = m.key === selected;
     if (want && !row.classList.contains("mshow")) becameVisible = true;
     row.classList.toggle("mshow", want);
   }
@@ -931,12 +978,23 @@ function applyMeasure(hostId) {
   }
 }
 
-function setMeasure(key) {
-  activeMeasure = key;
+function setMeasure(hostId, key) {
+  // Compatibility with old console/bookmark calls; normal UI calls always include the source host.
+  if (key === undefined) { key = hostId; hostId = activeHost; }
+  if (hostId == null || !last[hostId]) return;
+  const sourceMeasures = declaredMeasures(last[hostId]);
+  if (!sourceMeasures.some(metric => metric.key === key)) return;
+
+  // A click remains synchronized across comparable panes, but cannot make a disjoint application
+  // display an unsupported active tab. Incompatible panes preserve their own prior/default choice.
   for (const id in panes) {
-    applyMeasure(+id);
     const h = last[id];
-    if (h) renderMeasureTabs(+id, measureAvailability(h));
+    if (!h || !declaredMeasures(h).some(metric => metric.key === key)) continue;
+    const p = panes[id];
+    const selections = p.measureByApplication || (p.measureByApplication = {});
+    selections[measureApplicationKey(h)] = key;
+    p.lastMeasureKey = null;
+    renderMeasureTabs(+id, measureAvailability(h));
   }
   // The newly-shown plot was hidden (zero width) until now, so it must be re-fit.
   if (activeHost != null) fitPane(activeHost);
@@ -945,12 +1003,24 @@ function setMeasure(key) {
 // One place that decides whether each measurement has anything to show, so the tab strip, the
 // row body and the "why not" text can never disagree.
 function measureAvailability(h) {
+  // A rejected custom artifact has no trusted application/metric identity. Do not let the previous
+  // reference application's descriptor make its empty charts look like valid selectable metrics.
+  if (h.runner_adapter === "host-span-artifact" && h.manifest_status === "invalid") {
+    const reason = h.manifest_error || "manifest validation failed";
+    return Object.fromEntries(MEASURES.map(metric => [
+      metric.key, `Artifact rejected — ${reason}`,
+    ]));
+  }
   // A tab is dimmed only when the measurement CANNOT exist on this machine/topology -- not when
   // it merely has no data yet. Keying this off "do we have samples" made every tab except
   // Critical Host Path used to look disabled whenever the app was stopped, which read as broken.
+  const app = applicationById(h.application_id);
+  const supported = new Set((app && app.metric_ids) || []);
   return Object.fromEntries(MEASURES.map(metric => [
     metric.key,
-    metric.availabilityField && h[metric.availabilityField] === false
+    app && !supported.has(metric.metricId)
+      ? `${app.label} does not declare this metric.`
+      : metric.availabilityField && h[metric.availabilityField] === false
       ? metric.unavailableReason : null,
   ]));
 }
@@ -963,5 +1033,18 @@ function measureEmptyReason(h, key) {
   const st = h[`stats_${MEASURE_FIELD[key]}`] ||
     (metric && metric.metricId === "critical_compute" ? h.stats : {}) || {};
   if (st.p50 !== undefined && st.p50 !== null) return null;
+  if (h.runner_adapter === "host-span-artifact") {
+    const qualification = h.host_span_qualification || {};
+    if (h.manifest_status === "invalid") {
+      return `Artifact rejected — ${h.manifest_error || "manifest validation failed"}`;
+    }
+    if (qualification.status === "invalid") {
+      return "No valid samples in this INVALID artifact; inspect its artifact status and outcomes above.";
+    }
+    if (h.artifact_finalized === true) {
+      return "No valid samples for this metric in the finalized artifact; inspect invalid and dropped outcomes above.";
+    }
+    return "No finalized artifact yet — start the custom app with its approved command, then wait for completion.";
+  }
   return metric ? metric.emptyReason : "No samples yet — start the app, or wait for the first frames.";
 }

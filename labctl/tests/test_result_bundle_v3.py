@@ -418,6 +418,94 @@ class ResultBundleV3VerifierTests(unittest.TestCase):
         )
         self.assertNotIn("readiness_evidence_bindings", stored_manifest)
 
+    def test_v4_binds_two_independent_sources_to_one_current_snapshot(self):
+        manifest, current, evidence_by_name = self._base_documents()
+        manifest["schema"] = "determinism-lab/result-bundle/v4"
+        hsb_name = "readiness/device/physical-source-evidence-hsb.json"
+        hsb = evidence_by_name.pop(self.EVIDENCE)
+        evidence_by_name[hsb_name] = hsb
+        manifest["physical_source_evidence"] = [hsb_name]
+        manifest["readiness_evidence_bindings"][0]["physical_evidence"] = hsb_name
+
+        v4l2_name = "readiness/device/physical-source-evidence-v4l2.json"
+        v4l2 = copy.deepcopy(hsb)
+        v4l2.update({
+            "source": "v4l2",
+            "environment_sha256": "f" * 64,
+            "configuration_sha256": "d" * 64,
+        })
+        v4l2_sha = hashlib.sha256(self._json(v4l2)).hexdigest()
+        evidence_by_name[v4l2_name] = v4l2
+        current["readiness"]["source_evidence"]["v4l2"] = {
+            "validation": {
+                "schema": PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
+                "status": "ready",
+                "policy": PHYSICAL_SOURCE_POLICY,
+                "policy_version": PHYSICAL_SOURCE_POLICY_VERSION,
+                "evidence_sha256": v4l2_sha,
+                "environment_sha256": v4l2["environment_sha256"],
+                "configuration_sha256": v4l2["configuration_sha256"],
+                "validated_at": v4l2["created_at"],
+                "coverage": copy.deepcopy(v4l2["coverage"]),
+                "metric_scope": copy.deepcopy(v4l2["metric_scope"]),
+            },
+        }
+        current["readiness"].update({
+            "smoke": {
+                "single_process": "ready", "distributed": "ready", "load": True,
+            },
+            "validated_sources": ["synthetic", "hsb", "v4l2"],
+        })
+        current["readiness"]["source_evidence"]["synthetic"] = {
+            "smoke_status": "ready",
+        }
+        current["readiness"]["source_evidence"]["selected"] = "hsb"
+        manifest["physical_source_evidence"].append(v4l2_name)
+        manifest["readiness_evidence_bindings"].append({
+            "device_uuid": self.DEVICE_UUID,
+            "source": "v4l2",
+            "current_readiness": self.CURRENT,
+            "physical_evidence": v4l2_name,
+            "evidence_sha256": v4l2_sha,
+        })
+
+        DashboardClient._verify_bundle(self._bundle(manifest, current, evidence_by_name))
+
+        # Re-signing every ZIP member is not enough to make a stale/forged summary authoritative.
+        # v4 derives this stable list from current smoke and per-source validation state.
+        current["readiness"]["validated_sources"] = ["synthetic", "hsb"]
+        with self.assertRaisesRegex(LabctlError, "validated_sources is inconsistent"):
+            DashboardClient._verify_bundle(
+                self._bundle(manifest, current, evidence_by_name)
+            )
+        current["readiness"]["validated_sources"] = ["synthetic", "hsb", "v4l2"]
+
+        current["readiness"]["source_evidence"]["selected"] = "v4l2"
+        with self.assertRaisesRegex(LabctlError, "selected source is inconsistent"):
+            DashboardClient._verify_bundle(
+                self._bundle(manifest, current, evidence_by_name)
+            )
+        current["readiness"]["source_evidence"]["selected"] = "hsb"
+
+        current["readiness"]["selected_source"] = "synthetic"
+        current["readiness"]["source_evidence"]["selected"] = "synthetic"
+        current["readiness"]["qualification_scope"] = "banana"
+        with self.assertRaisesRegex(LabctlError, "qualification_scope is inconsistent"):
+            DashboardClient._verify_bundle(
+                self._bundle(manifest, current, evidence_by_name)
+            )
+        current["readiness"]["selected_source"] = "hsb"
+        current["readiness"]["source_evidence"]["selected"] = "hsb"
+        current["readiness"]["qualification_scope"] = "physical_and_synthetic"
+
+        manifest["readiness_evidence_bindings"].pop()
+        manifest["physical_source_evidence"].pop()
+        evidence_by_name.pop(v4l2_name)
+        with self.assertRaisesRegex(LabctlError, "not evidence-bound exactly once"):
+            DashboardClient._verify_bundle(
+                self._bundle(manifest, current, evidence_by_name)
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

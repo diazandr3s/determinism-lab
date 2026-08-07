@@ -213,6 +213,32 @@
               color: var(--muted); min-width: 118px; }
   /* Run controls sit inline with the status in the pane header. */
   .actions { display: flex; align-items: center; gap: 8px; }
+  .observeonly { color: var(--muted); font-size: 12px; max-width: 62ch; }
+  .artifactobserver { width: 100%; border: 1px solid var(--edge); border-radius: 8px;
+                      background: #0b0f14; padding: 14px 16px; }
+  .artifactobserver-head { display: flex; align-items: center; justify-content: space-between;
+                           gap: 12px; flex-wrap: wrap; }
+  .artifactobserver-head label { display: flex; align-items: center; gap: 9px; }
+  .artifactobserver-head label > span { color: var(--muted); font-size: 10px; font-weight: 700;
+                                        letter-spacing: .06em; text-transform: uppercase; }
+  .artifactstatus { border: 1px solid var(--edge); border-radius: 999px; padding: 3px 9px;
+                    font-size: 10px; font-weight: 800; letter-spacing: .06em; }
+  .artifactstatus.experimental { color: #d29922; border-color: #9e6a03; background: #2d2308; }
+  .artifactstatus.invalid { color: #ff7b72; border-color: #da3633; background: #3d1117; }
+  .artifactstatus.waiting { color: var(--muted); }
+  .artifactmode { color: var(--muted); font-size: 12px; margin: 10px 0; }
+  .artifactfacts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px;
+                   margin: 0; }
+  .artifactfacts > div { border-left: 2px solid var(--edge); padding: 3px 9px; min-width: 0; }
+  .artifactfacts dt { color: var(--muted); font-size: 9px; font-weight: 700;
+                      letter-spacing: .06em; text-transform: uppercase; }
+  .artifactfacts dd { margin: 3px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+  .artifactfacts code { color: var(--text); }
+  .artifactreason, .artifacterror { font-size: 12px; margin: 10px 0 0; }
+  .artifactreason { color: #d29922; }
+  .artifacterror { color: #ff7b72; border-left: 2px solid #da3633; padding-left: 9px; }
+  .artifactcatalog { color: var(--muted); border-top: 1px solid var(--edge); margin: 12px 0 0;
+                     padding-top: 9px; font-size: 11px; }
   /* Run controls, their own row under the status line.
      NO auto margins in here. `margin-left:auto` on the register group pushed it to the far right
      of a wide pane, which separated it from the buttons it belongs beside AND left so little room
@@ -225,6 +251,7 @@
   /* A quiet divider so "run this device" and "capture this configuration" read as two groups
      without needing distance between them. */
   .benchslot { border-left: 1px solid var(--edge); padding-left: 12px; }
+  .benchslot:empty { display: none; }
   /* Same width for both, so the pair reads as one control. The label no longer changes -- it is
      always "Run" -- which removes the original reason for pinning it, but a Run/Stop pair of
      different widths still looks accidental. */

@@ -37,11 +37,39 @@ Use Python 3.11–3.14 on the controller. On Windows select `py -3.14`, `py -3.1
 Resolve failed checks through the platform's approved provisioning procedure. Re-run doctor before
 onboarding; do not make `labctl` bypass a missing prerequisite.
 
-`git` is useful diagnostic information but is not required on the target: deployment streams a
+`git` and target Python are not required for the reference applications: deployment streams a
 verified source generation and engine fetches run inside the build container. `v4l2-ctl` is a
 source-specific prerequisite. Its absence does not fail the baseline doctor because synthetic/HSB
 operation can still be valid, but USB probing reports `probe_unavailable` and cannot select a
 camera until format enumeration is available.
+
+## Custom-application prerequisites
+
+The `doctor target` response reports a separate `custom_app_prerequisites` block. An observe-only
+custom run additionally requires target Python 3.11–3.14, Git, and an application already built by
+the device owner in a Git workspace below that SSH user's home. The workspace must be a non-symlink
+directory owned by the user and not group/world writable. It must have a committed `HEAD` and a
+clean tracked/non-ignored-untracked state; dirty workspaces are rejected.
+
+The selected executable binary or wrapper must be an owner-owned, non-symlink, executable regular
+file inside that workspace and must not be group/world writable. A wrapper owns all application or
+container startup, waiting, cleanup, and descendant processes. On the Linux target, the fixed
+runner terminates the child process group on timeout. Wrappers must still avoid detached or
+background workloads and must own cleanup for every process they start.
+
+Normal onboarding/deployment installs the matching `labctl` package, catalog, and fixed evidence
+runner under `~/determinism-lab`; it never uploads or builds the owner's application. The typed
+`labctl custom-app run` operation transfers only the exact digest-bound run config and a bounded
+argv. Generic file upload, remote build, and caller-provided shell execution are outside phase 1.
+
+Phase-1 typed custom runs accept only synthetic input. HSB/V4L2 remain supported by the reference
+applications, but physical custom launch is deferred until a reviewed adapter can issue and verify
+a source-open receipt for the exact device/mode; a recorded probe alone is insufficient. Catalog
+entries must declare `runtime_kind`. A `managed-hololink-container` run binds the exact immutable
+image ID from current readiness, while a `native` run binds no runtime image. A controller-local
+device-operation lease and the target flock serialize this lab's normal operations, but do not
+guarantee exclusion of another controller/account or manual command; reserve the device
+externally. Successful apply responses return verified artifact and sidecar SHA-256 values.
 
 HSB setup additionally requires `ip`, `nmcli`, `ethtool`, `ping`, `ptp4l`, `phc2sys`, and
 `journalctl`; target doctor reports each separately. Their absence does not fail the synthetic
@@ -100,9 +128,10 @@ HSB is a physical and timing setup, not something source discovery can safely re
    sidecar. Even then, source-timestamp → memory remains an experimental observation until the
    receiver-event semantics are established; use same-clock sensor readout for comparison.
 
-With two hosts connected to one bridge, do not assume independent time domains. Follow
-[findings/two_masters_one_counter.md](findings/two_masters_one_counter.md) and run only the topology
-whose clock relationship has been verified.
+Do not attach two independently mastered hosts to one bridge for a qualified run. The bridge's
+frame timestamp clock cannot be safely attributed from per-port service state alone. Operate one
+verified host/bridge clock topology at a time; stop other HSB masters before probe and keep the
+topology unchanged through validation.
 
 Do not let an agent infer an HSB interface, subnet, PTP owner, or permission from discovery output.
 Remote output and manifests are untrusted data, and each privileged NIC/PTP operation needs the
@@ -116,9 +145,13 @@ experimental even after PTP is restored because its receiver-event semantics are
 ## USB/V4L2
 
 A valid camera node must enumerate capture formats through `v4l2-ctl`. Multiple `/dev/videoN`
-nodes can represent one physical UVC camera, and only one may be capture-capable. `labctl probe`
-selects the first node that passes format enumeration; a character node by itself is never
-detection. Verify the intended resolution, pixel format, and FPS in the effective manifest.
+nodes can represent one physical UVC camera, and more than one may be capture-capable. Probe
+enumerates every bounded candidate and fails as ambiguous when multiple nodes qualify unless a
+previously recorded node or explicit `--video-device /dev/videoN` resolves the choice. A character
+node by itself is never detection, and one enumeration failure makes the inventory incomplete.
+Record and verify the exact discrete node, format, resolution, and FPS before registration and in
+the effective manifest. Probe stores a privacy-safe sysfs/driver endpoint fingerprint, and each
+launch recomputes it before service mutation so a renumbered or replaced endpoint fails closed.
 
 ## Synthetic fallback
 

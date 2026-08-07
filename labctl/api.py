@@ -33,6 +33,8 @@ from .source_validation import (
     PHYSICAL_SOURCE_POLICY_VERSION,
     RESULT_QUALIFICATION_POLICY_VERSION,
     canonical_sha256,
+    current_validated_sources,
+    derive_qualification_scope,
 )
 
 
@@ -40,6 +42,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _RESULT_BUNDLE_V1 = "determinism-lab/result-bundle/v1"
 _RESULT_BUNDLE_V2 = "determinism-lab/result-bundle/v2"
 _RESULT_BUNDLE_V3 = "determinism-lab/result-bundle/v3"
+_RESULT_BUNDLE_V4 = "determinism-lab/result-bundle/v4"
 _MAX_READINESS_MEMBER_BYTES = 4 * 1024 * 1024
 _MAX_RESULT_BUNDLE_BYTES = 300 * 1024 * 1024
 _MAX_RESULT_BUNDLE_MEMBER_BYTES = 64 * 1024 * 1024
@@ -108,38 +111,41 @@ def _result_bundle_layout(
     return archive_root, logical_names
 
 
-def _verify_v3_readiness_bindings(
-    archive: zipfile.ZipFile, logical_names: dict[str, str], manifest: dict[str, Any]
+def _verify_readiness_bindings(
+    archive: zipfile.ZipFile, logical_names: dict[str, str], manifest: dict[str, Any], *,
+    multi_source: bool,
 ) -> None:
     """Bind exported readiness claims to the exact embedded physical evidence bytes."""
+    schema_label = "v4" if multi_source else "v3"
     manifest_policy = manifest.get("qualification_policy_version")
     if (type(manifest_policy) is not int
             or manifest_policy != RESULT_QUALIFICATION_POLICY_VERSION):
         raise LabctlError(
-            "result bundle v3 qualification policy version is unsupported"
+            f"result bundle {schema_label} qualification policy version is unsupported"
         )
 
-    # Every v3 row is re-qualified under the policy named by its manifest at export time. Enforce
+    # Every v3/v4 row is re-qualified under the policy named by its manifest at export time. Enforce
     # that invariant for all rows here, including failures and rows without retained raw evidence;
     # the optional tail analyzer sees only the subset with critical raw records.
     summary_name = logical_names.get("summary.json")
     if summary_name is None:
-        raise LabctlError("result bundle v3 summary member is missing")
+        raise LabctlError(f"result bundle {schema_label} summary member is missing")
     try:
         summary = json.loads(archive.read(summary_name))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise LabctlError("result bundle v3 summary is invalid JSON") from exc
+        raise LabctlError(f"result bundle {schema_label} summary is invalid JSON") from exc
     if not isinstance(summary, list) or any(not isinstance(row, dict) for row in summary):
-        raise LabctlError("result bundle v3 summary must be an array of result objects")
+        raise LabctlError(
+            f"result bundle {schema_label} summary must be an array of result objects")
     if any(row.get("qualification_policy_version") != manifest_policy
            or type(row.get("qualification_policy_version")) is not int
            for row in summary):
         raise LabctlError(
-            "result bundle v3 row qualification policy does not match manifest"
+            f"result bundle {schema_label} row qualification policy does not match manifest"
         )
 
-    # These keys are part of the v3 contract even when all three arrays are empty.  Omitting them
-    # must not silently downgrade a v3 archive to v2's permissive readiness semantics.
+    # These keys are part of the v3/v4 contract even when all three arrays are empty. Omitting them
+    # must not silently downgrade a current archive to v2's permissive readiness semantics.
     current_names = manifest.get("current_readiness_snapshots")
     evidence_names = manifest.get("physical_source_evidence")
     bindings = manifest.get("readiness_evidence_bindings")
@@ -160,16 +166,26 @@ def _verify_v3_readiness_bindings(
         parts = pathlib.PurePosixPath(name).parts
         return len(parts) == 3 and parts[0] == "readiness" and parts[2] == leaf
 
+    def evidence_member(name: str) -> bool:
+        parts = pathlib.PurePosixPath(name).parts
+        if len(parts) != 3 or parts[0] != "readiness":
+            return False
+        if multi_source:
+            return parts[2] in {
+                "physical-source-evidence-hsb.json",
+                "physical-source-evidence-v4l2.json",
+            }
+        return parts[2] == "physical-source-evidence.json"
+
     if (any(not readiness_member(name, "current.json") for name in current_names)
-            or any(not readiness_member(name, "physical-source-evidence.json")
-                   for name in evidence_names)):
+            or any(not evidence_member(name) for name in evidence_names)):
         raise LabctlError("result bundle readiness member paths are invalid")
     embedded_current = {
         name for name in logical_names if readiness_member(name, "current.json")
     }
     embedded_evidence = {
         name for name in logical_names
-        if readiness_member(name, "physical-source-evidence.json")
+        if evidence_member(name)
     }
     if embedded_current != set(current_names) or embedded_evidence != set(evidence_names):
         raise LabctlError("result bundle contains undeclared readiness evidence members")
@@ -213,6 +229,7 @@ def _verify_v3_readiness_bindings(
             ) from exc
 
     seen_current = set()
+    bound_sources_by_current: dict[str, set[str]] = {}
     for binding in bindings:
         required = {
             "device_uuid", "source", "current_readiness", "physical_evidence",
@@ -230,9 +247,11 @@ def _verify_v3_readiness_bindings(
                 or current_name not in current_names
                 or not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha)):
             raise LabctlError("result bundle readiness evidence binding identity is invalid")
-        if current_name in seen_current:
+        if (not multi_source and current_name in seen_current) \
+                or (multi_source and source in bound_sources_by_current.get(current_name, set())):
             raise LabctlError("result bundle current readiness is bound more than once")
         seen_current.add(current_name)
+        bound_sources_by_current.setdefault(current_name, set()).add(source)
         current, _current_payload = read_object(current_name, "current readiness")
         evidence, evidence_payload = read_object(evidence_name, "physical evidence")
         actual_sha = hashlib.sha256(evidence_payload).hexdigest()
@@ -240,9 +259,13 @@ def _verify_v3_readiness_bindings(
             raise LabctlError("result bundle physical evidence binding checksum mismatches")
         readiness = current.get("readiness")
         if (current.get("device_uuid") != device_uuid or not isinstance(readiness, dict)
-                or readiness.get("selected_source") != source
-                or readiness.get("qualification_scope") != "physical_and_synthetic"):
+                or (not multi_source and (
+                    readiness.get("selected_source") != source
+                    or readiness.get("qualification_scope") != "physical_and_synthetic"))):
             raise LabctlError("result bundle current readiness identity is inconsistent")
+        if multi_source and not evidence_name.endswith(
+                f"physical-source-evidence-{source}.json"):
+            raise LabctlError("result bundle physical evidence path/source is inconsistent")
         sources = readiness.get("source_evidence")
         source_state = sources.get(source) if isinstance(sources, dict) else None
         validation = (source_state or {}).get("validation") if isinstance(
@@ -318,7 +341,27 @@ def _verify_v3_readiness_bindings(
         scope_ready = readiness.get("qualification_scope") == "physical_and_synthetic"
         if validation_ready != scope_ready:
             raise LabctlError("result bundle current physical readiness claim is inconsistent")
-        if scope_ready and current_name not in seen_current:
+        if multi_source:
+            if (not isinstance(sources, dict)
+                    or sources.get("selected") != selected):
+                raise LabctlError(
+                    "result bundle v4 selected source is inconsistent with source evidence")
+            if readiness.get("qualification_scope") != derive_qualification_scope(readiness):
+                raise LabctlError(
+                    "result bundle v4 qualification_scope is inconsistent with current readiness")
+            ready_sources = {
+                source for source in ("hsb", "v4l2")
+                if isinstance(sources.get(source), dict)
+                and isinstance(sources[source].get("validation"), dict)
+                and sources[source]["validation"].get("status") == "ready"
+            } if isinstance(sources, dict) else set()
+            if bound_sources_by_current.get(current_name, set()) != ready_sources:
+                raise LabctlError(
+                    "result bundle current physical readiness is not evidence-bound exactly once")
+            if readiness.get("validated_sources") != current_validated_sources(readiness):
+                raise LabctlError(
+                    "result bundle v4 validated_sources is inconsistent with current readiness")
+        elif scope_ready and current_name not in seen_current:
             raise LabctlError("result bundle current physical readiness is not evidence-bound")
 
 
@@ -491,8 +534,10 @@ class DashboardClient:
             payload = {"action": "run", "host_id": host_id}
         return self.post_json("/benchmark", payload)
 
-    def benchmark_validate_source(self, host_id: int, experiment_ids: list[int],
-                                  *, apply: bool) -> dict[str, Any]:
+    def benchmark_validate_source(
+        self, host_id: int, experiment_ids: list[int], *, apply: bool,
+        source: str | None = None,
+    ) -> dict[str, Any]:
         if (type(host_id) is not int or not 1 <= host_id <= 255
                 or not isinstance(experiment_ids, list) or len(experiment_ids) != 2
                 or any(type(value) is not int or value <= 0 for value in experiment_ids)
@@ -500,12 +545,17 @@ class DashboardClient:
             raise LabctlError(
                 "physical source validation requires one host, two distinct experiment IDs, "
                 "and a boolean apply decision")
-        return self.post_json("/benchmark", {
+        if source is not None and source not in {"hsb", "v4l2"}:
+            raise LabctlError("physical source must be hsb or v4l2")
+        payload = {
             "action": "validate_source",
             "host_id": host_id,
             "exp_ids": list(experiment_ids),
             "apply": apply,
-        })
+        }
+        if source is not None:
+            payload["source"] = source
+        return self.post_json("/benchmark", payload)
 
     @staticmethod
     def _validate_status_payload(
@@ -696,18 +746,23 @@ class DashboardClient:
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise LabctlError(f"result bundle manifest is invalid: {exc}") from exc
                 schema = manifest.get("schema") if isinstance(manifest, dict) else None
-                if schema not in {_RESULT_BUNDLE_V1, _RESULT_BUNDLE_V2, _RESULT_BUNDLE_V3}:
+                if schema not in {
+                        _RESULT_BUNDLE_V1, _RESULT_BUNDLE_V2,
+                        _RESULT_BUNDLE_V3, _RESULT_BUNDLE_V4}:
                     raise LabctlError("result bundle manifest schema is unsupported")
                 if schema == _RESULT_BUNDLE_V1 and archive_root:
                     raise LabctlError("result bundle v1 must use the flat archive layout")
-                if schema in {_RESULT_BUNDLE_V2, _RESULT_BUNDLE_V3} and not archive_root:
+                if schema in {
+                        _RESULT_BUNDLE_V2, _RESULT_BUNDLE_V3, _RESULT_BUNDLE_V4
+                } and not archive_root:
                     raise LabctlError(
-                        "result bundle v2/v3 must use exactly one top-level directory"
+                        "result bundle v2/v3 must use exactly one top-level directory; "
+                        "the same wrapped-layout rule applies to v4"
                     )
-                if (schema in {_RESULT_BUNDLE_V2, _RESULT_BUNDLE_V3}
+                if (schema in {_RESULT_BUNDLE_V2, _RESULT_BUNDLE_V3, _RESULT_BUNDLE_V4}
                         and manifest.get("archive_root") != archive_root):
                     raise LabctlError(
-                        "result bundle v2/v3 archive_root does not match its top-level directory"
+                        "result bundle archive_root does not match its top-level directory"
                     )
                 try:
                     checksum_lines = archive.read(
@@ -740,8 +795,11 @@ class DashboardClient:
                             f"result bundle checksum mismatch for {name}: "
                             f"expected {expected}, got {actual}"
                         )
-                if schema == _RESULT_BUNDLE_V3:
-                    _verify_v3_readiness_bindings(archive, logical_names, manifest)
+                if schema in {_RESULT_BUNDLE_V3, _RESULT_BUNDLE_V4}:
+                    _verify_readiness_bindings(
+                        archive, logical_names, manifest,
+                        multi_source=schema == _RESULT_BUNDLE_V4,
+                    )
         except zipfile.BadZipFile as exc:
             raise LabctlError(f"result bundle is not a valid ZIP: {exc}") from exc
 

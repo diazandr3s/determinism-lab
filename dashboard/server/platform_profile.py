@@ -66,8 +66,10 @@ from labctl.source_validation import (
     RESULT_QUALIFICATION_POLICY_VERSION,
     apply_validation_reference,
     canonical_sha256,
+    current_validated_sources,
     derive_qualification_scope,
     invalidate_physical_validation,
+    invalidate_physical_source_validation,
     readiness_environment_sha256,
     synthetic_smoke_ready,
     validation_reference,
@@ -78,7 +80,7 @@ from labctl.util import atomic_write_json
 # Overridable for tests.
 #
 # It used to sit under env/, back when that directory was three things at once: bench description,
-# provisioning scripts, and measurement write-ups. Those are now scripts/ and docs/findings/, and
+# provisioning scripts, and measurement write-ups. Those are now scripts/ and documentation, and
 # this file was none of them -- it is state the dashboard writes at runtime, so it belongs with the
 # server that writes it. Carrying an existing lab across is one
 # `mv env/registry.json dashboard/registry.json`.
@@ -194,8 +196,8 @@ class PlatformFamily:
 SENSORS = {
     "imx274": {
         "label": "Sony IMX274",
-        # MEASURED on the bench, not read off a datasheet -- see
-        # docs/findings/imx274_gain_and_exposure.md for the roi_mean numbers behind every row.
+        # MEASURED on the bench, not inferred for other sensors; the active user contract is in
+        # docs/benchmark-request.md#holoscan-sensor-bridge.
         #
         # The register pairs up: odd values are identical to the even below them, so brightness is
         # 2^floor(value/2). Only the values that DO something are offered; listing 3 next to 2
@@ -229,7 +231,7 @@ FAMILIES = {
             total=188, step=4, min=4, default_critical=16,
             note="RTX PRO 6000 dGPU. 16/47/94/141 all validated in use.",
         ),
-        # docs/findings/nbody_knee_sweep.md (188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
+        # Reviewed T7000 sweep (188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
         # nothing measurable above it, while 16 costs 2x even at 16k bodies and ~6x from 64k up.
         # ROI is flat across the whole range, so it keeps the 16 default -- genuinely free, and it
         # leaves the most for the antagonist.
@@ -324,6 +326,8 @@ class HostEntry:
     video_height: int = 1080
     video_format: str = "MJPG"
     video_fps: float = 30.0
+    # Digest only; raw serial/topology facts never leave the measured target.
+    video_endpoint_fingerprint_sha256: Optional[str] = None
     # Sensor-bridge ingest, used only when source == "roce".
     #   auto     resolve on the device to the fastest it can actually do now. The default, and why
     #            cabling an RDMA NIC needs no rebuild.
@@ -390,6 +394,10 @@ class HostEntry:
     # leave the target. An alias edit retains this expected value and therefore cannot silently
     # repoint a ready registry row at another physical machine.
     target_fingerprint_sha256: Optional[str] = None
+    # User intent is distinct from the resolved native launcher source above. ``auto`` may resolve
+    # differently after a later capability probe; explicit choices must remain fail-closed.
+    # Kept last so historical positional HostEntry constructors remain source-compatible.
+    source_preference: str = "auto"
 
 
 # Seed used the first time the registry file does not exist. Not a source of truth -- once the
@@ -618,76 +626,90 @@ def _physical_evidence_path(relative: str) -> pathlib.Path:
 
 
 def _refresh_physical_evidence_state(entry: HostEntry) -> bool:
-    """Fail closed when an active evidence pointer is missing, changed, or stale."""
+    """Verify every active peripheral pointer independently and stale only the bad path."""
     readiness = dict(entry.readiness or {})
-    source = readiness.get("selected_source")
     sources = readiness.get("source_evidence")
     sources = sources if isinstance(sources, dict) else {}
-    source_state = sources.get(source)
-    source_state = source_state if isinstance(source_state, dict) else {}
-    validation = source_state.get("validation")
-    validation = validation if isinstance(validation, dict) else {}
-    if validation.get("status") != "ready":
-        if readiness.get("qualification_scope") == "physical_and_synthetic":
-            readiness["qualification_scope"] = derive_qualification_scope(readiness)
-            entry.readiness = readiness
-            return True
-        return False
-    reason = ""
-    try:
-        expected_environment = readiness_environment_sha256(readiness)
-        if (validation.get("schema") != PHYSICAL_SOURCE_EVIDENCE_SCHEMA
-                or validation.get("policy") != PHYSICAL_SOURCE_POLICY
-                or validation.get("policy_version") != PHYSICAL_SOURCE_POLICY_VERSION):
-            raise ValueError("physical evidence reference policy is unsupported")
-        if validation.get("environment_sha256") != expected_environment:
-            raise ValueError("current deployment identities differ from the validated environment")
-        expected_sha = validation.get("evidence_sha256")
-        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-            raise ValueError("physical evidence digest is malformed")
-        path = _physical_evidence_path(validation.get("evidence_path"))
-        if not path.is_file():
-            raise ValueError("physical evidence artifact is missing or not a regular file")
-        size = path.stat().st_size
-        if size <= 0 or size > MAX_PHYSICAL_EVIDENCE_BYTES:
-            raise ValueError("physical evidence artifact has an invalid size")
-        payload = path.read_bytes()
-        if len(payload) != size or len(payload) > MAX_PHYSICAL_EVIDENCE_BYTES:
-            raise ValueError("physical evidence artifact changed while it was read")
-        if hashlib.sha256(payload).hexdigest() != expected_sha:
-            raise ValueError("physical evidence artifact checksum changed")
-        evidence = json.loads(payload)
-        if (not isinstance(evidence, dict)
-                or evidence.get("schema") != PHYSICAL_SOURCE_EVIDENCE_SCHEMA
-                or evidence.get("policy") != PHYSICAL_SOURCE_POLICY
-                or evidence.get("policy_version") != PHYSICAL_SOURCE_POLICY_VERSION
-                or evidence.get("qualification_policy_version")
-                    != RESULT_QUALIFICATION_POLICY_VERSION
-                or evidence.get("catalog_sha256")
-                    != canonical_sha256(descriptor_catalog.canonical_catalog())
-                or evidence.get("device_uuid") != entry.device_uuid
-                or evidence.get("source") != source
-                or evidence.get("target_fingerprint_sha256")
-                    != entry.target_fingerprint_sha256
-                or evidence.get("environment_sha256") != expected_environment
-                or evidence.get("configuration_sha256")
-                    != validation.get("configuration_sha256")
-                or evidence.get("created_at") != validation.get("validated_at")
-                or evidence.get("coverage") != validation.get("coverage")
-                or evidence.get("metric_scope") != validation.get("metric_scope")):
-            raise ValueError("physical evidence artifact identity is inconsistent")
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        reason = str(exc)
-    if not reason:
+    changed = False
+    for source in ("hsb", "v4l2"):
+        source_state = sources.get(source)
+        source_state = source_state if isinstance(source_state, dict) else {}
+        validation = source_state.get("validation")
+        validation = validation if isinstance(validation, dict) else {}
+        if validation.get("status") != "ready":
+            continue
+        reason = ""
+        try:
+            expected_environment = readiness_environment_sha256(readiness, source)
+            if (validation.get("schema") != PHYSICAL_SOURCE_EVIDENCE_SCHEMA
+                    or validation.get("policy") != PHYSICAL_SOURCE_POLICY
+                    or validation.get("policy_version") != PHYSICAL_SOURCE_POLICY_VERSION):
+                raise ValueError("physical evidence reference policy is unsupported")
+            if validation.get("environment_sha256") != expected_environment:
+                raise ValueError(
+                    "current deployment identities differ from the validated environment")
+            expected_sha = validation.get("evidence_sha256")
+            if not isinstance(expected_sha, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", expected_sha):
+                raise ValueError("physical evidence digest is malformed")
+            path = _physical_evidence_path(validation.get("evidence_path"))
+            if not path.is_file():
+                raise ValueError("physical evidence artifact is missing or not a regular file")
+            size = path.stat().st_size
+            if size <= 0 or size > MAX_PHYSICAL_EVIDENCE_BYTES:
+                raise ValueError("physical evidence artifact has an invalid size")
+            payload = path.read_bytes()
+            if len(payload) != size or len(payload) > MAX_PHYSICAL_EVIDENCE_BYTES:
+                raise ValueError("physical evidence artifact changed while it was read")
+            if hashlib.sha256(payload).hexdigest() != expected_sha:
+                raise ValueError("physical evidence artifact checksum changed")
+            evidence = json.loads(payload)
+            if (not isinstance(evidence, dict)
+                    or evidence.get("schema") != PHYSICAL_SOURCE_EVIDENCE_SCHEMA
+                    or evidence.get("policy") != PHYSICAL_SOURCE_POLICY
+                    or evidence.get("policy_version") != PHYSICAL_SOURCE_POLICY_VERSION
+                    or evidence.get("qualification_policy_version")
+                        != RESULT_QUALIFICATION_POLICY_VERSION
+                    or evidence.get("catalog_sha256")
+                        != canonical_sha256(descriptor_catalog.canonical_catalog())
+                    or evidence.get("device_uuid") != entry.device_uuid
+                    or evidence.get("source") != source
+                    or evidence.get("target_fingerprint_sha256")
+                        != entry.target_fingerprint_sha256
+                    or evidence.get("environment_sha256") != expected_environment
+                    or evidence.get("configuration_sha256")
+                        != validation.get("configuration_sha256")
+                    or evidence.get("created_at") != validation.get("validated_at")
+                    or evidence.get("coverage") != validation.get("coverage")
+                    or evidence.get("metric_scope") != validation.get("metric_scope")):
+                raise ValueError("physical evidence artifact identity is inconsistent")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            reason = str(exc)
+        if reason:
+            invalidate_physical_source_validation(readiness, source, reason)
+            sources = readiness.get("source_evidence") or {}
+            changed = True
+    # Do not manufacture physical-readiness summary fields while merely loading a
+    # legacy/synthetic registry entry.  Once source validation exists (or the
+    # summary fields already exist), keep the derived summary exact.
+    has_physical_validation = any(
+        isinstance((sources.get(source) or {}).get("validation"), dict)
+        for source in ("hsb", "v4l2")
+    ) if isinstance(sources, dict) else False
+    has_physical_summary = (
+        "qualification_scope" in readiness or "validated_sources" in readiness
+    )
+    if has_physical_validation or has_physical_summary:
         expected_scope = derive_qualification_scope(readiness)
-        if readiness.get("qualification_scope") != expected_scope:
+        expected_validated = current_validated_sources(readiness)
+        if (readiness.get("qualification_scope") != expected_scope
+                or readiness.get("validated_sources") != expected_validated):
             readiness["qualification_scope"] = expected_scope
-            entry.readiness = readiness
-            return True
-        return False
-    invalidate_physical_validation(readiness, reason)
-    entry.readiness = readiness
-    return True
+            readiness["validated_sources"] = expected_validated
+            changed = True
+    if changed:
+        entry.readiness = readiness
+    return changed
 
 
 def _normalise_entry(raw: dict):
@@ -759,6 +781,12 @@ def _entry_validation_error(entry):
     if not isinstance(entry.video_format, str) or not re.fullmatch(r"[A-Za-z0-9]{1,4}",
                                                                    entry.video_format):
         return "video_format must be a one-to-four character FOURCC"
+    if (entry.video_endpoint_fingerprint_sha256 not in (None, "")
+            and not re.fullmatch(
+                r"[0-9a-f]{64}", str(entry.video_endpoint_fingerprint_sha256))):
+        return "video_endpoint_fingerprint_sha256 must be 64 lowercase hex"
+    if entry.source_preference not in {"auto", "hsb", "v4l2", "synthetic"}:
+        return "source_preference has an unsupported value"
     enums = {
         "hsb_transport": {"auto", "roce", "sockets", "coe"},
         "sensor": set(SENSORS),
@@ -1082,8 +1110,6 @@ def record_physical_source_validation(host_id: int, expected_device_uuid: str,
             readiness = dict(entry.readiness or {})
             if readiness.get("status") != "ready" or not synthetic_smoke_ready(readiness):
                 raise ValueError("current operational/synthetic readiness no longer passes")
-            if readiness.get("selected_source") != source:
-                raise ValueError("selected source changed before readiness promotion")
             sources = readiness.get("source_evidence")
             sources = sources if isinstance(sources, dict) else {}
             source_state = sources.get(source)
@@ -1091,7 +1117,8 @@ def record_physical_source_validation(host_id: int, expected_device_uuid: str,
             detected = source_state.get("detection_status")
             if detected != "detected":
                 raise ValueError("current physical source is no longer detected")
-            if evidence.get("environment_sha256") != readiness_environment_sha256(readiness):
+            if evidence.get("environment_sha256") != readiness_environment_sha256(
+                    readiness, source):
                 raise ValueError("current readiness identities changed during validation")
             apply_validation_reference(readiness, source, reference)
             entry.readiness = readiness
@@ -1104,7 +1131,8 @@ def record_physical_source_validation(host_id: int, expected_device_uuid: str,
         raise ValueError("physical readiness reference was not installed")
     return {
         "source": source,
-        "qualification_scope": "physical_and_synthetic",
+        "qualification_scope": derive_qualification_scope(
+            profiles()[host_id].readiness),
         "evidence_path": relative,
         "evidence_sha256": evidence_sha,
         "reference": reference,
@@ -1149,54 +1177,105 @@ def invalidate_physical_result_evidence(host_ids, reason: str) -> list[int]:
 
 
 def current_readiness_evidence(host_id: int) -> dict:
-    """Return current registry readiness plus verified physical evidence for export."""
+    """Return current readiness plus every independently verified peripheral artifact."""
     profile = profiles().get(host_id)
     if profile is None:
         return {}
     readiness = dict(profile.readiness or {})
-    source = readiness.get("selected_source")
     sources = readiness.get("source_evidence")
     sources = sources if isinstance(sources, dict) else {}
-    source_state = sources.get(source)
-    source_state = source_state if isinstance(source_state, dict) else {}
-    validation = source_state.get("validation")
-    validation = validation if isinstance(validation, dict) else {}
-    evidence = None
-    evidence_payload = None
-    if validation.get("status") == "ready":
+    evidence_by_source = {}
+    evidence_bytes_by_source = {}
+    for source in ("hsb", "v4l2"):
+        source_state = sources.get(source)
+        source_state = source_state if isinstance(source_state, dict) else {}
+        validation = source_state.get("validation")
+        validation = validation if isinstance(validation, dict) else {}
+        if validation.get("status") != "ready":
+            continue
         path = _physical_evidence_path(validation.get("evidence_path"))
         if not path.is_file():
-            raise ValueError("physical evidence is no longer a regular file")
+            raise ValueError(f"{source} physical evidence is no longer a regular file")
         size = path.stat().st_size
         if size <= 0 or size > MAX_PHYSICAL_EVIDENCE_BYTES:
-            raise ValueError("physical evidence has an invalid size")
+            raise ValueError(f"{source} physical evidence has an invalid size")
         payload = path.read_bytes()
         if len(payload) != size or len(payload) > MAX_PHYSICAL_EVIDENCE_BYTES:
-            raise ValueError("physical evidence changed while it was read")
+            raise ValueError(f"{source} physical evidence changed while it was read")
         if hashlib.sha256(payload).hexdigest() != validation.get("evidence_sha256"):
-            raise ValueError("physical evidence changed after readiness was loaded")
+            raise ValueError(f"{source} physical evidence changed after readiness was loaded")
         evidence = json.loads(payload)
-        evidence_payload = payload
+        if not isinstance(evidence, dict) or evidence.get("source") != source:
+            raise ValueError(f"{source} physical evidence identity is inconsistent")
+        evidence_by_source[source] = evidence
+        evidence_bytes_by_source[source] = payload
     return {
         "device_uuid": profile.device_uuid,
         "target_fingerprint_sha256": profile.target_fingerprint_sha256,
         "readiness": readiness,
-        "physical_evidence": evidence,
-        "physical_evidence_bytes": evidence_payload,
+        "physical_evidence_by_source": evidence_by_source,
+        "physical_evidence_bytes_by_source": evidence_bytes_by_source,
+        # Compatibility for callers predating independent multi-source readiness.
+        "physical_evidence": evidence_by_source.get(readiness.get("selected_source")),
+        "physical_evidence_bytes": evidence_bytes_by_source.get(
+            readiness.get("selected_source")),
     }
 
 
-def invalidate_source_readiness(entry: HostEntry, reason: str) -> None:
-    """Invalidate physical-source evidence after an automatic cabling reconciliation."""
+def select_source_readiness(entry: HostEntry, selected_source: str) -> None:
+    """Select one already-probed source without erasing independent source evidence."""
+    if selected_source not in {"hsb", "v4l2", "synthetic"}:
+        raise ValueError(f"unsupported selected source {selected_source!r}")
     readiness = dict(entry.readiness or {})
-    for key in (
-        "source_probe", "selected_source", "source_evidence", "qualification_scope",
-        "ptp", "source_clean", "application_data", "last_valid_run",
-    ):
-        readiness.pop(key, None)
-    readiness.update({"status": "needs_setup", "stale_reason": reason})
+    if not readiness:
+        return
+    sources = readiness.get("source_evidence")
+    sources = dict(sources) if isinstance(sources, dict) else {}
+    sources["selected"] = selected_source
+    readiness["selected_source"] = selected_source
+    readiness["source_evidence"] = sources
+    readiness["qualification_scope"] = derive_qualification_scope(readiness)
+    readiness["validated_sources"] = current_validated_sources(readiness)
     entry.readiness = readiness
-    entry.setup_complete = False
+
+
+def invalidate_source_readiness(
+    entry: HostEntry, reason: str, *, source: str, require_probe: bool = True,
+) -> None:
+    """Stale one changed peripheral while retaining every independent source path."""
+    if source not in {"hsb", "v4l2"}:
+        raise ValueError(f"unsupported physical source {source!r}")
+    readiness = dict(entry.readiness or {})
+    sources = readiness.get("source_evidence")
+    sources = dict(sources) if isinstance(sources, dict) else {}
+    current = sources.get(source)
+    current = dict(current) if isinstance(current, dict) else {}
+    validation = current.get("validation")
+    validation = dict(validation) if isinstance(validation, dict) else {}
+    if validation.get("status") == "ready":
+        validation.update({"status": "stale", "stale_reason": reason})
+    if validation:
+        current["validation"] = validation
+    current["smoke_status"] = "not_tested"
+    if require_probe:
+        current["detection_status"] = "needs_probe"
+        removable = {
+            "hsb": ("bridge_address", "camera_port"),
+            "v4l2": (
+                "configured_mode", "configured_mode_supported", "modes",
+                "enumerated_devices", "capture_devices", "enumeration_bytes",
+                "enumeration_sha256", "enumeration_complete",
+                "endpoint_fingerprint_sha256",
+            ),
+        }[source]
+        for key in removable:
+            current.pop(key, None)
+    sources[source] = current
+    readiness["source_evidence"] = sources
+    readiness["qualification_scope"] = derive_qualification_scope(readiness)
+    readiness["validated_sources"] = current_validated_sources(readiness)
+    readiness["stale_reason"] = reason
+    entry.readiness = readiness
 
 
 def profiles() -> dict:

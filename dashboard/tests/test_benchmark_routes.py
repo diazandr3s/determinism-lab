@@ -33,8 +33,8 @@ class FakeBench:
         self.calls.append(("update",) + a + (kw,))
         return True, ""
 
-    def validate_physical_source(self, host_id, exp_ids, readiness):
-        self.calls.append(("validate_source", host_id, list(exp_ids), readiness))
+    def validate_physical_source(self, host_id, exp_ids, readiness, source=None):
+        self.calls.append(("validate_source", host_id, list(exp_ids), readiness, source))
         return {
             "schema": "determinism-lab/physical-source-evidence/v1",
             "source": "hsb", "device_uuid": "11111111-1111-4111-8111-111111111111",
@@ -133,6 +133,31 @@ assert code == 200 and server.BENCH.calls[-1][-3:] == (20, 50000, False), \
     server.BENCH.calls[-1]
 print("ok  register/update reject count coercion and clamping at the public API")
 
+# A browser disables this button, but the API boundary must independently reject a crafted custom
+# artifact request. The current queue driver can launch only reviewed lifecycle adapters.
+original_validate = server.control.validate_run_request
+original_canonicalize = server.control.canonicalize_run_request
+original_resolve = server.control.resolve_application
+try:
+    server.control.validate_run_request = lambda config, profile: ""
+    server.control.canonicalize_run_request = lambda config: dict(config)
+
+    class ObserveOnly:
+        launchable = False
+
+    server.control.resolve_application = lambda config: ObserveOnly()
+    before = list(server.BENCH.calls)
+    code, out = call(1, {
+        "action": "register", "config": {"application_id": "custom-observer"},
+    })
+    assert code == 400 and "observe-only" in out["error"], (code, out)
+    assert server.BENCH.calls == before, server.BENCH.calls
+finally:
+    server.control.validate_run_request = original_validate
+    server.control.canonicalize_run_request = original_canonicalize
+    server.control.resolve_application = original_resolve
+print("ok  observe-only applications cannot be registered through a crafted API request")
+
 before = list(server.BENCH.calls)
 code, out = call(1, {
     "action": "register", "config": {}, "graphics_expected": True,
@@ -177,6 +202,10 @@ print("ok  per-host run carries selected experiment ids and rejects malformed se
 code, out = call(1, {"action": "validate_source", "exp_ids": [41, 42], "apply": False})
 assert code == 200 and out["ok"] and not out["applied"], (code, out)
 assert server.BENCH.calls[-1][:3] == ("validate_source", 1, [41, 42])
+assert server.BENCH.calls[-1][-1] is None
+code, out = call(1, {"action": "validate_source", "source": "hsb",
+                     "exp_ids": [41, 42], "apply": False})
+assert code == 200 and server.BENCH.calls[-1][-1] == "hsb", (code, out)
 code, out = call(1, {"action": "validate_source", "exp_ids": [41, 42], "apply": True})
 assert code == 200 and out["applied"], (code, out)
 for malformed in ({"exp_ids": "41,42", "apply": False},

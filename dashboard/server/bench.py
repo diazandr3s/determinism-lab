@@ -1409,7 +1409,7 @@ class Bench:
             )
         return raw_digests, recomputed
 
-    def validate_physical_source(self, host_id, experiment_ids, readiness):
+    def validate_physical_source(self, host_id, experiment_ids, readiness, source=None):
         """Validate an explicit two-topology physical baseline and return immutable evidence.
 
         This is an evidence operation only.  It does not mutate readiness; the authenticated
@@ -1425,9 +1425,9 @@ class Bench:
             raise ValueError("physical validation requires operational readiness status ready")
         if not synthetic_smoke_ready(readiness):
             raise ValueError("physical validation requires current load smoke in both topologies")
-        source = readiness.get("selected_source")
+        source = readiness.get("selected_source") if source is None else source
         if source not in {"hsb", "v4l2"}:
-            raise ValueError("selected source must be hsb or v4l2")
+            raise ValueError("physical source must be hsb or v4l2")
         sources = readiness.get("source_evidence")
         sources = sources if isinstance(sources, dict) else {}
         source_state = sources.get(source)
@@ -1461,7 +1461,7 @@ class Bench:
             "photon_to_memory", "sensor_readout", "critical_host_path")}
         graphics_states = set()
         evidence_rows = []
-        current_environment = readiness_environment_sha256(readiness)
+        current_environment = readiness_environment_sha256(readiness, source)
 
         for exp in experiments:
             repeats = exp.get("repeats")
@@ -1542,7 +1542,12 @@ class Bench:
                 elif topology != row_topology:
                     raise ValueError("one experiment produced mixed effective topologies")
                 if effective.get("effective_source") != source:
-                    raise ValueError("result effective source does not match current selected source")
+                    raise ValueError("result effective source does not match the validated source")
+                if (source == "v4l2" and effective.get(
+                        "v4l2_endpoint_fingerprint_sha256")
+                        != source_state.get("endpoint_fingerprint_sha256")):
+                    raise ValueError(
+                        "V4L2 result endpoint does not match the current probed camera")
                 if row.get("graphics_expected") != exp.get("graphics_expected"):
                     raise ValueError(
                         "physical result GDM expectation does not match its experiment")
@@ -2060,7 +2065,7 @@ class Bench:
             # the device ~0.10 ms on compute p50 and ~0.15 ms on p99 -- more than the 5 s host
             # probe, which barely touches those two. A benchmark point is precisely the run whose
             # numbers get quoted, so it is the one run that should not be streamed while it is
-            # being taken. See docs/findings/dashboard_footprint_on_measured_hosts.md.
+            # being taken. See docs/architecture.md#measurement-data-flow.
             #
             # The app is already writing every record to disk. Nothing is lost but this host's
             # live chart, for the length of one point.
@@ -2858,9 +2863,20 @@ class Bench:
                 "readiness": readiness,
             }), indent=2, sort_keys=True) + "\n").encode()
             readiness_snapshots.append(current_name)
-            physical = current.get("physical_evidence")
+            physical_by_source = current.get("physical_evidence_by_source") or {}
+            physical_bytes_by_source = current.get(
+                "physical_evidence_bytes_by_source") or {}
             sources = readiness.get("source_evidence")
             selected_source = readiness.get("selected_source")
+            if (not physical_by_source and isinstance(
+                    current.get("physical_evidence"), dict)
+                    and selected_source in {"hsb", "v4l2"}):
+                physical_by_source = {
+                    selected_source: current["physical_evidence"],
+                }
+                physical_bytes_by_source = {
+                    selected_source: current.get("physical_evidence_bytes"),
+                }
             source_state = sources.get(selected_source) if isinstance(sources, dict) else None
             validation = (source_state or {}).get("validation") if isinstance(
                 source_state, dict) else None
@@ -2872,12 +2888,26 @@ class Bench:
             scope_ready = readiness.get("qualification_scope") == "physical_and_synthetic"
             if validation_ready != scope_ready:
                 raise ValueError("current physical readiness claim is inconsistent")
-            if scope_ready and not isinstance(physical, dict):
-                raise ValueError("current physical readiness has no verified evidence artifact")
-            if isinstance(physical, dict):
-                validation = validation if isinstance(validation, dict) else {}
-                evidence_name = f"readiness/{token}/physical-source-evidence.json"
-                evidence_payload = current.get("physical_evidence_bytes")
+            ready_sources = {
+                source for source in ("hsb", "v4l2")
+                if isinstance((sources or {}).get(source), dict)
+                and isinstance(sources[source].get("validation"), dict)
+                and sources[source]["validation"].get("status") == "ready"
+            } if isinstance(sources, dict) else set()
+            if (not isinstance(physical_by_source, dict)
+                    or set(physical_by_source) != ready_sources
+                    or not isinstance(physical_bytes_by_source, dict)
+                    or set(physical_bytes_by_source) != ready_sources):
+                raise ValueError(
+                    "current physical readiness has no verified evidence artifact "
+                    "for one or more ready sources")
+            for source in sorted(ready_sources):
+                physical = physical_by_source[source]
+                source_state = sources[source]
+                validation = source_state.get("validation") or {}
+                evidence_name = (
+                    f"readiness/{token}/physical-source-evidence-{source}.json")
+                evidence_payload = physical_bytes_by_source[source]
                 if not isinstance(evidence_payload, bytes):
                     evidence_payload = (
                         json.dumps(physical, indent=2, sort_keys=True) + "\n"
@@ -2898,7 +2928,7 @@ class Bench:
                 physical_evidence_files.append(evidence_name)
                 readiness_evidence_bindings.append({
                     "device_uuid": device_uuid,
-                    "source": readiness.get("selected_source"),
+                    "source": source,
                     "current_readiness": current_name,
                     "physical_evidence": evidence_name,
                     "evidence_sha256": evidence_sha256,
@@ -2937,7 +2967,7 @@ class Bench:
             for identity in ((row.get("readiness") or {}).get("engine_identities") or {}).values()
         )
         manifest = {
-            "schema": "determinism-lab/result-bundle/v3",
+            "schema": "determinism-lab/result-bundle/v4",
             "archive_root": archive_root,
             "created_unix_s": created_unix_s,
             "result_count": len(rows),
@@ -3000,7 +3030,7 @@ class Bench:
         files["README.txt"] = (f"""Determinism Lab result bundle
 ================================
 
-Schema: determinism-lab/result-bundle/v3
+Schema: determinism-lab/result-bundle/v4
 Wire version: {metrics_wire.VERSION}
 
 Safe verification (before extracting):

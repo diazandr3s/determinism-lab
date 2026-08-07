@@ -456,10 +456,19 @@ const MEASURES = catalogItems("metrics")
     lockScale: m.lock_scale === true,
     clockDomain: m.clock_domain || "host",
   }));
+// Registered benchmark experiments are launchable reference applications only. Observe-only
+// custom metrics remain available in the live artifact pane, but must not create empty columns in
+// the reference benchmark table merely because a colleague added a catalog adapter.
+const BENCHMARK_METRIC_IDS = new Set(APPLICATIONS
+  .filter(app => app.runner_adapter !== "host-span-artifact")
+  .flatMap(app => app.metric_ids || []));
+const BENCHMARK_MEASURES = MEASURES.filter(m => BENCHMARK_METRIC_IDS.has(m.metricId));
 const MEASURE_FIELD = Object.fromEntries(MEASURES.map(m => [m.key, m.field]));
-// Global, not per-host: when comparing machines you almost always want the same measurement on
-// each, and a per-host selection makes the tabs disagree as you switch devices.
-let activeMeasure = (MEASURES.find(m => m.metricId === "critical_host_path") || MEASURES[0] || {key: "h"}).key;
+// Reference panes start on the comparison-grade whole host path. Selection itself is kept per
+// application/pane: a custom app can have a disjoint metric set, so one global active key would put
+// an unsupported reference metric on screen when opening its artifact (and vice versa).
+const DEFAULT_REFERENCE_MEASURE_KEY =
+  (MEASURES.find(m => m.metricId === "critical_host_path") || MEASURES[0] || {key: "h"}).key;
 const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;

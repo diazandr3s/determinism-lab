@@ -8,3 +8,10 @@ add_library(common STATIC
     run_sidecar.cpp
 )
 target_include_directories(common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
+# Generic application instrumentation is header-only and deliberately carries no Holoscan/CUDA
+# dependency.  A third-party CMake target can link `host_span` for the include contract without
+# also adopting the standard application's run-sidecar implementation.
+add_library(host_span INTERFACE)
+target_include_directories(host_span INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+add_library(determinism_lab::host_span ALIAS host_span)

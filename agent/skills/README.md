@@ -8,7 +8,8 @@ Use the smallest skill matching the requested lifecycle stage:
 4. `determinism-lab-build-engines` — build DA3 engines only.
 5. `determinism-lab-smoke-test` — prove both topologies with synthetic input.
 6. `determinism-lab-benchmark` — register, run, qualify, and export results.
-7. `determinism-lab-troubleshoot` — evidence-first diagnosis without mutation.
+7. `determinism-lab-instrument-app` — inspect and integrate another Holoscan application.
+8. `determinism-lab-troubleshoot` — evidence-first diagnosis without mutation.
 
 All commands are controller-side and run from the repository root. Use Python 3.11–3.14. On
 Windows, `<python>` is the first installed supported launcher selected explicitly (`py -3.14`,

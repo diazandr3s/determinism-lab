@@ -17,8 +17,21 @@ const src = [...html.matchAll(/<script src="((?!http)[^"]+)"><\/script>/g)]
   .map(name => fs.readFileSync(path.join(WEB, name), "utf8")).join("\n");
 
 const els = {};
+function mkClassList() {
+  const names = new Set();
+  return {
+    add(...items) { items.forEach(item => names.add(item)); },
+    remove(...items) { items.forEach(item => names.delete(item)); },
+    contains(item) { return names.has(item); },
+    toggle(item, force) {
+      const enabled = force === undefined ? !names.has(item) : !!force;
+      if (enabled) names.add(item); else names.delete(item);
+      return enabled;
+    },
+  };
+}
 function mkEl(id) {
-  return els[id] = {id, dataset: {}, innerHTML: "", style: {}, classList: {add(){}, remove(){}, toggle(){}},
+  return els[id] = {id, dataset: {}, innerHTML: "", style: {}, classList: mkClassList(),
                     children: [], appendChild(c) { this.children.push(c); }, textContent: "",
                     addEventListener(){}, setAttribute(){}, removeAttribute(){}, querySelectorAll: () => [],
                     getContext: () => ({}), value: "", checked: false, hidden: false};
@@ -54,7 +67,7 @@ vm.runInContext(src, ctx, {filename: "index.html"});
 const body = els["experiments-body"];
 const R = ctx.renderExperiments;
 assert(typeof R === "function", "renderExperiments not defined");
-const measureLabels = vm.runInContext(`MEASURES.map(metric => metric.label)`, ctx);
+const measureLabels = vm.runInContext(`BENCHMARK_MEASURES.map(metric => metric.label)`, ctx);
 assert.deepStrictEqual(Array.from(measureLabels), ["Source Timestamp → Memory", "Sensor Readout",
                                                    "Critical Host Path",
                                                    "Receiver → Prep Enqueue",
@@ -464,6 +477,173 @@ assert(/GPU inventory and utilization do not prove/.test(inventoryTip) &&
        /not evidence that desktop rendering is isolated/.test(inventoryTip),
        "GPU status chips must describe inventory without asserting isolation");
 console.log("ok  GDM states and GPU inventory carry explicit scientific limits");
+
+// --- 6c. host-span applications are selectable viewers, never dashboard launch targets --------
+// A custom application can describe a topology for which this host has no reference launcher
+// build. That must not stop someone selecting and inspecting its finalized artifact: the topology
+// is provenance, while host-span-artifact is an observe-only runner contract.
+vm.runInContext(`APPLICATIONS.push({
+  id: "custom-observer", label: "Custom Holoscan App", topology: "distributed",
+  runner_adapter: "host-span-artifact", source_ids: ["synthetic"], workload_ids: [],
+  metric_ids: ["critical_host_path"]
+})`, ctx);
+vm.runInContext(`
+  last[91] = {
+    status: "offline", reachable: true, application_id: "custom-observer",
+    runner_adapter: "host-span-artifact", run_id: "run_91_20260807T120000Z",
+    manifest_status: "verified", manifest_error: "", artifact_finalized: true,
+    effective_config: {effective_source: "synthetic", expected_samples: 2000,
+      sample_start: 100, record_count: 1998},
+    host_span_qualification: {status: "experimental", reason: "limited-pilot ceiling",
+      valid_records: 1995, invalid_records: 2, dropped_records: 1},
+    invalid_records: 2, host_span_dropped_records: 1,
+    graphics_enabled: null, distributed_built: false, knobs: [],
+    profile: {source: "sim", setup_complete: true, capabilities: {}},
+    capabilities: {}, gpus: [], clocks: {}, bench: {queue: [], results: [], run: null}
+  };
+  panes[91] = {};
+  ui[91] = {
+    desired: {load:false, cam:false, depth:false, application_id:"critical-path",
+      distributed:false, mps:false, rtos:false, pin:false, greenctx:false, critical_sms:0,
+      kernel:"roi", bodies:65536, ai_size:714, ai_model:"DA3-BASE", igpu:false,
+      source:"sim", sim_transport:"memory", sim_width:1920, sim_height:1080,
+      sim_bytes:0, sim_fps:60, sim_chunk:8192, transport:"auto", hsb_digital_gain:4,
+      video_format:"MJPG", video_width:1920, video_height:1080, video_fps:30},
+    applied: {load:false, cam:false, depth:false, application_id:"critical-path",
+      distributed:false, mps:false, rtos:false, pin:false, greenctx:false, critical_sms:0,
+      kernel:"roi", bodies:65536, ai_size:714, ai_model:"DA3-BASE", igpu:false,
+      source:"sim", sim_transport:"memory", sim_width:1920, sim_height:1080,
+      sim_bytes:0, sim_fps:60, sim_chunk:8192, transport:"auto", hsb_digital_gain:4,
+      video_format:"MJPG", video_width:1920, video_height:1080, video_fps:30},
+    sections: {cfg:true, knobs:true}, pendingStart:false, pendingStop:false
+  };
+`, ctx);
+ctx.refresh(91);
+
+let observerState = vm.runInContext(`({
+  desired: ui[91].desired.application_id,
+  applied: ui[91].applied.application_id,
+  distributed: ui[91].desired.distributed
+})`, ctx);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(observerState)), {
+  desired: "custom-observer", applied: "custom-observer", distributed: true
+}, "a newly observed artifact must select its catalog application without looking dirty");
+
+let observerControls = els["controls-91"].innerHTML;
+let observerOption = observerControls.match(
+  /<option value="custom-observer"[^>]*>[^<]*<\/option>/);
+assert(observerOption && / selected/.test(observerOption[0]) && !/ disabled/.test(observerOption[0]),
+       "the observed app must be selected and viewable even without a distributed launcher: " +
+       (observerOption || observerControls.slice(0, 1000)));
+assert(/Custom Holoscan App \(observe only\)/.test(observerOption[0]),
+       "the application selector must identify the observe-only contract");
+assert(/artifactstatus experimental[^>]*>EXPERIMENTAL</.test(observerControls) &&
+       /run_91_20260807T120000Z/.test(observerControls) &&
+       /synthetic/.test(observerControls) && /2000 expected/.test(observerControls) &&
+       /1995 valid · 2 invalid · 1 dropped/.test(observerControls) &&
+       /limited-pilot ceiling/.test(observerControls),
+       "the observer must expose run/source/sample/outcome/qualification evidence: " +
+       observerControls);
+assert(!/GDM desktop|Critical Workload|AI Workload|CUDA Green Context|Source Configuration/.test(
+         observerControls),
+       "reference source, graphics, workload and knob controls must not leak into observer mode");
+assert(els["flow-91"].hidden === true && els["flow-91"].innerHTML === "",
+       "the built-in operator graph must be absent while observing a custom artifact");
+assert(els["logsec-91"].hidden === true,
+       "the built-in systemd journal control must not masquerade as the custom app's log");
+assert(/Newest artifact only; older runs are not browsable/.test(observerControls) &&
+       /restart the dashboard and reload this page/.test(observerControls),
+       "newest-only and catalog-reload behavior must be explicit");
+
+let observerActions = els["actions-91"].innerHTML;
+assert((observerActions.match(/<button/g) || []).length === 2 &&
+       (observerActions.match(/ disabled/g) || []).length === 2 &&
+       !/onclick=/.test(observerActions),
+       "observe-only Run and Stop must be inert: " + observerActions);
+assert(/Observe only/.test(observerActions) && /newest finalized artifact appears here/.test(observerActions),
+       "the disabled actions must explain how data reaches the dashboard: " + observerActions);
+assert(els["bench-91"].innerHTML === "",
+       "the reference benchmark-registration form must be hidden in observer mode");
+
+// The action repaint key includes the application. Switching away from an observer must restore
+// normal controls immediately, rather than leaving the disabled observer row until status moves.
+ctx.setApplication(91, "critical-path");
+assert(vm.runInContext(`ui[91].desired.application_id`, ctx) === "critical-path",
+       "a colleague must be able to select a launchable catalog app after viewing an artifact");
+assert(/onclick="apply\(91\)"/.test(els["actions-91"].innerHTML) &&
+       !/Observe only/.test(els["actions-91"].innerHTML),
+       "launch controls must return as soon as a launchable app is selected");
+assert(/GDM desktop/.test(els["controls-91"].innerHTML) &&
+       /Critical Workload/.test(els["controls-91"].innerHTML) &&
+       els["flow-91"].hidden === false && /<svg/.test(els["flow-91"].innerHTML) &&
+       els["logsec-91"].hidden === false,
+       "reference configuration and graph must return on the selection event itself");
+
+// Disabled buttons are the visible contract; these guards cover stale DOM and console calls too.
+ctx.setApplication(91, "custom-observer");
+vm.runInContext(`
+  _observerOriginal = {ctl, benchPost, toast};
+  _observerCalls = {ctl: 0, bench: 0, toast: 0};
+  ctl = function () { _observerCalls.ctl++; return Promise.resolve({}); };
+  benchPost = function () { _observerCalls.bench++; return Promise.resolve({}); };
+  toast = function () { _observerCalls.toast++; };
+`, ctx);
+ctx.apply(91);
+ctx.stop(91);
+ctx.registerExperiment(91);
+const observerCalls = vm.runInContext(`_observerCalls`, ctx);
+assert(observerCalls.ctl === 0 && observerCalls.bench === 0 && observerCalls.toast === 3,
+       "observe-only guards must reject launch, stop and registration before any API call");
+assert(vm.runInContext(`!ui[91].pendingStart && !ui[91].pendingStop`, ctx),
+       "rejected observer actions must not leave optimistic pending state behind");
+vm.runInContext(`
+  ctl = _observerOriginal.ctl;
+  benchPost = _observerOriginal.benchPost;
+  toast = _observerOriginal.toast;
+`, ctx);
+console.log("ok  host-span applications are selectable, reflected and observe-only");
+
+// A rejected artifact deliberately has no trusted application_id. The backend still marks the
+// runner contract, which must force an INVALID observer view without relabelling it as the previous
+// reference app. Error text is escaped because it originated outside the browser.
+ctx.setApplication(91, "critical-path");
+vm.runInContext(`
+  last[91].application_id = "critical-path";
+  last[91].runner_adapter = "host-span-artifact";
+  last[91].run_id = "run_91_rejected";
+  last[91].manifest_status = "invalid";
+  last[91].manifest_error = "bad <manifest> & identity";
+  last[91].artifact_finalized = false;
+  last[91].effective_config = {};
+  last[91].host_span_qualification = null;
+  last[91].invalid_records = 0;
+  last[91].host_span_dropped_records = 0;
+`, ctx);
+ctx.refresh(91);
+observerControls = els["controls-91"].innerHTML;
+assert(/artifactstatus invalid[^>]*>INVALID</.test(observerControls) &&
+       /run_91_rejected/.test(observerControls) &&
+       /application identity unavailable/.test(observerControls),
+       "a rejected artifact must surface as an unidentified INVALID observation: " +
+       observerControls);
+assert(/Manifest error:<\/b> bad &lt;manifest&gt; &amp; identity/.test(observerControls) &&
+       !/bad <manifest>/.test(observerControls),
+       "manifest_error must be visible and HTML-escaped: " + observerControls);
+assert(ctx.measureEmptyReason(vm.runInContext(`last[91]`, ctx), "h") ===
+       "Artifact rejected — bad <manifest> & identity",
+       "custom artifact failure recovery must replace the reference start-app empty message");
+assert(Object.values(ctx.measureAvailability(vm.runInContext(`last[91]`, ctx)))
+       .every(reason => /Artifact rejected/.test(reason)),
+       "an invalid artifact with no trusted app must not expose the previous app's metric set");
+
+// Deliberately choosing a launchable app dismisses this rejected artifact key. A same-key stream
+// repaint must not snap the colleague back into the observer pane.
+ctx.setApplication(91, "critical-path");
+ctx.refresh(91);
+assert(/GDM desktop/.test(els["controls-91"].innerHTML) &&
+       /onclick="apply\(91\)"/.test(els["actions-91"].innerHTML),
+       "a launchable selection must remain restored after another tick of the same invalid artifact");
+console.log("ok  rejected host-span artifacts are explicit, escaped and recoverable");
 
 // --- 7. the Source row -------------------------------------------------------------------------
 // It is a READOUT now: a dropdown, a detection-state glyph, and a gear. No input box and no
@@ -919,5 +1099,142 @@ vm.runInContext(`last[1].bench = {run: null}; last[2] = {bench: {run: {active: t
 assert(ctx.benchRunning() === true, "a run on another host still counts");
 vm.runInContext(`delete last[2]`, ctx);
 console.log("ok  the log is a manual pull, refused while a benchmark is capturing");
+
+// --- 13. app-aware live metric tabs -------------------------------------------------------------
+// Adding a custom metric must not add a seventh empty column to reference benchmark results, but
+// that same descriptor must produce a real custom live row. Most importantly, a single global tab
+// key cannot leave Critical Host Path selected on a custom app, or Example selected on a reference
+// host. Each pane remembers a compatible selection per application; a click propagates only to
+// other panes whose observed applications declare that metric.
+const liveMetricIds = vm.runInContext(`MEASURES.map(metric => metric.metricId)`, ctx);
+const benchmarkMetricIds = vm.runInContext(`BENCHMARK_MEASURES.map(metric => metric.metricId)`, ctx);
+assert(liveMetricIds.includes("example_source_to_sink"),
+       "the canonical custom metric must be part of the live descriptor set");
+assert.deepStrictEqual(Array.from(benchmarkMetricIds), [
+  "photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation",
+  "critical_compute", "ai_workload",
+], "the reference result table must retain exactly its six metrics");
+
+// Prior focused tests used intentionally lightweight pane stubs. Start this integration scenario
+// with four complete panes so setMeasure/setActive exercise their real cross-pane loops.
+vm.runInContext(`
+  for (const id of Object.keys(panes)) delete panes[id];
+  for (const id of Object.keys(tabs)) delete tabs[id];
+  for (const id of Object.keys(last)) delete last[id];
+  activeHost = null;
+  _metricAuditPane = function (hostId, snapshot) {
+    const el = document.getElementById("audit-pane-" + hostId);
+    el.querySelector = selector => document.getElementById(selector.slice(1));
+    const plots = {}, hists = {};
+    for (const metric of MEASURES) {
+      plots[metric.key] = {
+        height: 220, data: null,
+        setData(value) { this.data = value; }, setSize() {}, setScale() {},
+      };
+      hists[metric.key] = document.getElementById("hist-" + metric.key + "-" + hostId);
+    }
+    panes[hostId] = {el, plots, hists};
+    tabs[hostId] = document.getElementById("audit-tab-" + hostId);
+    last[hostId] = snapshot;
+  };
+  _metricAuditCustom = {
+    application_id: "host-span-holoscan-example", runner_adapter: "host-span-artifact",
+    manifest_status: "verified", manifest_error: "", artifact_finalized: true,
+    host_span_qualification: {status: "experimental", reason: "adapter fixture",
+      valid_records: 3, invalid_records: 0, dropped_records: 0},
+    host_span_dropped_records: 0, invalid_records: 0, run_id: "run_92_metric_audit",
+    effective_config: {effective_source: "synthetic", expected_samples: 3,
+      sample_start: 0, record_count: 3},
+    stats_example_source_sink: {p50: 1.2, mean: 1.3, p99: 1.5, max: 1.5, std: 0.1, n: 3},
+    chart_example_source_sink: [1.2, 1.3, 1.5],
+  };
+  _metricAuditReference = {
+    application_id: "critical-path", runner_adapter: "systemd-container",
+    transport_available: false, readout_available: true, ai_available: true,
+  };
+  _metricAuditPane(92, _metricAuditCustom);
+  _metricAuditPane(94, _metricAuditReference);
+  _metricAuditPane(95, Object.assign({}, _metricAuditReference, {transport_available: true}));
+`, ctx);
+
+const customSnapshot = vm.runInContext(`_metricAuditCustom`, ctx);
+const referenceSnapshot = vm.runInContext(`_metricAuditReference`, ctx);
+ctx.renderMeasureTabs(92, ctx.measureAvailability(customSnapshot));
+ctx.renderMeasureTabs(94, ctx.measureAvailability(referenceSnapshot));
+ctx.renderMeasureTabs(95, ctx.measureAvailability(
+  vm.runInContext(`last[95]`, ctx)));
+
+let customTabs = els["mtabs-92"].innerHTML;
+let referenceTabs = els["mtabs-94"].innerHTML;
+assert((customTabs.match(/<button class="mtab/g) || []).length === 1 &&
+       /class="mtab on"[^>]*onclick="setMeasure\(92,'ex'\)"/.test(customTabs) &&
+       /Example Source → Sink/.test(customTabs) && !/Critical Host Path/.test(customTabs),
+       "custom panes must default to and render only their first declared metric: " + customTabs);
+assert((referenceTabs.match(/<button class="mtab/g) || []).length === 6 &&
+       /class="mtab on"[^>]*onclick="setMeasure\(94,'h'\)"/.test(referenceTabs) &&
+       /Critical Host Path/.test(referenceTabs) && !/Example Source → Sink/.test(referenceTabs),
+       "reference panes must default to Critical Host Path and retain six declared tabs: " +
+       referenceTabs);
+assert(/class="mtab dim"[^>]*onclick="setMeasure\(94,'t'\)"/.test(referenceTabs),
+       "a declared but source-unavailable metric must stay visible and dimmed: " + referenceTabs);
+assert(!/lock host-path y-axis/.test(customTabs) && /lock host-path y-axis/.test(referenceTabs),
+       "the reference-only y-axis control must follow the declared host-path metric");
+
+// Exercise the same production field lookup and row renderer used by render(): the state_field
+// from the metric descriptor must carry both statistics and chart data into the custom row.
+vm.runInContext(`
+  _metricAuditOriginalDrawHist = drawHist;
+  _metricAuditHistogram = null;
+  drawHist = function (_canvas, values) { _metricAuditHistogram = Array.from(values); };
+  const metric = MEASURES.find(item => item.metricId === "example_source_to_sink");
+  fillRow(92, metric.key,
+    _metricAuditCustom["stats_" + metric.field],
+    _metricAuditCustom["chart_" + metric.field],
+    panes[92].plots[metric.key], panes[92].hists[metric.key], metric.color, false);
+`, ctx);
+const customStatsHtml = els["stats-ex-92"].innerHTML;
+const plottedCustom = vm.runInContext(`panes[92].plots.ex.data[1]`, ctx);
+const histogramCustom = vm.runInContext(`_metricAuditHistogram`, ctx);
+assert(/>1\.2</.test(customStatsHtml) && />1\.5</.test(customStatsHtml) && />3</.test(customStatsHtml),
+       "canonical custom statistics must render in their live row: " + customStatsHtml);
+assert.deepStrictEqual(Array.from(plottedCustom), [1.2, 1.3, 1.5],
+       "canonical custom chart samples must reach the live plot");
+assert.deepStrictEqual(Array.from(histogramCustom), [1.2, 1.3, 1.5],
+       "canonical custom chart samples must reach the histogram");
+
+// One physical pane can observe a custom artifact, stage/run the reference app, then observe a new
+// custom artifact. Its two application selections must remain independent and compatible.
+vm.runInContext(`last[92] = Object.assign({}, _metricAuditReference)`, ctx);
+ctx.renderMeasureTabs(92, ctx.measureAvailability(referenceSnapshot));
+assert(vm.runInContext(`selectedMeasureForHost(92)`, ctx) === "h" &&
+       /onclick="setMeasure\(92,'h'\)"/.test(els["mtabs-92"].innerHTML),
+       "switching a pane to the reference app must choose Critical Host Path");
+vm.runInContext(`last[92] = _metricAuditCustom`, ctx);
+ctx.renderMeasureTabs(92, ctx.measureAvailability(customSnapshot));
+assert(vm.runInContext(`selectedMeasureForHost(92)`, ctx) === "ex" &&
+       /onclick="setMeasure\(92,'ex'\)"/.test(els["mtabs-92"].innerHTML),
+       "switching back to the custom app must restore its compatible prior selection");
+
+ctx.setMeasure(94, "p");
+assert(vm.runInContext(`selectedMeasureForHost(94)`, ctx) === "p" &&
+       vm.runInContext(`selectedMeasureForHost(95)`, ctx) === "p" &&
+       vm.runInContext(`selectedMeasureForHost(92)`, ctx) === "ex",
+       "a reference metric click must propagate to reference panes only");
+ctx.setMeasure(92, "ex");
+assert(vm.runInContext(`selectedMeasureForHost(94)`, ctx) === "p" &&
+       vm.runInContext(`selectedMeasureForHost(95)`, ctx) === "p",
+       "a disjoint custom metric click must not replace reference selections");
+
+ctx.setActive(92);
+ctx.setActive(94);
+ctx.setActive(92);
+customTabs = els["mtabs-92"].innerHTML;
+referenceTabs = els["mtabs-94"].innerHTML;
+assert(/class="mtab on"[^>]*onclick="setMeasure\(92,'ex'\)"/.test(customTabs) &&
+       /class="mtab on"[^>]*onclick="setMeasure\(94,'p'\)"/.test(referenceTabs) &&
+       !/Example Source → Sink/.test(referenceTabs),
+       "host switches must retain compatible active tabs without showing undeclared metrics");
+vm.runInContext(`drawHist = _metricAuditOriginalDrawHist`, ctx);
+console.log("ok  custom/reference live metrics are app-aware, rendered and safely synchronized");
 
 console.log("\nall renderExperiments checks passed");

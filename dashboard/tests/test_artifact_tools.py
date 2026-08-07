@@ -47,7 +47,7 @@ SOURCE_CLOCKS = {
 
 
 def sidecar(run_id: str, source: str, *, result_sync: bool = True) -> dict:
-    return {
+    value = {
         "schema_version": 1,
         "wire_version": metrics_wire.VERSION,
         "manifest_complete": True,
@@ -65,6 +65,9 @@ def sidecar(run_id: str, source: str, *, result_sync: bool = True) -> dict:
         "ai_duration_clock": "host_monotonic",
         **SOURCE_CLOCKS[source],
     }
+    if source == "v4l2":
+        value["v4l2_endpoint_fingerprint_sha256"] = "9" * 64
+    return value
 
 
 def records(source: str, count: int = 6, *, roi_change_at: int | None = None) -> list[tuple]:

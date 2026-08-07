@@ -38,6 +38,11 @@ controller Bash, rsync, or scp. `build-apps` stops the measured workload first, 
 Hololink/CUDA profile for a recognized family, builds both `critical_path` and
 `critical_path_distributed`, and records both executable SHA-256 identities.
 
+If deploy reports a nonempty unmarked `~/determinism-lab`, stop and ask the owner to identify that
+exact directory. Only when they confirm it is an older Determinism Lab root may the one-time apply
+add `--approve-target-root-takeover`. Never use the flag for an archive, malformed ownership
+marker, symlink, non-directory, or unknown content, and omit it after the marker is installed.
+
 Successful standalone deployment invalidates registered application/smoke readiness; a successful
 rebuild records the new identities and keeps smoke stale. Never build while measuring. Finish
 through `determinism-lab-smoke-test`: preview `<python> -m labctl smoke <host> --load`, review it,

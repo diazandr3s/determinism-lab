@@ -30,6 +30,7 @@ for raw_arg in "$@"; do
   case "$raw_option" in
     --source|--pattern|--hololink|--expander-configuration|--exposure|--analog-gain|--digital-gain|\
     --video-device|--video-width|--video-height|--video-format|--video-fps|\
+    --v4l2-endpoint-fingerprint-sha256|\
     --sim-transport|--sim-width|--sim-height|--sim-bytes|--sim-fps|--sim-port|--sim-chunk|\
     --engine|--static-engine|--engine-sha256|--ai-model|--ai-input-size|\
     --device-uuid|--image-id|--git-revision|--git-dirty|--deployment-manifest-sha256|\
@@ -148,6 +149,31 @@ if [ "$ACTION" != "stop" ]; then
   esac
 fi
 
+# Bind every managed mutation to the hardware onboarding verified. This check deliberately runs
+# before HSB discovery because discovery starts Docker; an alias repoint must fail before even a
+# read-only peripheral container is launched on the wrong machine.
+if [ -n "${TARGET_FINGERPRINT_SHA256:-}" ]; then
+  if ! [[ "$TARGET_FINGERPRINT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "run_app.sh: TARGET_FINGERPRINT_SHA256 must be 64 lowercase hex." >&2
+    exit 2
+  fi
+  machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } | tr -d '[:space:]')
+  product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } \
+    | tr -d '[:space:]')
+  if [ -z "$machine_id" ]; then
+    echo "run_app.sh: target machine-id is unavailable; refusing a hardware-bound mutation." >&2
+    exit 2
+  fi
+  actual_target_fingerprint=$(
+    printf 'machine-id=%s\nproduct-uuid=%s\n' "$machine_id" "$product_uuid" \
+      | sha256sum | { read -r fingerprint rest; printf '%s' "$fingerprint"; }
+  )
+  if [ "$actual_target_fingerprint" != "$TARGET_FINGERPRINT_SHA256" ]; then
+    echo "run_app.sh: target fingerprint mismatch; refusing to mutate this machine." >&2
+    exit 2
+  fi
+fi
+
 # THE BRIDGE ANNOUNCES ITSELF; ASK IT RATHER THAN DEFAULTING.
 #
 # These used to default to 192.168.0.3 / expander 1, which is one bench's cabling written into a
@@ -252,29 +278,49 @@ VIDEO_FORMAT="${VIDEO_FORMAT:-MJPG}"
 VIDEO_FPS="${VIDEO_FPS:-30}"
 HOME_DIR="$HOME/determinism-lab"
 
-# Bind every managed mutation to the hardware that onboarding verified. The controller stores only
-# this digest; raw machine-id/DMI identifiers never leave the target. Alias repoints therefore fail
-# before systemd, Docker, camera, clock, or result-directory state is touched.
-if [ -n "${TARGET_FINGERPRINT_SHA256:-}" ]; then
-  if ! [[ "$TARGET_FINGERPRINT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "run_app.sh: TARGET_FINGERPRINT_SHA256 must be 64 lowercase hex." >&2
+v4l2_endpoint_fingerprint() {
+  local node="$1" leaf class device driver cursor depth key value
+  leaf=${node##*/}
+  case "$node" in /dev/video[0-9]*) ;; *) return 2 ;; esac
+  class="/sys/class/video4linux/$leaf"
+  test -c "$node" && test -d "$class" || return 3
+  device=$(readlink -f "$class/device") || return 3
+  driver=$(readlink -f "$class/device/driver" 2>/dev/null || true)
+  {
+    printf 'schema=determinism-lab/v4l2-endpoint-fingerprint/v1\n'
+    printf 'node=%s\n' "$node"
+    printf 'device=%s\n' "$device"
+    printf 'driver=%s\n' "${driver##*/}"
+    for key in name index; do
+      value=$(cat "$class/$key" 2>/dev/null || true)
+      printf '%s=%s\n' "$key" "$value"
+    done
+    cursor="$device"
+    depth=0
+    while test "$cursor" != / && test "$depth" -lt 12; do
+      printf 'ancestor[%s]=%s\n' "$depth" "${cursor##*/}"
+      for key in idVendor idProduct serial bInterfaceNumber interface busnum devpath; do
+        if test -f "$cursor/$key"; then
+          value=$(cat "$cursor/$key" 2>/dev/null || true)
+          printf 'ancestor[%s].%s=%s\n' "$depth" "$key" "$value"
+        fi
+      done
+      cursor=${cursor%/*}; test -n "$cursor" || cursor=/
+      depth=$((depth + 1))
+    done
+  } | LC_ALL=C sha256sum | cut -d' ' -f1
+}
+if [ "$ACTION" != "stop" ] && [ "$SOURCE" = "v4l2" ]; then
+  if ! [[ "${V4L2_ENDPOINT_FINGERPRINT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "run_app.sh: V4L2 launch requires a recorded endpoint fingerprint; probe it first." >&2
     exit 2
   fi
-  # DMI is optional on Arm systems.  Keep the read itself non-fatal under this script's
-  # `pipefail`; the explicit machine-id check and digest comparison below own the policy/error.
-  machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } | tr -d '[:space:]')
-  product_uuid=$({ cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } \
-    | tr -d '[:space:]')
-  if [ -z "$machine_id" ]; then
-    echo "run_app.sh: target machine-id is unavailable; refusing a hardware-bound mutation." >&2
+  actual_v4l2_fingerprint=$(v4l2_endpoint_fingerprint "$VIDEO_DEVICE") || {
+    echo "run_app.sh: cannot fingerprint V4L2 endpoint $VIDEO_DEVICE; refusing launch." >&2
     exit 2
-  fi
-  actual_target_fingerprint=$(
-    printf 'machine-id=%s\nproduct-uuid=%s\n' "$machine_id" "$product_uuid" \
-      | sha256sum | { read -r fingerprint rest; printf '%s' "$fingerprint"; }
-  )
-  if [ "$actual_target_fingerprint" != "$TARGET_FINGERPRINT_SHA256" ]; then
-    echo "run_app.sh: target fingerprint mismatch; refusing to mutate this machine." >&2
+  }
+  if [ "$actual_v4l2_fingerprint" != "$V4L2_ENDPOINT_FINGERPRINT_SHA256" ]; then
+    echo "run_app.sh: V4L2 endpoint fingerprint mismatch; re-probe after camera/node changes." >&2
     exit 2
   fi
 fi
@@ -1283,7 +1329,8 @@ case "$ACTION" in
       # at load -- a static engine treated as dynamic dies in setInputShape with
       # "engineDims.nbDims == dims.nbDims" -- so it must match the engine actually installed.
       APP_FLAGS=(--source v4l2 --video-device "$VIDEO_DEVICE" --video-width "$VIDEO_WIDTH" \
-                 --video-height "$VIDEO_HEIGHT" --video-format "$VIDEO_FORMAT" --video-fps "$VIDEO_FPS")
+                 --video-height "$VIDEO_HEIGHT" --video-format "$VIDEO_FORMAT" --video-fps "$VIDEO_FPS" \
+                 --v4l2-endpoint-fingerprint-sha256 "$V4L2_ENDPOINT_FINGERPRINT_SHA256")
     else
       # HSB hardware settings only. The GPU-architecture-specific engine is appended below only
       # when load is requested and after the caller supplied an explicit platform profile.
@@ -1600,7 +1647,8 @@ case "$ACTION" in
       done
       CONSUMER_SRC=()
       if [ "$SOURCE" = "v4l2" ]; then
-        CONSUMER_SRC=(--source v4l2 --video-width "$VIDEO_WIDTH" --video-height "$VIDEO_HEIGHT")
+        CONSUMER_SRC=(--source v4l2 --video-width "$VIDEO_WIDTH" --video-height "$VIDEO_HEIGHT"
+          --v4l2-endpoint-fingerprint-sha256 "$V4L2_ENDPOINT_FINGERPRINT_SHA256")
       elif [ "$SOURCE" = "sim" ]; then
         # Geometry only. The consumers never generate a frame, so the transport and the frame rate
         # are none of their business -- but the SIZE is, because it is what sizes their UCXX

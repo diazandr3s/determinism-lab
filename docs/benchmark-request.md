@@ -50,15 +50,22 @@ with a host's saved ingest defaults while leaving AI and platform-specific sched
 identical even if a host has a different saved synthetic height. Keep `sim_width` and `sim_height`
 too so the requested configuration remains readable in exported tables.
 
-Save the object as `request.json`, then preview and apply registration:
+Save the object as `request.json`. First retain the initial desktop state, then preview/apply the
+intended state to create a fresh host-scoped observation and confirm `graphics.fresh: true` plus
+the expected `graphics.enabled` value. This example uses graphics disabled; use `--enable` and
+`--graphics-state enabled` together when graphics is the intended axis. Preview and apply
+registration with that explicit state:
 
 Here and in other platform-neutral docs, use Python 3.11–3.14. On Windows select `py -3.14`,
 `py -3.13`, `py -3.12`, or `py -3.11` explicitly rather than `py -3`; on macOS/Linux use a
 `python3` whose version is `>=3.11,<3.15`.
 
 ```text
-<python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000
-<python> -m labctl benchmark register <host> --config-file request.json --label baseline --repeats 3 --samples 2000 --apply
+<python> -m labctl benchmark graphics <host> --disable
+<python> -m labctl benchmark graphics <host> --disable --apply
+<python> -m labctl --json benchmark status --host <host>
+<python> -m labctl benchmark register <host> --config-file "request.json" --label baseline --repeats 3 --samples 2000 --graphics-state disabled
+<python> -m labctl benchmark register <host> --config-file "request.json" --label baseline --repeats 3 --samples 2000 --graphics-state disabled --apply
 ```
 
 Registration accepts only 1–20 repeats and 100–50,000 samples; values outside those bounds are
@@ -78,7 +85,7 @@ the CoE critical host path is experimental for cross-transport comparison. A run
 
 | Field | JSON type | Supported value and behavior |
 |---|---|---|
-| `application_id` | string | Stable ID from [`catalog/catalog.json`](../catalog/catalog.json). Current values are `critical-path` and `critical-path-distributed`. Always set it in new requests. |
+| `application_id` | string | Stable benchmark-launchable ID from [`catalog/catalog.json`](../catalog/catalog.json). Current launchable values are `critical-path` and `critical-path-distributed`; observe-only custom catalog entries are not valid benchmark IDs. Always set it in new requests. |
 | `distributed` | boolean | Legacy topology selector. Omit it when `application_id` is present. If both are present they must agree. |
 | `source` | string | `roce`, `v4l2`, or `sim`. This is the run-request vocabulary, not the catalog ID or observed receiver name. Always set it for a replayable experiment. |
 | `kernel` | string | `off`, `roi`, or `nbody`; default is `roi`. |
@@ -117,6 +124,9 @@ or CoE.
 
 HSB source-timestamp to host-memory remains an experimental cross-clock observation; choosing a
 transport does not promote it to latency. Compare the same-FPGA-clock sensor-readout span instead.
+On the reviewed IMX274, values 0/1 are the same unity-gain step and later effective steps double
+every two register values. The requested and effective register value is evidence; do not infer
+the same response for another sensor.
 
 ### USB/V4L2 camera
 
@@ -147,19 +157,26 @@ Set `source` to `sim`.
 
 Synthetic timestamps use one projected host-clock anchor. They are suitable for comparing the
 compute path but are not physical sensor latency.
+UDP is loss-prone and its requested receive buffer may be capped by the host. Use a payload/rate
+where every compared transport completes the fixed sample window; a short UDP row is invalid, not
+evidence that UDP is merely slower.
 
 ## Physical-source readiness baseline
 
 Readiness promotion is intentionally narrower than an arbitrary physical benchmark. Create two
 requests from one exact baseline: set `application_id` to `critical-path` in one and
-`critical-path-distributed` in the other, with every other requested field identical. Use the
-selected physical source, `kernel: "roi"`, and explicitly set `load`, `show_camera`, `show_depth`,
-and `mps` to `false` and `knobs` to the empty string. Register each for at least three repeats and
-2,000 samples, run them, then pass the two resulting experiment IDs explicitly:
+`critical-path-distributed` in the other, with every other requested field identical. Use one
+recorded HSB or V4L2 source, `kernel: "roi"`, and explicitly set `load`, `show_camera`,
+`show_depth`, and `mps` to `false` and `knobs` to the empty string. Register each for at least three
+repeats and 2,000 samples, run them, then pass the two resulting experiment IDs explicitly:
+
+Immediately before registering each baseline, create and verify a fresh graphics observation as in
+the canonical sequence above. Both registrations must include the matching
+`--graphics-state enabled|disabled`; do not rely on an old row or an omitted expectation.
 
 ```text
-<python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id>
-<python> -m labctl benchmark validate-source <host> --experiment-id <single-id> --experiment-id <distributed-id> --apply
+<python> -m labctl benchmark validate-source <host> --source <hsb|v4l2> --experiment-id <single-id> --experiment-id <distributed-id>
+<python> -m labctl benchmark validate-source <host> --source <hsb|v4l2> --experiment-id <single-id> --experiment-id <distributed-id> --apply
 ```
 
 Preview performs the full server-side check; apply repeats it under the device lease before
@@ -168,9 +185,11 @@ rows must belong to the current immutable device, reproduce exactly from retaine
 match current deployment/image/application/GPU/clock readiness, and carry one registered GDM
 expectation with fresh matching pre/post observations. HSB additionally requires `ptp_locked: true`
 with integer offset magnitude
-below 10,000 ns on every row. Applying the result changes source-path scope to
-`physical_and_synthetic`; it does not change row qualification or promote HSB cross-clock or V4L2
-unavailable source-side metrics.
+below 10,000 ns on every row. Apply records readiness for the source named by those experiments.
+HSB and V4L2 pointers are independent, so validating one does not erase unchanged evidence for the
+other. `validated_sources` is the per-source authority; the legacy overall scope describes the
+currently selected path. Validation does not change row qualification or promote HSB cross-clock
+or V4L2 unavailable source metrics.
 
 ## Cross-field and evidence rules
 

@@ -4,7 +4,7 @@
 The dashboard intentionally reports p99 as its highest standard percentile. A 10,000-sample
 diagnostic can also support an observed p99.9, but that value must come from the included fixed-N
 wire records rather than interpolation over the JSON summary. This reader verifies the whole ZIP,
-supports flat v1 plus wrapped v2/v3 layouts, and never contacts a measured target.
+supports flat v1 plus wrapped v2/v3/v4 layouts, and never contacts a measured target.
 """
 
 from __future__ import annotations
@@ -195,7 +195,10 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                 raise LabctlError("result bundle summary must be an array of result objects")
             bundle_schema = manifest.get("schema")
             manifest_policy = manifest.get("qualification_policy_version")
-            if bundle_schema == "determinism-lab/result-bundle/v3" and (
+            if bundle_schema in {
+                    "determinism-lab/result-bundle/v3",
+                    "determinism-lab/result-bundle/v4",
+            } and (
                     manifest_policy != RESULT_QUALIFICATION_POLICY_VERSION
                     or type(manifest_policy) is not int):
                 raise LabctlError(
@@ -286,13 +289,16 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                                                         for reason in reasons):
                     raise LabctlError("result row qualification_reasons must be a string array")
                 policy_version = row.get("qualification_policy_version")
-                if bundle_schema == "determinism-lab/result-bundle/v3":
+                if bundle_schema in {
+                        "determinism-lab/result-bundle/v3",
+                        "determinism-lab/result-bundle/v4",
+                }:
                     if policy_version != manifest_policy or type(policy_version) is not int:
                         raise LabctlError(
                             "result bundle v3 row qualification policy does not match manifest"
                         )
                 elif policy_version is None:
-                    # Only genuine v1/v2 archives retain the historical diagnostic path. A v3
+                    # Only genuine v1/v2 archives retain the historical diagnostic path. A v3/v4
                     # archive cannot self-downgrade a row to bypass current GDM attestation.
                     policy_version = manifest_policy if type(manifest_policy) is int else 0
                 if type(policy_version) is not int or policy_version < 0:

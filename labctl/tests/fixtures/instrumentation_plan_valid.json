@@ -1,0 +1,52 @@
+{
+  "schema": "determinism-lab/application-instrumentation-plan/v1",
+  "application": {
+    "id": "instrumentation-fixture",
+    "root": "labctl/tests/fixtures/instrumentation_app",
+    "language": "cpp",
+    "topology": "single-process",
+    "build": {
+      "system": "cmake",
+      "target": "instrumentation_fixture"
+    }
+  },
+  "measurement": {
+    "record_contract": "determinism-lab/host-span/v1",
+    "clock": "host-monotonic",
+    "process_scope": "single-process",
+    "host_scope": "single-host",
+    "producer_model": "single-thread",
+    "producer_count": 1,
+    "producer_owner": "fixture::FixtureSinkOp::compute scheduler thread",
+    "async_handoffs": "keyed-same-process",
+    "cuda_timing": "none",
+    "cardinality": "exactly-once-per-span-per-sample",
+    "outcome_policy": "valid-invalid-or-dropped-per-sample",
+    "instrumentation_control": "runtime-toggle",
+    "qualification_ceiling": "experimental-until-overhead-qualified"
+  },
+  "spans": [
+    {
+      "id": "source-to-sink-host",
+      "wire_id": 1001,
+      "label": "Source emit to sink receive host path",
+      "clock": "host-monotonic",
+      "start": {
+        "path": "main.cpp",
+        "symbol": "fixture::FixtureSourceOp::compute",
+        "event": "Frame identity assigned immediately before emission into the graph",
+        "anchor": "const FrameToken token{next_sample_id_++};",
+        "source_sha256": "3f022f52c66b0f6187a2432f6f06cf8f9412d3b18d8cee8e8653d2104ba7b3c5"
+      },
+      "end": {
+        "path": "main.cpp",
+        "symbol": "fixture::FixtureSinkOp::compute",
+        "event": "Matching frame received by the sink before host consumption",
+        "anchor": "const FrameToken token = input.receive<FrameToken>(\"in\").value();",
+        "source_sha256": "3f022f52c66b0f6187a2432f6f06cf8f9412d3b18d8cee8e8653d2104ba7b3c5"
+      },
+      "correlation": "sample-id",
+      "completion_semantics": "host-event"
+    }
+  ]
+}

@@ -243,23 +243,68 @@ def _validated_host_updates(body):
 def _invalidate_readiness_for_host_updates(entry, changed_fields):
     """Fail closed when identity, platform, or source facts change.
 
-    A display-name edit is metadata-only.  Every other editable field can change the machine or
-    the measurement contract and must not inherit an earlier green readiness badge.
+    A display-name or source-selection edit is metadata-only. Cabling/configuration edits stale
+    only the affected source, while physical identity/platform changes invalidate the whole host.
     """
     changed_fields = set(changed_fields)
-    if not changed_fields or changed_fields == {"name"}:
+    changed_fields = set(changed_fields) - {"name"}
+    if not changed_fields:
         return
-    entry.setup_complete = False
+    selection_fields = {"source", "source_preference"}
+    if changed_fields <= selection_fields:
+        selected = {"roce": "hsb", "v4l2": "v4l2", "sim": "synthetic"}[entry.source]
+        platform_profile.select_source_readiness(entry, selected)
+        return
     if changed_fields & {"alias", "family"}:
+        entry.setup_complete = False
         reason = ("SSH target changed; re-onboard to verify the bound physical target"
                   if "alias" in changed_fields
                   else "platform family changed; re-onboard with the reviewed platform profile")
         entry.readiness = {"status": "not_started", "stale_reason": reason}
         return
 
+    # Peripheral/configuration edits stale only their own source. Operational application and
+    # independently validated source evidence remain current. Source-selection itself was handled
+    # above and is never a cabling mutation.
+    hsb_probe_fields = {"hsb_ip", "expander"}
+    hsb_config_fields = {
+        "hsb_transport", "hsb_digital_gain", "hsb_exposure", "hsb_analog_gain",
+    }
+    v4l2_fields = {
+        "video_device", "video_width", "video_height", "video_format", "video_fps",
+    }
+    sim_fields = {
+        "sim_transport", "sim_width", "sim_height", "sim_bytes", "sim_fps", "sim_chunk",
+    }
+    affected = changed_fields & (hsb_probe_fields | hsb_config_fields | v4l2_fields)
+    if affected:
+        if affected & (hsb_probe_fields | hsb_config_fields):
+            platform_profile.invalidate_source_readiness(
+                entry,
+                "HSB cabling or configuration changed; re-probe and revalidate HSB",
+                source="hsb", require_probe=bool(affected & hsb_probe_fields),
+            )
+        if affected & v4l2_fields:
+            platform_profile.invalidate_source_readiness(
+                entry,
+                "V4L2 device or mode changed; re-probe and revalidate V4L2",
+                source="v4l2", require_probe=True,
+            )
+            entry.video_endpoint_fingerprint_sha256 = None
+        remaining = changed_fields - affected - selection_fields
+        if not remaining or remaining <= sim_fields:
+            if changed_fields & selection_fields:
+                selected = {"roce": "hsb", "v4l2": "v4l2", "sim": "synthetic"}[entry.source]
+                platform_profile.select_source_readiness(entry, selected)
+            return
+    elif changed_fields <= sim_fields:
+        return
+
+    entry.setup_complete = False
     readiness = dict(entry.readiness or {})
     for key in (
         "source_probe", "selected_source", "source_evidence", "qualification_scope",
+        "validated_sources",
         "ptp", "source_clean", "application_data", "last_valid_run",
     ):
         readiness.pop(key, None)
@@ -620,7 +665,10 @@ class Handler(BaseHTTPRequestHandler):
                     entry = platform_profile.HostEntry(
                         host_id=host_id, name=name, alias=alias, family=family,
                         reported_product=reported, source=source, hsb_ip=ip,
-                        expander=expander)
+                        expander=expander,
+                        source_preference={
+                            "roce": "hsb", "v4l2": "v4l2", "sim": "synthetic",
+                        }[source])
                     current.append(entry)
                     return entry
 
@@ -675,6 +723,13 @@ class Handler(BaseHTTPRequestHandler):
                     }
                     for key, value in updates.items():
                         setattr(entry, key, value)
+                    if "source" in updates:
+                        preference = {
+                            "roce": "hsb", "v4l2": "v4l2", "sim": "synthetic",
+                        }[updates["source"]]
+                        if entry.source_preference != preference:
+                            entry.source_preference = preference
+                            changed.add("source_preference")
                     _invalidate_readiness_for_host_updates(entry, changed)
                     return entry
 
@@ -824,6 +879,16 @@ class Handler(BaseHTTPRequestHandler):
                 if validation_error:
                     return self._json({"ok": False, "error": validation_error}, 400)
                 config = control.canonicalize_run_request(config)
+                adapter = control.resolve_application(config)
+                if adapter is None or not adapter.launchable:
+                    return self._json({
+                        "ok": False,
+                        "error": (
+                            "observe-only host-span applications cannot be registered in the "
+                            "benchmark queue; run the owner-reviewed finite command and view its "
+                            "finalized artifact"
+                        ),
+                    }, 400)
                 repeats, samples = validate_benchmark_counts(
                     body.get("repeats", 1),
                     body.get("samples", BENCHMARK_DEFAULT_SAMPLES),
@@ -906,6 +971,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if action == "validate_source":
             ids = body.get("exp_ids")
+            source = body.get("source")
             apply = body.get("apply", False)
             if (not isinstance(ids, list) or any(type(value) is not int for value in ids)):
                 return self._json({
@@ -913,6 +979,10 @@ class Handler(BaseHTTPRequestHandler):
                 }, 400)
             if type(apply) is not bool:
                 return self._json({"ok": False, "error": "apply must be a boolean"}, 400)
+            if source is not None and source not in {"hsb", "v4l2"}:
+                return self._json({
+                    "ok": False, "error": "source must be hsb or v4l2",
+                }, 400)
             try:
                 with _device_operation_lease([host_id]) as leased:
                     profile = platform_profile.profiles().get(host_id)
@@ -920,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValidationError(
                             "validated device identity changed while acquiring its lease")
                     evidence = BENCH.validate_physical_source(
-                        host_id, ids, dict(profile.readiness or {}))
+                        host_id, ids, dict(profile.readiness or {}), source)
                     evidence["target_fingerprint_sha256"] = (
                         profile.target_fingerprint_sha256)
                     if not apply:

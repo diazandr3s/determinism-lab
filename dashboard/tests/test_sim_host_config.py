@@ -41,6 +41,14 @@ def ready(engine_target):
             }
             for model in pp.AI_MODELS
         },
+        "selected_source": "hsb",
+        "source_evidence": {
+            "selected": "hsb",
+            "hsb": {"detection_status": "detected", "smoke_status": "not_tested"},
+            "synthetic": {"smoke_status": "not_tested"},
+        },
+        "qualification_scope": "none",
+        "validated_sources": [],
     }
 
 
@@ -159,8 +167,13 @@ print("ok  a per-run transport override applies, and nonsense is rejected")
 
 # A host with a real front-end must carry no SIM_* at all -- an unused env var here is a claim
 # that this machine is being simulated, which is exactly the thing that must never be ambiguous.
-hosts({"op": "update", "host_id": 1, "source": "roce"})
-control.launch(1, "start", {}, {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
+code, out = hosts({"op": "update", "host_id": 1, "source": "roce"})
+check(code == 200 and out.get("ok"), f"switching back to a real front-end failed: {out}")
+check(pp.PROFILES[1].source == "roce" and control.PROFILES[1].source == "roce",
+      "the updated real front-end must be visible to the launcher")
+outcome = control.launch(
+    1, "start", {}, {1: ("fixture-a", "~/determinism-lab/results")}, state, NoLock())
+check(outcome.get("ok"), f"real front-end launch was rejected: {outcome}")
 check("SIM_" not in sent[-1][-1], f"a real front-end must not carry SIM_*: {sent[-1][-1]}")
 print("ok  a real front-end carries no SIM_* at all")
 

@@ -30,6 +30,14 @@ namespace {
                 [](unsigned char c) { return std::isxdigit(c) != 0; });
     }
 
+    bool valid_lower_sha256(const std::string& value)
+    {
+        return value.size() == 64
+            && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            });
+    }
+
     bool valid_image_id(const std::string& value)
     {
         return value.rfind("sha256:", 0) == 0 && valid_sha256(value.substr(7));
@@ -305,6 +313,12 @@ namespace {
                       << " (expected one to four alphanumeric FOURCC characters)" << std::endl;
             return ParseOutcome::Failure;
         }
+        if ((o.source == "v4l2") != valid_lower_sha256(
+                o.v4l2_endpoint_fingerprint_sha256)) {
+            std::cerr << "V4L2 requires one endpoint fingerprint and other sources forbid it"
+                      << std::endl;
+            return ParseOutcome::Failure;
+        }
         try {
             validate_cuda_mps_runtime(
                 o.cuda_mps_requested, o.cuda_mps_active, o.validate_only);
@@ -396,6 +410,7 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
         { "video-height", required_argument, nullptr, 0 },
         { "video-format", required_argument, nullptr, 0 },
         { "video-fps", required_argument, nullptr, 0 },
+        { "v4l2-endpoint-fingerprint-sha256", required_argument, nullptr, 0 },
         { "hololink", required_argument, nullptr, 0 },
         { "ibv-name", required_argument, nullptr, 0 },
         { "ibv-port", required_argument, nullptr, 0 },
@@ -597,6 +612,8 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
                 o.video_format = argument;
             } else if (name == "video-fps") {
                 o.video_fps = parse_double_exact(argument);
+            } else if (name == "v4l2-endpoint-fingerprint-sha256") {
+                o.v4l2_endpoint_fingerprint_sha256 = argument;
             } else if (name == "hololink") {
                 o.hololink_ip = argument;
             } else if (name == "ibv-name") {

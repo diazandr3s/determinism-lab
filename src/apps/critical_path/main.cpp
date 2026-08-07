@@ -887,6 +887,8 @@ int main(int argc, char** argv)
         run.transport = effective_transport;
         run.sim_transport = effective_source == "sim" ? o.sim_transport : "";
         run.video_format = effective_source == "v4l2" ? o.video_format : "";
+        run.v4l2_endpoint_fingerprint_sha256 = effective_source == "v4l2"
+            ? o.v4l2_endpoint_fingerprint_sha256 : "";
         run.width = effective_width;
         run.height = effective_height;
         run.fps = effective_fps;

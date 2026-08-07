@@ -56,6 +56,8 @@ struct RunDescription {
     std::string sim_transport;
     // Effective V4L2 pixel format. Empty for every non-V4L2 source.
     std::string video_format;
+    // Privacy-safe target-local digest of the exact V4L2 endpoint used by this run.
+    std::string v4l2_endpoint_fingerprint_sha256;
     int width = 0;
     int height = 0;
     double fps = 0.0;

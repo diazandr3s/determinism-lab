@@ -16,6 +16,7 @@ Four cases, because three of them look alike from a distance:
 No device is touched: the registry goes to a temp file and the ssh call is stubbed with recorded
 output shapes.
 """
+import contextlib
 import pathlib
 import subprocess
 import sys
@@ -38,6 +39,9 @@ pp.save_registry([
                      },
                      "application_identities": {
                          "single_process": "b" * 64, "distributed": "e" * 64,
+                     },
+                     "source_evidence": {
+                         "hsb": {"detection_status": "detected"},
                      },
                  }),
 ])
@@ -301,10 +305,33 @@ class _SubprocessCapturingPopen:
 control.subprocess = _SubprocessCapturingPopen()
 hosts({"op": "update", "host_id": 1, "video_format": "MJPG", "video_width": 1280,
        "video_height": 720, "video_fps": 30})
+
+# A launch is bound to the exact endpoint last selected by the typed probe. Dashboard camera
+# enumeration is informational and must not manufacture this identity, so install the same
+# privacy-safe readiness shape that an applied `labctl probe --source v4l2` records.
+def bind_camera_endpoint(entries):
+    entry = next(item for item in entries if item.host_id == 1)
+    readiness = dict(entry.readiness or {})
+    readiness["source_evidence"] = {
+        "v4l2": {
+            "detection_status": "detected",
+            "endpoint_fingerprint_sha256": "6" * 64,
+            "enumeration_complete": True,
+            "modes": [
+                {"fourcc": "MJPG", "width": 1280, "height": 720, "fps": 30.0},
+            ],
+        },
+    }
+    entry.readiness = readiness
+
+
+pp.mutate_registry(bind_camera_endpoint)
 control.launch(1, "start", {}, {1: ("fixture-a", "~/determinism-lab/results")},
                {1: {}}, _NoLock())
 cmd = sent[-1][-1]
 check("VIDEO_FORMAT=MJPG" in cmd and "VIDEO_WIDTH=1280" in cmd, f"VIDEO_* missing: {cmd}")
+check("V4L2_ENDPOINT_FINGERPRINT_SHA256=" + "6" * 64 in cmd,
+      f"endpoint fingerprint missing: {cmd}")
 check("SIM_" not in cmd, "no unrelated env")
 print("ok  the configured capture mode reaches the launcher")
 
@@ -361,6 +388,55 @@ check(pp.PROFILES[1].video_device == "/dev/video9",
 collector.detect_camera(1, "fixture-a")
 check(pp.PROFILES[1].video_device == "/dev/video0", "automatic camera detection persists")
 print("ok  the same split holds for the camera")
+
+# A probe result is a snapshot of the target coordinates held by its per-device lease. Registry
+# reconciliation must complete before that lease is released; otherwise a settings save can commit
+# newer coordinates in the gap and the stale probe can then overwrite them. Track the exact
+# invariant for both physical-source detectors rather than relying on scheduler timing.
+def reset_probe_targets(entries):
+    entry = next(item for item in entries if item.host_id == 1)
+    entry.hsb_ip = "203.0.113.9"
+    entry.expander = 1
+    entry.video_device = "/dev/video9"
+
+
+pp.mutate_registry(reset_probe_targets)
+original_target_lease = collector._target_operation_lease
+original_mutate_registry = pp.mutate_registry
+lease_state = {"depth": 0}
+persist_depths = []
+
+
+@contextlib.contextmanager
+def tracked_target_lease(*args, **kwargs):
+    with original_target_lease(*args, **kwargs) as profile:
+        lease_state["depth"] += 1
+        try:
+            yield profile
+        finally:
+            lease_state["depth"] -= 1
+
+
+def tracked_mutate_registry(callback):
+    persist_depths.append(lease_state["depth"])
+    return original_mutate_registry(callback)
+
+
+collector._target_operation_lease = tracked_target_lease
+pp.mutate_registry = tracked_mutate_registry
+try:
+    stub_ssh(PROBE.format(ip="203.0.113.2", sn=0, a="1", b="7"))
+    collector.detect_bridge(1, "fixture-a")
+    stub_ssh(CAM)
+    collector.detect_camera(1, "fixture-a")
+finally:
+    collector._target_operation_lease = original_target_lease
+    pp.mutate_registry = original_mutate_registry
+
+check(persist_depths == [1, 1],
+      f"bridge and camera reconciliation must run before lease release: {persist_depths}")
+check(lease_state["depth"] == 0, "the tracked target lease must always be released")
+print("ok  physical-source probe reconciliation remains inside the target lease")
 
 print("\nall bridge-probe checks passed" if not bad else "\nbridge-probe checks FAILED")
 if __name__ == "__main__":

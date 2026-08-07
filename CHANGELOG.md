@@ -4,6 +4,14 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 
 ## Unreleased
 
+- Add a bounded agent workflow for integrating owner-reviewed C++ and Python Holoscan applications:
+  immutable pre-patch instrumentation plans, a shared cross-language host-span ABI, finite
+  execution with exact identity/cardinality evidence, strict finalized-artifact ingestion, and
+  dynamic observe-only dashboard metrics whose lifecycle and benchmark routes fail closed.
+- Make the finite custom-application runner execute from its declared workspace, resolve PATH and
+  workspace-relative executables without a shell, and retain only bounded stdout/stderr tails.
+- Replace the historical investigation notebook tree with a focused release documentation set,
+  short agent prompts, copyable manual Windows/macOS/Linux commands, and explicit pilot limits.
 - Add bounded, read-only loopback benchmark status and finite `labctl benchmark wait` operations
   so agents can follow asynchronous queues without target probes, logs, SSE scraping, or raw reads;
   reject unknown/non-terminal inactive phases, and publish terminal inactivity only after verified
@@ -19,9 +27,9 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 - Replace the complete Hololink receiver timestamp pair at the repository-owned post-receiver t1
   boundary without weakening duplicate-key rejection for unrelated metadata.
 - Preserve byte-exact dependency-lock provenance, wrap exports in one directory, and introduce
-  result-bundle v3 semantic readiness/evidence bindings while retaining strict read compatibility
-  with flat v1 and wrapped v2 bundles; exports contain data only and direct recipients to the
-  trusted repository verifier instead of embedding executable code.
+  result-bundle v4 source-specific readiness/evidence bindings while retaining strict read
+  compatibility with flat v1 and wrapped v2/v3 bundles; exports contain data only and direct
+  recipients to the trusted repository verifier instead of embedding executable code.
 - Distinguish onboarding-captured engine metadata from original target `.build.json` byte streams
   in result manifests and bundle documentation.
 - Bind each benchmark to an explicit GDM expectation, verify the service state after typed
@@ -69,4 +77,4 @@ All notable internal field releases are recorded here. Dates use ISO 8601.
 ## 0.1.0 - 2026-08-06
 
 - First field-readiness baseline. This tag is reserved for the release commit after every gate in
-  `docs/release-checklist.md` passes; the changelog entry does not by itself declare a release.
+  `docs/release/release-checklist.md` passes; the changelog entry does not by itself declare a release.

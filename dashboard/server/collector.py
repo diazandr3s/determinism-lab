@@ -42,6 +42,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import bench
@@ -56,16 +57,21 @@ if str(REPO_ROOT) not in sys.path:
 from labctl.errors import ValidationError  # noqa: E402
 from labctl.registry import DeviceOperationLease  # noqa: E402
 from labctl.v4l2 import recorded_capture_device  # noqa: E402
+from labctl import host_span as host_span_wire  # noqa: E402
+import host_span_ingest  # noqa: E402
 
 WINDOW = 2000
 CHART = 600
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Set DETERMINISM_LAB_GPU_POLL=0 to silence the 5 s host probe. For MEASURING the
-# dashboard's own footprint -- see docs/findings/dashboard_footprint_on_measured_hosts.md.
+# dashboard's own footprint; see docs/architecture.md#measurement-data-flow.
 GPU_POLL_ENABLED = os.environ.get("DETERMINISM_LAB_GPU_POLL", "1") != "0"
 # Quiet capture: benchmark points measure with this host's live stream down. On by
 # default; =0 restores the streamed path, for measuring what that path costs.
 QUIET_CAPTURE = os.environ.get("DETERMINISM_LAB_QUIET_CAPTURE", "1") != "0"
+MAX_REMOTE_SIDECAR_BYTES = 256 * 1024
+MAX_REMOTE_ERROR_BYTES = 16 * 1024
+CUSTOM_ARTIFACT_READ_RETRIES = 3
 
 # ---------------------------------------------------------------------------------------------
 # QUIET CAPTURE: hosts whose live stream is suspended because a benchmark point is being measured.
@@ -73,7 +79,8 @@ QUIET_CAPTURE = os.environ.get("DETERMINISM_LAB_QUIET_CAPTURE", "1") != "0"
 # MEASURED, not assumed. The continuous `tail -f` -- an ssh channel encrypting and forwarding every
 # metrics record as the app writes it -- costs the measured machine ~0.10 ms on critical-compute
 # p50 and ~0.15 ms on p99. That is larger than the 5 s host probe's effect on the same statistics,
-# which was the opposite of the prediction; see docs/findings/dashboard_footprint_on_measured_hosts.md.
+# which was the opposite of the prediction. The active quiet-capture contract is documented in
+# docs/architecture.md#measurement-data-flow.
 #
 # A benchmark point is exactly the run whose numbers get published, so for the duration of its
 # capture window the dashboard stops streaming from that host and reads the run file afterwards
@@ -421,6 +428,13 @@ state = defaultdict(
                                 "camera_viewer": "not_requested",
                                 "depth_viewer": "not_requested"},
         "invalid_records": 0,
+        # Finalized custom applications use a bounded, independently verified host-span artifact
+        # rather than the reference application's live MetricsRecord tail.
+        "custom_spans": {},
+        "custom_stats": {},
+        "custom_qualification": None,
+        "custom_dropped_records": 0,
+        "artifact_finalized": False,
         "last_rx": 0.0,
         "run_max": 0.0,            # historical worst-case compute THIS run (post-warmup)
         "run_max_host_path": 0.0,
@@ -459,6 +473,15 @@ def activation_view(st):
     """What runtime activation is independently evidenced, never inferred from the sidecar."""
     evidence = dict(st.get("activation_evidence") or {})
     cfg = st.get("config") or {}
+    if st.get("runner_adapter") == "host-span-artifact":
+        finalized = (st.get("manifest_status") == "verified"
+                     and st.get("artifact_finalized") is True
+                     and cfg.get("manifest_complete") is True)
+        return {
+            "status": "ready" if finalized else "pending",
+            "roles": {"measurement": "ready" if finalized else "pending"},
+            "manifest_complete": cfg.get("manifest_complete") is True,
+        }
     requested = {
         "critical": True,
         "ai": bool(cfg.get("load") or cfg.get("show_depth")),
@@ -498,13 +521,160 @@ def stats(vals):
             for k in ("n", "min", "mean", "p50", "p99", "max", "std")}
 
 
+def host_span_stats(vals):
+    """Summary for generic host spans, retaining nanosecond-scale values after ms conversion."""
+    if not vals:
+        return {}
+    ordered = sorted(vals)
+    count = len(ordered)
+    mean = sum(ordered) / count
+    variance = sum((value - mean) ** 2 for value in ordered) / count
+    percentile = lambda fraction: ordered[
+        min(count - 1, max(0, math.ceil(fraction * count) - 1))
+    ]
+    return {
+        "n": count,
+        "min": round(ordered[0], 6),
+        "mean": round(mean, 6),
+        "p50": round(percentile(0.50), 6),
+        "p99": round(percentile(0.99), 6),
+        "max": round(ordered[-1], 6),
+        "std": round(variance ** 0.5, 6),
+    }
+
+
+def _bounded_command(command, *, stdout_limit, timeout):
+    """Run one argv while bounding untrusted stdout and retaining a bounded stderr tail."""
+    if not isinstance(stdout_limit, int) or stdout_limit < 1:
+        raise ValueError("stdout_limit must be positive")
+    try:
+        process = subprocess.Popen(
+            list(command), stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    except OSError:
+        raise
+
+    streams = (process.stdout, process.stderr)
+    retained = [bytearray(), bytearray()]
+    overflow = [False, False]
+
+    def drain(index, limit, keep_tail):
+        stream = streams[index]
+        try:
+            while stream is not None:
+                chunk = stream.read(64 * 1024)
+                if not chunk:
+                    break
+                if keep_tail:
+                    retained[index].extend(chunk)
+                    excess = len(retained[index]) - limit
+                    if excess > 0:
+                        overflow[index] = True
+                        del retained[index][:excess]
+                else:
+                    remaining = limit - len(retained[index])
+                    if remaining > 0:
+                        retained[index].extend(chunk[:remaining])
+                    if len(chunk) > max(remaining, 0):
+                        overflow[index] = True
+        except (OSError, ValueError):
+            # The main thread closes pipes after timeout or if a descendant inherited them.
+            overflow[index] = True
+
+    readers = [
+        threading.Thread(target=drain, args=(0, stdout_limit, False), daemon=True),
+        threading.Thread(target=drain, args=(1, MAX_REMOTE_ERROR_BYTES, True), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+
+    timed_out = False
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        for reader in readers:
+            reader.join(timeout=1)
+        for stream in streams:
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        for reader in readers:
+            reader.join(timeout=1)
+
+    if timed_out:
+        raise subprocess.TimeoutExpired(list(command), timeout)
+    if any(reader.is_alive() for reader in readers):
+        raise ValueError("remote command left an inherited output stream open")
+    if overflow[0]:
+        raise ValueError(f"remote response exceeds the {stdout_limit}-byte bound")
+    return subprocess.CompletedProcess(
+        list(command), process.returncode, bytes(retained[0]), bytes(retained[1]))
+
+
+def _unique_json_pairs(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        value[key] = item
+    return value
+
+
+def _strict_json_object(raw):
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_REMOTE_SIDECAR_BYTES:
+        raise ValueError("sidecar is empty or outside its byte bound")
+    try:
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_json_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"sidecar is not strict UTF-8 JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError("sidecar is not an object")
+    return value
+
+
+def _remote_regular_fd_command(path, *, minimum, maximum, payload_command):
+    """Open one remote path once, bind its inode/size, then consume only that descriptor."""
+    quoted = f'"{path}"'
+    return (
+        f"[ -f {quoted} ] && [ ! -L {quoted} ] || exit 64; "
+        f"exec 8<{quoted} || exit 65; "
+        "fd_meta=$(LC_ALL=C stat -Lc '%F|%s|%d|%i' /proc/$$/fd/8 2>/dev/null) "
+        "|| exit 66; "
+        "fd_kind=${fd_meta%%|*}; fd_rest=${fd_meta#*|}; "
+        "fd_size=${fd_rest%%|*}; fd_rest=${fd_rest#*|}; "
+        "fd_device=${fd_rest%%|*}; fd_inode=${fd_rest#*|}; "
+        "[ \"$fd_kind\" = 'regular file' ] || exit 67; "
+        f"path_identity=$(LC_ALL=C stat -Lc '%d|%i' {quoted} 2>/dev/null) || exit 68; "
+        f"[ ! -L {quoted} ] && [ \"$path_identity\" = \"$fd_device|$fd_inode\" ] "
+        "|| exit 69; "
+        "case \"$fd_size\" in ''|*[!0-9]*) exit 70;; esac; "
+        f"[ \"$fd_size\" -ge {minimum} ] && [ \"$fd_size\" -le {maximum} ] "
+        "|| exit 71; "
+        + payload_command
+    )
+
+
 def latest_run(alias, rdir, host_id, target_fingerprint_sha256=""):
-    """Return (bin_path, config_dict) for the newest run on a host, or (None, {})."""
+    """Return the newest reference ``.bin`` or finalized custom ``.hspan`` run."""
     try:
         guard = control.target_fingerprint_guard(target_fingerprint_sha256)
         response = subprocess.run(
             control.ssh_argv(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6")
-            + [guard + f"ls -t {rdir}/run_*_host{host_id}.bin 2>/dev/null | head -1"],
+            + [guard + (
+                f"for candidate in $(ls -t {rdir}/run_*_host{host_id}.bin "
+                f"{rdir}/run_*_host{host_id}.hspan 2>/dev/null); do "
+                "sidecar=${candidate%.*}.json; "
+                "if [ -f \"$sidecar\" ] && [ ! -L \"$sidecar\" ]; then "
+                "printf '%s\\n' \"$candidate\"; break; fi; done"
+            )],
             capture_output=True, text=True, timeout=12,
         )
         out = response.stdout.strip() if response.returncode == 0 else ""
@@ -514,23 +684,161 @@ def latest_run(alias, rdir, host_id, target_fingerprint_sha256=""):
         return None, {}
     # A path returned by `ls` is still remote input. Refuse whitespace/shell punctuation before it
     # is interpolated into the following `cat`/`tail` command.
+    expected_suffixes = (f"_host{host_id}.bin", f"_host{host_id}.hspan")
     if ("\n" in out or not re.fullmatch(r"[A-Za-z0-9_./~+\-]+", out)
-            or not out.endswith(f"_host{host_id}.bin")):
+            or not out.endswith(expected_suffixes)):
         return None, {"_manifest_error": "newest run path is unsafe or malformed"}
     cfg = {}
     try:
-        response = subprocess.run(
-            control.ssh_argv(alias, "-o", "BatchMode=yes")
-            + [guard + f"cat {out[:-4]}.json"],
-            capture_output=True, text=True, timeout=12,
+        sidecar = out.rsplit('.', 1)[0] + ".json"
+        command = _remote_regular_fd_command(
+            sidecar, minimum=1, maximum=MAX_REMOTE_SIDECAR_BYTES,
+            payload_command="cat <&8",
         )
-        js = response.stdout.strip() if response.returncode == 0 else ""
-        cfg = json.loads(js) if js else {}
-        if not isinstance(cfg, dict):
-            raise ValueError("sidecar is not an object")
+        response = _bounded_command(
+            control.ssh_argv(alias, "-o", "BatchMode=yes") + [guard + command],
+            stdout_limit=MAX_REMOTE_SIDECAR_BYTES,
+            timeout=12,
+        )
+        if response.returncode:
+            reason = response.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(reason[-1000:] or "remote sidecar read failed")
+        cfg = _strict_json_object(response.stdout)
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         cfg = {"_manifest_error": f"sidecar missing or invalid: {exc}"}
     return out, cfg
+
+
+def read_host_span_artifact(
+    alias, path, *, max_records=host_span_ingest.MAX_DASHBOARD_RECORDS,
+    target_fingerprint_sha256="",
+):
+    """Read one bounded finalized artifact from its immutable registered target.
+
+    The remote command emits a closed envelope only after checking the byte size.  Local parsing
+    checks the envelope, declared size, base64, and exact byte length before the artifact verifier
+    is allowed to inspect the header or records.
+    """
+    try:
+        alias = control.validate_ssh_target(alias)
+        guard = control.target_fingerprint_guard(target_fingerprint_sha256)
+        limit = int(max_records)
+    except (TypeError, ValueError) as exc:
+        raise host_span_ingest.HostSpanIngestError(str(exc)) from exc
+    if not 1 <= limit <= host_span_ingest.MAX_DASHBOARD_RECORDS:
+        raise host_span_ingest.HostSpanIngestError("host-span remote read limit is invalid")
+    if (not isinstance(path, str) or not re.fullmatch(r"[A-Za-z0-9_./~+\-]+", path)
+            or not path.endswith(".hspan")):
+        raise host_span_ingest.HostSpanIngestError("host-span run path is missing or unsafe")
+    minimum = host_span_wire.HEADER_SIZE
+    maximum = minimum + limit * host_span_wire.RECORD_SIZE
+    command = _remote_regular_fd_command(
+        path, minimum=minimum, maximum=maximum,
+        payload_command=(
+            "printf 'DLSIZE:%s\\nDLDATA:' \"$fd_size\"; "
+            "base64 -w0 <&8; printf '\\nDLEND\\n'"
+        ),
+    )
+    encoded_limit = 4 * ((maximum + 2) // 3)
+    envelope_limit = encoded_limit + 96
+    try:
+        response = _bounded_command(
+            control.ssh_argv(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+            + [guard + command],
+            stdout_limit=envelope_limit,
+            timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise host_span_ingest.HostSpanIngestError(f"SSH host-span read failed: {exc}") from exc
+    except ValueError as exc:
+        raise host_span_ingest.HostSpanIngestError(str(exc)) from exc
+    if response.returncode:
+        reason = response.stderr.decode("utf-8", errors="replace").strip()
+        raise host_span_ingest.HostSpanIngestError(
+            reason[-1000:] or "remote artifact is missing or outside its size bound")
+    match = re.fullmatch(
+        rb"DLSIZE:([0-9]+)\nDLDATA:([A-Za-z0-9+/=]*)\nDLEND\n?",
+        response.stdout or b"",
+    )
+    if not match:
+        raise host_span_ingest.HostSpanIngestError("remote host-span response was truncated")
+    declared = int(match.group(1))
+    if not minimum <= declared <= maximum:
+        raise host_span_ingest.HostSpanIngestError("remote host-span size is outside its bound")
+    try:
+        artifact = base64.b64decode(match.group(2), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise host_span_ingest.HostSpanIngestError(
+            f"remote host-span base64 is invalid: {exc}"
+        ) from exc
+    if len(artifact) != declared:
+        raise host_span_ingest.HostSpanIngestError(
+            "remote host-span declared size does not match transferred bytes"
+        )
+    return artifact
+
+
+def apply_host_span_run_state(st, ingested, newest):
+    """Replace one host's live reference state with a verified finite custom run."""
+    manifest = ingested["manifest"]
+    for field in ("compute", "host_path", "transport", "prep", "ai",
+                  "readout", "xmit", "frames"):
+        st[field].clear()
+    st["custom_spans"] = {
+        field: list(values)[-CHART:]
+        for field, values in ingested["custom_spans"].items()
+    }
+    st["custom_stats"] = {
+        field: host_span_stats(values)
+        for field, values in ingested["custom_spans"].items()
+    }
+    st["custom_qualification"] = dict(ingested["qualification"])
+    st["custom_dropped_records"] = ingested["dropped_records"]
+    st["artifact_finalized"] = True
+    st["frames"].extend(ingested["sample_ids"][-CHART:])
+    st["run_id"] = manifest["run_id"]
+    st["run_file"] = newest
+    st["config"] = manifest
+    st["manifest_status"] = "verified"
+    st["manifest_error"] = ""
+    st["activation_evidence"] = {"measurement": "ready"}
+    st["application_id"] = manifest["application_id"]
+    st["runner_adapter"] = ingested["application"]["runner_adapter"]
+    st["distributed"] = False
+    st["invalid_records"] = ingested["invalid_records"]
+    st["last_rx"] = 0.0
+    st["run_started_at"] = None
+    st["last_frame"] = None
+    st["gap_count"] = 0
+    st["clock_anchor"] = None
+    st["clock_last"] = None
+
+
+def _mark_host_span_run_invalid(host_id, expected_device_uuid, newest, error):
+    """Publish an explicit observe-only failure without trusting identity from a bad sidecar."""
+    with _lock:
+        st = state[host_id]
+        if st.get("_device_uuid") != expected_device_uuid:
+            return False
+        for field in ("compute", "host_path", "transport", "prep", "ai",
+                      "readout", "xmit", "frames"):
+            st[field].clear()
+        st["custom_spans"] = {}
+        st["custom_stats"] = {}
+        st["custom_qualification"] = None
+        st["custom_dropped_records"] = 0
+        st["artifact_finalized"] = False
+        st["run_id"] = Path(newest).stem
+        st["run_file"] = newest
+        st["config"] = {}
+        st["manifest_status"] = "invalid"
+        st["manifest_error"] = str(error)
+        st["invalid_records"] = 0
+        st["application_id"] = ""
+        st["runner_adapter"] = "host-span-artifact"
+        st["distributed"] = False
+        st["activation_evidence"] = {"measurement": "invalid"}
+    return True
 
 
 def validate_sidecar(cfg, host_id, path):
@@ -644,7 +952,8 @@ def validate_sidecar(cfg, host_id, path):
         "start_unix_s", "start_unix_ns", "source", "gpu_target", "knobs", "camera_mode",
         "frame_limit", "kernel", "bodies", "ai_input_size", "distributed",
         "requested_source", "sim_transport", "width", "height", "sim_chunk",
-        "video_format", "cuda_mps_requested", "cuda_mps_active", "critical_sms", "load_sms",
+        "video_format",
+        "cuda_mps_requested", "cuda_mps_active", "critical_sms", "load_sms",
         "pattern_enabled", "pattern", "exposure", "analog_gain", "digital_gain",
         "dynamic_input_dims", "result_sync", "scheduler", "workers", "knobs_requested",
         "timestamp_contract", "t0_clock", "t0_semantics", "tm_clock", "tm_semantics",
@@ -737,8 +1046,17 @@ def validate_sidecar(cfg, host_id, path):
         if cfg["effective_source"] == "v4l2":
             if not re.fullmatch(r"[A-Za-z0-9]{1,4}", cfg["video_format"]):
                 return "invalid", "V4L2 sidecar has an invalid effective FOURCC", normalized
+            endpoint_fingerprint = cfg.get("v4l2_endpoint_fingerprint_sha256")
+            if endpoint_fingerprint is None:
+                # The sidecar schema remains additive v1. Historical V4L2 artifacts without this
+                # newer binding stay viewable as legacy/unverified rather than becoming corrupt.
+                provenance_issues.append("V4L2 endpoint fingerprint is missing")
+            elif not re.fullmatch(r"[0-9a-f]{64}", str(endpoint_fingerprint)):
+                return "invalid", "V4L2 sidecar has no valid endpoint fingerprint", normalized
         elif cfg["video_format"]:
             return "invalid", "non-V4L2 sidecar carries a video format", normalized
+        elif cfg.get("v4l2_endpoint_fingerprint_sha256"):
+            return "invalid", "non-V4L2 sidecar carries an endpoint fingerprint", normalized
     for key in ("start_unix_s", "start_unix_ns", "width", "height", "workers", "bodies"):
         if cfg.get(key) is not None and (type(cfg[key]) is not int or cfg[key] <= 0):
             return "invalid", f"effective {key} must be a positive integer", normalized
@@ -847,6 +1165,18 @@ def ai_tail_worker(host_id, alias, rdir, device_uuid=None):
         if host_removed(host_id, device_uuid):
             _stop_tail(proc)
             return
+        with _lock:
+            observe_only = (
+                (state.get(host_id) or {}).get("runner_adapter") == "host-span-artifact"
+            )
+        if observe_only:
+            # A finalized custom artifact has no reference AI role. Tear down any older -F tail so
+            # a later append to ai_hostN.bin cannot leak stale reference samples into custom state.
+            _stop_tail(proc)
+            proc = reader = None
+            buf = b""
+            time.sleep(0.25)
+            continue
         if is_quiet(host_id):
             _stop_tail(proc)
             proc = reader = None
@@ -978,6 +1308,9 @@ def detect_bridge(host_id, alias, persist=True):
             return
         state[host_id]["_device_uuid"] = expected_device_uuid
         state[host_id]["bridge"] = {"status": "detecting"}
+    rc, f = 1, {}
+    found = ""
+    moved = False
     try:
         with _target_operation_lease(host_id, expected_device_uuid):
             current = PROFILES.get(host_id)
@@ -988,36 +1321,47 @@ def detect_bridge(host_id, alias, persist=True):
                             .get("image_id") or ""))
             rc, f = control.ssh_probe_bridge(
                 current.alias, stored, image_id, current.target_fingerprint_sha256)
+            found = f.get("bridge_ip") or ""
+            moved = bool(found) and bool(stored) and found != stored
+
+            if found and persist:
+                def persist_bridge(entries):
+                    for e in entries:
+                        if e.device_uuid != expected_device_uuid:
+                            continue
+                        if e.hsb_ip != found:
+                            # The ADDRESS is authoritative: the bridge said it about itself, so
+                            # nothing a human typed can be more correct.
+                            e.hsb_ip = found
+                            platform_profile.invalidate_source_readiness(
+                                e,
+                                "detected bridge address changed; probe and smoke the physical "
+                                "source",
+                                source="hsb",
+                            )
+                        sn = f.get("sensor_number")
+                        # The CAMERA is not. It is offered as a detected default when nothing is
+                        # set, and corrected when the cable has demonstrably moved -- but a value
+                        # someone chose by hand on a working bench is left alone.
+                        if isinstance(sn, int) and (e.expander is None or moved):
+                            if e.expander != sn:
+                                e.expander = sn
+                                platform_profile.invalidate_source_readiness(
+                                    e,
+                                    "detected bridge camera changed; probe the physical source "
+                                    "again",
+                                    source="hsb",
+                                )
+                        return
+
+                # Keep reconciliation in the same immutable-device lease as the probe. Otherwise
+                # a settings save can commit newer coordinates in the gap and this stale probe can
+                # overwrite them after the lease has already been released.
+                platform_profile.mutate_registry(persist_bridge)
     except ValidationError as exc:
         rc, f = 1, {"error": str(exc)}
-    found = f.get("bridge_ip") or ""
-    moved = bool(found) and bool(stored) and found != stored
-
-    if found and persist:
-        def persist_bridge(entries):
-            for e in entries:
-                if e.device_uuid != expected_device_uuid:
-                    continue
-                if e.hsb_ip != found:
-                    # The ADDRESS is authoritative: the bridge said it about itself, so nothing a
-                    # human typed can be more correct.
-                    e.hsb_ip = found
-                    platform_profile.invalidate_source_readiness(
-                        e, "detected bridge address changed; probe and smoke the physical source"
-                    )
-                sn = f.get("sensor_number")
-                # The CAMERA is not. It is offered as a detected default when nothing is set, and
-                # corrected when the cable has demonstrably moved -- but a value someone chose by
-                # hand on a working bench is left alone.
-                if isinstance(sn, int) and (e.expander is None or moved):
-                    if e.expander != sn:
-                        e.expander = sn
-                        platform_profile.invalidate_source_readiness(
-                            e, "detected bridge camera changed; probe the physical source again"
-                        )
-                return
-
-        platform_profile.mutate_registry(persist_bridge)
+        found = ""
+        moved = False
 
     if host_removed(host_id, expected_device_uuid):
         return
@@ -1053,6 +1397,8 @@ def detect_camera(host_id, alias, persist=True):
             return
         state[host_id]["_device_uuid"] = expected_device_uuid
         state[host_id]["camera"] = {"status": "detecting"}
+    rc, f = 1, {}
+    capture = ""
     try:
         with _target_operation_lease(host_id, expected_device_uuid):
             current = PROFILES.get(host_id)
@@ -1066,26 +1412,32 @@ def detect_camera(host_id, alias, persist=True):
                 current.alias, trusted_device, current.video_width,
                 current.video_height, current.video_format, current.video_fps,
                 current.target_fingerprint_sha256)
+            capture = f.get("capture") or ""
+            if not re.fullmatch(r"/dev/video[0-9]+", str(capture)):
+                capture = ""
+
+            if capture and persist and capture != current.video_device:
+                # The DEVICE NODE is authoritative when the configured one enumerates nothing: a
+                # UVC camera exposes several /dev/videoN with the same name and only one of them
+                # captures, so this is not a preference anyone can express by looking.
+                def persist_camera(entries):
+                    for e in entries:
+                        if e.device_uuid == expected_device_uuid:
+                            e.video_device = capture
+                            platform_profile.invalidate_source_readiness(
+                                e,
+                                "detected USB capture node changed; probe the physical source "
+                                "again",
+                                source="v4l2",
+                            )
+                            return
+
+                # As with bridge discovery, the probe result and its registry reconciliation are
+                # one target operation. A manual save must run entirely before or after both.
+                platform_profile.mutate_registry(persist_camera)
     except ValidationError as exc:
         rc, f = 1, {"error": str(exc)}
-    capture = f.get("capture") or ""
-    if not re.fullmatch(r"/dev/video[0-9]+", str(capture)):
         capture = ""
-
-    if capture and persist and prof and capture != prof.video_device:
-        # The DEVICE NODE is authoritative when the configured one enumerates nothing: a UVC camera
-        # exposes several /dev/videoN with the same name and only one of them captures, so this is
-        # not a preference anyone can express by looking.
-        def persist_camera(entries):
-            for e in entries:
-                if e.device_uuid == expected_device_uuid:
-                    e.video_device = capture
-                    platform_profile.invalidate_source_readiness(
-                        e, "detected USB capture node changed; probe the physical source again"
-                    )
-                    return
-
-        platform_profile.mutate_registry(persist_camera)
 
     if host_removed(host_id, expected_device_uuid):
         return
@@ -1407,6 +1759,86 @@ def _store_host_probe(host_id, device_uuid, attempted, graphics, gpu, observed_a
     return True
 
 
+@dataclass(frozen=True)
+class _PendingRun:
+    generation: int
+    newest: str
+    config: dict
+    not_before: float = 0.0
+
+
+class _RunHandoff:
+    """Latest-run handoff whose claim/retry operations cannot erase a newer generation."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._pending = None
+        self._refresh = False
+
+    def announce(self, newest, config):
+        with self._lock:
+            self._generation += 1
+            self._pending = _PendingRun(self._generation, newest, config)
+            return self._pending
+
+    def claim(self, *, now=None):
+        when = time.monotonic() if now is None else now
+        with self._lock:
+            pending = self._pending
+            if pending is None or pending.not_before > when:
+                return None
+            self._pending = None
+            return pending
+
+    def retry(self, pending, *, delay=0.0, now=None):
+        when = time.monotonic() if now is None else now
+        with self._lock:
+            # A poller announcement after this worker's claim always wins. In particular, a quiet
+            # retry of run A must never overwrite newly discovered run B.
+            if self._pending is not None and self._pending.generation > pending.generation:
+                return False
+            self._pending = replace(pending, not_before=when + max(0.0, delay))
+            return True
+
+    def request_refresh(self):
+        with self._lock:
+            self._refresh = True
+
+    def consume_refresh(self):
+        with self._lock:
+            refresh = self._refresh
+            self._refresh = False
+            return refresh
+
+
+class _CustomReadRetries:
+    """Bound transient custom-artifact retries while keeping validation failures terminal."""
+
+    def __init__(self, maximum=CUSTOM_ARTIFACT_READ_RETRIES):
+        self.maximum = maximum
+        self.path = None
+        self.failures = 0
+
+    def failed(self, handoff, pending, *, refresh_sidecar=False, now=None):
+        if pending.newest != self.path:
+            self.path = pending.newest
+            self.failures = 0
+        self.failures += 1
+        if self.failures > self.maximum:
+            return "exhausted"
+        if refresh_sidecar:
+            handoff.request_refresh()
+            return "scheduled"
+        delay = min(2.0, 0.25 * (2 ** (self.failures - 1)))
+        return ("scheduled" if handoff.retry(pending, delay=delay, now=now)
+                else "superseded")
+
+    def succeeded(self, path):
+        self.path = None
+        self.failures = 0
+
+
 def run_poller(host_id, alias, rdir, switch, device_uuid=None):
     """Blocking-ssh run-detection, on its own thread so the tail READER never stalls
     (previously the ssh ls/cat calls froze the chart ~0.5 s every few seconds)."""
@@ -1415,7 +1847,7 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
         # Removed from the lab? Then stop, before the PROFILES lookup below would raise.
         if host_removed(host_id, device_uuid):
             return
-        if switch.pop("refresh", False):
+        if switch.consume_refresh():
             cur = None
         # The WHOLE loop stands down during a quiet window, not just the GPU probe. `latest_run`
         # is an ssh carrying an `ls` and a `cat` -- the same class of 5 s burst, on the same
@@ -1441,7 +1873,7 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
             _release_remote_activity(host_id)
         if newest and newest != cur:
             cur = newest
-            switch["pending"] = (newest, cfg)  # picked up by the reader
+            switch.announce(newest, cfg)  # picked up by the reader
         # HOST_PROBE IS THE EXPENSIVE HALF of this loop -- an ssh carrying nvidia-smi and a
         # handful of small reads, on the machine whose latency tail is the measurement. The
         # env switch exists to measure how much it actually costs (set it to 0 and re-run the
@@ -1755,7 +2187,8 @@ def reconcile_watchers(only=None):
 def host_worker(host_id, alias, rdir, device_uuid=None):
     """Reader: only reads the tail pipe (no ssh calls here), so it stays smooth."""
     device_uuid = device_uuid or _WATCHED.get(host_id)
-    switch = {"pending": None}
+    switch = _RunHandoff()
+    custom_read_retries = _CustomReadRetries()
     threading.Thread(target=_supervised(run_poller, 'run_poller', host_id, device_uuid),
                      args=(host_id, alias, rdir, switch, device_uuid), daemon=True).start()
     threading.Thread(target=_supervised(ai_tail_worker, 'ai_tail', host_id, device_uuid),
@@ -1773,16 +2206,83 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                 _stop_tail(tail)
             print(f"[host_worker] host {host_id} removed; worker stopping", flush=True)
             return
-        pend = switch["pending"]
+        pend = switch.claim()
         if pend is not None:
             if not _worker_state_current(host_id, device_uuid):
                 return
-            switch["pending"] = None
-            newest, cfg = pend
+            newest, cfg = pend.newest, pend.config
             if tail:
                 _stop_tail(tail)
             tail = reader = None
             buf = b""
+            if newest.endswith(".hspan"):
+                read_error = None
+                refresh_sidecar = False
+                try:
+                    if not isinstance(cfg, dict) or cfg.get("_manifest_error"):
+                        refresh_sidecar = True
+                        raise host_span_ingest.HostSpanIngestError(
+                            str(cfg.get("_manifest_error") if isinstance(cfg, dict)
+                                else "sidecar missing")
+                        )
+                    if not _reserve_remote_activity(host_id):
+                        # A quiet capture on this host has priority. Re-announce the finalized
+                        # artifact after the quiet window rather than transferring during it.
+                        switch.retry(pend, delay=0.2)
+                        continue
+                    try:
+                        with _target_operation_lease(host_id, expected_device_uuid):
+                            prof = PROFILES.get(host_id)
+                            artifact = read_host_span_artifact(
+                                alias, newest,
+                                target_fingerprint_sha256=(
+                                    prof.target_fingerprint_sha256 if prof else ""),
+                            )
+                    finally:
+                        _release_remote_activity(host_id)
+                except (ValidationError, host_span_ingest.HostSpanIngestError) as exc:
+                    read_error = exc
+
+                if read_error is not None:
+                    retry = custom_read_retries.failed(
+                        switch, pend, refresh_sidecar=refresh_sidecar)
+                    if retry != "exhausted":
+                        if retry == "scheduled":
+                            print(f"[host {host_id}] RETRYING custom artifact "
+                                  f"{Path(newest).name}: {read_error}", flush=True)
+                        continue
+                    if not _mark_host_span_run_invalid(
+                            host_id, expected_device_uuid, newest, read_error):
+                        return
+                    print(f"[host {host_id}] SKIPPING custom artifact {Path(newest).name} "
+                          f"after {CUSTOM_ARTIFACT_READ_RETRIES} retries: {read_error}",
+                          flush=True)
+                    continue
+
+                try:
+                    ingested = host_span_ingest.ingest_host_span(
+                        cfg, artifact, artifact_name=Path(newest).name,
+                        expected_host_id=host_id,
+                        expected_device_uuid=expected_device_uuid,
+                    )
+                except host_span_ingest.HostSpanIngestError as exc:
+                    # These bytes were transferred successfully; schema/hash/catalog/cardinality
+                    # failures are deterministic and must not trigger repeated remote reads.
+                    if not _mark_host_span_run_invalid(
+                            host_id, expected_device_uuid, newest, exc):
+                        return
+                    print(f"[host {host_id}] SKIPPING custom artifact {Path(newest).name}: "
+                          f"{exc}", flush=True)
+                    continue
+
+                custom_read_retries.succeeded(newest)
+                with _lock:
+                    st = state[host_id]
+                    if st.get("_device_uuid") != expected_device_uuid:
+                        return
+                    apply_host_span_run_state(st, ingested, newest)
+                continue
+
             manifest_status, manifest_error, normalized = validate_sidecar(cfg, host_id, newest)
             with _lock:
                 st = state[host_id]
@@ -1795,6 +2295,11 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                 st["ai"].clear()
                 st["ai_inline"] = False
                 st["frames"].clear()
+                st["custom_spans"] = {}
+                st["custom_stats"] = {}
+                st["custom_qualification"] = None
+                st["custom_dropped_records"] = 0
+                st["artifact_finalized"] = False
                 st["run_id"] = normalized.get("run_id") or cfg.get("run_id")
                 st["run_file"] = newest
                 st["config"] = normalized
@@ -1856,7 +2361,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
             except (OSError, subprocess.SubprocessError, ValueError):
                 _stop_tail(tail)
                 tail = reader = None
-                switch["refresh"] = True
+                switch.request_refresh()
                 time.sleep(1)
                 continue
         # QUIET WINDOW: tear the stream down entirely rather than merely ignoring what it sends.
@@ -1867,7 +2372,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                 _stop_tail(tail)
                 tail = reader = None
                 buf = b""
-                switch["refresh"] = True
+                switch.request_refresh()
             _ack_quiet(host_id, "critical")
             time.sleep(0.3)
             continue
@@ -1883,7 +2388,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
         if chunk == b"":
             _stop_tail(tail)
             tail = reader = None
-            switch["refresh"] = True
+            switch.request_refresh()
             time.sleep(0.2)
             continue
         buf += chunk
@@ -2223,6 +2728,10 @@ def snapshot():
             # Fall back to the host's configured front-end only while no run has been seen
             # yet, so the row stays stable across offline/live instead of flickering.
             run_source = metrics_wire.SOURCE_NAMES.get(cfg.get("source"))
+            if st.get("runner_adapter") == "host-span-artifact":
+                run_source = {"synthetic": "sim", "v4l2": "usb"}.get(
+                    cfg.get("effective_source")
+                )
             if run_source is None:
                 # No run seen yet: fall back to what the host is CONFIGURED for, so the row stays
                 # stable across offline/live instead of flickering. The registry's `source` is the
@@ -2349,6 +2858,24 @@ def snapshot():
                 # or the AI process's own metrics file read over ssh (distributed build).
                 "ai_available": True,
             }
+            # Custom applications are finite, observe-only artifacts. Their metric fields are
+            # catalog-defined and therefore cannot be hard-coded into this collector. Publish the
+            # same stats_/chart_ shape used by built-in spans so generated browser descriptors can
+            # render a newly catalogued application without another collector edit.
+            host_payload = out["hosts"][host_id]
+            for field, values in (st.get("custom_spans") or {}).items():
+                host_payload[f"stats_{field}"] = dict(
+                    (st.get("custom_stats") or {}).get(field) or {}
+                )
+                host_payload[f"chart_{field}"] = [round(value, 6) for value in values[-CHART:]]
+            host_payload["host_span_qualification"] = (
+                dict(st["custom_qualification"])
+                if isinstance(st.get("custom_qualification"), dict) else None
+            )
+            host_payload["host_span_dropped_records"] = int(
+                st.get("custom_dropped_records") or 0
+            )
+            host_payload["artifact_finalized"] = st.get("artifact_finalized") is True
     # Outside the state lock: the benchmark registry has its own, and taking them nested in two
     # different orders from two different threads is how a dashboard deadlocks at 3am.
     for host_id in out["hosts"]:

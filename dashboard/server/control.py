@@ -53,6 +53,7 @@ class ApplicationAdapter:
     application_id: str
     runner_adapter: str
     distributed: bool
+    launchable: bool = True
 
 
 _IMPLEMENTED_APPLICATIONS = {
@@ -68,16 +69,25 @@ _IMPLEMENTED_APPLICATIONS = {
 def _validated_application_adapters():
     descriptors = {row["id"]: row
                    for row in descriptor_catalog.canonical_catalog()["applications"]}
-    if set(descriptors) != set(_IMPLEMENTED_APPLICATIONS):
-        missing = sorted(set(descriptors) - set(_IMPLEMENTED_APPLICATIONS))
-        stale = sorted(set(_IMPLEMENTED_APPLICATIONS) - set(descriptors))
-        raise ValueError(f"application adapter/catalog mismatch; missing={missing}, stale={stale}")
+    stale = sorted(set(_IMPLEMENTED_APPLICATIONS) - set(descriptors))
+    if stale:
+        raise ValueError(f"application adapter/catalog mismatch; stale={stale}")
+    adapters = dict(_IMPLEMENTED_APPLICATIONS)
+    for app_id, descriptor in descriptors.items():
+        if app_id in adapters:
+            continue
+        if descriptor.get("runner_adapter") != "host-span-artifact":
+            raise ValueError(
+                f"application adapter/catalog mismatch; no reviewed launcher for {app_id!r}"
+            )
+        adapters[app_id] = ApplicationAdapter(
+            app_id, "host-span-artifact", False, launchable=False)
     for app_id, adapter in _IMPLEMENTED_APPLICATIONS.items():
         descriptor = descriptors[app_id]
         if (descriptor["runner_adapter"] != adapter.runner_adapter
                 or descriptor_catalog.application_is_distributed(app_id) != adapter.distributed):
             raise ValueError(f"application adapter {app_id!r} conflicts with its catalog descriptor")
-    return dict(_IMPLEMENTED_APPLICATIONS)
+    return adapters
 
 
 APPLICATION_ADAPTERS = _validated_application_adapters()
@@ -578,6 +588,18 @@ def launch(host_id, action, body, hosts, state, lock):
                     "error": f"{type(exc).__name__}: {exc}"}
 
     if action == "stop":
+        try:
+            stop_adapter = resolve_application(body)
+        except ValueError as exc:
+            return {"ok": False, "action": action, "host_id": host_id, "error": str(exc)}
+        if not stop_adapter.launchable:
+            return {
+                "ok": False, "action": action, "host_id": host_id,
+                "error": (
+                    "observe-only host-span applications are not controlled by the reference "
+                    "launcher; stop them with the owner-reviewed application command"
+                ),
+            }
         # A stop never needs application configuration or readiness artifacts. Treat every nested
         # registry value as untrusted data by never reading/interpolating it into this shell
         # command; only validated fingerprint/path literals and a forced zero takeover approval
@@ -591,17 +613,24 @@ def launch(host_id, action, body, hosts, state, lock):
 
         return execute_launcher(command, mark_stopped)
 
-    readiness = dict(profile.readiness or {})
-    image_id = str((readiness.get("image_identity") or {}).get("image_id") or "")
-    if action != "stop":
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-            return {"ok": False, "action": action, "host_id": host_id,
-                    "error": "device has no current immutable image identity"}
     validation_error = validate_run_request(body, profile)
     if validation_error:
         return {"ok": False, "action": action, "host_id": host_id, "error": validation_error}
     body = canonicalize_run_request(body)
     adapter = resolve_application(body)
+    if not adapter.launchable:
+        return {
+            "ok": False, "action": action, "host_id": host_id,
+            "error": (
+                "this custom application is observe-only: run its owner-reviewed finite command "
+                "and publish a finalized determinism-lab/host-span/v1 artifact"
+            ),
+        }
+    readiness = dict(profile.readiness or {})
+    image_id = str((readiness.get("image_identity") or {}).get("image_id") or "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "device has no current immutable image identity"}
     load = bool(body.get("load", False))
     show_camera = bool(body.get("show_camera", False))
     show_depth = bool(body.get("show_depth", False))
@@ -764,12 +793,58 @@ def launch(host_id, action, body, hosts, state, lock):
         fmt = str(setting("video_format", profile.video_format or "MJPG"))
         if not re.fullmatch(r"[A-Za-z0-9]{1,4}", fmt):
             fmt = "MJPG"
+        source_evidence = (profile.readiness or {}).get("source_evidence") or {}
+        v4l2_evidence = source_evidence.get("v4l2") or {}
+        endpoint_fingerprint = v4l2_evidence.get("endpoint_fingerprint_sha256")
+        if (v4l2_evidence.get("detection_status") != "detected"
+                or not re.fullmatch(r"[0-9a-f]{64}", str(endpoint_fingerprint or ""))):
+            return {
+                "ok": False, "action": action, "host_id": host_id,
+                "error": (
+                    "V4L2 launch requires a current privacy-safe endpoint fingerprint; "
+                    "run labctl probe --source v4l2 --record --apply"
+                ),
+            }
+        width = setting("video_width", profile.video_width, lo=32, hi=7680)
+        height = setting("video_height", profile.video_height, lo=32, hi=4320)
+        fps = setting("video_fps", profile.video_fps, lo=1, hi=480, number=True)
+        raw_modes = v4l2_evidence.get("modes")
+        parsed_modes = []
+        if isinstance(raw_modes, list) and 1 <= len(raw_modes) <= MAX_V4L2_MODES:
+            for mode in raw_modes:
+                if not isinstance(mode, dict) or set(mode) != {
+                        "fourcc", "width", "height", "fps"}:
+                    parsed_modes = []
+                    break
+                mode_fps = mode.get("fps")
+                if (not isinstance(mode.get("fourcc"), str)
+                        or type(mode.get("width")) is not int
+                        or type(mode.get("height")) is not int
+                        or isinstance(mode_fps, bool)
+                        or not isinstance(mode_fps, (int, float))
+                        or not math.isfinite(float(mode_fps))):
+                    parsed_modes = []
+                    break
+                parsed_modes.append((
+                    mode["fourcc"], mode["width"], mode["height"], float(mode_fps)))
+        if (v4l2_evidence.get("enumeration_complete") is not True
+                or not _supports_v4l2_mode(parsed_modes, {
+                    "fourcc": fmt, "width": width, "height": height, "fps": fps,
+                })):
+            return {
+                "ok": False, "action": action, "host_id": host_id,
+                "error": (
+                    "requested V4L2 mode is not in the current complete enumeration; "
+                    "record that exact mode with labctl probe --source v4l2"
+                ),
+            }
         video_env = (
             f" VIDEO_DEVICE={dev}"
-            f" VIDEO_WIDTH={setting('video_width', profile.video_width, lo=32, hi=7680)}"
-            f" VIDEO_HEIGHT={setting('video_height', profile.video_height, lo=32, hi=4320)}"
+            f" VIDEO_WIDTH={width}"
+            f" VIDEO_HEIGHT={height}"
             f" VIDEO_FORMAT={fmt}"
-            f" VIDEO_FPS={setting('video_fps', profile.video_fps, lo=1, hi=480, number=True)}")
+            f" V4L2_ENDPOINT_FINGERPRINT_SHA256={endpoint_fingerprint}"
+            f" VIDEO_FPS={fps}")
     # Synthetic front-end: the UI may override the transport and the payload size per run, because
     # those are the two things anyone using this source actually wants to sweep. Everything else
     # comes from the registry. Both are coerced to literals -- this string is interpolated into an
@@ -779,6 +854,16 @@ def launch(host_id, action, body, hosts, state, lock):
     # selectable but never automatic: on this bench the bridge has never emitted a CoE frame.
     hsb_transport_env = ""
     if source == "roce":
+        source_evidence = (profile.readiness or {}).get("source_evidence") or {}
+        hsb_evidence = source_evidence.get("hsb") or {}
+        if hsb_evidence.get("detection_status") != "detected":
+            return {
+                "ok": False, "action": action, "host_id": host_id,
+                "error": (
+                    "HSB launch requires a current explicit detection; "
+                    "run labctl probe --source hsb --record --apply"
+                ),
+            }
         # Falls back to the STORED value, not to a hardcoded "auto". It used to be the literal,
         # which meant the host's saved choice was unreachable from here: whatever you had saved,
         # a Run that did not name a transport got auto.

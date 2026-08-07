@@ -31,6 +31,14 @@ bool valid_sha256(const std::string& value)
             [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
+bool valid_lower_sha256(const std::string& value)
+{
+    return value.size() == 64
+        && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+}
+
 bool valid_git_revision(const std::string& value)
 {
     return value.size() == 40
@@ -201,6 +209,9 @@ PreparedRunSidecar prepare_run_sidecar(
     const bool valid_video_format = run.effective_source == "v4l2"
         ? valid_v4l2_fourcc(run.video_format)
         : run.video_format.empty();
+    const bool valid_v4l2_endpoint = run.effective_source == "v4l2"
+        ? valid_lower_sha256(run.v4l2_endpoint_fingerprint_sha256)
+        : run.v4l2_endpoint_fingerprint_sha256.empty();
     if (!valid_application || !valid_source_manifest(run)
         || run.host_id <= 0 || run.host_id > 255
         || run.gpu_target < 1 || run.gpu_target > 2
@@ -213,7 +224,7 @@ PreparedRunSidecar prepare_run_sidecar(
         || run.cuda_driver_version <= 0 || run.kernel_release.empty()
         || run.kernel_release == "unknown"
         || run.knobs != run.knobs_effective || run.load != effective_load
-        || !valid_sm_allocation || !valid_video_format
+        || !valid_sm_allocation || !valid_video_format || !valid_v4l2_endpoint
         || run.cuda_mps_requested != run.cuda_mps_active
         || (run.cuda_mps_active
             && run.gpu_target != static_cast<int64_t>(GpuTarget::kDgpu))
@@ -286,6 +297,8 @@ PreparedRunSidecar prepare_run_sidecar(
     string_field(json, "transport", run.transport);
     string_field(json, "sim_transport", run.sim_transport);
     string_field(json, "video_format", run.video_format);
+    string_field(json, "v4l2_endpoint_fingerprint_sha256",
+        run.v4l2_endpoint_fingerprint_sha256);
     string_field(json, "timestamp_contract", kTimestampContract);
     string_field(json, "t0_clock", clocks.t0_clock);
     string_field(json, "t0_semantics", clocks.t0_semantics);

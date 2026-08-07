@@ -14,7 +14,7 @@
  * AppDriver::exclude_cuda_ipc_transport_on_igpu(), which force-disables CUDA IPC for the WHOLE
  * application on any iGPU-bearing platform. IGX Thor always qualifies, even with every fragment
  * pinned to the dGPU, so each 16.6 MB Bayer frame took a device->host->device round trip
- * synchronously on the critical scheduler. See docs/findings/distributed_ucx_findings.md.
+ * synchronously on the critical scheduler. See docs/architecture.md#target-boundary.
  *
  * There is no AppDriver here. Each role is a plain holoscan::Application, so that code path never
  * runs and UCX is free to negotiate CUDA transports. The vendored ucxx_endpoint.cpp is written
@@ -141,6 +141,14 @@ bool valid_sha256(const std::string& value)
             [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
+bool valid_lower_sha256(const std::string& value)
+{
+    return value.size() == 64
+        && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+}
+
 bool valid_image_id(const std::string& value)
 {
     return value.rfind("sha256:", 0) == 0 && valid_sha256(value.substr(7));
@@ -194,6 +202,7 @@ struct Config {
     int32_t video_height = 1080;
     std::string video_format = "MJPG";
     float video_fps = 30.0F;
+    std::string v4l2_endpoint_fingerprint_sha256;
     // Synthetic front-end (--source sim). Carried here for the same reason video_* is: the
     // CONSUMER roles are separate processes with no source object to ask, and they need the
     // payload size to size their UCXX receive buffer.
@@ -796,6 +805,7 @@ int main(int argc, char** argv)
         { "video-height", required_argument, nullptr, 0 },
         { "video-format", required_argument, nullptr, 0 },
         { "video-fps", required_argument, nullptr, 0 },
+        { "v4l2-endpoint-fingerprint-sha256", required_argument, nullptr, 0 },
         // The synthetic front-end's dials. ALL SIX must be here even though only the critical role
         // acts on them: run_app.sh hands the same argument list to every role, and an undeclared
         // long option is not merely ignored -- see the --load note below for what glibc's prefix
@@ -1010,6 +1020,8 @@ int main(int argc, char** argv)
             cfg.video_format = arg;
         } else if (name == "video-fps") {
             cfg.video_fps = determinism_lab::parse_float_exact(arg);
+        } else if (name == "v4l2-endpoint-fingerprint-sha256") {
+            cfg.v4l2_endpoint_fingerprint_sha256 = arg;
         } else if (name == "sim-transport") {
             cfg.sim_transport = arg;
         } else if (name == "sim-width") {
@@ -1212,6 +1224,12 @@ int main(int argc, char** argv)
     if (cfg.source == "v4l2" && !determinism_lab::valid_v4l2_fourcc(cfg.video_format)) {
         std::cerr << "Invalid --video-format " << cfg.video_format
                   << " (expected one to four alphanumeric FOURCC characters)" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if ((cfg.source == "v4l2") != valid_lower_sha256(
+            cfg.v4l2_endpoint_fingerprint_sha256)) {
+        std::cerr << "V4L2 requires one endpoint fingerprint and other sources forbid it"
+                  << std::endl;
         return EXIT_FAILURE;
     }
     try {
@@ -1486,6 +1504,8 @@ int main(int argc, char** argv)
             run.transport = effective_transport;
             run.sim_transport = effective_source == "sim" ? cfg.sim_transport : "";
             run.video_format = effective_source == "v4l2" ? cfg.video_format : "";
+            run.v4l2_endpoint_fingerprint_sha256 = effective_source == "v4l2"
+                ? cfg.v4l2_endpoint_fingerprint_sha256 : "";
             run.width = effective_width;
             run.height = effective_height;
             run.fps = cfg.effective_fps();

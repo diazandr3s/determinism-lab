@@ -39,6 +39,119 @@ function setSource(hostId, value) {
 
 
 
+function isArtifactObserverApplication(applicationId) {
+  const app = applicationById(applicationId);
+  return !!(app && app.runner_adapter === "host-span-artifact");
+}
+
+const ARTIFACT_OBSERVER_EXPLANATION =
+  "Observe only — start this app with its approved command; its newest finalized artifact appears here.";
+
+
+
+function artifactObservationKey(h) {
+  if (!h || h.runner_adapter !== "host-span-artifact") return null;
+  return [h.run_id || "", h.manifest_status || "", h.manifest_error || ""].join("|");
+}
+
+
+
+function isArtifactObserverMode(hostId) {
+  const u = ui[hostId];
+  return !!(u && (u.forceArtifactObservation ||
+    isArtifactObserverApplication(u.desired.application_id)));
+}
+
+
+
+function artifactApplicationOptions(h, d, distOk, invalidIdentity) {
+  const currentArtifactId = h.runner_adapter === "host-span-artifact" ? h.application_id : null;
+  const placeholder = invalidIdentity
+    ? `<option value="" selected disabled>Rejected artifact · application unavailable</option>` : "";
+  return placeholder + APPLICATIONS.map(app => {
+    const artifactBacked = app.runner_adapter === "host-span-artifact";
+    // This dashboard watches one newest finalized artifact per device. Another observe-only entry
+    // is not a historical-data selector, so do not offer it unless it is the artifact on screen.
+    const unavailableArtifact = artifactBacked && app.id !== currentArtifactId;
+    const unavailableLauncher = !artifactBacked && app.topology === "distributed" && !distOk;
+    const disabled = unavailableArtifact || unavailableLauncher;
+    const selected = !invalidIdentity && d.application_id === app.id;
+    const suffix = artifactBacked
+      ? (unavailableArtifact ? " (no current artifact)" : " (observe only)") : "";
+    return `<option value="${esc(app.id)}"${selected ? " selected" : ""}` +
+      `${disabled ? " disabled" : ""}>${esc(app.label + suffix)}</option>`;
+  }).join("");
+}
+
+
+
+function artifactObserverHtml(hostId, h, d, distOk) {
+  const config = (h.effective_config && typeof h.effective_config === "object")
+    ? h.effective_config : {};
+  const qualification = (h.host_span_qualification &&
+                         typeof h.host_span_qualification === "object")
+    ? h.host_span_qualification
+    : ((config.qualification && typeof config.qualification === "object")
+       ? config.qualification : {});
+  const manifestInvalid = h.manifest_status === "invalid";
+  const status = manifestInvalid || qualification.status === "invalid" ? "invalid"
+    : qualification.status === "experimental" ? "experimental" : "waiting";
+  // A manifest failure means even a carried-over application_id is untrusted; the collector may
+  // retain the previous run's ID solely so the rest of the host payload remains well formed.
+  const currentApp = !manifestInvalid && h.runner_adapter === "host-span-artifact"
+    ? applicationById(h.application_id) : null;
+  const invalidIdentity = manifestInvalid;
+  const runId = h.run_id || "not observed";
+  const source = config.effective_source || "not available";
+  const expected = Number.isInteger(config.expected_samples) ? config.expected_samples : null;
+  const sampleStart = Number.isInteger(config.sample_start) ? config.sample_start : null;
+  const recordCount = Number.isInteger(config.record_count) ? config.record_count : null;
+  const valid = Number.isInteger(qualification.valid_records)
+    ? qualification.valid_records : null;
+  const invalid = Number.isInteger(qualification.invalid_records)
+    ? qualification.invalid_records
+    : (Number.isInteger(h.invalid_records) ? h.invalid_records : 0);
+  const dropped = Number.isInteger(qualification.dropped_records)
+    ? qualification.dropped_records
+    : (Number.isInteger(h.host_span_dropped_records) ? h.host_span_dropped_records : 0);
+  const sampleWindow = expected === null ? "not available"
+    : `${expected} expected${sampleStart === null ? "" : ` · starts at ${sampleStart}`}` +
+      `${recordCount === null ? "" : ` · ${recordCount} records`}`;
+  const reason = qualification.reason || "";
+  const manifestError = manifestInvalid ? (h.manifest_error || "manifest validation failed") : "";
+  const appName = currentApp ? `${currentApp.label} · ${currentApp.id}`
+    : (manifestInvalid ? "application identity unavailable" : "waiting for a finalized artifact");
+  const statusText = status.toUpperCase();
+
+  return `<section class="artifactobserver" aria-label="Finalized artifact observation">` +
+    `<div class="artifactobserver-head">` +
+      `<label><span>Application</span><select class="sel" ` +
+        `aria-label="Artifact application or reference application" ` +
+        `onchange="setApplication(${hostId}, this.value)">` +
+        artifactApplicationOptions(h, d, distOk, invalidIdentity) + `</select></label>` +
+      `<span class="artifactstatus ${status}" role="status">${statusText}</span>` +
+    `</div>` +
+    `<p class="artifactmode">Observe only. Measurements come from the newest finalized artifact ` +
+      `discovered on this device; this dashboard cannot launch or stop the custom application.</p>` +
+    `<dl class="artifactfacts">` +
+      `<div><dt>Artifact app</dt><dd>${esc(appName)}</dd></div>` +
+      `<div><dt>Run</dt><dd><code>${esc(runId)}</code></dd></div>` +
+      `<div><dt>Source</dt><dd>${esc(source)}</dd></div>` +
+      `<div><dt>Sample window</dt><dd>${esc(sampleWindow)}</dd></div>` +
+      `<div><dt>Record outcomes</dt><dd>` +
+        `${valid === null ? "—" : valid} valid · ${invalid} invalid · ${dropped} dropped</dd></div>` +
+      `<div><dt>Manifest</dt><dd>${esc(h.manifest_status || "not observed")}</dd></div>` +
+    `</dl>` +
+    (reason ? `<p class="artifactreason"><b>${statusText}:</b> ${esc(reason)}</p>` : "") +
+    (manifestError ? `<p class="artifacterror" role="alert"><b>Manifest error:</b> ` +
+      `${esc(manifestError)}</p>` : "") +
+    `<p class="artifactcatalog">Newest artifact only; older runs are not browsable here. ` +
+      `After a catalog change, restart the dashboard and reload this page.</p>` +
+  `</section>`;
+}
+
+
+
 function refresh(hostId) {
   const h = last[hostId], p = panes[hostId], u = ui[hostId];
   if (!h || !p) return;
@@ -64,20 +177,51 @@ function refresh(hostId) {
   // Sticky config: buttons mutate `desired` only. The primary action is Start when offline and
   // Restart when running; Restart is enabled only when there are unapplied changes (dirty).
   const d = u.desired;
+  // A finalized host-span artifact identifies the application whose measurements are on screen.
+  // Reflect a NEW observed artifact once, without fighting a later deliberate selection in the
+  // dropdown on every stream tick. An invalid artifact may not have a trusted application ID, so
+  // its runner contract forces the truthful observer view until the user deliberately selects a
+  // launchable application. Launchable apps retain the existing staged-config behaviour.
+  const observedApplicationId = typeof h.application_id === "string" ? h.application_id : null;
+  const observedArtifactKey = artifactObservationKey(h);
+  if (u.observedArtifactKey !== observedArtifactKey) {
+    u.observedArtifactKey = observedArtifactKey;
+    const observedApplication = applicationById(observedApplicationId);
+    if (observedArtifactKey && h.manifest_status !== "invalid" && observedApplication &&
+        observedApplication.runner_adapter === "host-span-artifact") {
+      d.application_id = observedApplication.id;
+      d.distributed = observedApplication.topology === "distributed";
+      u.applied.application_id = observedApplication.id;
+      u.applied.distributed = d.distributed;
+      u.forceArtifactObservation = false;
+    } else if (observedArtifactKey && h.manifest_status === "invalid") {
+      u.forceArtifactObservation = true;
+    } else if (!observedArtifactKey) {
+      u.forceArtifactObservation = false;
+    }
+  }
   const cap = caps(hostId);
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this machine -> never enable/send k3
   if (!cap.rt) d.rtos = false;            // no PREEMPT_RT kernel -> never enable/send k1
   // Probe wins; the static table only covers the gap before the first probe lands.
   const distOk = (h.distributed_built === null || h.distributed_built === undefined)
     ? cap.distributed : h.distributed_built;
-  const selectedApp = applicationById(d.application_id) || applicationForTopology(!!d.distributed);
+  let selectedApp = applicationById(d.application_id) || applicationForTopology(!!d.distributed);
   if (selectedApp) {
     d.application_id = selectedApp.id;
     d.distributed = selectedApp.topology === "distributed";
   }
-  if (!distOk && d.distributed) {
-    const fallback = APPLICATIONS.find(app => app.topology !== "distributed");
-    if (fallback) { d.application_id = fallback.id; d.distributed = false; }
+  let observeOnly = !!(u.forceArtifactObservation ||
+    (selectedApp && selectedApp.runner_adapter === "host-span-artifact"));
+  if (!distOk && d.distributed && !observeOnly) {
+    const fallback = APPLICATIONS.find(app =>
+      app.runner_adapter !== "host-span-artifact" && app.topology !== "distributed");
+    if (fallback) {
+      selectedApp = fallback;
+      observeOnly = false;
+      d.application_id = fallback.id;
+      d.distributed = false;
+    }
   }
   // The probe reports only the GDM systemd service. Inactive GDM makes this demo's viewer path
   // unavailable, but neither active nor unknown is evidence that X/Wayland or a viewer is ready.
@@ -88,7 +232,7 @@ function refresh(hostId) {
   // is misleading anyway: what it does is run the pipeline with whatever is currently staged,
   // whether or not something is already running.
   const primaryLabel = "Run";
-  const primaryEnabled = running ? dirty : true;
+  const primaryEnabled = !observeOnly && (running ? dirty : true);
   const primaryCls = running ? (dirty ? "btn restart pending" : "btn restart") : "btn start";
   // This is the server's tri-state GDM service probe, not a staged application setting and not a
   // display/viewer readiness attestation. Toggling the service takes effect immediately.
@@ -106,11 +250,22 @@ function refresh(hostId) {
   // They are REGISTRY values rather than staged config, so they change from outside this tick --
   // without them the row would keep showing the old bridge until something else happened to move.
   const cabling = profileOf(hostId) || {};
+  const artifactSummaryKey = observeOnly ? JSON.stringify({
+    run_id: h.run_id, runner_adapter: h.runner_adapter, application_id: h.application_id,
+    manifest_status: h.manifest_status, manifest_error: h.manifest_error,
+    artifact_finalized: h.artifact_finalized, qualification: h.host_span_qualification,
+    invalid_records: h.invalid_records, dropped_records: h.host_span_dropped_records,
+    source: (h.effective_config || {}).effective_source,
+    expected_samples: (h.effective_config || {}).expected_samples,
+    sample_start: (h.effective_config || {}).sample_start,
+    record_count: (h.effective_config || {}).record_count,
+  }) : "";
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
                + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gdmState}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
                + `|${JSON.stringify(cabling.video || null)}`
-               + `|${JSON.stringify(h.bridge || null)}|${JSON.stringify(h.camera || null)}`;
+               + `|${JSON.stringify(h.bridge || null)}|${JSON.stringify(h.camera || null)}`
+               + `|${observeOnly}|${artifactSummaryKey}`;
   if (p.lastCtlKey !== ctlKey) {
     p.lastCtlKey = ctlKey;
     // opt: {disabled, tip}. `tip` renders as an instant hover panel (see .tip in CSS).
@@ -137,7 +292,11 @@ function refresh(hostId) {
     const row = (label, ...items) =>
       `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
 
-    document.getElementById(`controls-${hostId}`).innerHTML =
+    const controls = document.getElementById(`controls-${hostId}`);
+    if (observeOnly) {
+      controls.innerHTML = artifactObserverHtml(hostId, h, d, distOk);
+    } else {
+      controls.innerHTML =
       // ================= left column: pipeline configuration =================
       `<details class="ctlsec"${sec.cfg ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'cfg',this.open)">` +
@@ -147,9 +306,16 @@ function refresh(hostId) {
         `data-tip="Selects a catalog application adapter. Each application declares its topology, ` +
         `sources, workloads, metrics and smoke contract; unknown IDs are rejected.">` +
         APPLICATIONS.map(app => {
-          const disabled = app.topology === "distributed" && !distOk;
+          const optionObserveOnly = app.runner_adapter === "host-span-artifact";
+          // Artifact-backed applications describe the newest observed artifact. A different
+          // observer entry is not a historical-data selector and must not relabel existing data.
+          const disabled = (!optionObserveOnly && app.topology === "distributed" && !distOk) ||
+            (optionObserveOnly &&
+             !(h.runner_adapter === "host-span-artifact" && h.application_id === app.id));
           return `<option value="${esc(app.id)}"${d.application_id === app.id ? " selected" : ""}` +
-            `${disabled ? " disabled" : ""}>${esc(app.label)}</option>`;
+            `${disabled ? " disabled" : ""}>${esc(app.label)}` +
+            `${optionObserveOnly
+              ? (disabled ? " (no current artifact)" : " (observe only)") : ""}</option>`;
         }).join("") + `</select>`) +
       row("GDM desktop",
         // Light switch, not a staged button: this one applies immediately.
@@ -345,6 +511,36 @@ function refresh(hostId) {
             })()
           : "")) +
       `</div></details>`;
+    }
+  }
+
+  // The reference flow is a precise diagram of the built-in critical-path app. It is not a generic
+  // Holoscan graph, so remove it entirely while viewing an arbitrary host-span artifact. Unhiding
+  // and redrawing on the selection event makes restoration immediate instead of waiting for SSE.
+  const flow = document.getElementById(`flow-${hostId}`);
+  if (flow) {
+    const wasHidden = flow.hidden === true;
+    flow.hidden = observeOnly;
+    if (observeOnly) {
+      flow.innerHTML = "";
+      p.lastFlowKey = null;
+      for (const metric of MEASURES) {
+        const title = document.getElementById(`rowtitle-${metric.key}-${hostId}`);
+        if (title && title.dataset) delete title.dataset.tip;
+      }
+      const driftPill = document.getElementById(`driftpill-${hostId}`);
+      const driftNote = document.getElementById(`driftnote-${hostId}`);
+      if (driftPill) driftPill.innerHTML = "";
+      if (driftNote) driftNote.textContent = "";
+    } else if (wasHidden) {
+      p.lastFlowKey = null;
+      drawFlow(hostId, h, d);
+    }
+  }
+  const logSection = document.getElementById(`logsec-${hostId}`);
+  if (logSection) {
+    logSection.hidden = observeOnly;
+    if (observeOnly) logSection.open = false;
   }
 
   // Live GPU readout sits beside the status pill: both describe the machine right now, as
@@ -401,20 +597,23 @@ function refresh(hostId) {
 
   // Start/Restart + Stop live up next to the status, not down in the config block — the rows
   // were getting crowded and the run controls are a different kind of action.
-  const actKey = `${ds}|${dirty}`;
+  const actKey = `${ds}|${dirty}|${d.application_id}|${observeOnly}`;
   if (p.lastActKey !== actKey) {
     p.lastActKey = actKey;
-    document.getElementById(`actions-${hostId}`).innerHTML =
-      `<button class="${primaryCls} runbtn" onclick="apply(${hostId})" ` +
-      `${primaryEnabled && ds !== "unreachable" ? "" : "disabled"}>${primaryLabel}</button>` +
-      `<button class="btn stop runbtn" onclick="stop(${hostId})" ` +
-      `${ds === "offline" || ds === "unreachable" ? "disabled" : ""}>Stop</button>`;
+    document.getElementById(`actions-${hostId}`).innerHTML = observeOnly
+      ? `<button class="btn start runbtn" disabled>Run</button>` +
+        `<button class="btn stop runbtn" disabled>Stop</button>` +
+        `<span class="observeonly" role="status">${ARTIFACT_OBSERVER_EXPLANATION}</span>`
+      : `<button class="${primaryCls} runbtn" onclick="apply(${hostId})" ` +
+        `${primaryEnabled && ds !== "unreachable" ? "" : "disabled"}>${primaryLabel}</button>` +
+        `<button class="btn stop runbtn" onclick="stop(${hostId})" ` +
+        `${ds === "offline" || ds === "unreachable" ? "disabled" : ""}>Stop</button>`;
   }
 
   // The pending-changes warning, on its own reserved line. Repainted on its own key so it can
   // flash when it ARRIVES without the buttons above being rebuilt underneath the pointer.
   const pend = document.getElementById(`pending-${hostId}`);
-  const wantPend = !!(running && dirty);
+  const wantPend = !!(!observeOnly && running && dirty);
   if (pend && (pend.dataset.on === "1") !== wantPend) {
     pend.dataset.on = wantPend ? "1" : "0";
     pend.innerHTML = wantPend

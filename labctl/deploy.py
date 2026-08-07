@@ -20,6 +20,7 @@ from . import __version__
 REQUIRED_ROOTS = (
     pathlib.Path("src"),
     pathlib.Path("scripts"),
+    pathlib.Path("labctl"),
     pathlib.Path("external/operators"),
     pathlib.Path("external/hololink"),
 )
@@ -32,6 +33,12 @@ REQUIRED_SENTINELS = (
     pathlib.Path("scripts/build_engines_transactional.sh"),
     pathlib.Path("scripts/build_apps_transactional.sh"),
     pathlib.Path("scripts/smoke_test.py"),
+    pathlib.Path("scripts/run_instrumented_app.py"),
+    pathlib.Path("labctl/__init__.py"),
+    pathlib.Path("labctl/custom_app.py"),
+    pathlib.Path("labctl/host_span.py"),
+    pathlib.Path("labctl/host_span_artifact.py"),
+    pathlib.Path("labctl/instrumentation_plan.py"),
     pathlib.Path("external/operators/ucxx_send_receive/CMakeLists.txt"),
     pathlib.Path("external/hololink/docker/build.sh"),
 )
@@ -62,7 +69,9 @@ class ArchiveSummary:
 
 def _include(path: pathlib.Path, repo: pathlib.Path) -> bool:
     rel = path.relative_to(repo)
-    return not any(part in _EXCLUDED_PARTS for part in rel.parts) and path.name != ".DS_Store"
+    return (not any(part in _EXCLUDED_PARTS for part in rel.parts)
+            and rel.parts[:2] != ("labctl", "tests")
+            and path.name != ".DS_Store")
 
 
 def deployment_files(repo: pathlib.Path) -> list[pathlib.Path]:
@@ -267,6 +276,10 @@ def build_archive(repo: pathlib.Path, output: pathlib.Path | None = None) -> Arc
         "git_dirty": git_dirty,
     }, indent=2, sort_keys=True) + "\n").encode()
     generated = (
+        _generated_file(
+            ".labctl-root-owner",
+            b"schema=determinism-lab/deployment-root/v1\n",
+        ),
         _generated_file(".labctl-source-provenance", provenance),
         _generated_file(".labctl-deployment.json", deployment),
         _generated_file(".labctl-modes", mode_text),
@@ -321,30 +334,149 @@ safe_user_directory() {
   fi
 }
 
+exact_line_file() {
+  local path="$1" expected="$2" byte_count
+  test ! -L "$path" && test -f "$path" || return 1
+  byte_count=$(wc -c < "$path" | tr -d '[:space:]')
+  test "$byte_count" = "$(( ${#expected} + 1 ))" \
+    && grep -Fxq "$expected" "$path"
+}
+
 resolved_home=$(cd -P -- "$HOME" && pwd)
 safe_user_directory "$resolved_home"
 target="$resolved_home/determinism-lab"
+target_created=0
+target_identity=
+generation_root="$target/.labctl-generations"
+generation_root_created=0
+generation_root_identity=
+deploy_lock="$target/.labctl-operation.lock"
+deploy_lock_created=0
+lock_identity=
+lock_record=
+lock_record_written=0
+lock_acquired=0
+external_created=0
+external_identity=
+stage=
+stage_identity=
+
+created_lock_is_unchanged() {
+  test "$deploy_lock_created" = 1 \
+    && test ! -L "$deploy_lock" \
+    && test -f "$deploy_lock" \
+    && test -n "$lock_identity" \
+    && test "$(stat -c '%d:%i' "$deploy_lock")" = "$lock_identity" \
+    && test "$(stat -c '%u:%a' "$deploy_lock")" = "$(id -u):600" \
+    || return 1
+  if [ "$lock_record_written" = 1 ]; then
+    exact_line_file "$deploy_lock" "$lock_record"
+  else
+    test ! -s "$deploy_lock"
+  fi
+}
+
+early_cleanup() {
+  local rc=$? cleanup_failed=0 cleanup_owns_lock="$lock_acquired"
+  trap - EXIT HUP INT TERM
+  set +e
+
+  # If this attempt created the lock but failed before acquiring it, take that exact inode before
+  # cleaning. A concurrent holder wins: its deployment now owns bootstrap cleanup and this process
+  # leaves every shared path untouched.
+  if [ "$deploy_lock_created" = 1 ] \
+      && { [ -e "$deploy_lock" ] || [ -L "$deploy_lock" ]; }; then
+    if ! created_lock_is_unchanged; then
+      cleanup_failed=1
+    elif [ "$cleanup_owns_lock" != 1 ]; then
+      exec 8<>"$deploy_lock"
+      if test "$(stat -Lc '%d:%i' /proc/$$/fd/8 2>/dev/null)" = "$lock_identity" \
+          && flock -n 8 \
+          && test "$(stat -c '%d:%i' "$deploy_lock" 2>/dev/null)" = "$lock_identity"; then
+        cleanup_owns_lock=1
+      else
+        # Another process may have opened the just-created inode first. It must be allowed to
+        # finish rather than having its bootstrap paths unlinked underneath it.
+        exit "$rc"
+      fi
+    fi
+  fi
+
+  if [ "$cleanup_failed" -eq 0 ] && [ "$cleanup_owns_lock" = 1 ]; then
+    if [ "$generation_root_created" = 1 ] \
+        && { [ -e "$generation_root" ] || [ -L "$generation_root" ]; }; then
+      if test ! -L "$generation_root" \
+          && test -d "$generation_root" \
+          && test "$(stat -c '%d:%i' "$generation_root")" = "$generation_root_identity"; then
+        rmdir -- "$generation_root" || cleanup_failed=1
+      else
+        cleanup_failed=1
+      fi
+    fi
+    if [ "$deploy_lock_created" = 1 ] \
+        && { [ -e "$deploy_lock" ] || [ -L "$deploy_lock" ]; }; then
+      if created_lock_is_unchanged; then
+        rm -- "$deploy_lock" || cleanup_failed=1
+      else
+        cleanup_failed=1
+      fi
+    fi
+  fi
+
+  # Before a lock exists, only the exact empty root created by this process can be reclaimed.
+  # `rmdir` is atomic and refuses any concurrent or user-created contents.
+  if [ "$cleanup_failed" -eq 0 ] && [ "$target_created" = 1 ] \
+      && { [ -e "$target" ] || [ -L "$target" ]; }; then
+    if { [ "$cleanup_owns_lock" = 1 ] \
+          || { ! [ -e "$deploy_lock" ] && ! [ -L "$deploy_lock" ]; }; } \
+        && test ! -L "$target" \
+        && test -d "$target" \
+        && test -n "$target_identity" \
+        && test "$(stat -c '%d:%i' "$target")" = "$target_identity"; then
+      rmdir -- "$target" || cleanup_failed=1
+    elif [ "$cleanup_owns_lock" = 1 ]; then
+      cleanup_failed=1
+    fi
+  fi
+  if [ "$cleanup_failed" -ne 0 ]; then
+    echo "labctl: ERROR: deployment bootstrap cleanup failed; quarantine $target until inspected" >&2
+    rc=76
+  fi
+  exit "$rc"
+}
+trap early_cleanup EXIT HUP INT TERM
+
 if test -L "$target"; then
   echo "labctl: refusing symlink deployment root $target" >&2
   exit 72
 fi
 if ! test -e "$target"; then
   mkdir -m 0700 -- "$target"
+  target_created=1
+  target_identity=$(stat -c '%d:%i' "$target")
 fi
 safe_user_directory "$target"
-generation_root="$target/.labctl-generations"
-if test -L "$generation_root"; then
-  echo "labctl: refusing symlink generation root $generation_root" >&2
+root_owner="$target/.labctl-root-owner"
+if test -L "$root_owner"; then
+  echo "labctl: refusing symlink deployment-root marker $root_owner" >&2
   exit 72
 fi
-if ! test -e "$generation_root"; then
-  mkdir -m 0700 -- "$generation_root"
+if test -e "$root_owner"; then
+  test -f "$root_owner" \
+    && test "$(stat -c '%u:%a' "$root_owner")" = "$(id -u):644" \
+    && exact_line_file "$root_owner" 'schema=determinism-lab/deployment-root/v1' || {
+      echo "labctl: deployment-root marker is malformed or unsafe" >&2
+      exit 72
+    }
+elif find "$target" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+  if test "${APPROVE_TARGET_ROOT_TAKEOVER:-0}" != 1; then
+    echo "labctl: nonempty unmarked $target requires --approve-target-root-takeover" >&2
+    exit 77
+  fi
+  echo "labctl: approved one-time takeover of nonempty unmarked deployment root" >&2
 fi
-safe_user_directory "$generation_root"
-
 # A persistent advisory-lock file has no stale-lock failure mode: the kernel releases it on every
 # exit, including SIGKILL. Keeping the inode avoids the unlink-and-recreate race between deployers.
-deploy_lock="$target/.labctl-operation.lock"
 if test -L "$deploy_lock"; then
   echo "labctl: refusing symlink deployment lock $deploy_lock" >&2
   exit 72
@@ -353,7 +485,10 @@ fi
 # open that same inode below; unlike `install`, no creator can replace a lock another process has
 # already opened.
 if ! test -e "$deploy_lock"; then
-  (set -o noclobber; : > "$deploy_lock") 2>/dev/null || true
+  if (set -o noclobber; : > "$deploy_lock") 2>/dev/null; then
+    deploy_lock_created=1
+    lock_identity=$(stat -c '%d:%i' "$deploy_lock")
+  fi
 fi
 test -f "$deploy_lock" && test "$(stat -c '%u:%a' "$deploy_lock")" = "$(id -u):600" || {
   echo "labctl: deployment lock is not a user-owned 0600 regular file" >&2
@@ -373,21 +508,34 @@ test "$(stat -c '%d:%i' "$deploy_lock")" = "$lock_identity" || {
   echo "labctl: deployment lock pathname changed while acquiring it" >&2
   exit 72
 }
+lock_acquired=1
 start_ticks=$(awk '{print $22}' /proc/$$/stat 2>/dev/null || printf unavailable)
-printf 'pid=%s start_ticks=%s\n' "$$" "$start_ticks" >&9
+lock_record="pid=$$ start_ticks=$start_ticks"
+printf '%s\n' "$lock_record" >&9
+lock_record_written=1
 
-stage=$(mktemp -d "$target/.labctl-stage.XXXXXX")
+if test -L "$generation_root"; then
+  echo "labctl: refusing symlink generation root $generation_root" >&2
+  exit 72
+fi
+if ! test -e "$generation_root"; then
+  mkdir -m 0700 -- "$generation_root"
+  generation_root_created=1
+  generation_root_identity=$(stat -c '%d:%i' "$generation_root")
+fi
+safe_user_directory "$generation_root"
+
 backup=
 commit_started=0
 committed=0
 installed_log=
 moved_log=
-items='src scripts external/operators external/hololink catalog .labctl-source-provenance .labctl-deployment.json .labctl-modes .labctl-manifest.sha256'
+items='src scripts labctl external/operators external/hololink catalog .labctl-root-owner .labctl-source-provenance .labctl-deployment.json .labctl-modes .labctl-manifest.sha256'
 cleanup() {
   rc=$? restore_failed=0
   trap - EXIT HUP INT TERM
+  set +e
   if [ "$commit_started" = 1 ] && [ "$committed" != 1 ]; then
-    set +e
     # Remove only paths whose staged replacement was attempted. During the preceding backup
     # phase, untouched active paths must survive even if an earlier `mv` failed.
     if [ -n "$installed_log" ] && [ -f "$installed_log" ]; then
@@ -414,12 +562,71 @@ cleanup() {
     fi
     if [ "$restore_failed" -eq 0 ] \
         && [ "${backup#"$generation_root/"}" != "$backup" ] \
-        && grep -Fxq 'schema=determinism-lab/deployment-generation/v1' \
-             "$backup/.labctl-generation-owner" 2>/dev/null; then
+        && exact_line_file "$backup/.labctl-generation-owner" \
+             'schema=determinism-lab/deployment-generation/v1' 2>/dev/null; then
       rm -rf -- "$backup" || restore_failed=1
     fi
   fi
-  rm -rf -- "$stage" || restore_failed=1
+  if [ -n "$stage" ]; then
+    stage_name=${stage#"$target/.labctl-stage."}
+    if [ "$stage_name" != "$stage" ] \
+        && [[ "$stage_name" =~ ^[A-Za-z0-9]{6}$ ]] \
+        && test ! -L "$stage" \
+        && test -d "$stage" \
+        && test -n "$stage_identity" \
+        && test "$(stat -c '%d:%i' "$stage")" = "$stage_identity"; then
+      rm -rf -- "$stage" || restore_failed=1
+    else
+      restore_failed=1
+    fi
+  fi
+  if [ "$committed" != 1 ] && [ "$restore_failed" -eq 0 ]; then
+    # A failed first deployment must not turn an absent/empty root into a nonempty unmarked root
+    # that requires takeover on retry. Remove only empty directories and the exact lock inode
+    # created by this attempt. Identity/content checks fail closed if another actor touched them.
+    if [ "$external_created" = 1 ] \
+        && { [ -e "$target/external" ] || [ -L "$target/external" ]; }; then
+      if test ! -L "$target/external" \
+          && test -d "$target/external" \
+          && test "$(stat -c '%d:%i' "$target/external")" = "$external_identity"; then
+        rmdir -- "$target/external" || restore_failed=1
+      else
+        restore_failed=1
+      fi
+    fi
+    if [ "$generation_root_created" = 1 ] \
+        && { [ -e "$generation_root" ] || [ -L "$generation_root" ]; }; then
+      if test ! -L "$generation_root" \
+          && test -d "$generation_root" \
+          && test "$(stat -c '%d:%i' "$generation_root")" = "$generation_root_identity"; then
+        rmdir -- "$generation_root" || restore_failed=1
+      else
+        restore_failed=1
+      fi
+    fi
+    if [ "$deploy_lock_created" = 1 ] \
+        && { [ -e "$deploy_lock" ] || [ -L "$deploy_lock" ]; }; then
+      if test ! -L "$deploy_lock" \
+          && test -f "$deploy_lock" \
+          && test "$(stat -c '%d:%i' "$deploy_lock")" = "$lock_identity" \
+          && test "$(stat -c '%u:%a' "$deploy_lock")" = "$(id -u):600" \
+          && exact_line_file "$deploy_lock" "$lock_record"; then
+        rm -- "$deploy_lock" || restore_failed=1
+      else
+        restore_failed=1
+      fi
+    fi
+    if [ "$target_created" = 1 ] \
+        && { [ -e "$target" ] || [ -L "$target" ]; }; then
+      if test ! -L "$target" \
+          && test -d "$target" \
+          && test "$(stat -c '%d:%i' "$target")" = "$target_identity"; then
+        rmdir -- "$target" || restore_failed=1
+      else
+        restore_failed=1
+      fi
+    fi
+  fi
   if [ "$restore_failed" -ne 0 ]; then
     echo "labctl: ERROR: deployment rollback/cleanup failed; quarantine $target until inspected" >&2
     rc=76
@@ -427,6 +634,8 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT HUP INT TERM
+stage=$(mktemp -d "$target/.labctl-stage.XXXXXX")
+stage_identity=$(stat -c '%d:%i' "$stage")
 
 # Transfer and checksum verification happen wholly in staging. A truncated stream never touches
 # the active managed roots, and controller archives may not smuggle in unverified links.
@@ -435,10 +644,25 @@ if find "$stage" -type l -print -quit | grep -q .; then
   echo "labctl: staged deployment contains a symlink" >&2
   exit 74
 fi
-for required in src scripts external/operators external/hololink .labctl-source-provenance .labctl-deployment.json .labctl-modes .labctl-manifest.sha256; do
+for required in src scripts labctl external/operators external/hololink .labctl-root-owner .labctl-source-provenance .labctl-deployment.json .labctl-modes .labctl-manifest.sha256; do
   test -e "$stage/$required" || { echo "labctl: staged deployment is missing $required" >&2; exit 74; }
 done
 (cd "$stage" && sha256sum -c .labctl-manifest.sha256)
+# GNU tar applies the installer's restrictive umask to archived modes. Normalize the five
+# generated metadata files explicitly after their bytes are verified; otherwise a first deploy
+# installs a 0600 ownership marker that both preflight and the next deploy correctly reject.
+for generated in .labctl-root-owner .labctl-source-provenance .labctl-deployment.json \
+                 .labctl-modes .labctl-manifest.sha256; do
+  test -f "$stage/$generated" || {
+    echo "labctl: generated deployment metadata is not a regular file: $generated" >&2
+    exit 74
+  }
+  chmod 0644 -- "$stage/$generated"
+  test "$(stat -c '%a' "$stage/$generated")" = 644 || {
+    echo "labctl: generated metadata mode mismatch for $generated" >&2
+    exit 74
+  }
+done
 while read -r expected rel; do
   case "$expected:$rel" in
     0644:*|0755:*) ;;
@@ -464,11 +688,11 @@ printf 'labctl_deployment_free_kib=%s\n' "$free_kib"
 # Refuse active symlinks before either no-op verification or replacement. In particular,
 # `external` is a persistent parent rather than one replace-item and must never redirect the
 # nested operators/hololink moves outside the managed root.
-for active in "$target/src" "$target/scripts" "$target/catalog" \
+for active in "$target/src" "$target/scripts" "$target/labctl" "$target/catalog" \
               "$target/external" "$target/external/operators" "$target/external/hololink"; do
   test ! -L "$active" || { echo "labctl: refusing symlink managed path $active" >&2; exit 72; }
 done
-for metadata in .labctl-source-provenance .labctl-deployment.json \
+for metadata in .labctl-root-owner .labctl-source-provenance .labctl-deployment.json \
                 .labctl-modes .labctl-manifest.sha256; do
   test ! -L "$target/$metadata" || {
     echo "labctl: refusing symlink managed metadata $target/$metadata" >&2
@@ -482,7 +706,7 @@ done
 if test -e "$target/external"; then
   safe_user_directory "$target/external"
 fi
-for root in "$target/src" "$target/scripts" "$target/catalog" \
+for root in "$target/src" "$target/scripts" "$target/labctl" "$target/catalog" \
             "$target/external/operators" "$target/external/hololink"; do
   if test -e "$root" && find "$root" -type l -print -quit | grep -q .; then
     echo "labctl: refusing symlink inside active managed root $root" >&2
@@ -505,7 +729,7 @@ if test -f "$target/.labctl-manifest.sha256" \
     test -f "$target/$rel" && test "$(stat -c '%a' "$target/$rel")" = "${expected#0}" \
       || { modes_ok=0; break; }
   done < "$target/.labctl-modes"
-  for generated in .labctl-source-provenance .labctl-deployment.json \
+  for generated in .labctl-root-owner .labctl-source-provenance .labctl-deployment.json \
                    .labctl-modes .labctl-manifest.sha256; do
     test -f "$target/$generated" && test "$(stat -c '%a' "$target/$generated")" = 644 \
       || modes_ok=0
@@ -514,10 +738,10 @@ if test -f "$target/.labctl-manifest.sha256" \
     | sort > "$stage/.labctl-expected-paths"
   (
     cd "$target"
-    for root in src scripts catalog external/operators external/hololink; do
+    for root in src scripts labctl catalog external/operators external/hololink; do
       test ! -d "$root" || find "$root" -type f -print
     done
-    printf '%s\n' .labctl-source-provenance .labctl-deployment.json .labctl-modes
+    printf '%s\n' .labctl-root-owner .labctl-source-provenance .labctl-deployment.json .labctl-modes
   ) | sort > "$stage/.labctl-actual-paths"
   if [ "$modes_ok" = 1 ] \
       && cmp -s "$stage/.labctl-expected-paths" "$stage/.labctl-actual-paths"; then
@@ -534,6 +758,8 @@ fi
 
 if ! test -e "$target/external"; then
   mkdir -m 0700 -- "$target/external"
+  external_created=1
+  external_identity=$(stat -c '%d:%i' "$target/external")
 fi
 safe_user_directory "$target/external"
 
@@ -576,8 +802,8 @@ for candidate in "$generation_root"/*; do
   [[ "$name" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.[A-Za-z0-9]{12}$ ]] || continue
   test ! -L "$candidate" && test -d "$candidate" || continue
   test "$(stat -c '%u' "$candidate")" = "$(id -u)" || continue
-  grep -Fxq 'schema=determinism-lab/deployment-generation/v1' \
-    "$candidate/.labctl-generation-owner" 2>/dev/null || continue
+  exact_line_file "$candidate/.labctl-generation-owner" \
+    'schema=determinism-lab/deployment-generation/v1' 2>/dev/null || continue
   [ "$candidate" = "$backup" ] && continue
   owned_generations+=("$name")
 done
@@ -589,8 +815,8 @@ if [ "${#owned_generations[@]}" -gt 1 ]; then
     candidate="$generation_root/${owned_generations[$index]}"
     test ! -L "$candidate" && test -d "$candidate" \
       && test "$(stat -c '%u' "$candidate")" = "$(id -u)" \
-      && grep -Fxq 'schema=determinism-lab/deployment-generation/v1' \
-           "$candidate/.labctl-generation-owner" \
+      && exact_line_file "$candidate/.labctl-generation-owner" \
+           'schema=determinism-lab/deployment-generation/v1' \
       || { echo "labctl: refusing to prune unverifiable generation $candidate" >&2; exit 75; }
     rm -rf -- "$candidate"
     pruned=$((pruned + 1))

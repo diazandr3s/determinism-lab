@@ -50,6 +50,7 @@ class HoloscanExampleTests(unittest.TestCase):
         self.assertIn("DETERMINISM_LAB_RUNTIME_IMAGE_ID", wrapper_text)
         self.assertIn("docker image inspect", wrapper_text)
         self.assertIn("--network=none", wrapper_text)
+        self.assertIn("--ulimit stack=33554432", wrapper_text)
         self.assertIn('--cidfile "$cidfile"', wrapper_text)
         self.assertIn('--name "$container_name"', wrapper_text)
         self.assertIn('io.determinism-lab.run-token=$run_token', wrapper_text)
@@ -165,7 +166,7 @@ exec "$@"
                 self.fail(
                     "fake container did not start: " + stderr.decode(errors="replace")
                 )
-            os.killpg(process.pid, signal.SIGTERM)
+            process.send_signal(signal.SIGTERM)
             _stdout, stderr = process.communicate(timeout=8)
             self.assertIn(
                 process.returncode, (143, -signal.SIGTERM),

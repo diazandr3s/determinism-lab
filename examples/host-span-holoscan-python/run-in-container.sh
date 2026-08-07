@@ -146,6 +146,7 @@ docker run --rm --cidfile "$cidfile" --name "$container_name" \
   --label "io.determinism-lab.owner=$container_owner" \
   --label "io.determinism-lab.run-token=$run_token" \
   --runtime=nvidia --network=none \
+  --ulimit stack=33554432 \
   --user "$(id -u):$(id -g)" \
   --workdir /workspace \
   --volume "$workspace:/workspace:ro" \

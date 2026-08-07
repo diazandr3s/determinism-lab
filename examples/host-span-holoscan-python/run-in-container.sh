@@ -30,9 +30,12 @@ temporary_base=${TMPDIR:-/tmp}
   echo "run-in-container.sh: TMPDIR must name a real directory" >&2
   exit 2
 }
-runtime_dir=$(mktemp -d "$temporary_base/determinism-lab-holoscan.XXXXXXXX")
-cidfile="$runtime_dir/container.cid"
+runtime_dir=""
+cidfile=""
 docker_pid=""
+run_token=""
+container_name=""
+container_owner="determinism-lab-host-span-v1"
 
 stop_docker_client() {
   [ -n "$docker_pid" ] && kill -0 "$docker_pid" 2>/dev/null || return 0
@@ -48,21 +51,67 @@ stop_docker_client() {
   wait "$docker_pid" 2>/dev/null || true
 }
 
-cleanup() {
-  status=$?
-  trap - EXIT HUP INT TERM
-  stop_docker_client
-  if [ -s "$cidfile" ]; then
-    IFS= read -r container_id < "$cidfile" || container_id=""
-    if [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]; then
-      timeout --signal=TERM --kill-after=1s 2s \
-        docker rm --force "$container_id" >/dev/null 2>&1 || true
-    else
-      echo "run-in-container.sh: refusing to remove a container with an invalid cidfile" >&2
+cleanup_container() {
+  local cidfile_id="" container_id="" observed_owner="" observed_token=""
+  local observed_image="" _attempt max_attempts=1
+  if [ -n "$cidfile" ] && [ -s "$cidfile" ]; then
+    IFS= read -r cidfile_id < "$cidfile" || true
+    if [ -n "$cidfile_id" ] && ! [[ "$cidfile_id" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "run-in-container.sh: partial/invalid cidfile; checking the labeled container name" >&2
+      cidfile_id=""
     fi
   fi
-  rm -f -- "$cidfile"
-  rmdir -- "$runtime_dir" 2>/dev/null || true
+  [ -n "$container_name" ] || return 0
+
+  # The Docker client can be killed while the daemon is still creating the container.  Retry the
+  # exact random name briefly, then validate both labels and the immutable image before removal.
+  [ -z "$docker_pid" ] || max_attempts=10
+  for ((_attempt = 1; _attempt <= max_attempts; _attempt++)); do
+    container_id=$(timeout --signal=TERM --kill-after=1s 2s \
+      docker container inspect --format '{{.Id}}' "$container_name" 2>/dev/null || true)
+    [ -n "$container_id" ] && break
+    [ "$_attempt" -eq "$max_attempts" ] || sleep 0.1
+  done
+  [ -n "$container_id" ] || return 0
+  if ! [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "run-in-container.sh: labeled container returned an invalid identity" >&2
+    return 1
+  fi
+  observed_owner=$(timeout --signal=TERM --kill-after=1s 2s \
+    docker container inspect --format \
+      '{{ index .Config.Labels "io.determinism-lab.owner" }}' \
+      "$container_name" 2>/dev/null || true)
+  observed_token=$(timeout --signal=TERM --kill-after=1s 2s \
+    docker container inspect --format \
+      '{{ index .Config.Labels "io.determinism-lab.run-token" }}' \
+      "$container_name" 2>/dev/null || true)
+  observed_image=$(timeout --signal=TERM --kill-after=1s 2s \
+    docker container inspect --format '{{.Image}}' "$container_name" 2>/dev/null || true)
+  if [ "$observed_owner" != "$container_owner" ] \
+      || [ "$observed_token" != "$run_token" ] \
+      || [ "$observed_image" != "$image" ] \
+      || { [ -n "$cidfile_id" ] && [ "$cidfile_id" != "$container_id" ]; }; then
+    echo "run-in-container.sh: refusing to remove a container whose bound identity changed" >&2
+    return 1
+  fi
+  timeout --signal=TERM --kill-after=1s 2s \
+    docker rm --force "$container_id" >/dev/null 2>&1
+}
+
+cleanup() {
+  local status=$? cleanup_ok=1
+  trap - EXIT HUP INT TERM
+  stop_docker_client
+  if ! cleanup_container; then
+    cleanup_ok=0
+    echo "run-in-container.sh: container cleanup failed; retaining runtime evidence" >&2
+  fi
+  if [ "$cleanup_ok" -eq 1 ]; then
+    [ -z "$cidfile" ] || rm -f -- "$cidfile"
+    [ -z "$runtime_dir" ] || rmdir -- "$runtime_dir" 2>/dev/null || true
+  elif [ "$status" -eq 0 ]; then
+    status=1
+  fi
   return "$status"
 }
 
@@ -70,6 +119,15 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+runtime_dir=$(mktemp -d "$temporary_base/determinism-lab-holoscan.XXXXXXXX")
+cidfile="$runtime_dir/container.cid"
+run_token=${runtime_dir##*.}
+if ! [[ "$run_token" =~ ^[A-Za-z0-9]{8}$ ]]; then
+  echo "run-in-container.sh: temporary directory did not provide a safe run token" >&2
+  exit 2
+fi
+container_name="determinism-lab-host-span-$run_token"
 
 environment=(--env PYTHONDONTWRITEBYTECODE=1)
 for name in \
@@ -84,7 +142,10 @@ for name in \
   fi
 done
 
-docker run --rm --cidfile "$cidfile" --runtime=nvidia --network=none \
+docker run --rm --cidfile "$cidfile" --name "$container_name" \
+  --label "io.determinism-lab.owner=$container_owner" \
+  --label "io.determinism-lab.run-token=$run_token" \
+  --runtime=nvidia --network=none \
   --user "$(id -u):$(id -g)" \
   --workdir /workspace \
   --volume "$workspace:/workspace:ro" \

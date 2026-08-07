@@ -51,11 +51,13 @@ class HoloscanExampleTests(unittest.TestCase):
         self.assertIn("docker image inspect", wrapper_text)
         self.assertIn("--network=none", wrapper_text)
         self.assertIn('--cidfile "$cidfile"', wrapper_text)
+        self.assertIn('--name "$container_name"', wrapper_text)
+        self.assertIn('io.determinism-lab.run-token=$run_token', wrapper_text)
         self.assertIn('docker rm --force "$container_id"', wrapper_text)
         self.assertNotIn("exec docker run", wrapper_text)
 
     @unittest.skipUnless(os.name != "nt", "POSIX wrapper signal behavior")
-    def test_wrapper_signal_removes_only_its_cidfile_container(self):
+    def test_wrapper_signal_recovers_from_partial_cidfile_via_labeled_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             home = root / "home"
@@ -77,20 +79,42 @@ case "${{1:-}}" in
   run)
     shift
     cidfile=''
+    container_name=''
     while [ "$#" -gt 0 ]; do
-      if [ "$1" = '--cidfile' ]; then
-        cidfile=$2
-        shift 2
-      else
-        shift
-      fi
+      case "$1" in
+        --cidfile) cidfile=$2; shift 2 ;;
+        --name) container_name=$2; shift 2 ;;
+        --label)
+          case "$2" in
+            io.determinism-lab.owner=*)
+              printf '%s' "${{2#*=}}" > "$TEST_STATE/owner" ;;
+            io.determinism-lab.run-token=*)
+              printf '%s' "${{2#*=}}" > "$TEST_STATE/token" ;;
+          esac
+          shift 2
+          ;;
+        *) shift ;;
+      esac
     done
-    [ -n "$cidfile" ]
-    printf '%s\\n' '{container_id}' > "$cidfile"
+    [ -n "$cidfile" ] && [ -n "$container_name" ]
+    printf '%s' partial > "$cidfile"
+    printf '%s' "$container_name" > "$TEST_STATE/container-name"
     printf '%s\\n' "$cidfile" > "$TEST_STATE/cidpath"
     trap 'printf term > "$TEST_STATE/docker-signal"; exit 143' HUP INT TERM
     : > "$TEST_STATE/ready"
     while :; do sleep 0.05; done
+    ;;
+  container)
+    [ "${{2:-}}" = inspect ] && [ "${{3:-}}" = --format ]
+    format=${{4:-}}
+    [ "${{5:-}}" = "$(cat "$TEST_STATE/container-name")" ]
+    case "$format" in
+      *'.Id'*) printf '%s\\n' '{container_id}' ;;
+      *'io.determinism-lab.owner'*) cat "$TEST_STATE/owner" ;;
+      *'io.determinism-lab.run-token'*) cat "$TEST_STATE/token" ;;
+      *'.Image'*) printf '%s\\n' 'sha256:{'b' * 64}' ;;
+      *) exit 92 ;;
+    esac
     ;;
   rm)
     shift
@@ -147,6 +171,7 @@ exec "$@"
                 process.returncode, (143, -signal.SIGTERM),
                 stderr.decode(errors="replace"),
             )
+            self.assertIn("partial/invalid cidfile", stderr.decode(errors="replace"))
             self.assertEqual((state / "rm-args").read_text(encoding="utf-8"),
                              f"--force\n{container_id}\n")
             cidpath = pathlib.Path((state / "cidpath").read_text(encoding="utf-8").strip())

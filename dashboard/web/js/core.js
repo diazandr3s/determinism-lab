@@ -150,10 +150,10 @@ function toast(title, detail, action) {
 // ---------------------------------------------------------------------------------------------
 // Settings drawer: rename a machine, change what kind we think it is, remove it, or add one.
 //
-// FAMILY IS THE OPERATOR'S CHOICE and "detect automatically" is one of the options, not a
-// mandatory first step. Someone who knows the box is a T5000 should not be blocked because it is
-// powered off or its ssh key is not set up yet; someone who does not know should not have to
-// guess, because a T5000 and a T7000 are one careless click apart and the mistake is silent.
+// FAMILY IS REVIEWED INPUT. The server always probes the target before registration and rejects a
+// selected family that contradicts recognised device facts. "Detect automatically" is the normal
+// choice; the explicit list is useful for new platforms whose identifying strings are not yet in
+// the catalog.
 // ---------------------------------------------------------------------------------------------
 let FAMILY_OPTIONS = [];   // [{slug, label}], filled by the first probe or the first drawer open
 
@@ -175,10 +175,8 @@ async function settingsOpen(on) {
 }
 
 function familySelect(id, selected) {
-  // "Other" last, and it means "go and ask the machine". Choosing a family explicitly is trusted
-  // and needs no probe -- a box that is powered off can still be registered as what you know it
-  // to be. Anything the probe cannot place is registered as unrecognised, which is a legitimate
-  // state (K3 off, conservative sizing), not a failure.
+  // "Other" last. The machine is probed for every choice; this option asks the server to infer the
+  // family instead of comparing the response with an explicit selection.
   const opts = FAMILY_OPTIONS.map(f =>
       `<option value="${esc(f.slug)}"${f.slug === selected ? " selected" : ""}>${esc(f.label)}</option>`)
     .concat([`<option value="auto"${selected ? "" : " selected"}>Other — detect from the device</option>`]);
@@ -296,25 +294,22 @@ document.addEventListener("click", async (e) => {
     const family = document.getElementById("add-family").value;
     // Read the name BEFORE the request: the fields are cleared on success, and it is wanted after.
     const givenName = document.getElementById("add-name").value.trim();
-    // "Other" means the server probes; that takes an ssh round trip, so say something first.
-    out.textContent = family === "auto" ? "Asking the device what it is…" : "Adding…";
-    const res = await hostsApi({ op: "add", alias, family, name: givenName });
-    // Say what the MACHINE said about itself, not just the family we mapped it to. A family slug
-    // is only checkable by someone who already knows what the box is; "NVIDIA IGX Thor Developer
-    // Kit Mini" is checkable by anyone who typed an address and expected a different machine —
-    // which is exactly the mistake this line needs to catch, since a mistyped address probes
-    // perfectly and reports the right platform for the wrong box.
-    const said = (res.probe && (res.probe.product || res.probe.model || res.probe.gpus) || "")
-                   .split("\n")[0];
-    out.textContent = res.ok
-      ? `Added as host ${res.host_id}` +
-        (res.family ? ` — ${res.family}.` : ` — device not recognised, registered as unknown.`) +
+    const button = e.target;
+    button.disabled = true;
+    out.textContent = "Checking SSH and device identity…";
+    try {
+      const res = await hostsApi({ op: "add", alias, family, name: givenName });
+      // Say what the MACHINE said about itself, not just the family we mapped it to. This catches
+      // a valid-but-wrong address before a colleague starts onboarding the wrong physical box.
+      const said = (res.probe && (res.probe.product || res.probe.model || res.probe.gpus) || "")
+                     .split("\n")[0];
+      const next = res.next || {};
+      out.textContent = `Verified and added as host ${res.host_id}` +
+        (res.family ? ` — ${res.family}.` : ` — platform family not recognised.`) +
         (said ? `\nThe device reports itself as: ${said}` : ``) +
-        (res.restart_required
-           ? `\nSet it up with agents, then restart the dashboard to start streaming its metrics.`
-           : `\nBeing watched now — set it up with agents.`)
-      : `Failed: ${res.error || "unknown error"}`;
-    if (res.ok) {
+        `\nState: onboarding required.` +
+        (next.agent_prompt ? `\n\nGive your agent this prompt:\n${next.agent_prompt}` : ``) +
+        (next.manual_command ? `\n\nManual equivalent:\n${next.manual_command}` : ``);
       document.getElementById("add-alias").value = "";
       document.getElementById("add-name").value = "";
       // Repaint the list below, or the machine you just added is missing from the drawer you are
@@ -328,11 +323,16 @@ document.addEventListener("click", async (e) => {
                                        device_family: res.family || ""}};
       }
       renderSettings();
+    } catch (error) {
+      out.textContent = `Could not add device: ${error.message || error}` +
+        `\nCheck passwordless SSH from this controller, then try again.`;
+    } finally {
+      button.disabled = false;
     }
     return;
   }
 });
-// The generated snapshot is produced from catalog/catalog.json and lets the UI start offline.
+// The server injects the validated catalog from catalog/catalog.json into the page.
 // Runtime capability and identity never come from the catalog or a numeric host slot: they are
 // facts reported in the host profile. Unknown/unprobed capability is conservative (off), because
 // a control that silently degrades makes the resulting benchmark provenance false.

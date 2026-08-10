@@ -20,7 +20,7 @@ import warnings
 import zipfile
 from unittest import mock
 
-import agent.sync_skills as sync_skills
+import tools.sync_skills as sync_skills
 import tools.check_docs as check_docs
 from labctl.api import DashboardClient, _DashboardHTTPError, _result_bundle_layout
 from labctl.cli import _record_lifecycle_readiness, build_parser, main
@@ -367,7 +367,7 @@ class AgentAdapterTests(unittest.TestCase):
     def test_sync_preserves_unknown_skills_and_prunes_only_owned_stale_adapter(self):
         with tempfile.TemporaryDirectory() as raw:
             root = pathlib.Path(raw)
-            canonical = root / "agent/skills"
+            canonical = root / ".agents/skills"
             adapters = root / ".claude/skills"
             (canonical / "example").mkdir(parents=True)
             (canonical / "example/SKILL.md").write_text(
@@ -381,8 +381,7 @@ class AgentAdapterTests(unittest.TestCase):
             stale.parent.mkdir(parents=True)
             stale.write_text(sync_skills.adapter_text("old", "Old."), encoding="utf-8")
             with mock.patch.multiple(
-                    sync_skills, ROOT=root, CANONICAL=canonical, ADAPTERS=adapters,
-                    ADAPTER_README=adapters / "README.md"):
+                    sync_skills, ROOT=root, CANONICAL=canonical, ADAPTERS=adapters):
                 self.assertEqual(sync_skills.main([]), 0)
                 self.assertTrue(personal.is_file())
                 self.assertTrue(stale.is_file())

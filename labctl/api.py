@@ -382,7 +382,7 @@ def validate_benchmark_registration(repeats: int, samples: int) -> tuple[int, in
 
 
 class DashboardClient:
-    """Talk to both the legacy local API and token-protected field-ready servers."""
+    """Talk to both the legacy local API and token-protected dashboard server."""
 
     def __init__(self, base_url: str, token: str | None = None, timeout: int = 15):
         self.base_url = base_url.rstrip("/")

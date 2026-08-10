@@ -234,7 +234,7 @@ print("ok  a saved bridge transport survives, and a captured one still wins")
 # Measured on the bench: the IMX274 digital gain register pairs up, so brightness is
 # 2^floor(value/2) -- 0 and 1 are both unity, and the bring-up default of 4 is 4x the sensor floor.
 # That is what made a lit scene blow out, and why this needed to be a control rather than a
-# constant. See docs/benchmark-request.md#holoscan-sensor-bridge.
+# constant. See the benchmark skill's request contract.
 e = go(1, {"digital_gain": 0})
 check(e.get("DIGITAL_GAIN") == "0",
       f"0 is the sensor floor and a REAL choice, not 'unset': {e.get('DIGITAL_GAIN')}")

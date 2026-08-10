@@ -22,9 +22,7 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "dashboard" / "server"))
-
-import metrics_wire  # noqa: E402
+from labctl import metrics_wire  # noqa: E402
 from labctl.api import DashboardClient, _result_bundle_layout  # noqa: E402
 from labctl.errors import LabctlError  # noqa: E402
 from labctl.graphics_attestation import verified_graphics_attestation_error  # noqa: E402

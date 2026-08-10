@@ -54,7 +54,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import collector
 import control
-import descriptor_catalog
+from labctl import catalog as descriptor_catalog
 import platform_profile
 from labctl.request_schema import (
     BENCHMARK_DEFAULT_SAMPLES,
@@ -65,6 +65,7 @@ from labctl.request_schema import (
 )
 from labctl.errors import ValidationError
 from labctl.registry import DeviceOperationLease
+from labctl.service import DeviceService
 # Imported by name so the handler body reads the way it did when this was one file. These are
 # collector's singletons -- the live host table, the shared lock, the per-host state, the
 # benchmark driver -- and the server only reads them.
@@ -562,8 +563,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if op == "probe":
             # Ask the machine what it is, so the operator does not have to know our vocabulary.
-            # Read-only and safe against a box that is off or unreachable: an unknown family is a
-            # perfectly good answer, and the host is still usable with K3 disabled.
+            # This is read-only. Reachability and physical identity are prerequisites for adding
+            # a row: the dashboard must not create a permanently "unreachable" placeholder for a
+            # target it has never contacted.
             alias = body.get("alias", "")
             families = [{"slug": s, "label": f.label}
                         for s, f in sorted(platform_profile.FAMILIES.items(),
@@ -591,8 +593,11 @@ class Handler(BaseHTTPRequestHandler):
                 # "the box answered but has no GPU" without reading the server's log.
                 "probe": fields,
                 "family": fam,
+                "onboarding_state": "onboarding_required" if rc == 0 else "unreachable",
                 "families": families,
-            })
+                **({"error": fields.get("error", "SSH identity probe failed")}
+                   if rc != 0 else {}),
+            }, 200 if rc == 0 else 502)
 
         if op == "add":
             try:
@@ -629,21 +634,44 @@ class Handler(BaseHTTPRequestHandler):
             # was quieter still: an address was mistyped as another bench machine's, the probe
             # dutifully reported what it found there, and the new tab was labelled with the right
             # platform for the wrong box.
-            # FAMILY IS THE OPERATOR'S CALL, and "auto" is a legitimate one meaning "you work it
-            # out". Naming a family explicitly is trusted -- someone who knows the box is a T5000
-            # should not be blocked because it is powered off or its ssh key is not set up yet.
-            #
-            # An unrecognised platform is a normal outcome, not an error. It is onboarded as
-            # unknown, which is honest: K3 off, conservative sizing, no engines. Better than
-            # inheriting another platform's SM geometry on the strength of a shared word.
-            probe = {}
-            if family in ("", "auto", "unknown"):
-                try:
-                    with _alias_operation_lease(entries, alias):
-                        rc, probe = control.ssh_probe(alias)
-                except ValidationError as exc:
-                    return self._json({"ok": False, "error": str(exc)}, 409)
-                family = (platform_profile.recognise(probe) or "") if rc == 0 else ""
+            # Adding always proves SSH reachability and binds the logical registry row to a
+            # privacy-safe target fingerprint. An explicit family remains useful, but it cannot
+            # override contradictory facts reported by a platform we recognise.
+            try:
+                with _alias_operation_lease(entries, alias):
+                    rc, probe = control.ssh_probe(alias)
+            except ValidationError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 409)
+            if rc != 0:
+                return self._json({
+                    "ok": False,
+                    "reachable": False,
+                    "onboarding_state": "unreachable",
+                    "error": probe.get("error", "SSH identity probe failed"),
+                    "probe": probe,
+                }, 502)
+            fingerprint = str(probe.get("target_fingerprint_sha256") or "")
+            if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+                return self._json({
+                    "ok": False,
+                    "reachable": True,
+                    "onboarding_state": "identity_unavailable",
+                    "error": "device answered SSH but did not provide a valid identity fingerprint",
+                    "probe": probe,
+                }, 409)
+            detected_family = platform_profile.recognise(probe) or ""
+            explicit_family = family not in ("", "auto", "unknown")
+            if explicit_family and detected_family and family != detected_family:
+                return self._json({
+                    "ok": False,
+                    "reachable": True,
+                    "onboarding_state": "identity_mismatch",
+                    "error": (f"selected family {family!r} conflicts with device-reported "
+                              f"family {detected_family!r}"),
+                    "probe": probe,
+                    "family": detected_family,
+                }, 409)
+            family = family if explicit_family else detected_family
             # Keep what the board called itself even when we recognised it: it is the display name
             # for a platform we do NOT know, and the tooltip's corroboration for one we do.
             reported = (probe.get("product") or probe.get("model") or "")[:120]
@@ -666,6 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                         host_id=host_id, name=name, alias=alias, family=family,
                         reported_product=reported, source=source, hsb_ip=ip,
                         expander=expander,
+                        target_fingerprint_sha256=fingerprint,
                         source_preference={
                             "roce": "hsb", "v4l2": "v4l2", "sim": "synthetic",
                         }[source])
@@ -690,8 +719,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "host_id": host_id,
                                "device_uuid": added.device_uuid,
                                "family": family or None, "probe": probe,
+                               "reachable": True,
+                               "onboarding_state": "onboarding_required",
+                               "next": DeviceService.guidance(alias, name, source),
                                "restart_required": False,
-                               "note": "Added, and being watched now. Set it up with agents."})
+                               "note": "Device verified and added. Onboarding is the next step."})
 
         if op == "update":
             try:
@@ -1210,6 +1242,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_page(self):
         body = (WEB_DIR / "index.html").read_bytes()
+        try:
+            catalog = load_catalog()["catalog"]
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return self._json({"ok": False, "error": f"catalog is invalid: {exc}"}, 500)
+        # JSON is inserted as a JavaScript expression in an inline script. Escape the three HTML
+        # delimiter characters even though the catalog validator already bounds every string; this
+        # keeps a future descriptor from being able to terminate the script element.
+        catalog_json = json.dumps(
+            catalog, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        body = body.replace(b"__CATALOG_JSON__", catalog_json.encode("utf-8"))
         # Stamp the page's own mtime + size into it so the running build is visible in the UI.
         # Without this there is no way to tell a stale cached page from a current one, which has
         # already cost a debugging session: the served file was correct while the browser was

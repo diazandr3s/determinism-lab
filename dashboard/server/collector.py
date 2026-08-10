@@ -47,13 +47,13 @@ from pathlib import Path
 
 import bench
 import control
-import descriptor_catalog
-import metrics_wire
 
 # Keep direct imports and ``python server.py`` independent of the caller's working directory.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from labctl import catalog as descriptor_catalog  # noqa: E402
+from labctl import metrics_wire  # noqa: E402
 from labctl.errors import ValidationError  # noqa: E402
 from labctl.registry import DeviceOperationLease  # noqa: E402
 from labctl.v4l2 import recorded_capture_device  # noqa: E402
@@ -64,7 +64,7 @@ WINDOW = 2000
 CHART = 600
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Set DETERMINISM_LAB_GPU_POLL=0 to silence the 5 s host probe. For MEASURING the
-# dashboard's own footprint; see docs/architecture.md#measurement-data-flow.
+# dashboard's own footprint; see AGENTS.md, "Measurement invariants".
 GPU_POLL_ENABLED = os.environ.get("DETERMINISM_LAB_GPU_POLL", "1") != "0"
 # Quiet capture: benchmark points measure with this host's live stream down. On by
 # default; =0 restores the streamed path, for measuring what that path costs.
@@ -80,7 +80,7 @@ CUSTOM_ARTIFACT_READ_RETRIES = 3
 # metrics record as the app writes it -- costs the measured machine ~0.10 ms on critical-compute
 # p50 and ~0.15 ms on p99. That is larger than the 5 s host probe's effect on the same statistics,
 # which was the opposite of the prediction. The active quiet-capture contract is documented in
-# docs/architecture.md#measurement-data-flow.
+# See AGENTS.md, "Measurement invariants".
 #
 # A benchmark point is exactly the run whose numbers get published, so for the duration of its
 # capture window the dashboard stops streaming from that host and reads the run file afterwards

@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "dashboard" / "server"))
 
 import clock_ratio  # noqa: E402
 import bundle_tail_report  # noqa: E402
-import metrics_wire  # noqa: E402
+from labctl import metrics_wire  # noqa: E402
 import probe_latency  # noqa: E402
 import run_artifact  # noqa: E402
 import span_report  # noqa: E402

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 import math
 import pathlib
@@ -11,6 +10,7 @@ import re
 import uuid
 from typing import Any
 
+from . import metrics_wire
 from .errors import ValidationError
 
 
@@ -19,22 +19,12 @@ _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 _GIT_REVISION = re.compile(r"[0-9a-f]{40}")
 
 
-def _wire_module(repo: pathlib.Path) -> Any:
-    path = repo / "dashboard/server/metrics_wire.py"
-    if not path.is_file():
-        raise ValidationError(f"canonical metrics decoder is missing: {path}")
-    spec = importlib.util.spec_from_file_location("determinism_lab_smoke_metrics_wire", path)
-    if spec is None or spec.loader is None:
-        raise ValidationError(f"cannot load canonical metrics decoder: {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def wire_record_contract(repo: pathlib.Path) -> tuple[int, int]:
     """Return the canonical (wire version, fixed record size) without duplicating literals."""
-    wire = _wire_module(repo)
-    return int(wire.VERSION), int(wire.RECORD_SIZE)
+    expected = repo / "labctl" / "metrics_wire.py"
+    if not expected.is_file():
+        raise ValidationError(f"canonical metrics decoder is missing: {expected}")
+    return int(metrics_wire.VERSION), int(metrics_wire.RECORD_SIZE)
 
 
 def decode_records(
@@ -51,7 +41,7 @@ def decode_records(
         raise ValidationError(f"{role} smoke evidence is not valid base64: {exc}") from exc
     if len(raw) > 1024 * 1024:
         raise ValidationError(f"{role} smoke evidence exceeds the 1 MiB controller bound")
-    wire = _wire_module(repo)
+    wire = metrics_wire
     if not raw or len(raw) % wire.RECORD_SIZE:
         raise ValidationError(
             f"{role} smoke payload has {len(raw)} bytes; expected a non-empty multiple of "

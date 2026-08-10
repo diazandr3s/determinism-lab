@@ -7,6 +7,8 @@ const path = require("path");
 const WEB = path.dirname(process.argv[2] || path.join(__dirname, "..", "web", "index.html"));
 const html = fs.readFileSync(
   process.argv[2] || path.join(__dirname, "..", "web", "index.html"), "utf8");
+const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "catalog",
+                                                     "catalog.json"), "utf8"));
 // The page's scripts, IN TAG ORDER. index.html no longer inlines them, and the order is load-
 // bearing: the files were split by line range out of one script, so top-level execution order is
 // what it always was. Concatenating them here reproduces exactly what the browser runs.
@@ -59,6 +61,7 @@ const ctx = {
   location: {hash: "", href: "http://localhost/"}, history: {replaceState(){}, pushState(){}},
   navigator: {userAgent: "node"}, ResizeObserver: function () { this.observe = () => {}; },
   uPlot: function () { return {setData(){}, setSize(){}, scales: {}}; },
+  DETERMINISM_CATALOG: catalog,
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
@@ -494,7 +497,7 @@ vm.runInContext(`
     manifest_status: "verified", manifest_error: "", artifact_finalized: true,
     effective_config: {effective_source: "synthetic", expected_samples: 2000,
       sample_start: 100, record_count: 1998},
-    host_span_qualification: {status: "experimental", reason: "limited-pilot ceiling",
+    host_span_qualification: {status: "experimental", reason: "observe-only ceiling",
       valid_records: 1995, invalid_records: 2, dropped_records: 1},
     invalid_records: 2, host_span_dropped_records: 1,
     graphics_enabled: null, distributed_built: false, knobs: [],
@@ -541,7 +544,7 @@ assert(/artifactstatus experimental[^>]*>EXPERIMENTAL</.test(observerControls) &
        /run_91_20260807T120000Z/.test(observerControls) &&
        /synthetic/.test(observerControls) && /2000 expected/.test(observerControls) &&
        /1995 valid · 2 invalid · 1 dropped/.test(observerControls) &&
-       /limited-pilot ceiling/.test(observerControls),
+       /observe-only ceiling/.test(observerControls),
        "the observer must expose run/source/sample/outcome/qualification evidence: " +
        observerControls);
 assert(!/GDM desktop|Critical Workload|AI Workload|CUDA Green Context|Source Configuration/.test(

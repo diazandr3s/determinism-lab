@@ -12,7 +12,7 @@
  * measurement; an absent stage is not.
  *
  * See operators/synthetic_capture/synthetic_capture.hpp for what the generator does and does not
- * claim to be, and docs/benchmark-request.md#synthetic-frames for the supported axes.
+ * claim to be; the benchmark skill's request contract defines the supported axes.
  */
 #ifndef DETERMINISM_LAB_CAPTURE_SYNTHETIC_SOURCE_HPP
 #define DETERMINISM_LAB_CAPTURE_SYNTHETIC_SOURCE_HPP

@@ -3,7 +3,7 @@
 
 WHY THIS EXISTS
 ---------------
-`src/common/metrics_wire.hpp` defines the record. `dashboard/server/metrics_wire.py` mirrors it so
+`src/common/metrics_wire.hpp` defines the record. `labctl/metrics_wire.py` mirrors it so
 the dashboard and the scripts can read run files. A mirror that silently stops matching does not
 raise -- it walks off alignment and returns numbers that look entirely plausible.
 
@@ -39,7 +39,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HPP = ROOT / "src" / "common" / "metrics_wire.hpp"
-PY = ROOT / "dashboard" / "server" / "metrics_wire.py"
+PY = ROOT / "labctl" / "metrics_wire.py"
 SCRIPTS = ROOT / "scripts"
 
 
@@ -137,13 +137,14 @@ def main() -> int:
     # The source is authoritative above; this asks whether an ordinary `import` -- what the
     # dashboard and every script actually do -- would see something DIFFERENT. It can, because the
     # .pyc cache is validated on (mtime, size) and an edit that changes neither slips through.
-    sys.path.insert(0, str(PY.parent))
+    sys.path.insert(0, str(ROOT))
     try:
-        import metrics_wire as imported
+        from labctl import metrics_wire as imported
         if (imported.VERSION, imported.RECORD_SIZE) != (py.VERSION, py.RECORD_SIZE):
             bad |= fail(
                 f"STALE BYTECODE: {PY.name} on disk is v{py.VERSION}/{py.RECORD_SIZE}B, but "
-                f"`import metrics_wire` yields v{imported.VERSION}/{imported.RECORD_SIZE}B. "
+                f"`from labctl import metrics_wire` yields "
+                f"v{imported.VERSION}/{imported.RECORD_SIZE}B. "
                 f"Delete {PY.parent / '__pycache__'} -- readers are using the cached version.")
     except Exception as e:  # noqa: BLE001 - an unimportable mirror is itself the finding
         bad |= fail(f"the mirror does not import: {type(e).__name__}: {e}")
@@ -165,7 +166,7 @@ def main() -> int:
 
     if bad:
         print("\nThe Python mirror no longer matches the C++ that writes the records.")
-        print("Fix dashboard/server/metrics_wire.py, and bump kMetricsVersion if the LAYOUT")
+        print("Fix labctl/metrics_wire.py, and bump kMetricsVersion if the LAYOUT")
         print("changed -- the version is what stops a reader silently misinterpreting a run.")
         return 1
 

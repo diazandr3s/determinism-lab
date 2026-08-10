@@ -1,6 +1,6 @@
 # Determinism Lab -- C++ apps and operators.
 # Build INSIDE the hololink-demo:2.7.0 container on t7000 (see
-# apps/critical_path/README.md for the exact commands).
+# the root README.md for the exact manual commands).
 
 cmake_minimum_required(VERSION 3.24)
 project(determinism_lab LANGUAGES CXX CUDA)
@@ -101,7 +101,7 @@ add_subdirectory(apps/critical_path)
 # build because AppDriver force-disables CUDA IPC on iGPU platforms. It was kept "for reference"
 # long after the UCXX version superseded it, which meant a third copy of the ingest chain that
 # every capability change had to keep compiling and that nothing ever ran. The current UCXX
-# process boundary is documented in docs/architecture.md; the fragments code remains in git history.
+# process boundary is documented in AGENTS.md; the fragments code remains in git history.
 
 # The SAME pipeline, split across processes joined by the holohub UCXX operators. Vendored under
 # external/operators/ so upstream's own include paths resolve unmodified.

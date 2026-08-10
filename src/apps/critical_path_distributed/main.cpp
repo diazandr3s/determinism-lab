@@ -14,7 +14,7 @@
  * AppDriver::exclude_cuda_ipc_transport_on_igpu(), which force-disables CUDA IPC for the WHOLE
  * application on any iGPU-bearing platform. IGX Thor always qualifies, even with every fragment
  * pinned to the dGPU, so each 16.6 MB Bayer frame took a device->host->device round trip
- * synchronously on the critical scheduler. See docs/architecture.md#target-boundary.
+ * synchronously on the critical scheduler. See AGENTS.md for the target boundary.
  *
  * There is no AppDriver here. Each role is a plain holoscan::Application, so that code path never
  * runs and UCX is free to negotiate CUDA transports. The vendored ucxx_endpoint.cpp is written

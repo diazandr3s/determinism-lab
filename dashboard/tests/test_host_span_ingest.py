@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "dashboard" / "server"))
 
-import descriptor_catalog  # noqa: E402
+from labctl import catalog as descriptor_catalog  # noqa: E402
 import host_span_ingest  # noqa: E402
 import collector  # noqa: E402
 from labctl.host_span_artifact import run_instrumented, write_config  # noqa: E402

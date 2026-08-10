@@ -88,6 +88,11 @@ import control  # noqa: E402
 RESOLVES = {"bench-a": "192.0.2.10", "bench-b": "192.0.2.11", "10.0.0.9": "10.0.0.9",
             "192.0.2.11": "192.0.2.11", "user@bench-b": "192.0.2.11"}
 control.resolve_address = lambda a: RESOLVES.get(a, a)
+control.ssh_probe = lambda _alias: (0, {
+    "product": "NVIDIA DGX Spark",
+    "gpus": "NVIDIA GB10",
+    "target_fingerprint_sha256": "9" * 64,
+})
 
 
 def would_refuse(alias):

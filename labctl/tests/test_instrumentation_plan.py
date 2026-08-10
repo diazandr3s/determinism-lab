@@ -26,10 +26,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = ROOT / "labctl/tests/fixtures/instrumentation_app"
 FIXTURE_PLAN = ROOT / "labctl/tests/fixtures/instrumentation_plan_valid.json"
 INVENTORY_SCRIPT = (
-    ROOT / "agent/skills/determinism-lab-instrument-app/scripts/inventory.py"
+    ROOT / ".agents/skills/determinism-lab-instrument-app/scripts/inventory.py"
 )
 VALIDATE_SCRIPT = (
-    ROOT / "agent/skills/determinism-lab-instrument-app/scripts/validate_plan.py"
+    ROOT / ".agents/skills/determinism-lab-instrument-app/scripts/validate_plan.py"
 )
 
 

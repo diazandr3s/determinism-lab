@@ -25,12 +25,11 @@ def run(label: str, command: list[str]) -> bool:
 def controller() -> list[tuple[str, list[str]]]:
     py = sys.executable
     return [
-        ("compile Python", [py, "-m", "compileall", "-q", "labctl", "dashboard/server", "tools", "agent"]),
+        ("compile Python", [py, "-m", "compileall", "-q", "labctl", "dashboard/server", "tools", ".agents/skills"]),
         ("labctl unit tests", [py, "-m", "unittest", "discover", "-s", "labctl/tests", "-v"]),
         ("documentation links/references", [py, "tools/check_docs.py"]),
         ("sensitive identity scan", [py, "tools/check_sensitive.py"]),
-        ("agent skill adapters", [py, "agent/sync_skills.py", "--check"]),
-        ("catalog snapshot", [py, "tools/catalog_codegen.py", "--check"]),
+        ("agent skill adapters", [py, "tools/sync_skills.py", "--check"]),
         ("wire declaration agreement", [py, "scripts/check_wire_agreement.py"]),
         ("engine build provenance contracts", [py, "scripts/test_engine_contracts.py"]),
     ]

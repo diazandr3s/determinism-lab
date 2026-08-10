@@ -1,4 +1,4 @@
-"""Focused regression tests for field-readiness backend contracts."""
+"""Focused regression tests for backend readiness contracts."""
 
 import argparse
 import base64
@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO_ROOT))
 import bench  # noqa: E402
 import collector  # noqa: E402
 import control  # noqa: E402
-import metrics_wire  # noqa: E402
+from labctl import metrics_wire  # noqa: E402
 import platform_profile as profile  # noqa: E402
 import server  # noqa: E402
 from labctl.api import DashboardClient  # noqa: E402
@@ -1979,14 +1979,21 @@ class HostApiLifecycleTest(unittest.TestCase):
     def setUp(self):
         self.old_registry = profile.REGISTRY_PATH
         self.old_resolve = control.resolve_address
+        self.old_probe = control.ssh_probe
         self.old_ensure = collector.ensure_watched
         profile.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
         self.started = []
         collector.ensure_watched = lambda host_id: self.started.append(host_id) or True
+        control.ssh_probe = lambda _alias: (0, {
+            "product": "NVIDIA DGX Spark",
+            "gpus": "NVIDIA GB10",
+            "target_fingerprint_sha256": "8" * 64,
+        })
 
     def tearDown(self):
         profile.REGISTRY_PATH = self.old_registry
         control.resolve_address = self.old_resolve
+        control.ssh_probe = self.old_probe
         collector.ensure_watched = self.old_ensure
 
     def call(self, body):
@@ -2029,6 +2036,43 @@ class HostApiLifecycleTest(unittest.TestCase):
         code, payload = self.call({"op": "update", "host_id": 1, "name": "   "})
         self.assertEqual(code, 400)
         self.assertIn("name must be", payload["error"])
+
+    def test_add_requires_reachable_bound_target_and_returns_onboarding_guidance(self):
+        control.resolve_address = lambda alias: alias
+        control.ssh_probe = lambda _alias: (1, {"error": "permission denied"})
+        code, payload = self.call({"op": "add", "alias": "new-box", "name": "New Box",
+                                   "family": "dgx-spark", "source": "sim"})
+        self.assertEqual(code, 502)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["onboarding_state"], "unreachable")
+        self.assertEqual(profile.load_registry(), [])
+
+        control.ssh_probe = lambda _alias: (0, {
+            "product": "NVIDIA DGX Spark",
+            "gpus": "NVIDIA GB10",
+            "target_fingerprint_sha256": "7" * 64,
+        })
+        code, payload = self.call({"op": "add", "alias": "new-box", "name": "New Box",
+                                   "family": "auto", "source": "sim"})
+        self.assertEqual((code, payload["ok"]), (200, True))
+        self.assertTrue(payload["reachable"])
+        self.assertEqual(payload["onboarding_state"], "onboarding_required")
+        self.assertIn("Onboard my device at new-box", payload["next"]["agent_prompt"])
+        self.assertIn("labctl --json onboard new-box", payload["next"]["manual_command"])
+        self.assertEqual(profile.load_registry()[0].target_fingerprint_sha256, "7" * 64)
+
+    def test_add_rejects_family_that_conflicts_with_recognised_device(self):
+        control.resolve_address = lambda alias: alias
+        control.ssh_probe = lambda _alias: (0, {
+            "product": "NVIDIA DGX Spark",
+            "gpus": "NVIDIA GB10",
+            "target_fingerprint_sha256": "6" * 64,
+        })
+        code, payload = self.call({"op": "add", "alias": "new-box", "name": "New Box",
+                                   "family": "igx-thor-t7000", "source": "sim"})
+        self.assertEqual(code, 409)
+        self.assertEqual(payload["onboarding_state"], "identity_mismatch")
+        self.assertEqual(profile.load_registry(), [])
 
     def test_identity_updates_invalidate_readiness_but_run_dials_and_rename_preserve_it(self):
         ready = {

@@ -9,11 +9,16 @@ can create an ad-hoc metric or silently reuse a wire ID with different semantics
 from __future__ import annotations
 
 from collections import defaultdict
+from pathlib import Path
+import sys
 from typing import Any
 
-import descriptor_catalog
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from labctl import host_span
+from labctl import catalog as descriptor_catalog  # noqa: E402
+from labctl import host_span  # noqa: E402
 from labctl.host_span_artifact import (
     HostSpanArtifactError,
     validate_manifest,

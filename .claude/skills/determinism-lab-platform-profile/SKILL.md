@@ -5,7 +5,7 @@ description: Assess an unfamiliar NVIDIA Linux or x86 target, collect a platform
 
 # Canonical skill adapter
 
-CANONICAL_SKILL: `agent/skills/determinism-lab-platform-profile/SKILL.md`
+CANONICAL_SKILL: `.agents/skills/determinism-lab-platform-profile/SKILL.md`
 
 Read the canonical skill completely and follow it. This adapter intentionally contains no
 procedure; keeping procedure in one file prevents agent-specific onboarding drift.

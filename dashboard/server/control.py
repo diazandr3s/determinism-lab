@@ -20,13 +20,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import descriptor_catalog
 import platform_profile
 from platform_profile import AI_MODELS, PROFILES, greenctx_realizable, greenctx_split
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from labctl import catalog as descriptor_catalog  # noqa: E402
+from labctl.service import DeviceService  # noqa: E402
 from labctl.request_schema import (  # noqa: E402
     RUN_REQUEST_FIELDS,
     application_contract,
@@ -228,39 +229,16 @@ def resolve_address(alias):
 
 
 def ssh_probe(alias):
-    """Ask a machine what GPU and board it is. Read-only, short timeout, never raises.
-
-    Used by onboarding so an operator supplies an address and nothing else. A box that is off,
-    unreachable or has no nvidia-smi returns a non-zero rc and an empty answer, which the caller
-    reports as "unrecognised" rather than treating as an error -- an unknown platform is still a
-    usable one, just with K3 off.
-
-    Four facts, each on its own labelled line so a missing one is distinguishable from an empty
-    one. Order matches platform_profile.recognise()'s tiers: board SKU, product name, model, GPUs.
-
-    /proc/device-tree/* is NUL-separated and NUL-terminated, hence the tr. It does not exist at
-    all on an ACPI-booted machine -- the DGX Spark has no device tree, which is exactly why DMI is
-    collected too rather than relying on the Tegra path alone.
-    """
-    cmd = (
-        "echo \"compatible=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\\000' ',')\"; "
-        "echo \"product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)\"; "
-        "echo \"model=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\\000')\"; "
-        "echo \"gpus=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null "
-        "| paste -sd'|' -)\""
-    )
+    """Ask a machine for its platform facts and privacy-safe physical fingerprint."""
     try:
-        p = subprocess.run(
-            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6") + [cmd],
-            capture_output=True, text=True, timeout=20)
-    except (subprocess.SubprocessError, OSError, ValueError) as e:
-        return 1, {"error": f"{type(e).__name__}: {e}"}
-    fields = {}
-    for line in p.stdout.splitlines():
-        k, _, v = line.partition("=")
-        if k:
-            fields[k.strip()] = v.strip()
-    return p.returncode, fields
+        alias = validate_ssh_target(alias)
+    except ValueError as exc:
+        return 1, {"error": str(exc)}
+    result = DeviceService.probe(alias, ssh_argv)
+    fields = dict(result.get("facts") or {})
+    if not result.get("ok"):
+        fields["error"] = str(result.get("error") or "SSH identity probe failed")
+    return (0 if result.get("ok") else 1), fields
 
 
 # What the bridge probe runs ON the device. Read-only, bounded, and it answers the two questions

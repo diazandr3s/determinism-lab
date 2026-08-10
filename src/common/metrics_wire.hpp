@@ -57,7 +57,7 @@ enum KnobBit : uint8_t {
 // one clock to the other also contains their offset and any rate error. PTP may discipline the
 // clocks continuously; the run sidecar records only bounded lock/offset evidence and that evidence
 // does not establish the exact receiver event semantics. The active metric contract is in
-// docs/architecture.md#measurement-data-flow.
+// AGENTS.md documents the measurement data flow.
 //
 // t1, tf and t2 share an anchored host clock, while t0->tm is same-FPGA-clock. That makes t1->t2
 // and t0->tm elapsed durations; same-clock arithmetic alone does not make the tf split semantically

@@ -50,14 +50,13 @@ import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
-import descriptor_catalog
-
 # Dashboard modules are intentionally executable directly from ``dashboard/server``. Do not
 # rely on another module's import side effect to make the repository package visible: tests,
 # support scripts, and field agents import this module independently.
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from labctl import catalog as descriptor_catalog  # noqa: E402
 from labctl.registry import RegistryFileLock
 from labctl.source_validation import (
     PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
@@ -197,7 +196,7 @@ SENSORS = {
     "imx274": {
         "label": "Sony IMX274",
         # MEASURED on the bench, not inferred for other sensors; the active user contract is in
-        # docs/benchmark-request.md#holoscan-sensor-bridge.
+        # See the benchmark skill's request contract, "Holoscan Sensor Bridge".
         #
         # The register pairs up: odd values are identical to the even below them, so brightness is
         # 2^floor(value/2). Only the values that DO something are offered; listing 3 next to 2

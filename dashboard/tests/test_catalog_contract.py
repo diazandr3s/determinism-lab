@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from pathlib import Path
 import re
@@ -14,8 +15,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "dashboard" / "server"))
-import descriptor_catalog  # noqa: E402
+from labctl import catalog as descriptor_catalog  # noqa: E402
 import platform_profile  # noqa: E402
+import server  # noqa: E402
 from labctl.request_schema import (  # noqa: E402
     application_contract,
     application_support_contract,
@@ -27,7 +29,6 @@ CATALOG_PATH = ROOT / "catalog" / "catalog.json"
 DEPENDENCY_LOCK = ROOT / "catalog" / "dependency-lock.json"
 INDEX = ROOT / "dashboard" / "web" / "index.html"
 CORE = ROOT / "dashboard" / "web" / "js" / "core.js"
-GENERATED = ROOT / "dashboard" / "web" / "js" / "catalog.generated.js"
 BENCHMARK_CONFIGS = ROOT / "configs" / "benchmark"
 
 
@@ -341,19 +342,42 @@ class CatalogContractTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 descriptor_catalog.validate_catalog(candidate)
 
-    def test_generated_snapshot_is_exact(self):
-        sys.path.insert(0, str(ROOT / "tools"))
-        import catalog_codegen  # pylint: disable=import-outside-toplevel
+    def test_page_uses_the_server_validated_catalog_without_a_generated_copy(self):
+        html = INDEX.read_text(encoding="utf-8")
+        self.assertIn("Object.freeze(__CATALOG_JSON__)", html)
+        self.assertFalse((ROOT / "dashboard/web/js/catalog.generated.js").exists())
 
-        self.assertIs(catalog_codegen.validate_catalog, descriptor_catalog.validate_catalog)
-        self.assertEqual(GENERATED.read_text(encoding="utf-8"), catalog_codegen.render())
+        class Response:
+            wfile = io.BytesIO()
+
+            def send_response(self, _status):
+                pass
+
+            def send_header(self, _name, _value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        response = Response()
+        server.Handler._serve_page(response)
+        served = response.wfile.getvalue().decode("utf-8")
+        self.assertNotIn("__CATALOG_JSON__", served)
+        match = re.search(
+            r"globalThis\.DETERMINISM_CATALOG = Object\.freeze\((.*?)\);", served,
+        )
+        self.assertIsNotNone(match)
+        injected = json.loads(match.group(1))
+        self.assertEqual(injected["catalog_id"], self.catalog["catalog_id"])
+        self.assertEqual(injected["applications"], self.catalog["applications"])
 
     def test_dashboard_has_no_network_runtime_asset(self):
         html = INDEX.read_text(encoding="utf-8")
         self.assertNotRegex(html, r"(?:src|href)=[\"']https?://")
         self.assertIn('href="vendor/uplot/uPlot.min.css"', html)
         scripts = re.findall(r'<script\s+src="([^"]+)"', html)
-        self.assertLess(scripts.index("js/catalog.generated.js"), scripts.index("js/core.js"))
+        self.assertNotIn("js/catalog.generated.js", scripts)
+        self.assertIn("js/core.js", scripts)
         for asset in ("uPlot.iife.min.js", "uPlot.min.css", "LICENSE.txt"):
             self.assertTrue((ROOT / "dashboard" / "web" / "vendor" / "uplot" / asset).is_file())
 

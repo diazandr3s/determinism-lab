@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate repository-owned Markdown links and stale references."""
+"""Validate the lean documentation set, links, commands, and stale rollout language."""
 
 from __future__ import annotations
 
@@ -33,19 +33,30 @@ STALE = {
         r"(?<!external/)operators/ucxx_send_receive/README\.md"
     ),
 }
-STALE_EXEMPT = {
-    pathlib.Path("CHANGELOG.md"),
+ALLOWED_ROOT_MARKDOWN = {
+    pathlib.Path("README.md"),
+    pathlib.Path("AGENTS.md"),
+    # Retained compliance documents are deliberately separate from product guidance.
+    pathlib.Path("CONTRIBUTING.md"),
+    pathlib.Path("NOTICE.md"),
+    pathlib.Path("SECURITY.md"),
+    pathlib.Path("THIRD_PARTY_NOTICES.md"),
 }
 
-REQUIRED_RELEASE_TEXT = {
-    pathlib.Path("AGENTS.md"): ("--approve-target-root-takeover",),
-    pathlib.Path("agent/skills/determinism-lab-onboard/SKILL.md"): (
+REQUIRED_AGENT_TEXT = {
+    pathlib.Path("AGENTS.md"): (".agents/skills/", "tools/sync_skills.py"),
+    pathlib.Path(".agents/skills/determinism-lab-onboard/SKILL.md"): (
         "--approve-target-root-takeover", "--source <source>",
     ),
-    pathlib.Path("agent/skills/determinism-lab-setup/SKILL.md"): (
+    pathlib.Path(".agents/skills/determinism-lab-setup/SKILL.md"): (
         "--approve-target-root-takeover",
     ),
 }
+
+ROLLOUT_LANGUAGE = re.compile(
+    r"\b(?:field[- ]ready|field[- ]readiness|field[- ]wide|field[- ]hand(?:out)?|"
+    r"limited[- ]pilot)\b", re.IGNORECASE,
+)
 
 
 def command_contract_errors(path: pathlib.Path, text: str) -> list[str]:
@@ -77,6 +88,16 @@ def markdown_files() -> list[pathlib.Path]:
             continue
         files.append(path)
     return sorted(files)
+
+
+def allowed_markdown(rel: pathlib.Path) -> bool:
+    if rel in ALLOWED_ROOT_MARKDOWN:
+        return True
+    if rel.parts[:2] == (".agents", "skills"):
+        return rel.name == "SKILL.md" or "references" in rel.parts
+    if rel.parts[:2] == (".claude", "skills"):
+        return len(rel.parts) == 4 and rel.name == "SKILL.md"
+    return False
 
 
 def destination(raw: str) -> str:
@@ -183,28 +204,31 @@ def main() -> int:
     anchor_cache: dict[pathlib.Path, set[str]] = {}
     for path in files:
         rel = path.relative_to(ROOT)
+        if not allowed_markdown(rel):
+            errors.append(f"{rel}: unexpected repository-owned Markdown")
         text = path.read_text(encoding="utf-8")
         without_fences = FENCE.sub("", text)
         for raw in (*INLINE.findall(without_fences), *REFERENCE.findall(without_fences)):
             error = local_link_error(path, raw, anchor_cache=anchor_cache)
             if error:
                 errors.append(f"{rel}: {error}")
-        if rel not in STALE_EXEMPT:
-            for label, pattern in STALE.items():
-                if pattern.search(without_fences):
-                    errors.append(f"{rel}: {label}: {pattern.pattern}")
+        for label, pattern in STALE.items():
+            if pattern.search(without_fences):
+                errors.append(f"{rel}: {label}: {pattern.pattern}")
+        if ROLLOUT_LANGUAGE.search(without_fences):
+            errors.append(f"{rel}: contains internal rollout language")
         for error in command_contract_errors(rel, text):
             errors.append(f"{rel}: {error}")
 
-    for rel, required in REQUIRED_RELEASE_TEXT.items():
+    for rel, required in REQUIRED_AGENT_TEXT.items():
         path = ROOT / rel
         if not path.is_file():
-            errors.append(f"{rel}: required release document is missing")
+            errors.append(f"{rel}: required agent document is missing")
             continue
         text = path.read_text(encoding="utf-8")
         for value in required:
             if value not in text:
-                errors.append(f"{rel}: missing required release text {value!r}")
+                errors.append(f"{rel}: missing required agent text {value!r}")
 
     for error in errors:
         print(error, file=sys.stderr)

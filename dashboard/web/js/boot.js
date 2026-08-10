@@ -410,7 +410,7 @@ function setAiModel(hostId, value) {
 // Where the slider starts for a given kernel. ROI Mean is flat across the whole SM range (0.45–0.52
 // ms from 16 to 141 SMs), so the host's default is genuinely free there and leaves the most for the
 // antagonist, which is what the demo is about. N-Body has a measured floor instead; see
-// docs/architecture.md#reviewed-platform-characteristics and platform_profile.py.
+// AGENTS.md's platform extension contract and platform_profile.py.
 function defaultSms(hostId, kernel) {
   const prof = profileOf(hostId);
   const geom = geomOf(hostId);

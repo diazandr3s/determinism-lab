@@ -1,6 +1,6 @@
 # V2 done properly: ordinary Holoscan apps (--role critical | ai | camviz | depthviz) with the
 # holohub UCXX operators carrying the frame between them. No AppDriver, so nothing force-disables
-# CUDA IPC -- see main.cpp's header and docs/architecture.md#target-boundary for why it matters.
+# CUDA IPC -- see main.cpp's header and AGENTS.md for why the target boundary matters.
 #
 # Built on EVERY host. The V4L2 front-end and the whole UCXX/inference/benchmark tail need no
 # hololink at all; only the HSB/RoCE front-end is conditional. Gating the whole app on RoCE would

@@ -27,7 +27,7 @@
 
 namespace determinism_lab {
 
-// Sidecar codes, mirrored in dashboard/server/metrics_wire.py SOURCE_NAMES / GPU_NAMES.
+// Sidecar codes, mirrored in labctl/metrics_wire.py SOURCE_NAMES / GPU_NAMES.
 enum : int64_t {
     kSourceUsb = 0,
     kSourceLinux = 1,

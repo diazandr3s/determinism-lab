@@ -35,12 +35,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
-import descriptor_catalog
-import metrics_wire
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from labctl import catalog as descriptor_catalog  # noqa: E402
+from labctl import metrics_wire  # noqa: E402
 from labctl.request_schema import (  # noqa: E402
     canonicalize_run_request,
     validate_benchmark_label,
@@ -2065,7 +2064,7 @@ class Bench:
             # the device ~0.10 ms on compute p50 and ~0.15 ms on p99 -- more than the 5 s host
             # probe, which barely touches those two. A benchmark point is precisely the run whose
             # numbers get quoted, so it is the one run that should not be streamed while it is
-            # being taken. See docs/architecture.md#measurement-data-flow.
+            # being taken. See AGENTS.md, "Measurement invariants".
             #
             # The app is already writing every record to disk. Nothing is lost but this host's
             # live chart, for the length of one point.
@@ -2807,7 +2806,7 @@ class Bench:
         return value
 
     def result_bundle(self, host_id=None):
-        """Return a provenance-complete, redacted ZIP for sharing between field teams."""
+        """Return a provenance-complete, redacted ZIP for sharing with colleagues."""
         rows, raw_payloads = self._bundle_snapshot(host_id)
         created_unix_s = int(time.time())
         files = {}
@@ -3081,7 +3080,7 @@ Engine provenance:
 
 Privacy:
   Structured address fields, IPv4 literals, and current registered aliases/addresses are
-  redacted. Review free-form labels and errors before sharing outside the intended field team.
+  redacted. Review free-form labels and errors before sharing with another person.
 
 Start with manifest.json, summary.csv, and runs/*/effective-sidecar.json. Canonical descriptor
 and dependency-lock snapshots are under catalog/. A host-specific modern export also includes a

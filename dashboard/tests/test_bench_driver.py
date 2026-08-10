@@ -358,7 +358,7 @@ import struct
 REC = B.__dict__.get("metrics_wire", None)
 import sys as _sys, pathlib as _pl
 _sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1] / "server"))
-from metrics_wire import RECORD as WIRE
+from labctl.metrics_wire import RECORD as WIRE
 
 quiet_events = []            # ("begin"|"end", host_id), in order
 def q_begin(hid): quiet_events.append(("begin", hid))

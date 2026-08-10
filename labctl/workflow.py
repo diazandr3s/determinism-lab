@@ -309,6 +309,7 @@ class LabWorkflow:
             # Key retained for report compatibility; supported means the release-tested range.
             "python_3_11": (3, 11) <= sys.version_info < (3, 15),
             "git": shutil.which("git") is not None,
+            "git_lfs": shutil.which("git-lfs") is not None,
             "ssh": shutil.which(self.ssh.options.executable) is not None,
             "dashboard": (self.repo / "dashboard/server/server.py").is_file(),
             "web_ui": (self.repo / "dashboard/web/index.html").is_file(),
@@ -336,12 +337,16 @@ class LabWorkflow:
             "catalog_error": catalog_error or None,
             "ok": all(checks.values()),
             "remediation": (
-                None
-                if checks["hololink_submodule"] and checks["hololink_revision"]
-                and checks["hololink_lfs"] and checks["platform_catalog"]
-                else ("git submodule update --init --recursive; then run `git lfs pull` in "
-                      "external/hololink and verify catalog/catalog.json plus "
-                      "catalog/dependency-lock.json")
+                "Install Git LFS through the controller's approved provisioning process"
+                if not checks["git_lfs"]
+                else (
+                    None
+                    if checks["hololink_submodule"] and checks["hololink_revision"]
+                    and checks["hololink_lfs"] and checks["platform_catalog"]
+                    else ("git submodule update --init --recursive; then run "
+                          "`git -C external/hololink lfs pull` and verify "
+                          "catalog/catalog.json plus catalog/dependency-lock.json")
+                )
             ),
         }
 

@@ -1128,6 +1128,46 @@ class WorkflowTests(unittest.TestCase):
             HostRegistry(pathlib.Path(registry_dir.name) / "registry.json"),
         )
 
+    def test_controller_doctor_owns_the_git_lfs_prerequisite(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            expected_revision = "a" * 40
+            (root / "catalog").mkdir(parents=True)
+            (root / "catalog/dependency-lock.json").write_text(json.dumps({
+                "container": {"source_revision": expected_revision},
+            }), encoding="utf-8")
+            for relative in (
+                "dashboard/server/server.py",
+                "dashboard/web/index.html",
+                "src/CMakeLists.txt",
+                "external/hololink/docker/build.sh",
+                "external/operators/ucxx_send_receive/CMakeLists.txt",
+            ):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n", encoding="utf-8")
+            workflow = LabWorkflow(
+                root,
+                FakeSSH(),
+                HostRegistry(root / "registry.json"),
+            )
+
+            def executable(name):
+                return None if name == "git-lfs" else f"/fixture/{name}"
+
+            revision = subprocess.CompletedProcess(
+                [], 0, stdout=expected_revision + "\n", stderr="",
+            )
+            with mock.patch("labctl.workflow.platform_descriptors", return_value=[]), \
+                    mock.patch("labctl.workflow.platform.platform", return_value="fixture"), \
+                    mock.patch("labctl.workflow.subprocess.run", return_value=revision), \
+                    mock.patch("labctl.workflow.shutil.which", side_effect=executable):
+                result = workflow.doctor_controller()
+
+            self.assertFalse(result["checks"]["git_lfs"])
+            self.assertFalse(result["ok"])
+            self.assertIn("Install Git LFS", result["remediation"])
+
     def test_probe_always_runs_hsb_before_usb_and_prefers_hsb(self):
         fake = FakeSSH(hsb=True, usb=True, image=True)
         result = self.workflow(fake).probe("device")

@@ -1351,8 +1351,8 @@ def main():
     else:
         wanted = registry_ids
     if not wanted:
-        print(f"[dashboard] no hosts in {platform_profile.REGISTRY_PATH}. "
-              f"Start it anyway and add one from Settings, or delete that file to re-seed.")
+        print("[dashboard] no devices are registered yet; onboard one with an agent "
+              "or add one from Settings")
     # One dashboard per controller user, across *all* registry paths. Quiet capture is coordinated
     # in-process; allowing a second dashboard with another registry to tail the same physical
     # target would silently perturb the first one's benchmark window.
@@ -1379,8 +1379,11 @@ def main():
             collector.ensure_watched(hid)
         threading.Thread(target=collector.watch_registry, args=(only,), daemon=True).start()
         named = ", ".join(f"{h}:{platform_profile.profiles()[h].name}" for h in wanted)
-        print(f"[dashboard] pulling {named or '(none)'} via ssh tail"
-              f"{'' if args.hosts is not None else ' (all hosts in the registry)'}")
+        if named:
+            print(f"[dashboard] pulling {named} via ssh tail"
+                  f"{'' if args.hosts is not None else ' (all hosts in the registry)'}")
+        else:
+            print("[dashboard] SSH monitoring is idle until a device is registered")
         print(f"[dashboard] open http://127.0.0.1:{args.http_port}")
         httpd.serve_forever()
     finally:

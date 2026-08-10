@@ -1,0 +1,4 @@
+interface:
+  display_name: "Teardown Determinism Lab Device"
+  short_description: "Remove lab-owned device resources and preserve results"
+  default_prompt: "Use $determinism-lab-teardown to safely tear down my registered device while preserving benchmark results."

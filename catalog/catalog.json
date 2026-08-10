@@ -12,7 +12,7 @@
       "roles": ["critical", "ai", "camera-viewer", "depth-viewer"],
       "source_ids": ["hsb", "v4l2", "synthetic"],
       "workload_ids": ["off", "roi", "nbody", "depth-anything-v3"],
-      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload"],
+      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_prep_gpu", "frame_preparation", "critical_compute", "ai_workload"],
       "required_capabilities": ["nvidia-gpu", "holoscan-sdk"],
       "smoke_scenarios": ["synthetic-baseline", "synthetic-ai-load"]
     },
@@ -25,7 +25,7 @@
       "roles": ["critical", "ai", "camviz", "depthviz"],
       "source_ids": ["hsb", "v4l2", "synthetic"],
       "workload_ids": ["off", "roi", "nbody", "depth-anything-v3"],
-      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation", "critical_compute", "ai_workload"],
+      "metric_ids": ["photon_to_memory", "sensor_readout", "critical_host_path", "frame_prep_gpu", "frame_preparation", "critical_compute", "ai_workload"],
       "required_capabilities": ["nvidia-gpu", "holoscan-sdk", "ucxx"],
       "smoke_scenarios": ["synthetic-baseline", "synthetic-ai-load"]
     },
@@ -167,7 +167,7 @@
         }
       },
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
-      "ui_group": "pipeline"
+      "ui_group": "primary"
     },
     {
       "id": "sensor_readout",
@@ -219,7 +219,7 @@
         }
       },
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
-      "ui_group": "pipeline"
+      "ui_group": "technical"
     },
     {
       "id": "critical_host_path",
@@ -245,7 +245,30 @@
       },
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
       "deadline_role": "host_path",
-      "ui_group": "pipeline"
+      "ui_group": "primary"
+    },
+    {
+      "id": "frame_prep_gpu",
+      "wire_id": 10,
+      "label": "Frame Prep",
+      "kind": "span",
+      "unit": "ns",
+      "clock_domain": "cuda-device",
+      "state_field": "frame_prep_gpu",
+      "ui_key": "g",
+      "ui_color": "#3fb950",
+      "ui_subtitle": "post-receiver dependency → completed frame preparation",
+      "chart_label": "frame preparation (ms)",
+      "observation_semantics": "frame_prep_gpu_ns is CUDA-event elapsed time from the repository post-receiver stream boundary through the final preparation dependency. It includes queueing, contention, and any stream-idle interval between the host enqueuing those two events; it is a completion span, not active-kernel duration. It performs no new synchronization and excludes the selected critical workload.",
+      "transport_qualification": {
+        "coe": {
+          "status": "experimental",
+          "interpretation": "transport-specific-receiver-boundary",
+          "reason": "The current CoE receiver stamps the start event after fused CSI conversion, while RoCE and sockets stamp before a separate conversion operator. Frame Prep is accurate within each run but is not comparable across those transports until the start boundary is unified."
+        }
+      },
+      "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
+      "ui_group": "primary"
     },
     {
       "id": "frame_preparation",
@@ -274,7 +297,7 @@
         }
       },
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
-      "ui_group": "pipeline"
+      "ui_group": "technical"
     },
     {
       "id": "critical_compute",
@@ -296,7 +319,7 @@
       },
       "diagnostic_only": true,
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
-      "ui_group": "pipeline"
+      "ui_group": "technical"
     },
     {
       "id": "ai_workload",
@@ -322,7 +345,7 @@
       "unavailable_reason": "The AI workload cannot be measured in this configuration.",
       "empty_reason": "No Depth Anything samples yet — enable an AI workload or wait for the first frames.",
       "aggregations": ["p50", "p90", "p99", "mean", "std", "min", "max", "abs_jitter"],
-      "ui_group": "pipeline"
+      "ui_group": "primary"
     },
     {
       "id": "example_source_to_sink",

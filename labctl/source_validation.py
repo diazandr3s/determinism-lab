@@ -13,11 +13,11 @@ from typing import Any, Mapping
 
 
 PHYSICAL_SOURCE_EVIDENCE_SCHEMA = "determinism-lab/physical-source-evidence/v1"
-PHYSICAL_SOURCE_POLICY = "physical-baseline-2topology-3x2000/v3"
-PHYSICAL_SOURCE_POLICY_VERSION = 3
+PHYSICAL_SOURCE_POLICY = "physical-baseline-2topology-3x2000/v4"
+PHYSICAL_SOURCE_POLICY_VERSION = 4
 # Shared by the benchmark qualifier and readiness loader so an evidence pointer created under an
 # older row/catalog interpretation cannot remain active merely because its JSON is intact.
-RESULT_QUALIFICATION_POLICY_VERSION = 6
+RESULT_QUALIFICATION_POLICY_VERSION = 7
 PHYSICAL_SOURCES = frozenset({"hsb", "v4l2"})
 LIFECYCLE_VALIDATION_SNAPSHOT_SCHEMA = (
     "determinism-lab/lifecycle-validation-snapshot/v1"

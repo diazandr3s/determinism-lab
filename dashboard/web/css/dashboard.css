@@ -370,6 +370,9 @@
   .bbar { flex: 1; height: 6px; min-width: 80px; border-radius: 999px; background: #21262d;
           overflow: hidden; }
   .bbar > i { display: block; height: 100%; background: var(--crit); transition: width .25s; }
+  .bbar.active { background: linear-gradient(90deg, #21262d 0 35%, #39404a 50%, #21262d 65%);
+                 background-size: 220% 100%; animation: benchwork 1.3s linear infinite; }
+  @keyframes benchwork { from { background-position: 100% 0; } to { background-position: -100% 0; } }
   /* Results. A wide table in a narrow pane is worse than a scrollable one -- the numbers must
      stay on one line each or they cannot be compared down a column. */
   .rtab { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
@@ -624,6 +627,8 @@
            background: #7d1a1a; color: #ffdede; font: 12px/1.5 ui-monospace, monospace;
            padding: 6px 10px; border-bottom: 1px solid #ff7b72; white-space: pre-wrap; }
   .buildstamp { font-size: 10px; color: #6e7681; margin-left: 10px; letter-spacing: .02em; }
+  .monitorpaused { margin-left: auto; color: #d29922; border: 1px solid #9e6a00;
+                   border-radius: 999px; padding: 2px 8px; font-size: 10px; font-weight: 700; }
   .mtabs { display: flex; gap: 6px; margin: 10px 0 6px; flex-wrap: wrap; }
   .mtab { background: #0d1117; border: 1px solid #21262d; color: var(--muted); cursor: pointer;
           padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 600;
@@ -637,6 +642,9 @@
   .ylock:hover { color: var(--text); }
   .mtab .mdot { width: 7px; height: 7px; border-radius: 50%;
                 background: var(--measure-color, currentColor); opacity: .55; }
+  .metricdetails { color: var(--muted); font-size: 11px; }
+  .metricdetails summary { cursor: pointer; padding: 5px 4px; }
+  .metricdetailtabs { display: inline-flex; gap: 6px; flex-wrap: wrap; margin-left: 6px; }
   .mtab.dim .mdot { background: #6e7681; }
   /* Only the selected measurement is rendered. */
   .mrow { display: none; }

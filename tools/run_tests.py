@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -15,7 +17,18 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 def run(label: str, command: list[str]) -> bool:
     print(f"\n== {label} ==", flush=True)
-    result = subprocess.run(command, cwd=ROOT, check=False)
+    env = os.environ.copy()
+    cache = None
+    if label == "compile Python":
+        # Canonical skills can be mounted read-only by agent runtimes. Syntax-check them without
+        # trying to create __pycache__ beside their source.
+        cache = tempfile.TemporaryDirectory(prefix="determinism-lab-pycache-")
+        env["PYTHONPYCACHEPREFIX"] = cache.name
+    try:
+        result = subprocess.run(command, cwd=ROOT, check=False, env=env)
+    finally:
+        if cache is not None:
+            cache.cleanup()
     if result.returncode:
         print(f"FAILED ({result.returncode}): {label}", file=sys.stderr)
         return False

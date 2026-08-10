@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "dashboard" / "server"))
 import clock_ratio  # noqa: E402
 import bundle_tail_report  # noqa: E402
 from labctl import metrics_wire  # noqa: E402
+from labctl.source_validation import RESULT_QUALIFICATION_POLICY_VERSION  # noqa: E402
 import probe_latency  # noqa: E402
 import run_artifact  # noqa: E402
 import span_report  # noqa: E402
@@ -81,7 +82,8 @@ def records(source: str, count: int = 6, *, roi_change_at: int | None = None) ->
             tm = t0 + 200_000
         roi = 150.0 if roi_change_at is not None and frame >= roi_change_at else 100.0
         aux = struct.unpack("<I", struct.pack("<f", roi))[0]
-        output.append((frame, t0, t1, t1 + 100_000, t1 + 300_000, 0, aux, tm))
+        output.append((frame, t0, t1, t1 + 100_000, t1 + 300_000, 0, aux, tm,
+                       80_000))
     return output
 
 
@@ -199,8 +201,8 @@ class ArtifactToolsTest(unittest.TestCase):
 
     def test_bundle_tail_report_verifies_v2_and_recomputes_raw_p999(self):
         root = "determinism-lab-result-bundle-test"
-        raw_name = "raw/test-critical-wire-v3.bin"
-        ai_name = "raw/test-ai-wire-v3.bin"
+        raw_name = f"raw/test-critical-wire-v{metrics_wire.VERSION}.bin"
+        ai_name = f"raw/test-ai-wire-v{metrics_wire.VERSION}.bin"
         values = records("sim", 10_000)
         for index in range(len(values) - 11, len(values)):
             values[index] = (
@@ -208,7 +210,7 @@ class ArtifactToolsTest(unittest.TestCase):
             )
         raw = b"".join(metrics_wire.RECORD.pack(*record) for record in values)
         ai_values = [
-            (index, 0, 0, 0, 0, 100_000_000 if index == 0 else 1_000_000, 0, 0)
+            (index, 0, 0, 0, 0, 100_000_000 if index == 0 else 1_000_000, 0, 0, 0)
             for index in range(10_001)
         ]
         ai_raw = b"".join(metrics_wire.RECORD.pack(*record) for record in ai_values)
@@ -265,10 +267,34 @@ class ArtifactToolsTest(unittest.TestCase):
         self.assertEqual(critical["over_two_deadlines"], 0)
         self.assertEqual(report["rows"][0]["ai_accepted_work"]["max_ms"], 1.0)
 
+        # A shared historical v3 bundle remains analyzable with its declared 64-byte stride.
+        v3_raw_name = "raw/test-critical-wire-v3.bin"
+        v3_ai_name = "raw/test-ai-wire-v3.bin"
+        files[v3_raw_name] = b"".join(
+            metrics_wire.RECORD_V3.pack(*record[:8]) for record in values
+        )
+        files[v3_ai_name] = b"".join(
+            metrics_wire.RECORD_V3.pack(*record[:8]) for record in ai_values
+        )
+        files.pop(raw_name)
+        files.pop(ai_name)
+        row["raw_files"] = [v3_raw_name, v3_ai_name]
+        files["summary.json"] = (json.dumps([row]) + "\n").encode()
+        write_bundle()
+        v3_report = bundle_tail_report.analyze_bundle(bundle)
+        self.assertEqual(v3_report["rows"][0]["critical_host_path"]["n"], 10_000)
+        self.assertEqual(v3_report["rows"][0]["ai_accepted_work"]["max_ms"], 1.0)
+
+        files[raw_name] = raw
+        files[ai_name] = ai_raw
+        files.pop(v3_raw_name)
+        files.pop(v3_ai_name)
+        row["raw_files"] = [raw_name, ai_name]
+
         # A modern bundle cannot relabel one row as an old policy to skip required GDM evidence.
         manifest.update({
             "schema": "determinism-lab/result-bundle/v3",
-            "qualification_policy_version": 6,
+            "qualification_policy_version": RESULT_QUALIFICATION_POLICY_VERSION,
             "current_readiness_snapshots": [],
             "physical_source_evidence": [],
             "readiness_evidence_bindings": [],
@@ -308,7 +334,7 @@ class ArtifactToolsTest(unittest.TestCase):
         row["qualification_reasons"] = []
 
         row.update({
-            "qualification_policy_version": 6,
+            "qualification_policy_version": RESULT_QUALIFICATION_POLICY_VERSION,
             "graphics_expected": False,
             "graphics_attestation": {
                 "schema": "determinism-lab/graphics-attestation/v2",

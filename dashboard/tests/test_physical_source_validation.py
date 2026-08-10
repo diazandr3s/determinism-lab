@@ -103,7 +103,8 @@ def add_rows(lab, experiment, topology, readiness, *, graphics_enabled=True, sou
             t0 = anchor if source == "hsb" else 0
             tm = t0 + 15_000_000 if source == "hsb" else 0
             t1 = anchor + 16_000_000 if source == "hsb" else anchor
-            records.append((frame, t0, t1, t1 + 400_000, t1 + 900_000, 0, 0, tm))
+            records.append((frame, t0, t1, t1 + 400_000, t1 + 900_000, 0, 0, tm,
+                            350_000))
         cap = bench.Capture(
             run_id, experiment["samples"],
             budget_ms=16.67 if source == "hsb" else 33.33,

@@ -20,6 +20,9 @@
 #include <cstdint>
 
 #include <holoscan/holoscan.hpp>
+#include <holoscan/core/resources/gxf/cuda_stream_pool.hpp>
+
+#include "operators/frame_prep_timing/frame_prep_timing.hpp"
 
 namespace determinism_lab {
 
@@ -32,6 +35,10 @@ public:
     void setup(holoscan::OperatorSpec& spec) override;
     void compute(holoscan::InputContext& op_input, holoscan::OutputContext& op_output,
         holoscan::ExecutionContext& context) override;
+
+private:
+    holoscan::Parameter<std::shared_ptr<FramePrepTimingPool>> timing_;
+    holoscan::Parameter<std::shared_ptr<holoscan::CudaStreamPool>> cuda_stream_pool_;
 };
 
 } // namespace determinism_lab

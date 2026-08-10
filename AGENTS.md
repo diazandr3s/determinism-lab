@@ -17,6 +17,7 @@ discovery adapters and must contain no independent procedure.
 - Synthetic verification: `determinism-lab-smoke-test`.
 - Benchmark, physical-source validation, or export: `determinism-lab-benchmark`.
 - Another Holoscan application or new measurement points: `determinism-lab-instrument-app`.
+- Device cleanup or uninstall: `determinism-lab-teardown`.
 - Diagnosis: `determinism-lab-troubleshoot`.
 
 Users do not need to name a skill. Route plain-language prompts yourself and complete multi-stage
@@ -61,6 +62,10 @@ requests in the order above, preserving each preview and approval boundary.
   identity, missing AI evidence, or failed graphics attestation must remain visible and must not be
   promoted manually.
 - Export verified result bundles rather than screenshots or loose CSV files.
+- `frame_prep_gpu_ns` is the standard app's completed Frame Prep metric: CUDA events bracket the
+  post-receiver dependency through the final preparation dependency without adding a sync. The
+  older `tf` host handoff split remains diagnostic only. Missing event correlation invalidates
+  Frame Prep rather than being estimated from host timestamps.
 
 ## Architecture and extension points
 

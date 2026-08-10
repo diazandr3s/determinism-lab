@@ -195,6 +195,9 @@ public:
         cap_cfg.stream = crit_stream;
         cap_cfg.condition = condition;
         cap_cfg.pool_blocks = kPoolBlocks;
+        auto frame_prep_timing =
+            make_resource<determinism_lab::FramePrepTimingPool>("frame_prep_timing");
+        cap_cfg.frame_prep_timing = frame_prep_timing;
         auto capture = determinism_lab::make_capture_source(cap_cfg);
         const auto capture_graph = capture->compose(*this);
         // The sidecar's `source` was already settled in main() by asking this same factory the
@@ -214,7 +217,7 @@ public:
         auto instrumentation_operator = make_operator<determinism_lab::InstrumentationOp>(
             "instrumentation", Arg("record_capacity", record_capacity),
             Arg("print_every", int64_t { 60 }), Arg("metrics_file", metrics_.metrics_file),
-            Arg("result_sync", metrics_.result_sync));
+            Arg("result_sync", metrics_.result_sync), Arg("timing", frame_prep_timing));
 
         // FRAME PREPARATION stays on the measured t1->t2 host path. PrepStampOp marks the host
         // handoff after asynchronous work is enqueued; it does not prove demosaic completion.
@@ -251,7 +254,8 @@ public:
         // ROI kernel; N-Body at 128k takes ~10 ms per frame, so buffers pile up and the pool
         // runs dry with "Too many chunks allocated, memory of size 66355200 not available" --
         // every frame, which looked like N-Body simply refusing to start.
-        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
+        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp",
+            Arg("timing", frame_prep_timing), crit_stream);
 
         // Ingest is already wired internally; the app only has to say where the measured spine
         // begins. Everything from here down -- PrepStampOp (tf), the critical kernel,

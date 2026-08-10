@@ -11,6 +11,11 @@ void PrepStampOp::setup(holoscan::OperatorSpec& spec)
     // Pass the frame through untouched; we only annotate metadata.
     spec.input<holoscan::gxf::Entity>("input");
     spec.output<holoscan::gxf::Entity>("output");
+    spec.param(timing_, "timing", "Frame preparation timing",
+        "Shared CUDA-event timing pool");
+    spec.param(cuda_stream_pool_, "cuda_stream_pool", "CudaStreamPool",
+        "Optional CUDA stream pool used when the input does not already carry a stream",
+        std::shared_ptr<holoscan::CudaStreamPool>(nullptr));
 }
 
 void PrepStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputContext& op_output,
@@ -43,6 +48,14 @@ void PrepStampOp::compute(holoscan::InputContext& op_input, holoscan::OutputCont
     }
     meta->set(kPreparedMonotonicMetadata, prepared_ns);
 
+    const int64_t frame_number = meta->get<int64_t>("frame_number", -1);
+    const cudaStream_t stream = op_input.receive_cuda_stream("input");
+    const bool timing_valid = meta->get<bool>("frame_prep_timing_started", false) &&
+        frame_number >= 0 && timing_.has_value() && timing_.get() &&
+        timing_.get()->end(static_cast<uint64_t>(frame_number), stream);
+    meta->set("frame_prep_timing_completed", timing_valid);
+
+    op_output.set_cuda_stream(stream, "output");
     op_output.emit(maybe_message.value(), "output");
 }
 

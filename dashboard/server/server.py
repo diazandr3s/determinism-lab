@@ -94,7 +94,9 @@ def _device_operation_lease(host_ids):
         keys.append("device-uuid:" + profile.device_uuid)
         if profile.target_fingerprint_sha256:
             keys.append("target-fingerprint:" + profile.target_fingerprint_sha256)
-    with DeviceOperationLease(platform_profile.REGISTRY_PATH, keys):
+    with DeviceOperationLease(
+            platform_profile.REGISTRY_PATH, keys,
+            owner_token=collector._dashboard_lease_owner()):
         current = platform_profile.profiles()
         for host_id, prior in expected.items():
             if (host_id not in current
@@ -102,6 +104,54 @@ def _device_operation_lease(host_ids):
                 raise ValidationError(
                     f"host {host_id} changed physical identity while waiting for its lease")
         yield expected
+
+
+@contextlib.contextmanager
+def _benchmark_state_lease(host_ids):
+    """Serialize durable queue/result edits without reserving the measured hardware.
+
+    Live collectors legitimately reserve a target for short SSH reads. Queue metadata lives on
+    the controller, so making those edits take the physical-device lease caused this dashboard to
+    reject its own Delete/Edit requests. Benchmark runs take both lease domains; ordinary probes
+    take only the device domain.
+    """
+    profiles = platform_profile.profiles()
+    expected = {host_id: profiles[host_id] for host_id in host_ids if host_id in profiles}
+    if len(expected) != len(set(host_ids)):
+        raise ValidationError("one or more benchmark hosts are no longer registered")
+    keys = ["benchmark-state:" + profile.device_uuid for profile in expected.values()]
+    with DeviceOperationLease(
+            platform_profile.REGISTRY_PATH, keys,
+            owner_token=collector._dashboard_lease_owner()):
+        current = platform_profile.profiles()
+        for host_id, prior in expected.items():
+            if host_id not in current or current[host_id].device_uuid != prior.device_uuid:
+                raise ValidationError(
+                    f"host {host_id} changed physical identity while waiting for benchmark state")
+        yield expected
+
+
+@contextlib.contextmanager
+def _host_maintenance(host_id):
+    """Pause this dashboard's workers before one manual target mutation.
+
+    The shared dashboard lease owner is intentionally re-entrant across worker threads, so the
+    advisory lease alone cannot exclude an in-process probe. Quiet acknowledgement is the missing
+    in-process half of that contract.
+    """
+    quiet_started = False
+    try:
+        quiet_started = collector.quiet_begin(host_id, require_reader_ack=False)
+        if not quiet_started:
+            raise ValidationError(
+                "live monitoring did not pause in time; no device action was performed")
+        with _device_operation_lease([host_id]) as profiles:
+            yield profiles
+    finally:
+        # quiet_begin leaves the host marked quiet on timeout so new activity cannot race cleanup.
+        # Always release that marker before returning an error to the browser.
+        if quiet_started or collector.is_quiet(host_id):
+            collector.quiet_end(host_id)
 
 
 def _alias_operation_lease(entries, alias):
@@ -456,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
             if host_id not in HOSTS:
                 return self._control(host_id, action, body)
             try:
-                with _device_operation_lease([host_id]):
+                with _host_maintenance(host_id):
                     return self._control(host_id, action, body)
             except ValidationError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 409)
@@ -891,7 +941,7 @@ class Handler(BaseHTTPRequestHandler):
             BENCH.stop()
             return self._json({"ok": True})
         if action == "clear_results_all":
-            with _device_operation_lease(sorted(HOSTS)):
+            with _benchmark_state_lease(sorted(HOSTS)):
                 platform_profile.invalidate_physical_result_evidence(
                     sorted(HOSTS),
                     "benchmark results and retained raw evidence were cleared",
@@ -961,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
                             "requested GDM expectation does not match the current verified state"
                         ),
                     }, 409)
-                with _device_operation_lease([host_id]):
+                with _benchmark_state_lease([host_id]):
                     exp = BENCH.register(host_id, config, label,
                                          repeats, samples, graphics_expected)
             except (TypeError, ValueError) as exc:
@@ -976,7 +1026,7 @@ class Handler(BaseHTTPRequestHandler):
                            if body.get("samples") is not None else None)
                 label = (validate_benchmark_label(body["label"])
                          if body.get("label") is not None else None)
-                with _device_operation_lease([host_id]):
+                with _benchmark_state_lease([host_id]):
                     ok, err = BENCH.update(host_id, exp_id, label=label,
                                            repeats=repeats, samples=samples)
             except (TypeError, ValueError) as exc:
@@ -984,17 +1034,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "unregister":
             try:
-                with _device_operation_lease([host_id]):
+                with _benchmark_state_lease([host_id]):
                     BENCH.unregister(host_id, int(body.get("id", 0)))
             except (TypeError, ValueError):
                 return self._json({"ok": False, "error": "id must be an integer"}, 400)
             return self._json({"ok": True})
         if action == "clear_queue":
-            with _device_operation_lease([host_id]):
+            with _benchmark_state_lease([host_id]):
                 BENCH.clear_queue(host_id)
             return self._json({"ok": True})
         if action == "clear_results":
-            with _device_operation_lease([host_id]):
+            with _benchmark_state_lease([host_id]):
                 platform_profile.invalidate_physical_result_evidence(
                     [host_id],
                     "benchmark results and retained raw evidence were cleared",
@@ -1016,7 +1066,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False, "error": "source must be hsb or v4l2",
                 }, 400)
             try:
-                with _device_operation_lease([host_id]) as leased:
+                with _benchmark_state_lease([host_id]) as leased:
                     profile = platform_profile.profiles().get(host_id)
                     if profile is None or profile.device_uuid != leased[host_id].device_uuid:
                         raise ValidationError(

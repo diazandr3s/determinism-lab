@@ -71,10 +71,9 @@ const body = els["experiments-body"];
 const R = ctx.renderExperiments;
 assert(typeof R === "function", "renderExperiments not defined");
 const measureLabels = vm.runInContext(`BENCHMARK_MEASURES.map(metric => metric.label)`, ctx);
-assert.deepStrictEqual(Array.from(measureLabels), ["Source Timestamp → Memory", "Sensor Readout",
-                                                   "Critical Host Path",
-                                                   "Receiver → Prep Enqueue",
-                                                   "Prep Enqueue → Result", "AI Accepted Work"]);
+assert.deepStrictEqual(Array.from(measureLabels), ["Source Timestamp → Memory",
+                                                   "Critical Host Path", "Frame Prep",
+                                                   "AI Accepted Work"]);
 assert(ctx.readinessView({readiness: {status: "ready"}}).label === "operationally ready",
        "setup readiness must not imply scientific qualification");
 const exercised = ctx.readinessView({readiness: {
@@ -104,8 +103,8 @@ const h0 = body.innerHTML;
 // appears in button labels and tooltips.
 assert((h0.match(/<table class="res/g) || []).length === 2,
        "both tables must be drawn once a point is registered: " + h0.slice(-500));
-assert((h0.match(/class="na">n\/a/g) || []).length >= 18,
-       "3 repeats x 6 descriptor-backed span columns of n/a: " + h0.slice(-600));
+assert((h0.match(/class="na">n\/a/g) || []).length >= 12,
+       "3 repeats x 4 primary span columns of n/a: " + h0.slice(-600));
 assert(/>1\/3</.test(h0) && />2\/3</.test(h0) && />3\/3</.test(h0),
        "one row per outstanding repeat: " + h0.slice(-600));
 assert(/data-exp="1:5"/.test(h0), "result rows carry the link key for the hover highlight");
@@ -201,11 +200,15 @@ const res = {
   metric_qualifications: {
     photon_to_memory: {status: "unavailable", reasons: ["no source timestamp"]},
     sensor_readout: {status: "unavailable", reasons: ["not an HSB source"]},
+    critical_host_path: {status: "comparison-grade", reasons: []},
+    frame_prep_gpu: {status: "comparison-grade", reasons: []},
     frame_preparation: {status: "comparison-grade", reasons: []},
     critical_compute: {status: "comparison-grade", reasons: []},
     ai_workload: {status: "comparison-grade", reasons: []},
   },
-  spans: {compute: {n: 2000, p50: 1.23, p99: 2.34, std: 0.11, max: 9.9},
+  spans: {host_path: {n: 2000, p50: 1.73, p99: 2.90, std: 0.12, max: 10.2},
+          frame_prep_gpu: {n: 2000, p50: 0.42, p99: 0.80, std: 0.04, max: 2.8},
+          compute: {n: 2000, p50: 1.23, p99: 2.34, std: 0.11, max: 9.9},
           prep: {n: 2000, p50: 0.5, p99: 0.9, std: 0.05, max: 3.0},
           ai: {n: 2000, p50: 12.0, p99: 14.0, std: 0.4, max: 20.0}},
 };
@@ -217,7 +220,8 @@ const snap3 = {
 };
 R(snap3);
 h = body.innerHTML;
-assert(/1\.23/.test(h), "p50 of compute not shown by default");
+assert(/1\.73/.test(h) && /0\.42/.test(h),
+       "primary host-path and CUDA Frame Prep p50 values are not shown by default");
 assert(/n\/a/.test(h), "transport should render n/a when the span is absent");
 assert(/class="explink rrun"/.test(h),
        "the point being measured must still appear before it finishes");
@@ -231,11 +235,12 @@ assert(/AI DROP/.test(h) && /7 AI inputs were intentionally rejected/.test(h),
        "AI admission loss must be a visible row flag with its exact counter delta");
 assert(/AI admission: 7 dropped of 2007 inputs/.test(h),
        "AI admission denominator is missing from the result tooltip");
-assert(/Source Timestamp → Memory/.test(h) && /Sensor Readout/.test(h),
-       "results headers must come from all catalog span descriptors");
-assert(/EXPERIMENTAL/.test(h), "overall result qualification must be visible");
-assert(/GDM INACTIVE · VERIFIED/.test(h) && /capture: 2 → 3/.test(h),
-       "result rows must expose observed GDM state and capture attestation");
+assert(/Source Timestamp → Memory/.test(h) && /Frame Prep/.test(h) &&
+       !/Sensor Readout/.test(h),
+       "results must show the four primary metrics and hide technical breakdowns");
+assert(/Diagnostic only/.test(h), "plain-language result qualification must be visible");
+assert(!/GDM INACTIVE · VERIFIED/.test(h),
+       "verified desktop state must remain provenance instead of row status noise");
 assert(!/regedit"[^>]*>/.test(h.split("</table>")[0].replace(/disabled/g, "")) ||
        /disabled/.test(h.split("</table>")[0]),
        "editing must be disabled while a run is active");
@@ -244,7 +249,7 @@ console.log("ok  a measured row, a live row, and editing locked during a run");
 ctx.setExpStat("p99");
 R(snap3);
 h = body.innerHTML;
-assert(/2\.34/.test(h) && !/1\.23/.test(h), "statistic selector did not switch to p99");
+assert(/2\.90/.test(h) && !/1\.73/.test(h), "statistic selector did not switch to p99");
 assert(/p99 ms/.test(h), "unit row did not follow the selector");
 console.log("ok  statistic selector switches every column");
 
@@ -261,11 +266,12 @@ const hsbRes = Object.assign({}, res, {
 });
 R({1: {bench: {queue: [q(11, "baseline", 1)], results: [hsbRes], run: null}}});
 h = body.innerHTML;
-assert(/mq-experimental/.test(h) && />EXP</.test(h),
-       "HSB source observation needs a per-metric experimental marker: " + h.slice(-900));
+assert(/mq-experimental/.test(h) && !/>EXP</.test(h),
+       "HSB source observation needs unobtrusive per-metric diagnostic styling: " +
+       h.slice(-900));
 assert(/PTP evidence does not promote/.test(h), "metric reason must be available on hover");
-assert(/16\.10/.test(h), "Sensor Readout must be a first-class results column");
-console.log("ok  metric-level qualification and HSB Sensor Readout are visible");
+assert(!/16\.10/.test(h), "technical Sensor Readout must not crowd the primary result table");
+console.log("ok  metric qualification is visible while technical spans stay out of the table");
 
 // --- 4. a result whose experiment was unregistered still shows -----------------------------------
 R({1: {bench: {queue: [], results: [res], run: null}}});
@@ -443,11 +449,13 @@ function controlsForGdm(state, multiGpu) {
 }
 
 const activeGdm = controlsForGdm(true, true);
-assert(/GDM desktop/.test(activeGdm) && /gdmstate active">active</.test(activeGdm),
-       "active GDM must be named as a service state: " + activeGdm.slice(0, 1200));
-assert(/aria-label="GDM desktop active"/.test(activeGdm), "active switch lacks its exact state");
-assert(/systemctl is-active gdm/.test(activeGdm) && /does not prove/.test(activeGdm),
-       "the GDM tooltip must limit what the probe establishes");
+assert(/Desktop graphics/.test(activeGdm) &&
+       /gdmstate active">Desktop graphics: active</.test(activeGdm),
+       "active desktop graphics state must be visible: " + activeGdm.slice(0, 1200));
+assert(/aria-label="Desktop graphics active"/.test(activeGdm),
+       "active switch lacks its exact state");
+assert(/desktop graphics service \(GDM\)/i.test(activeGdm) && /does not prove/.test(activeGdm),
+       "the desktop graphics tooltip must limit what the service state establishes");
 assert(!/70\s*(?:ms|%)|3\.15\s*ms|zero spikes/i.test(activeGdm),
        "historical measurements must not be presented as a general GDM fact");
 assert(/Desktop GPU Isolation: N\/A/.test(activeGdm) &&
@@ -456,22 +464,22 @@ assert(/Desktop GPU Isolation: N\/A/.test(activeGdm) &&
        "multi-GPU inventory must not claim desktop isolation");
 
 const inactiveGdm = controlsForGdm(false, false);
-assert(/gdmstate inactive">inactive</.test(inactiveGdm) &&
-       /aria-label="GDM desktop inactive"/.test(inactiveGdm),
-       "inactive GDM must be explicit");
+assert(/gdmstate inactive">Desktop graphics: inactive</.test(inactiveGdm) &&
+       /aria-label="Desktop graphics inactive"/.test(inactiveGdm),
+       "inactive desktop graphics must be explicit");
 assert(/recorded GDM desktop service state is inactive/i.test(inactiveGdm) &&
        !/there is no display server/i.test(inactiveGdm),
        "inactive service state must not claim universal display-server absence");
 
 const unknownGdm = controlsForGdm(null, true);
-assert(/gdmstate unknown">unknown</.test(unknownGdm) &&
-       /aria-label="GDM desktop unknown"/.test(unknownGdm),
-       "unknown GDM must remain distinct from active and inactive");
+assert(/gdmstate unknown">Desktop graphics: unknown</.test(unknownGdm) &&
+       /aria-label="Desktop graphics unknown"/.test(unknownGdm),
+       "unknown desktop graphics must remain distinct from active and inactive");
 assert(!/class="swi tip on/.test(unknownGdm), "unknown GDM must not paint the switch active");
 assert(/class="swi tip\s+unknown"/.test(unknownGdm) &&
        !/class="swi tip\s+unknown" disabled/.test(unknownGdm) &&
-       /explicit Start GDM request/.test(unknownGdm),
-       "reachable unknown GDM must offer an explicit verified recovery start");
+       /Starts or stops/.test(unknownGdm),
+       "reachable unknown desktop state must offer an explicit control action");
 
 const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
   {index: 0, name: "Thor iGPU", util: 1}, {index: 1, name: "RTX dGPU", util: 2}
@@ -547,7 +555,7 @@ assert(/artifactstatus experimental[^>]*>EXPERIMENTAL</.test(observerControls) &
        /observe-only ceiling/.test(observerControls),
        "the observer must expose run/source/sample/outcome/qualification evidence: " +
        observerControls);
-assert(!/GDM desktop|Critical Workload|AI Workload|CUDA Green Context|Source Configuration/.test(
+assert(!/Desktop graphics|Critical Workload|AI Workload|CUDA Green Context|Source Configuration/.test(
          observerControls),
        "reference source, graphics, workload and knob controls must not leak into observer mode");
 assert(els["flow-91"].hidden === true && els["flow-91"].innerHTML === "",
@@ -576,7 +584,7 @@ assert(vm.runInContext(`ui[91].desired.application_id`, ctx) === "critical-path"
 assert(/onclick="apply\(91\)"/.test(els["actions-91"].innerHTML) &&
        !/Observe only/.test(els["actions-91"].innerHTML),
        "launch controls must return as soon as a launchable app is selected");
-assert(/GDM desktop/.test(els["controls-91"].innerHTML) &&
+assert(/Desktop graphics/.test(els["controls-91"].innerHTML) &&
        /Critical Workload/.test(els["controls-91"].innerHTML) &&
        els["flow-91"].hidden === false && /<svg/.test(els["flow-91"].innerHTML) &&
        els["logsec-91"].hidden === false,
@@ -643,7 +651,7 @@ assert(Object.values(ctx.measureAvailability(vm.runInContext(`last[91]`, ctx)))
 // repaint must not snap the colleague back into the observer pane.
 ctx.setApplication(91, "critical-path");
 ctx.refresh(91);
-assert(/GDM desktop/.test(els["controls-91"].innerHTML) &&
+assert(/Desktop graphics/.test(els["controls-91"].innerHTML) &&
        /onclick="apply\(91\)"/.test(els["actions-91"].innerHTML),
        "a launchable selection must remain restored after another tick of the same invalid artifact");
 console.log("ok  rejected host-span artifacts are explicit, escaped and recoverable");
@@ -1007,7 +1015,8 @@ const again = (rep, p50) => ({
   at: "2026-08-03 10:00:00", samples_target: 2000, short: false, aborted: null,
   clocks: {locked: true}, gaps: 0, deadline_miss_pct: 0, budget_ms: 16.67,
   config: {kernel: "roi"},
-  spans: {compute: {n: 2000, p50, p99: p50 + 1, std: 0.1, max: p50 + 2, min: p50 - 0.1}},
+  spans: {host_path: {n: 2000, p50, p99: p50 + 1, std: 0.1,
+                      max: p50 + 2, min: p50 - 0.1}},
 });
 ctx.setExpStat("p50");   // an earlier block leaves the selector on p99
 R({1: {bench: {queue: [], results: [again(1, 1.0), again(2, 1.1)], run: null}}});
@@ -1114,9 +1123,8 @@ const benchmarkMetricIds = vm.runInContext(`BENCHMARK_MEASURES.map(metric => met
 assert(liveMetricIds.includes("example_source_to_sink"),
        "the canonical custom metric must be part of the live descriptor set");
 assert.deepStrictEqual(Array.from(benchmarkMetricIds), [
-  "photon_to_memory", "sensor_readout", "critical_host_path", "frame_preparation",
-  "critical_compute", "ai_workload",
-], "the reference result table must retain exactly its six metrics");
+  "photon_to_memory", "critical_host_path", "frame_prep_gpu", "ai_workload",
+], "the reference result table must retain exactly its four primary metrics");
 
 // Prior focused tests used intentionally lightweight pane stubs. Start this integration scenario
 // with four complete panes so setMeasure/setActive exercise their real cross-pane loops.
@@ -1173,10 +1181,10 @@ assert((customTabs.match(/<button class="mtab/g) || []).length === 1 &&
        /class="mtab on"[^>]*onclick="setMeasure\(92,'ex'\)"/.test(customTabs) &&
        /Example Source → Sink/.test(customTabs) && !/Critical Host Path/.test(customTabs),
        "custom panes must default to and render only their first declared metric: " + customTabs);
-assert((referenceTabs.match(/<button class="mtab/g) || []).length === 6 &&
+assert((referenceTabs.match(/<button class="mtab/g) || []).length === 7 &&
        /class="mtab on"[^>]*onclick="setMeasure\(94,'h'\)"/.test(referenceTabs) &&
        /Critical Host Path/.test(referenceTabs) && !/Example Source → Sink/.test(referenceTabs),
-       "reference panes must default to Critical Host Path and retain six declared tabs: " +
+       "reference panes must default to Critical Host Path and retain seven declared tabs: " +
        referenceTabs);
 assert(/class="mtab dim"[^>]*onclick="setMeasure\(94,'t'\)"/.test(referenceTabs),
        "a declared but source-unavailable metric must stay visible and dimmed: " + referenceTabs);

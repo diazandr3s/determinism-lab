@@ -79,6 +79,23 @@ async function downloadExport(fmt, hostId = null) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 0);
+  return {filename, blob};
+}
+
+async function exportResults(fmt, hostId = null) {
+  try {
+    const result = await downloadExport(fmt, hostId);
+    let detail = result.filename;
+    if (fmt === "zip" && globalThis.crypto && crypto.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", await result.blob.arrayBuffer());
+      const sha256 = Array.from(new Uint8Array(digest), byte =>
+        byte.toString(16).padStart(2, "0")).join("");
+      detail += ` · SHA-256 ${sha256}`;
+    }
+    toast("Results exported", detail);
+  } catch (err) {
+    toast("Export failed", err.message || String(err));
+  }
 }
 // Host names come from the REGISTRY now (editable, per deployment), not from a table here. This
 // was `{1: "IGX Thor T7000", ...}` -- device families masquerading as names, which is why the tab
@@ -444,7 +461,8 @@ function geomOf(hostId) { const p = profileOf(hostId); return (p && p.greenctx) 
 // conflating them is what made every tab report "No samples yet" while the server was sending
 // full statistics: the lookup was stats_c / stats_p / stats_t / stats_a, none of which exist.
 const MEASURES = catalogItems("metrics")
-  .filter(m => m.kind === "span" && m.ui_group === "pipeline" && m.ui_key && m.state_field)
+  .filter(m => m.kind === "span" && ["primary", "technical", "pipeline"].includes(m.ui_group) &&
+               m.ui_key && m.state_field)
   .map(m => ({
     key: m.ui_key, field: m.state_field, label: m.label, metricId: m.id,
     color: /^#[0-9a-f]{6}$/i.test(m.ui_color || "") ? m.ui_color : "#8b949e",
@@ -455,6 +473,7 @@ const MEASURES = catalogItems("metrics")
     emptyReason: m.empty_reason || "No samples yet — start the app, or wait for the first frames.",
     lockScale: m.lock_scale === true,
     clockDomain: m.clock_domain || "host",
+    uiGroup: m.ui_group || "primary",
   }));
 // Registered benchmark experiments are launchable reference applications only. Observe-only
 // custom metrics remain available in the live artifact pane, but must not create empty columns in
@@ -462,7 +481,8 @@ const MEASURES = catalogItems("metrics")
 const BENCHMARK_METRIC_IDS = new Set(APPLICATIONS
   .filter(app => app.runner_adapter !== "host-span-artifact")
   .flatMap(app => app.metric_ids || []));
-const BENCHMARK_MEASURES = MEASURES.filter(m => BENCHMARK_METRIC_IDS.has(m.metricId));
+const BENCHMARK_MEASURES = MEASURES.filter(m =>
+  BENCHMARK_METRIC_IDS.has(m.metricId) && m.uiGroup !== "technical");
 const MEASURE_FIELD = Object.fromEntries(MEASURES.map(m => [m.key, m.field]));
 // Reference panes start on the comparison-grade whole host path. Selection itself is kept per
 // application/pane: a custom app can have a disjoint metric set, so one global active key would put
@@ -549,6 +569,7 @@ function mkPane(hostId) {
       <h2>Status:</h2>
       <span class="status" id="status-${hostId}"></span>
       <span class="gpus" id="gpuload-${hostId}"></span>
+      <span class="monitorpaused" id="monitorpaused-${hostId}" hidden>Live charts paused for measurement</span>
     </div>
     <!-- RUN CONTROLS on their own row, not crowded into the status line. Start/Stop on the left
          because they are what you reach for; registering on the right because it is the other

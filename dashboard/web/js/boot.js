@@ -384,8 +384,13 @@ function setApplication(hostId, value) {
   // A deliberate catalog selection dismisses that one artifact; the stable observation key keeps
   // subsequent stream ticks from snapping the user back, while a new run will surface again.
   u.forceArtifactObservation = false;
-  d.application_id = app.id;
-  d.distributed = app.topology === "distributed";
+  if (app.id === "critical-path" || app.id === "critical-path-distributed") {
+    const standard = applicationForTopology(!!d.distributed);
+    d.application_id = (standard || app).id;
+  } else {
+    d.application_id = app.id;
+    d.distributed = app.topology === "distributed";
+  }
   refresh(hostId);
 }
 
@@ -476,7 +481,7 @@ async function toggleGraphics(hostId) {
   try {
     await apiJson("/control", {host_id: hostId, action: "graphics", enabled: enable});
   } catch (err) {
-    toast("GDM desktop change failed", err.message || String(err));
+    toast("Desktop graphics change failed", err.message || String(err));
     return;
   }
   // 20 s: the probe runs every 5 s and stopping/starting gdm is not instant, so give confirmation
@@ -495,6 +500,11 @@ function toggle(hostId, which) {
   // the options. See setAiModel.
   if (which === "cam")      { d.cam = !d.cam; }
   if (which === "depth")    { d.depth = !d.depth; if (d.depth) d.load = true; }
+  if (which === "distributed") {
+    d.distributed = !d.distributed;
+    const standard = applicationForTopology(d.distributed);
+    if (standard) d.application_id = standard.id;
+  }
   if (which === "rtos")     { d.rtos = !d.rtos; }
   if (which === "pin")      { d.pin = !d.pin; }
   if (which === "greenctx") { d.greenctx = !d.greenctx; }

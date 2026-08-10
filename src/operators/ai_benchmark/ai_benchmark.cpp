@@ -160,7 +160,7 @@ void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
     samples_.push_back(double(latency_ns) / 1e3);
     frames_++;
 
-    // Same 64-byte record as the critical stream so the dashboard parses both with one struct.
+    // Same fixed record as the critical stream so the dashboard parses both with one struct.
     // Only frame_idx and ai_ns are meaningful here; the t0/t1/tf/t2 fields belong to the
     // critical path, which this process does not observe, so they stay 0 rather than being
     // filled with something that looks like a measurement.
@@ -176,7 +176,7 @@ void AiBenchmarkOp::compute(holoscan::InputContext& op_input,
         // Write every frame. This was batched 30-deep to avoid a syscall per frame, which sounded
         // frugal and was actually the wrong trade: at 60 fps it flushed only every ~0.5 s, so the
         // dashboard's AI chart advanced 6x more slowly than every other chart (61 updates per 30 s
-        // against 358). One 64-byte fwrite per frame is nothing next to the ~8 ms of inference
+        // against 358). One fixed-record fwrite per frame is nothing next to the ~8 ms of inference
         // this branch already does, and the branch is soft real-time by design anyway.
         if (!pending_.empty()) {
             if (std::fwrite(pending_.data(), sizeof(MetricsRecord), pending_.size(), file_)

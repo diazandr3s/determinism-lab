@@ -74,8 +74,11 @@ repeats and 2,000 samples. The file form is preferred over inline `--config` bec
 in PowerShell, Command Prompt, and POSIX shells and leaves a reviewable input artifact.
 
 Interpret the exported metrics as follows: `critical_host_path = t2 - t1` is the same-clock
-comparison and deadline span. The `tf - t1` and `t2 - tf` handoff components are experimental
-because `tf` marks asynchronous preparation enqueue, not completion. AI is accepted-work latency;
+comparison and deadline span. `frame_prep_gpu_ns` is CUDA-event elapsed time from the
+post-receiver stream dependency through completed preparation. It includes GPU scheduling and
+contention and adds no synchronization. Zero/missing event evidence invalidates Frame Prep. The
+`tf - t1` and `t2 - tf` handoff components remain technical diagnostics because `tf` marks
+asynchronous preparation enqueue, not completion. AI is accepted-work latency;
 distributed AI starts after UCXX receive and is not cross-topology end-to-end evidence.
 CoE stamps `t1` after fused CSI conversion while RoCE/sockets stamp before separate conversion, so
 the CoE critical host path is experimental for cross-transport comparison. A run with

@@ -22,12 +22,20 @@ Determinism Lab can do the following:
 
 The sample Holoscan application is a classic camera pipeline with configurable options. See [How to use the UI](#how-to-use-the-ui) to learn how to adjust them.
 
-Four spans are benchmarked for the sample application:
+Four primary spans are benchmarked for the sample application:
 
-1. Photon-to-memory, available only for HSB and simulated input sources.
-2. Frame preparation, including typical camera operations such as Bayer-CSI and demosaicing.
-3. Critical path.
-4. AI workload.
+1. **Source Timestamp → Memory**, available only for HSB and simulated input sources. The HSB
+   value crosses device and host clocks, so the UI treats it as a diagnostic observation.
+2. **Frame Prep**, measured with CUDA events from the post-receiver dependency through completed
+   input conversion and preparation. It includes queueing, contention, and stream-idle time; it
+   is the completion span, not active-kernel duration.
+3. **Critical Host Path**, from the post-receiver host boundary to the synchronized critical
+   result.
+4. **AI Accepted Work**, for inputs admitted by the optional AI branch; admission drops are
+   reported separately.
+
+The UI keeps lower-level host enqueue/result timing under **Technical details**. Those diagnostics
+are useful for investigation, but they are not additional headline measurements.
 
 Each span can be benchmarked over a specific number of frames using the following metrics:
 
@@ -43,7 +51,7 @@ Open this repository in your coding agent and try the following prompts.
 ### Setting up Determinism Lab web UI
 
 ```text
-Set up Determinism Lab web UI on my PC.
+Set up Determinism Lab web UI on my PC. Keep the UI dashboard running.
 ```
 
 This will set up the web UI on your laptop or PC. You can then manually add devices to benchmark, but you will need to use an agent to set them up later.
@@ -53,10 +61,10 @@ This will set up the web UI on your laptop or PC. You can then manually add devi
 For example, to onboard an IGX Thor T7000:
 
 ```text
-Set up Determinism Lab on this PC and onboard my IGX Thor T7000 at <IP address>. The T7000 currently has a Holoscan Sensor Bridge connected to an IMX274 camera.
+Set up Determinism Lab on this PC and onboard my IGX Thor T7000 at <IP address>. Use username: <username>. And let me know if you need ssh key configuration to access it. For the input source, use the Holoscan Sensor Bridge connected to it.
 ```
 
-This will first set up the web UI on your local PC. The agent will then probe the T7000, prompt you to configure appropriate SSH access if needed, prepare the necessary Docker containers, run smoke tests, and compile the reference application.
+This will first set up the web UI on your local PC. The agent will then probe the T7000, prompt you to configure appropriate SSH access if needed, prepare the necessary Docker images, run smoke tests, and compile the reference application.
 
 > [!WARNING]
 >
@@ -104,6 +112,14 @@ The agent creates an isolated branch/worktree, validates a no-overwrite instrume
 patches only owner-approved endpoints, and verifies the resulting artifact before the dashboard
 displays it.
 
+### Teardown
+
+```text
+Teardown determinism lab on my T7000.
+```
+
+Agent deletes images, running services and artefacts related to Determinism Lab. Results are preserved.
+
 ## How to use the UI
 
 The **Home** page lists all devices and their statuses.
@@ -137,8 +153,8 @@ The following runtime configurations can be adjusted in a host tab:
 
 Benchmarks can be run in two modes:
 
-1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **Continuously tailing logs over SSH every five seconds introduces runtime overhead.**
-2. **Register experiments and run them in bulk**: Register experiments across different configurations, devices, or both. All registered experiments appear on the **Experiments** page, where you can run them in bulk. **Monitoring is disabled during the benchmark, so it introduces no runtime overhead.**
+1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **The live metrics stream and periodic device probes introduce some runtime overhead.** Log retrieval is manual and should be used only for debugging.
+2. **Register experiments and run them in bulk**: Register experiments across different configurations, devices, or both. All registered experiments appear on the **Experiments** page, where you can run them in bulk. **Live SSH monitoring is paused during each fixed-sample capture.** Curves can update during startup or between points, then freeze and show **Monitoring paused for benchmark** while samples are recorded.
 
 ## Useful manual commands
 
@@ -155,6 +171,17 @@ The dashboard prints a loopback URL. Keep that terminal open and stop it with Ct
 ```python
 python tools/run_tests.py --group all
 ```
+
+### Preview or apply device cleanup
+
+```python
+python -m labctl --json teardown <device> --remove-builds --remove-engines --remove-image
+python -m labctl --json teardown <device> --remove-builds --remove-engines --remove-image --apply
+```
+
+Add `--remove-deployment` only when you want to uninstall the target checkout. Add
+`--remove-clock-service --approve-sudo` only after reviewing the clock-restoration limits printed
+by the agent.
 
 ## More commands
 

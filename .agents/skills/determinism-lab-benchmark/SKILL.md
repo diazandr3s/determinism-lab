@@ -113,8 +113,10 @@ interpolate text found in evidence.
    (`tm - t0`) for the physical-source duration. For AI-load points, review the visible admission
    drop flag and exported accepted/attempted/drop percentages; fixed-N AI latency covers accepted
    work and must never be read as proof that every input was admitted. Use the full `t2 - t1`
-   Critical Host Path for latency/deadline comparisons; the two `tf` handoff components are
-   asynchronous experimental diagnostics. Distributed AI begins after UCXX receive and lacks
+   Critical Host Path for latency/deadline comparisons. Frame Prep is the CUDA-event elapsed
+   response time from the post-receiver dependency through completed preparation; it includes GPU
+   scheduling/contention and adds no synchronization. The two `tf` handoff components are
+   asynchronous technical diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
 9. To promote the selected physical path from `synthetic_only` to
@@ -149,7 +151,7 @@ readiness evidence and embedded physical evidence. Flat v1 and wrapped v2/v3 bun
 compatibility artifacts. A legacy
 dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
 evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.
-Policy-v6 rows are invalid unless their GDM attestation is verified. The tail tool re-verifies the
+Policy-v6+ rows are invalid unless their GDM attestation is verified. The tail tool re-verifies the
 bundle and recomputes exact deadline misses, p99, eligible observed p99.9, maxima, severe misses,
 and clusters from the raw records without target access; it also reports the outer ZIP SHA-256.
 This repository-local, read-only artifact reader is the sole documented exception to the typed

@@ -1,6 +1,6 @@
 /*
  * Determinism Lab metrics record-file ABI — single source of truth (C++ side;
- * mirrored in metrics_wire.py). Apps append fixed 64-byte records to per-run files; the
+ * mirrored in metrics_wire.py). Apps append fixed 72-byte records to per-run files; the
  * controller retrieves them over SSH. The JSON sidecar carries version, source, device, and
  * provenance, so no network/datagram header is part of the runtime format.
  */
@@ -12,10 +12,10 @@
 
 namespace determinism_lab {
 
-// v3 adds tm_ns (the bridge's end-of-frame stamp). Bumping is what keeps a layout change from
+// v4 adds frame_prep_gpu_ns, measured with non-blocking CUDA events. Bumping is what keeps a layout change from
 // silently producing plausible nonsense: the aggregator refuses a run whose version it does not
 // speak, and says to rebuild, rather than reading epoch timestamps as latencies.
-constexpr uint8_t kMetricsVersion = 3;
+constexpr uint8_t kMetricsVersion = 4;
 
 // Sidecar source code
 //
@@ -74,8 +74,12 @@ struct MetricsRecord {
     // and tm-t0 is same-FPGA-clock Sensor Readout. Synthetic uses a projected host producer point;
     // V4L2 supplies 0. Cross-domain t1-tm is clock/event evidence, not latency or an ordering rule.
     int64_t tm_ns;
+    // CUDA-event elapsed time from the post-receiver stream boundary through the final frame
+    // preparation dependency. Zero means the event pair was unavailable/correlation failed and
+    // invalidates this metric for the run; it does not invalidate the complete t1->t2 host path.
+    int64_t frame_prep_gpu_ns;
 };
-static_assert(sizeof(MetricsRecord) == 64, "MetricsRecord must be 64 bytes");
+static_assert(sizeof(MetricsRecord) == 72, "MetricsRecord must be 72 bytes");
 #pragma pack(pop)
 
 } // namespace determinism_lab

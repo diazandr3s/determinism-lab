@@ -37,7 +37,8 @@ CaptureGraph V4l2Source::compose(holoscan::Application& app)
         Arg("frame_rate", cfg_.video_fps), Arg("pixel_format", cfg_.video_format),
         Arg("allocator", app.make_resource<UnboundedAllocator>("v4l2_pool")));
 
-    auto stamp = app.make_operator<determinism_lab::ArrivalStampOp>("arrival_stamp");
+    auto stamp = app.make_operator<determinism_lab::ArrivalStampOp>("arrival_stamp",
+        Arg("timing", cfg_.frame_prep_timing), cfg_.stream);
 
     // RGBA8888 passthrough into a NAMED tensor: the downstream kernels take a TensorMap, and an
     // unnamed tensor does not give them one.

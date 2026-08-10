@@ -15,7 +15,7 @@
  * no-sync mode performs neither the copy nor sync and is invalid for comparison. NO allocation,
  * NO file I/O on this path.
  * A separate writer thread (NOT on the isolated cores) drains the ring and
- * appends fixed 64-byte MetricsRecord (metrics_wire.hpp) to a per-run file on the
+ * appends fixed 72-byte MetricsRecord (metrics_wire.hpp) to a per-run file on the
  * devkit. The controller dashboard PULLS that file over SSH (`tail -f`) and does all
  * aggregation/rendering — nothing but cheap appends run on the measured host.
  * (Pulling also avoids requiring devices to route back through a VPN or firewall.)
@@ -35,6 +35,7 @@
 #include <holoscan/holoscan.hpp>
 
 #include "common/metrics_wire.hpp"
+#include "operators/frame_prep_timing/frame_prep_timing.hpp"
 
 namespace determinism_lab {
 
@@ -70,6 +71,7 @@ private:
     // When false: enqueue no D2H copy, skip the sync, leave the result unavailable, and stamp t2
     // as a downstream dispatch observation. This A/B diagnostic invalidates the entire row.
     holoscan::Parameter<bool> result_sync_;
+    holoscan::Parameter<std::shared_ptr<FramePrepTimingPool>> timing_;
 
     // stdout stats
     std::vector<FrameRecord> records_; // preallocated in start()

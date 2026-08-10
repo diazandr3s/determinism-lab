@@ -15,6 +15,7 @@ import io
 import json
 import math
 import pathlib
+import re
 import sys
 import zipfile
 from typing import Any
@@ -139,26 +140,33 @@ def _critical_tail(records: list[tuple], budget_ms: float) -> dict[str, Any]:
     return result
 
 
-def _logical_raw_name(row: dict[str, Any], role: str, members: dict[str, str]) -> str:
+def _logical_raw_name(
+    row: dict[str, Any], role: str, members: dict[str, str]
+) -> tuple[str, int]:
     raw_files = row.get("raw_files")
     if not isinstance(raw_files, list) or any(not isinstance(name, str) for name in raw_files):
         raise LabctlError("result row raw_files must be an array of strings")
-    candidates = [
-        name for name in raw_files
-        if f"-{role}-wire-v{metrics_wire.VERSION}.bin" in str(name)
-    ]
+    pattern = re.compile(rf"-{re.escape(role)}-wire-v([0-9]+)\.bin$")
+    candidates = [(name, pattern.search(str(name))) for name in raw_files]
+    candidates = [(name, match) for name, match in candidates if match]
     if len(candidates) != 1:
         raise LabctlError(
             f"result {row.get('run_id') or row.get('label')!r} has {len(candidates)} "
             f"{role} raw-evidence paths"
         )
-    candidate = pathlib.PurePosixPath(candidates[0])
+    raw_name, version_match = candidates[0]
+    version = int(version_match.group(1))
+    try:
+        metrics_wire.record_struct(version)
+    except ValueError as exc:
+        raise LabctlError(str(exc)) from exc
+    candidate = pathlib.PurePosixPath(raw_name)
     logical = candidate.as_posix()
     if logical not in members:
         logical = "raw/" + candidate.name
     if logical not in members:
         raise LabctlError(f"result bundle is missing raw evidence {candidate.name!r}")
-    return logical
+    return logical, version
 
 
 def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
@@ -214,14 +222,15 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                 spans = row.get("spans")
                 if not isinstance(effective, dict) or not isinstance(spans, dict):
                     raise LabctlError("result row effective_config/spans must be JSON objects")
-                critical_name = _logical_raw_name(row, "critical", members)
+                critical_name, wire_version = _logical_raw_name(row, "critical", members)
+                record = metrics_wire.record_struct(wire_version)
                 critical_raw = archive.read(members[critical_name])
-                if len(critical_raw) % metrics_wire.RECORD_SIZE:
+                if len(critical_raw) % record.size:
                     raise LabctlError(f"raw evidence {critical_name!r} has a torn record")
                 try:
                     critical = metrics_wire.validate_critical_record_sequence([
-                        metrics_wire.RECORD.unpack_from(critical_raw, offset)
-                        for offset in range(0, len(critical_raw), metrics_wire.RECORD_SIZE)
+                        record.unpack_from(critical_raw, offset)
+                        for offset in range(0, len(critical_raw), record.size)
                     ])
                 except ValueError as exc:
                     raise LabctlError(f"raw evidence {critical_name!r} is invalid: {exc}") from exc
@@ -253,14 +262,16 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
                 if ai_expected and not have_ai_raw:
                     raise LabctlError("AI-enabled result row is missing AI raw evidence")
                 if have_ai_raw:
-                    ai_name = _logical_raw_name(row, "ai", members)
+                    ai_name, ai_wire_version = _logical_raw_name(row, "ai", members)
+                    if ai_wire_version != wire_version:
+                        raise LabctlError("critical and AI raw evidence use different wire versions")
                     ai_raw = archive.read(members[ai_name])
-                    if len(ai_raw) % metrics_wire.RECORD_SIZE:
+                    if len(ai_raw) % record.size:
                         raise LabctlError(f"raw evidence {ai_name!r} has a torn record")
                     try:
                         ai_records = metrics_wire.validate_ai_record_sequence([
-                            metrics_wire.RECORD.unpack_from(ai_raw, offset)
-                            for offset in range(0, len(ai_raw), metrics_wire.RECORD_SIZE)
+                            record.unpack_from(ai_raw, offset)
+                            for offset in range(0, len(ai_raw), record.size)
                         ])
                     except ValueError as exc:
                         raise LabctlError(f"raw evidence {ai_name!r} is invalid: {exc}") from exc
@@ -330,7 +341,7 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
         "note": (
             "Observed p99.9 requires at least 10000 samples per row and is a raw-tail "
             "diagnostic; it does not replace the bundle qualification decision. "
-            "Policy-v6 rows bind graphics_enabled to verified pre/post GDM observations; older "
+            "Policy-v6+ rows bind graphics_enabled to verified pre/post GDM observations; older "
             "rows carry only the legacy recorded pre-capture state."
         ),
     }

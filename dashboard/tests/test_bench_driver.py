@@ -377,7 +377,7 @@ def fake_records(hid):
         tf = t1 + 400_000          # prep 0.4 ms
         t2 = tf + 700_000          # compute 0.7 ms
         t0 = t1 - 200_000          # transport 0.2 ms
-        out.append((i, t0, t1, tf, t2, 0, 0, 0))
+        out.append((i, t0, t1, tf, t2, 0, 0, 0, 75_000))
     # The read happens INSIDE the window, repeatedly, against a growing file. That is how the
     # driver knows when the target has been reached without a live sample count -- and it is why
     # an over-budget configuration is waited out rather than truncated at a fixed duration.

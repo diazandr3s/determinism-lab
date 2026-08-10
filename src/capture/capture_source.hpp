@@ -41,6 +41,8 @@
 #include <cuda.h>
 #include <holoscan/holoscan.hpp>
 
+#include "operators/frame_prep_timing/frame_prep_timing.hpp"
+
 // Only ever held as pointers here, so a forward declaration is enough and this header stays
 // compilable where the hololink headers do not exist.
 namespace hololink {
@@ -94,6 +96,7 @@ struct CaptureConfig {
     holoscan::ArgList stream;                          // green-context or explicit stream pool
     std::shared_ptr<holoscan::Condition> condition;    // frame limit / run-forever
     int pool_blocks = 8;                               // in-flight depth; see the app's note
+    std::shared_ptr<FramePrepTimingPool> frame_prep_timing;
 
     // Which ingest to use. "auto" resolves at runtime against what the machine actually has;
     // the explicit values force a path for bring-up and A/B comparison.

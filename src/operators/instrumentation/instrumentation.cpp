@@ -85,6 +85,8 @@ void InstrumentationOp::setup(holoscan::OperatorSpec& spec)
         "Per-run .bin path for the metrics stream (empty = disabled)", std::string {});
     spec.param(result_sync_, "result_sync", "ResultSync",
         "Block on the D2H sync so t2 = result-on-host (true), or skip it (false)", true);
+    spec.param(timing_, "timing", "Frame preparation timing",
+        "Shared CUDA-event timing pool");
 }
 
 void InstrumentationOp::start()
@@ -164,6 +166,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
     int64_t timestamp_s = 0, timestamp_ns = 0, received_s = 0, received_ns = 0;
     int64_t frame_number = -1, metadata_s = 0, metadata_ns = 0, ai_ns = 0;
     int64_t arrival_monotonic_ns = 0, prepared_monotonic_ns = 0;
+    bool frame_prep_timing_valid = false;
     if (meta) {
         timestamp_s = meta->get<int64_t>("timestamp_s", 0);
         timestamp_ns = meta->get<int64_t>("timestamp_ns", 0);
@@ -174,6 +177,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
         frame_number = meta->get<int64_t>("frame_number", -1);
         arrival_monotonic_ns = meta->get<int64_t>(kArrivalMonotonicMetadata, 0);
         prepared_monotonic_ns = meta->get<int64_t>(kPreparedMonotonicMetadata, 0);
+        frame_prep_timing_valid = meta->get<bool>("frame_prep_timing_completed", false);
     }
 
     // t0/tm are legitimately absent on V4L2, but t1 and a non-negative frame id are required on
@@ -187,6 +191,9 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
         && (!tm_present || t0_present) && arrival_monotonic_ns > 0
         && prepared_monotonic_ns >= arrival_monotonic_ns && ai_ns >= 0;
     if (!metadata_valid) {
+        if (frame_number >= 0 && timing_.has_value() && timing_.get()) {
+            timing_.get()->cancel(static_cast<uint64_t>(frame_number));
+        }
         invalid_metadata_count_++;
         frame_count_++;
         if (invalid_metadata_count_ <= 5) {
@@ -224,6 +231,12 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
 
     const int64_t t2_monotonic_ns
         = read_clock_ns(CLOCK_MONOTONIC, "InstrumentationOp result");
+    int64_t frame_prep_gpu_ns = 0;
+    if (result_sync_.get() && frame_prep_timing_valid && timing_.has_value() && timing_.get()) {
+        timing_.get()->consume(static_cast<uint64_t>(frame_number), frame_prep_gpu_ns);
+    } else if (timing_.has_value() && timing_.get()) {
+        timing_.get()->cancel(static_cast<uint64_t>(frame_number));
+    }
     const int64_t t0_ns = timestamp_s * kNanosecondsPerSecond + timestamp_ns;
     const int64_t t1_ns = received_s * kNanosecondsPerSecond + received_ns;
     // Source-specific payload-complete stamp. The sidecar says whether this is an HSB FPGA
@@ -279,8 +292,9 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
             slot.tf_ns = tf_ns;
             slot.t2_ns = t2_ns;
             slot.ai_ns = ai_ns;
-            // v3 source payload stamp. Its source-specific clock/semantics come from the sidecar.
+            // Source payload stamp. Its source-specific clock/semantics come from the sidecar.
             slot.tm_ns = tm_ns;
+            slot.frame_prep_gpu_ns = frame_prep_gpu_ns;
             slot.aux = (static_cast<uint64_t>(drops_.load(std::memory_order_relaxed)) << 32)
                 | roi_bits;
             ring_head_.store(head + 1, std::memory_order_release);
@@ -342,7 +356,7 @@ void InstrumentationOp::compute(holoscan::InputContext& op_input,
 
 void InstrumentationOp::writer_loop()
 {
-    // Drain the ring and append fixed 64-byte MetricsRecord to the run file. The
+    // Drain the ring and append fixed 72-byte MetricsRecord to the run file. The
     // The controller dashboard tails this file over SSH. Flush after each drain so `tail -f`
     // sees records promptly.
     while (running_.load(std::memory_order_relaxed)) {

@@ -30,6 +30,7 @@ from .request_schema import (
     validate_run_request,
 )
 from .ssh import OpenSSH, SSHOptions
+from .teardown import teardown_target
 from .source_validation import (
     clear_lifecycle_physical_invalidation,
     derive_qualification_scope,
@@ -207,6 +208,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_clock_file_takeover(onboard)
     _add_target_root_takeover(onboard)
     _add_apply(onboard)
+
+    teardown = sub.add_parser("teardown", help="preview or remove lab-owned target resources")
+    teardown.add_argument("host")
+    teardown.add_argument("--remove-builds", action="store_true")
+    teardown.add_argument("--remove-engines", action="store_true")
+    teardown.add_argument("--remove-image", action="store_true")
+    teardown.add_argument("--remove-clock-service", action="store_true")
+    teardown.add_argument("--remove-deployment", action="store_true")
+    teardown.add_argument("--approve-sudo", action="store_true")
+    _add_apply(teardown)
 
     custom = sub.add_parser(
         "custom-app", help="run an approved observe-only custom application"
@@ -910,6 +921,22 @@ def main(argv: list[str] | None = None) -> int:
                 approve_clock_file_takeover=args.approve_clock_file_takeover,
                 approve_target_root_takeover=args.approve_target_root_takeover,
             )
+            print_payload(result, as_json=args.json)
+            return 0
+
+        if args.command == "teardown":
+            host = registry.resolve(args.host)
+            with DeviceOperationLease(
+                    registry.path, device_operation_keys(host), timeout=0.25):
+                result = teardown_target(
+                    ssh, str(host["alias"]), host, apply=args.apply,
+                    remove_builds=args.remove_builds,
+                    remove_engines=args.remove_engines,
+                    remove_image=args.remove_image,
+                    remove_clock_service=args.remove_clock_service,
+                    remove_deployment=args.remove_deployment,
+                    approve_sudo=args.approve_sudo,
+                )
             print_payload(result, as_json=args.json)
             return 0
 

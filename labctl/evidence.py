@@ -110,6 +110,10 @@ def validate_smoke_evidence(
         raise ValidationError(
             f"critical smoke evidence has {len(records)} records; expected exactly {expected_frames}"
         )
+    if any(len(record) < 9 or record[8] <= 0 for record in records):
+        raise ValidationError(
+            "critical smoke evidence lacks positive CUDA-event Frame Prep timing"
+        )
     try:
         sidecar_raw = base64.b64decode(sidecar_b64.strip(), validate=True)
     except (ValueError, base64.binascii.Error) as exc:

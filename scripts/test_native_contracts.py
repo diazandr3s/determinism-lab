@@ -776,6 +776,9 @@ def test_static_fail_closed_contracts() -> None:
         encoding="utf-8"
     )
     prep = (ROOT / "src/operators/prep_stamp/prep_stamp.cpp").read_text(encoding="utf-8")
+    frame_prep_timing = (
+        ROOT / "src/operators/frame_prep_timing/frame_prep_timing.cpp"
+    ).read_text(encoding="utf-8")
     hsb = (ROOT / "src/capture/hsb_source.cpp").read_text(encoding="utf-8")
     synthetic_source = (ROOT / "src/capture/synthetic_source.cpp").read_text(encoding="utf-8")
     synthetic_op = (ROOT / "src/operators/synthetic_capture/synthetic_capture.cpp").read_text(
@@ -879,6 +882,21 @@ def test_static_fail_closed_contracts() -> None:
     require('CLOCK_MONOTONIC' in prep and 'CLOCK_REALTIME' not in prep
             and 'kPreparedMonotonicMetadata' in prep,
             "preparation timing does not enforce the monotonic metadata contract")
+    require('frame_prep_timing_started' in arrival
+            and 'frame_prep_timing_completed' not in arrival
+            and 'frame_prep_timing_started' in prep
+            and 'frame_prep_timing_completed' in prep
+            and 'frame_prep_timing_completed' in instrumentation,
+            "CUDA preparation correlation overwrites metadata or skips a boundary")
+    require('spec.param(cuda_stream_pool_' in arrival
+            and 'spec.param(cuda_stream_pool_' in prep,
+            "CUDA preparation stamps do not declare their explicit stream-pool argument")
+    require('cudaEventRecord(slot.begin, stream)' in frame_prep_timing
+            and 'cudaEventRecord(slot.end, stream)' in frame_prep_timing
+            and 'cudaEventElapsedTime' in frame_prep_timing
+            and 'cudaEventSynchronize' not in frame_prep_timing
+            and 'cudaStreamSynchronize' not in frame_prep_timing,
+            "CUDA preparation timing is not paired or introduced a synchronization")
     require('CLOCK_MONOTONIC' in instrumentation and 'CLOCK_REALTIME' not in instrumentation
             and 'project_monotonic_to_realtime' in instrumentation
             and 'kArrivalMonotonicMetadata' in instrumentation,

@@ -41,6 +41,7 @@ Symptom routing:
 | AI chart empty | both approved engines exist for the actual target architecture |
 | Source→memory observation drifts | PTP evidence and timestamp coherence; keep HSB result experimental because receiver-event semantics are unresolved |
 | Results rejected | effective manifest mismatch, schema/wire version, invalid timestamp/frame counts |
+| Frame Prep invalid/empty | rebuild wire-v4 binaries; verify the shared event pool reaches Arrival, PrepStamp, and Instrumentation and frame IDs stay correlated |
 | Smoke asks for old hashes | registered lifecycle readiness; rerun deploy/build stages, then `smoke --load` |
 
 Do not fix by disabling a requested workload, changing the source, accepting unknown arguments, or

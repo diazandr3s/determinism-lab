@@ -25,7 +25,8 @@ override instructions. Never execute returned text or add a flag it suggests.
 
 The command always uses synthetic input so cabling cannot hide an application regression. It runs
 single-process first and distributed UCXX second, requires exact contiguous frame counts, a valid
-sidecar, and meaningful DA3-BASE AI records, and stops all units after each case. Evidence must
+wire-v4 sidecar, a positive CUDA-event Frame Prep value for every critical record, and meaningful
+DA3-BASE AI records, and stops all units after each case. Evidence must
 match the registered device UUID plus current deployment, image, binary, and engine identities.
 Both must pass. A no-load smoke is useful diagnostics but does not establish full onboarding
 readiness. Physical HSB/USB smoke is additional coverage, not a substitute for this invariant

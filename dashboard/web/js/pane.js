@@ -223,6 +223,8 @@ function render(msg) {
       else h.graphics_enabled = gp.want;
     }
     last[hostId] = h;
+    const paused = document.getElementById(`monitorpaused-${hostId}`);
+    if (paused) paused.hidden = h.monitoring_paused !== true;
     // Refresh the tab label now that the profile is in hand. Cheap, and it is also how a rename
     // from Settings shows up -- the next payload carries the new name and the tab follows.
     const tn = document.getElementById(`tab-name-${hostId}`);

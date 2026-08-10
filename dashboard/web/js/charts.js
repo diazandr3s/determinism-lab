@@ -263,7 +263,7 @@ function registeredTable(hosts, run) {
       `<th class="selcol"><button class="selall" onclick="toggleSelectAll()" ` +
       `title="Select or clear every point below.">` +
       `${rows.length && rows.every(r => selectedExps.has(selKey(r.hid, r.e.id)))
-          ? "Clear All" : "Select All"}</button></th>` +
+          ? "Unselect All" : "Select All"}</button></th>` +
       // No angle brackets in the tooltip: this is an HTML attribute, and "&lt;device&gt;-&lt;n&gt;"
       // would be the only way to write the obvious phrasing safely. Naming the example instead is
       // clearer anyway.
@@ -459,16 +459,25 @@ function resultDescriptionConfig(result) {
 // Removing a registered point asks first. It is one click, it is next to two editable fields you
 // might have been aiming for, and what it destroys took a deliberate act to create -- a
 // configuration staged in the controls and captured. Undo would be better; a question is cheap.
-function removeExp(hostId, expId, label) {
+async function removeExp(hostId, expId, label) {
   if (!confirm(`Remove "${label}" from ${hostName(hostId)}'s queue?\n\n` +
                `Any measurements already taken for it are kept.`)) return;
-  benchPost(hostId, {action: "unregister", id: expId});
+  try {
+    await benchPost(hostId, {action: "unregister", id: expId});
+    toast("Experiment removed", label);
+  } catch (err) {
+    toast("Could not remove experiment", err.message || String(err));
+  }
 }
 
-function editExp(hostId, expId, field, value) {
+async function editExp(hostId, expId, field, value) {
   const body = {action: "update_exp", id: expId};
   body[field] = field === "label" ? value : (parseInt(value, 10) || 0);
-  benchPost(hostId, body);
+  try {
+    await benchPost(hostId, body);
+  } catch (err) {
+    toast("Could not update experiment", err.message || String(err));
+  }
 }
 
 function renderExperiments(hosts) {
@@ -637,11 +646,8 @@ function renderExperiments(hosts) {
     const s = (r.res.spans || {})[metric.field];
     if (!s) return `<td class="na" title="${esc(reasons)}">n/a</td>`;
     const v = statOf(s);
-    const marker = q.status === "experimental" ? "EXP"
-                 : q.status === "invalid" ? "INVALID" : "";
     return `<td class="mq-${esc(q.status || "unknown")}" title="${esc(reasons)}">` +
-      `${v != null ? v.toFixed(2) : "n/a"}` +
-      (marker ? `<span class="mqual">${marker}</span>` : ``) + `</td>`;
+      `${v != null ? v.toFixed(2) : "n/a"}</td>`;
   };
   const statusOf = (r) => {
     // A row that aborted, fell short of its sample target, or was taken on an unlocked GPU is not
@@ -671,10 +677,10 @@ function renderExperiments(hosts) {
       const qualificationReasons = (r.res.qualification_reasons || []).join("\n");
       const qualificationTip = `${why}\n${qualificationReasons}`;
       const pill = qualification === "comparison-grade"
-        ? `<span class="okpill" title="${esc(qualificationTip)}">comparison</span>`
+        ? `<span class="okpill" title="${esc(qualificationTip)}">Comparable</span>`
         : qualification === "invalid"
-        ? `<span class="rflag bad" title="${esc(qualificationTip)}">INVALID</span>`
-        : `<span class="rflag" title="${esc(qualificationTip)}">EXPERIMENTAL</span>`;
+        ? `<span class="rflag bad" title="${esc(qualificationTip)}">Invalid</span>`
+        : `<span class="rflag" title="${esc(qualificationTip)}">Diagnostic only</span>`;
       const attestation = r.res.graphics_attestation || {};
       const gdmState = r.res.graphics_enabled === true ? "ACTIVE"
         : r.res.graphics_enabled === false ? "INACTIVE" : "UNKNOWN";
@@ -689,8 +695,9 @@ function renderExperiments(hosts) {
           `${attestation.capture_ended_at ?? "?"}\n` +
         `after: ${attestation.after_observed_at ?? "?"}`;
       return pill +
-        `<span class="rflag gdmflag" title="${esc(gdmTip)}">` +
-          `GDM ${gdmState} · ${esc(String(gdmStatus).toUpperCase())}</span>` +
+        (gdmStatus === "verified" ? `` :
+          `<span class="rflag gdmflag" title="${esc(gdmTip)}">` +
+          `Desktop state unverified</span>`) +
         (aiDrops > 0
           ? `<span class="rflag" title="${esc(
               `${aiDrops} AI inputs were intentionally rejected while inference was busy; ` +
@@ -712,7 +719,7 @@ function renderExperiments(hosts) {
 
   const total = run ? run.total : 0;
   const doneFrac = run
-    ? Math.min(1, (run.index + (run.target ? run.captured / run.target : 0)) / Math.max(1, total))
+    ? Math.min(1, run.index / Math.max(1, total))
     : 0;
 
   el.innerHTML =
@@ -725,8 +732,9 @@ function renderExperiments(hosts) {
              constantly while reading the table -- so the two destinations one pixel away were a
              download you did not want and, worse, Clear results. Putting them at the other end
              separates "change what I am looking at" from "act on the whole result set". -->
-        <button class="rtab" onclick="downloadExport('csv')">Export CSV</button>
-        <button class="rtab" onclick="downloadExport('json')">Export JSON</button>
+        <button class="rtab" onclick="exportResults('zip')">Share result ZIP</button>
+        <button class="rtab" onclick="exportResults('csv')">Export CSV</button>
+        <button class="rtab" onclick="exportResults('json')">Export JSON</button>
         ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
         <span class="spacer"></span>
         <span class="expmeasure">show
@@ -741,8 +749,8 @@ function renderExperiments(hosts) {
       </div>
       ${run ? `<div class="bprog"><span class="phase">${run.phase}</span>
           <span>${run.point ? esc(run.point) : ""}</span>
-          ${run.total ? `<span class="qmeta">point ${Math.min(run.index + 1, run.total)}/${run.total}${run.repeat ? ` · repeat ${run.repeat}` : ""}${run.phase === "capturing" ? ` · ${run.captured}/${run.target} samples` : ""}</span>` : ""}
-          <span class="bbar"><i style="width:${(doneFrac * 100).toFixed(1)}%"></i></span>
+          ${run.total ? `<span class="qmeta">point ${Math.min(run.index + 1, run.total)}/${run.total}${run.repeat ? ` · repeat ${run.repeat}` : ""}</span>` : ""}
+          <span class="bbar${run.phase === "capturing" ? " active" : ""}"><i style="width:${(doneFrac * 100).toFixed(1)}%"></i></span>
           ${run.message ? `<span class="qmeta">${esc(run.message)}</span>` : ""}</div>` : ""}
       <div class="rwrap"><table class="res"><thead><tr>
         <th title="Hover a row's label for the configuration it ran with.">Label</th>
@@ -920,14 +928,21 @@ function renderMeasureTabs(hostId, avail) {
   const p = panes[hostId];
   if (p && p.lastMeasureKey === key) { applyMeasure(hostId); return; }
   if (p) p.lastMeasureKey = key;
-  bar.innerHTML = measures.map(m => {
+  const button = m => {
     const off = avail[m.key] ? " dim" : "";
     const on = m.key === selected ? " on" : "";
     return `<button class="mtab${on}${off}" style="--measure-color:${m.color}" ` +
            `onclick="setMeasure(${hostId},'${m.key}')" ` +
            `title="${esc(off ? avail[m.key] : m.label)}">` +
            `<span class="mdot"></span>${m.label}</button>`;
-  }).join("") + (measures.some(metric => metric.lockScale) ?
+  };
+  const primary = measures.filter(m => m.uiGroup !== "technical");
+  const technical = measures.filter(m => m.uiGroup === "technical");
+  bar.innerHTML = primary.map(button).join("") +
+    (technical.length ? `<details class="metricdetails"${technical.some(m => m.key === selected) ? " open" : ""}>` +
+      `<summary>Technical details</summary><span class="metricdetailtabs">` +
+      technical.map(button).join("") + `</span></details>` : "") +
+    (measures.some(metric => metric.lockScale) ?
     // THE Y-LOCK, at the end of the tab strip rather than adrift at the bottom of the page.
     //
     // It belongs to the charts, so it goes with the control that chooses which chart you are

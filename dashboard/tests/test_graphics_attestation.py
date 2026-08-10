@@ -254,7 +254,7 @@ class GraphicsAttestationTest(unittest.TestCase):
                 records = [
                     (index, 0, base + index * 1_000_000,
                      base + index * 1_000_000 + 100_000,
-                     base + index * 1_000_000 + 300_000, 0, 0, 0)
+                     base + index * 1_000_000 + 300_000, 0, 0, 0, 75_000)
                     for index in range(4)
                 ]
                 return {

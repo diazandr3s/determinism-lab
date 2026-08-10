@@ -249,8 +249,9 @@ class CatalogContractTest(unittest.TestCase):
         metrics = self.catalog["metrics"]
         wire_ids = [item["wire_id"] for item in metrics]
         self.assertEqual(len(wire_ids), len(set(wire_ids)))
-        pipeline = [m for m in metrics if m.get("kind") == "span" and m.get("ui_group") == "pipeline"]
-        self.assertGreaterEqual(len(pipeline), 6)
+        pipeline = [m for m in metrics if m.get("kind") == "span" and
+                    m.get("ui_group") in {"primary", "technical", "pipeline"}]
+        self.assertGreaterEqual(len(pipeline), 7)
         self.assertTrue(all(m.get("ui_key") and m.get("state_field") for m in pipeline))
         self.assertEqual(len({m["ui_key"] for m in pipeline}), len(pipeline))
         self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9]+", m["ui_key"]) for m in pipeline))

@@ -37,6 +37,75 @@ Use Python 3.11–3.14 on the controller. On Windows select `py -3.14`, `py -3.1
 Resolve failed checks through the platform's approved provisioning procedure. Re-run doctor before
 onboarding; do not make `labctl` bypass a missing prerequisite.
 
+## SSH bootstrap
+
+Use this procedure when the controller can reach the target SSH server but noninteractive login is
+not ready. The target is always NVIDIA Linux; the controller may be Windows, macOS, or Linux.
+
+1. Determine the exact Linux account. Require `user@IP` when the user supplied only a raw IP; do
+   not assume the controller username exists on the target. For an existing alias, summarize
+   `ssh -G <alias>` resolution and have the user confirm the resolved host and user.
+2. Establish host trust separately. On the first ordinary `ssh <user@host>` connection, have the
+   user compare the displayed server fingerprint with the device console or another trusted owner
+   source before accepting it. Never use `StrictHostKeyChecking=no` or silently replace a changed
+   host key.
+3. Test any existing key without a prompt:
+
+   ```text
+   ssh -o BatchMode=yes -o ConnectTimeout=6 <user@host> true
+   ```
+
+   If a particular key is intended, test with `ssh -i <private-key> ...` without reading that file.
+   A protected key must already be loaded into the platform's OpenSSH agent; have the user run
+   `ssh-add <private-key>` and enter its passphrase in their own terminal.
+4. If no approved key exists, choose a new path that does not exist and have the user run this in
+   their own PowerShell, Command Prompt, or POSIX terminal:
+
+   ```text
+   ssh-keygen -t ed25519 -f <new-private-key-path> -C "determinism-lab-controller"
+   ```
+
+   The user owns the passphrase decision and prompt. Never overwrite an existing file, display a
+   private key, or commit either key. The public half is `<new-private-key-path>.pub`.
+5. Install only that public key. When `ssh-copy-id` is available on a Linux/macOS controller, the
+   user may run this interactively:
+
+   ```text
+   ssh-copy-id -i <public-key-path> <user@host>
+   ```
+
+   Otherwise, including a standard Windows OpenSSH controller, have the user log in with their
+   temporary password or use the device console. On the target, prepare the files:
+
+   ```text
+   umask 077
+   mkdir -p ~/.ssh
+   chmod 700 ~/.ssh
+   touch ~/.ssh/authorized_keys
+   chmod 600 ~/.ssh/authorized_keys
+   ```
+
+   Then append the single line from the controller's `.pub` file to `authorized_keys` with a text
+   editor. The agent may identify or display the public-key path, but never handles the temporary
+   password or private-key contents. If the user has neither a working login nor device/admin
+   console access, stop and request the device owner's help.
+6. Optionally offer a durable OpenSSH alias, with approval before editing the user's SSH config.
+   The usual paths are `~/.ssh/config` on macOS/Linux and `%USERPROFILE%\.ssh\config` on Windows:
+
+   ```text
+   Host <lab-alias>
+       HostName <IP-or-DNS-name>
+       User <linux-user>
+       IdentityFile <private-key-path>
+       IdentitiesOnly yes
+   ```
+
+   Keep addresses, aliases, and credentials out of the repository. Ports and jump hosts also
+   belong in OpenSSH config or the matching global `labctl` options.
+7. Repeat the `BatchMode=yes` test against the final alias or `user@host`. Resume onboarding only
+   after it returns zero without interaction. This proves SSH access only; target doctor still owns
+   Docker, NVIDIA runtime, tool, storage, and noninteractive `sudo -n` checks.
+
 `git` and target Python are not required for the reference applications: deployment streams a
 verified source generation and engine fetches run inside the build container. `v4l2-ctl` is a
 source-specific prerequisite. Its absence does not fail the baseline doctor because synthetic/HSB

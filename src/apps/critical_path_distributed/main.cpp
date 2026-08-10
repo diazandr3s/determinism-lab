@@ -412,15 +412,20 @@ public:
         cap_cfg.stream = crit_stream;
         cap_cfg.condition = condition;
         cap_cfg.pool_blocks = 8;
+        auto frame_prep_timing =
+            make_resource<determinism_lab::FramePrepTimingPool>("frame_prep_timing");
+        cap_cfg.frame_prep_timing = frame_prep_timing;
         auto capture = determinism_lab::make_capture_source(cap_cfg);
         const auto graph = capture->compose(*this);
         std::cout << "capture: " << capture->description() << std::endl;
 
-        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp");
+        auto prep_stamp = make_operator<determinism_lab::PrepStampOp>("prep_stamp",
+            Arg("timing", frame_prep_timing), crit_stream);
         std::shared_ptr<Operator> critical_op = make_kernel(crit_stream);
         auto instrumentation = make_operator<determinism_lab::InstrumentationOp>("instrumentation",
             Arg("record_capacity", int64_t { 4096 }), Arg("print_every", int64_t { 60 }),
-            Arg("metrics_file", cfg_.metrics_file), Arg("result_sync", cfg_.result_sync));
+            Arg("metrics_file", cfg_.metrics_file), Arg("result_sync", cfg_.result_sync),
+            Arg("timing", frame_prep_timing));
 
         add_flow(graph.prepared, prep_stamp, { { graph.prepared_port, "input" } });
         if (critical_op) {

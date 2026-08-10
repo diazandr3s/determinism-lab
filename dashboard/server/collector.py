@@ -93,14 +93,20 @@ _quiet_ack = defaultdict(set)
 _remote_activity = defaultdict(int)
 
 
-def quiet_begin(host_id, timeout=8.0):
-    """Suspend critical and AI streams and wait until both processes are actually down."""
+def quiet_begin(host_id, timeout=8.0, require_reader_ack=True):
+    """Suspend new remote work and wait for the requested quietness contract.
+
+    Benchmark capture requires both long-lived metric readers to acknowledge that their SSH
+    processes have stopped. A short manual maintenance operation only needs to prevent new work
+    and drain any SSH command already in flight; requiring reader acknowledgements there makes a
+    freshly started dashboard with no reader workers wait eight seconds and reject a safe action.
+    """
     with _quiet_changed:
         _quiet_ack[host_id].clear()
         _QUIET.add(host_id)
         _quiet_changed.notify_all()
         deadline = time.monotonic() + timeout
-        required = {"critical", "ai"}
+        required = {"critical", "ai"} if require_reader_ack else set()
         while (not required.issubset(_quiet_ack[host_id])
                or _remote_activity.get(host_id, 0) != 0):
             remaining = deadline - time.monotonic()
@@ -192,7 +198,7 @@ class PipeReader:
         try:
             read = getattr(self.stream, "read1", self.stream.read)
             while True:
-                # BufferedReader.read(n) may wait for all n bytes; metrics arrive one 64-byte
+                # BufferedReader.read(n) may wait for all n bytes; metrics arrive one fixed-size
                 # record at a time. read1 returns whatever the OS pipe currently has, retaining
                 # streaming latency while the queue keeps cancellation portable on Windows.
                 chunk = read(self.chunk_size)
@@ -417,6 +423,7 @@ state = defaultdict(
         "compute": deque(maxlen=WINDOW),    # tf-t2, async prep completion + critical kernel
         "transport": deque(maxlen=WINDOW),  # t1-t0 source timestamp -> host observation
         "prep": deque(maxlen=WINDOW),       # t1-tf, host dispatch through async prep enqueue
+        "frame_prep_gpu": deque(maxlen=WINDOW),  # CUDA-event completed frame preparation
         "ai": deque(maxlen=WINDOW),         # topology-local accepted work; independent AI stream
         "frames": deque(maxlen=WINDOW),
         "run_id": None,
@@ -781,7 +788,7 @@ def read_host_span_artifact(
 def apply_host_span_run_state(st, ingested, newest):
     """Replace one host's live reference state with a verified finite custom run."""
     manifest = ingested["manifest"]
-    for field in ("compute", "host_path", "transport", "prep", "ai",
+    for field in ("compute", "host_path", "transport", "prep", "frame_prep_gpu", "ai",
                   "readout", "xmit", "frames"):
         st[field].clear()
     st["custom_spans"] = {
@@ -820,7 +827,7 @@ def _mark_host_span_run_invalid(host_id, expected_device_uuid, newest, error):
         st = state[host_id]
         if st.get("_device_uuid") != expected_device_uuid:
             return False
-        for field in ("compute", "host_path", "transport", "prep", "ai",
+        for field in ("compute", "host_path", "transport", "prep", "frame_prep_gpu", "ai",
                       "readout", "xmit", "frames"):
             st[field].clear()
         st["custom_spans"] = {}
@@ -2292,6 +2299,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                 st["host_path"].clear()
                 st["transport"].clear()
                 st["prep"].clear()
+                st["frame_prep_gpu"].clear()
                 st["ai"].clear()
                 st["ai_inline"] = False
                 st["frames"].clear()
@@ -2443,7 +2451,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                 if cap is not None and (now - st["run_started_at"]) < bench.SETTLE_SECONDS:
                     cap = None
                 for record in valid:
-                    _f, t0, t1, tf, t2, ai, _aux, tm = record
+                    _f, t0, t1, tf, t2, ai, _aux, tm, frame_prep_gpu_ns = record
                     # Sensor frame indices are consecutive; a jump means frames the pipeline
                     # never processed -- i.e. the critical path could not keep up with the
                     # camera. Surfaced in the UI so an over-heavy kernel is obvious.
@@ -2467,6 +2475,10 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                         st["prep"].append(pr)
                         if pr > st["run_max_prep"]:
                             st["run_max_prep"] = pr
+                    frame_prep_gpu = (frame_prep_gpu_ns / 1e6
+                                      if frame_prep_gpu_ns > 0 else None)
+                    if frame_prep_gpu is not None:
+                        st["frame_prep_gpu"].append(frame_prep_gpu)
                     if ai > 0:
                         st["ai_inline"] = True
                         a = ai / 1e6
@@ -2503,7 +2515,7 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                     if cap is not None:
                         cap.feed(
                             _f, prev_f, c, pr, tr, a, now,
-                            readout=readout,
+                            readout=readout, frame_prep_gpu=frame_prep_gpu,
                             metric_diagnostics=bench.timestamp_diagnostics(
                                 t0, t1, tm, effective_source),
                         )
@@ -2624,6 +2636,10 @@ def _benchmark_operation_lease(host_ids):
     keys = []
     for hid in host_ids:
         profile = profiles[hid]
+        # Queue/result edits share this controller-state key with a run, but ordinary live probes
+        # do not. This prevents a second dashboard from changing the queue under an active run
+        # without making harmless controller-only edits contend with SSH tail/probe activity.
+        keys.append("benchmark-state:" + profile.device_uuid)
         keys.append("device-uuid:" + profile.device_uuid)
         if profile.target_fingerprint_sha256:
             keys.append("target-fingerprint:" + profile.target_fingerprint_sha256)
@@ -2720,6 +2736,9 @@ def snapshot():
             if st_p and st["run_max_prep"] > 0:
                 st_p["max"] = round(st["run_max_prep"], 1)
 
+            frame_prep_gpu = list(st["frame_prep_gpu"])
+            st_frame_prep_gpu = stats(frame_prep_gpu)
+
             ai_series = list(st["ai"])
             st_ai = stats(ai_series)
             if st_ai and st["run_max_ai"] > 0:
@@ -2747,6 +2766,7 @@ def snapshot():
             readout_available = effective_source == "hsb"
 
             out["hosts"][host_id] = {
+                "monitoring_paused": is_quiet(host_id),
                 "status": status,
                 "online": status == "live",  # kept for button enable/disable
                 "source": run_source,
@@ -2823,6 +2843,7 @@ def snapshot():
                 "stats_compute": s,
                 "stats_transport": st_t,
                 "stats_prep": st_p,
+                "stats_frame_prep_gpu": st_frame_prep_gpu,
                 "stats_ai": st_ai,
                 "chart_frames": list(st["frames"])[-CHART:],
                 "chart_host_path": [round(x, 3) for x in host_path[-CHART:]],  # ms
@@ -2830,6 +2851,7 @@ def snapshot():
                 "chart_transport": [round(x, 3) for x in transport[-CHART:]],  # ms
                 "chart_readout": [round(x, 3) for x in list(st["readout"])[-CHART:]],
                 "chart_prep": [round(x, 3) for x in prep[-CHART:]],  # ms
+                "chart_frame_prep_gpu": [round(x, 3) for x in frame_prep_gpu[-CHART:]],
                 "chart_ai": [round(x, 3) for x in ai_series[-CHART:]],  # ms
                 # The source timestamp observation exists on HSB and synthetic sources and never
                 # on V4L2. Its qualification is source-specific and travels with benchmark rows.
@@ -2854,6 +2876,7 @@ def snapshot():
                 "stats_xmit": stats(list(st["xmit"])),         # t1-tm, crosses clocks
                 # The preparation-enqueue diagnostic exists wherever the app stamps tf.
                 "prep_available": True,
+                "frame_prep_gpu_available": bool(frame_prep_gpu),
                 # Available from either source: the in-process channel (single-process build)
                 # or the AI process's own metrics file read over ssh (distributed build).
                 "ai_available": True,

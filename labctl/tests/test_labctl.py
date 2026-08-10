@@ -22,6 +22,7 @@ from unittest import mock
 
 import tools.sync_skills as sync_skills
 import tools.check_docs as check_docs
+from labctl import metrics_wire
 from labctl.api import DashboardClient, _DashboardHTTPError, _result_bundle_layout
 from labctl.cli import _record_lifecycle_readiness, build_parser, main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
@@ -246,7 +247,7 @@ def valid_sidecar(
 ) -> dict:
     return {
         "schema_version": 1,
-        "wire_version": 3,
+        "wire_version": metrics_wire.VERSION,
         "run_id": "run_fixture",
         "run_uuid": str(uuid.uuid4()),
         "start_unix_s": 1_700_000_000,
@@ -324,15 +325,15 @@ def valid_sidecar(
 
 def encoded_records(count: int, *, ai_only: bool = False, with_ai: bool = False,
                     ai_drops: list[int] | None = None) -> str:
-    record = struct.Struct("<QqqqqqQq")
+    record = metrics_wire.RECORD
     payload = bytearray()
     for frame in range(count):
         if ai_only:
             aux = ai_drops[frame] if ai_drops is not None else 0
-            values = (frame, 0, 0, 0, 0, 1000 + frame, aux, 0)
+            values = (frame, 0, 0, 0, 0, 1000 + frame, aux, 0, 0)
         else:
             values = (frame, 100 + frame, 200 + frame, 250 + frame,
-                      300 + frame, (1000 + frame) if with_ai else 0, 0, 150 + frame)
+                      300 + frame, (1000 + frame) if with_ai else 0, 0, 150 + frame, 25)
         payload.extend(record.pack(*values))
     return base64.b64encode(payload).decode()
 
@@ -1681,12 +1682,12 @@ class WorkflowTests(unittest.TestCase):
                 if "run_app.sh\" start" in start
                 and (("DISTRIBUTED=1" in start) == ("dist-critical" in command))
             ))
-            self.assertIn(f"expected={frames * struct.calcsize('<QqqqqqQq')}", command)
+            self.assertIn(f"expected={frames * metrics_wire.RECORD_SIZE}", command)
             self.assertIn('stat -c %s "$found")" -eq "$expected"', command)
             self.assertIn('show -p ActiveState --value "$unit"', command)
             self.assertIn('show -p Result --value "$unit"', command)
             self.assertIn('show -p ExecMainStatus --value "$unit"', command)
-            self.assertIn(f"-ge {30 * struct.calcsize('<QqqqqqQq')}", command)
+            self.assertIn(f"-ge {30 * metrics_wire.RECORD_SIZE}", command)
             self.assertIn('base64 "$found"', command)
             self.assertNotIn("tail -c", command)
 
@@ -2732,7 +2733,7 @@ class SmokeEvidenceTests(unittest.TestCase):
     def test_synthetic_frame_gaps_and_wrong_ai_model_are_rejected(self):
         device = str(uuid.uuid4())
         raw = base64.b64decode(encoded_records(30))
-        record = struct.Struct("<QqqqqqQq")
+        record = struct.Struct(metrics_wire.RECORD.format)
         values = list(record.unpack_from(raw, 10 * record.size))
         values[0] += 1
         changed = bytearray(raw)

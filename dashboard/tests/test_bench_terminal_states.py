@@ -148,7 +148,8 @@ class BenchmarkTerminalStateTests(unittest.TestCase):
                         t1 = base + index * 1_000_000
                         tf = t1 + 400_000
                         t2 = tf + 700_000
-                        records.append((index, t1 - 200_000, t1, tf, t2, 0, 0, 0))
+                        records.append((index, t1 - 200_000, t1, tf, t2, 0, 0, 0,
+                                        75_000))
                     return records
 
                 bench = B.Bench(

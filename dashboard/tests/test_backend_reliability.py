@@ -38,7 +38,8 @@ from labctl.registry import RegistryFileLock  # noqa: E402
 
 
 def valid_record(frame=1):
-    return (frame, 1_000_000, 1_100_000, 1_150_000, 1_250_000, 200_000, 0, 1_050_000)
+    return (frame, 1_000_000, 1_100_000, 1_150_000, 1_250_000, 200_000, 0,
+            1_050_000, 75_000)
 
 
 def wrapped_bundle_members(archive):
@@ -63,6 +64,7 @@ def qualified_row(source="sim", samples=2000, load=False):
     """A complete fixed-N row with clean row-wide provenance for qualification tests."""
     spans = {
         "host_path": {"n": samples},
+        "frame_prep_gpu": {"n": samples},
         "prep": {"n": samples},
         "compute": {"n": samples},
         "ai": {"n": samples} if load else {},
@@ -160,11 +162,12 @@ def qualified_row(source="sim", samples=2000, load=False):
 
 
 class WireContractTest(unittest.TestCase):
-    def test_v3_exact_round_trip_includes_tm(self):
+    def test_v4_exact_round_trip_includes_tm_and_cuda_prep(self):
         raw = metrics_wire.RECORD.pack(*valid_record())
         self.assertEqual(len(raw), metrics_wire.RECORD_SIZE)
         record = metrics_wire.record_dict(metrics_wire.RECORD.unpack(raw))
         self.assertEqual(record["tm_ns"], 1_050_000)
+        self.assertAlmostEqual(record["frame_prep_gpu_us"], 75.0)
         self.assertAlmostEqual(record["receiver_to_prep_enqueue_us"], 50.0)
         self.assertAlmostEqual(record["prep_enqueue_to_result_us"], 100.0)
         self.assertAlmostEqual(record["host_path_us"], 150.0)
@@ -377,7 +380,8 @@ class ManifestAndDeadlineTest(unittest.TestCase):
     def manifest(self):
         run_id = "run_123_host1"
         return {
-            "schema_version": 1, "manifest_complete": True, "wire_version": 3,
+            "schema_version": 1, "manifest_complete": True,
+            "wire_version": metrics_wire.VERSION,
             "run_id": run_id, "run_uuid": str(uuid.uuid4()), "device_uuid": self.device_uuid,
             "start_unix_s": 1_700_000_000, "start_unix_ns": 1_700_000_000_000_000_000,
             "host_id": 1, "application_id": "critical-path", "topology": "single",
@@ -781,6 +785,9 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
             self.assertIn("graphics_after_source", csv_text.splitlines()[0])
             schema = json.loads(read_bundle_member(archive, root, "metric_schema.json"))
             self.assertIn("ai_admission_drops", schema["quality_fields"])
+            self.assertEqual(schema["wire_version"], metrics_wire.VERSION)
+            self.assertEqual(schema["record_size"], metrics_wire.RECORD_SIZE)
+            self.assertEqual(schema["record_fields"][-1], "frame_prep_gpu_ns")
             readme = read_bundle_member(archive, root, "README.txt").decode()
             self.assertIn("Do not execute code from a result bundle", readme)
             self.assertIn("scripts/bundle_tail_report.py", readme)
@@ -951,7 +958,7 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
     def test_raw_evidence_write_is_all_or_nothing_and_fails_loud(self):
         store = pathlib.Path(tempfile.mkdtemp())
         lab = bench.Bench(lambda *_: None, lambda _hid: {}, store)
-        record = (1, 2, 3, 4, 5, 6, 7, 8)
+        record = (1, 2, 3, 4, 5, 6, 7, 8, 9)
         real_atomic = bench._atomic_write
         raw_writes = 0
 
@@ -1019,14 +1026,14 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
     @staticmethod
     def critical(frame, t1, ai=0, tf=True):
         split = t1 + 100 if tf else 0
-        return (frame, 0, t1, split, t1 + 300, ai, 0, 0)
+        return (frame, 0, t1, split, t1 + 300, ai, 0, 0, 150)
 
     def test_remote_quiet_reader_uses_post_snapshot_n_and_ai_n_plus_one(self):
         critical = [self.critical(0, 11_000_000_000),
                     self.critical(1, 12_000_000_000)]
-        ai = [(0, 0, 0, 0, 0, 100, 5, 0),
-              (1, 0, 0, 0, 0, 200, 7, 0),
-              (2, 0, 0, 0, 0, 300, 9, 0)]
+        ai = [(0, 0, 0, 0, 0, 100, 5, 0, 0),
+              (1, 0, 0, 0, 0, 200, 7, 0, 0),
+              (2, 0, 0, 0, 0, 300, 9, 0, 0)]
         encode = lambda records: base64.b64encode(
             b"".join(metrics_wire.RECORD.pack(*record) for record in records)).decode()
         response = (f"DLWINDOW:1\nDLCRIT:{encode(critical)}\nDLAIPREFIX:1\n"
@@ -1039,8 +1046,8 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
                 expected_records=2, expected_ai_records=2, timeout=1000,
                 target_fingerprint_sha256="9" * 64)
         command = popen.call_args.args[0][-1]
-        self.assertIn("critical_need=$((critical_base + 128))", command)
-        self.assertIn("ai_need=$((ai_base + 192))", command)
+        self.assertIn("critical_need=$((critical_base + 144))", command)
+        self.assertIn("ai_need=$((ai_base + 216))", command)
         self.assertIn("ai_start=$ai_base", command)
         self.assertIn("+ 1000", command)
         self.assertNotIn("ai_base -", command)
@@ -1340,9 +1347,9 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
 
         records = [
             (0, 1_000_000_000, 1_100_000_000, 1_150_000_000, 1_250_000_000, 0, 0,
-             1_050_000_000),
+             1_050_000_000, 125_000),
             (1, 12_000_000_000, 12_100_000_000, 12_150_000_000, 12_250_000_000, 0, 0,
-             12_200_000_000),
+             12_200_000_000, 125_000),
         ]
         cap = bench.Capture("run", 1, effective_source="hsb")
         bench.Bench._fill_from_records(cap, records, 1, finish_short=False)
@@ -1371,7 +1378,7 @@ class QuietCaptureIntegrityTest(unittest.TestCase):
 
         negative_readout = [records[0], (
             2, 13_000_000_000, 13_100_000_000, 13_150_000_000, 13_250_000_000, 0, 0,
-            12_900_000_000,
+            12_900_000_000, 125_000,
         )]
         cap = bench.Capture("run-negative", 1, effective_source="hsb")
         bench.Bench._fill_from_records(cap, negative_readout, 1, finish_short=False)

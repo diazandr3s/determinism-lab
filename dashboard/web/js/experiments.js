@@ -303,42 +303,23 @@ function refresh(hostId) {
       `<summary>App Configuration</summary><div class="ctlrows">` +
       row("Application",
         `<select class="sel tip" onchange="setApplication(${hostId}, this.value)" ` +
-        `data-tip="Selects a catalog application adapter. Each application declares its topology, ` +
-        `sources, workloads, metrics and smoke contract; unknown IDs are rejected.">` +
-        APPLICATIONS.map(app => {
+        `data-tip="Selects what runs. For the standard Critical Path application, choose ` +
+        `single-process or distributed execution with the Distributed knob.">` +
+        APPLICATIONS.filter(app => app.id !== "critical-path-distributed").map(app => {
           const optionObserveOnly = app.runner_adapter === "host-span-artifact";
           // Artifact-backed applications describe the newest observed artifact. A different
           // observer entry is not a historical-data selector and must not relabel existing data.
           const disabled = (!optionObserveOnly && app.topology === "distributed" && !distOk) ||
             (optionObserveOnly &&
              !(h.runner_adapter === "host-span-artifact" && h.application_id === app.id));
-          return `<option value="${esc(app.id)}"${d.application_id === app.id ? " selected" : ""}` +
+          const selected = d.application_id === app.id ||
+            (app.id === "critical-path" && d.application_id === "critical-path-distributed");
+          return `<option value="${esc(app.id)}"${selected ? " selected" : ""}` +
             `${disabled ? " disabled" : ""}>${esc(app.label)}` +
             `${optionObserveOnly
               ? (disabled ? " (no current artifact)" : " (observe only)") : ""}</option>`;
         }).join("") + `</select>`) +
-      row("GDM desktop",
-        // Light switch, not a staged button: this one applies immediately.
-        `<button class="swi tip ${gdmActive ? "on" : ""}${gdmState === "unknown" ? " unknown" : ""}" ` +
-        `${gdmControllable ? "" : "disabled"} ` +
-        `onclick="toggleGraphics(${hostId})" data-tip="` +
-        (!gdmControllable
-          ? `The host is unreachable, so the GDM service cannot be controlled. The unknown state ` +
-            `provides no evidence that a display server or viewer is ready.`
-          : gdmState === "unknown"
-          ? `The GDM service state is unknown. Clicking makes an explicit Start GDM request; the ` +
-            `server accepts it only after systemctl reports the terminal active state. This does ` +
-            `not prove that X/Wayland, a remote desktop, or Holoviz is ready.`
-          : `Starts or stops the GDM desktop service on this machine. The displayed state comes ` +
-            `from systemctl is-active gdm; it does not prove that X/Wayland, a remote desktop, or ` +
-            `Holoviz is ready, and it does not identify which GPU renders them.&#10;` +
-            `Desktop and viewer activity can perturb latency when it shares benchmark resources. ` +
-            `Quantify that effect with paired runs on this device rather than applying historical ` +
-            `numbers from another run.&#10;` +
-            `This takes effect immediately — no Run is required. Stopping GDM may disconnect a ` +
-            `remote desktop session.`) +
-        `" aria-label="GDM desktop ${gdmState}"></button>` +
-        `<span class="gdmstate ${gdmState}">${gdmState}</span>`,
+      row("Viewers",
         tog("cam", "Camera", d.cam, "cam-on", vizTip("the live camera feed")),
         tog("depth", "Depth Map", d.depth, "depth-on",
             vizTip("the Depth Anything output (requires the AI workload)"))) +
@@ -416,6 +397,14 @@ function refresh(hostId) {
       `ontoggle="setSection(${hostId},'knobs',this.open)">` +
       `<summary>Knobs</summary><div class="ctlrows">` +
       row("Process",
+        tog("distributed", "Distributed", d.distributed, "knob-on",
+          distOk ? {tip:
+            "Runs the standard critical-path application as two Holoscan processes connected " +
+            "with UCXX. Off runs the same application in one process. The Application selector " +
+            "chooses what runs; this knob chooses its topology."}
+          : {disabled: true, tip:
+            "The distributed build is not available on this device. Re-run device setup to " +
+            "build and smoke-test both standard topologies."}),
         tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
           "DISABLED: on this bench the MPS daemon reliably WEDGES DOCKER. Twice now, after a run " +
           "left it up, every subsequent container hung in Created forever — docker start and even " +
@@ -431,8 +420,21 @@ function refresh(hostId) {
           "them side by side. MPS is what turns that separation into genuine concurrency.&#10;" +
           "Composes with Green Context, which partitions SMs; MPS governs whether the " +
           "partitions can be occupied at the same time.&#10;" +
-          "Host-level, like the GDM desktop service: the daemon must be running BEFORE an app " +
+          "Host-level, like the desktop graphics service: the daemon must be running BEFORE an app " +
           "creates its CUDA context, so this applies on Restart rather than instantly."})) +
+
+      row("Runtime",
+        `<button class="swi tip ${gdmActive ? "on" : ""}${gdmState === "unknown" ? " unknown" : ""}" ` +
+        `${gdmControllable ? "" : "disabled"} ` +
+        `onclick="toggleGraphics(${hostId})" data-tip="` +
+        (!gdmControllable
+          ? `The host is unreachable, so desktop graphics cannot be controlled.`
+          : `Starts or stops the host's desktop graphics service (GDM). This applies immediately ` +
+            `and may disconnect a remote desktop session. Desktop and viewer activity can ` +
+            `perturb latency when it shares benchmark resources; use paired runs to measure it. ` +
+            `Service state does not prove which GPU renders the desktop.`) +
+        `" aria-label="Desktop graphics ${gdmState}"></button>` +
+        `<span class="gdmstate ${gdmState}">Desktop graphics: ${gdmState}</span>`) +
 
       row("CPU",
         tog("rtos", "RT Scheduler", d.rtos, "knob-on", cap.rt ? {tip:

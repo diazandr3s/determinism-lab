@@ -8,5 +8,6 @@ target_link_libraries(instrumentation
   PUBLIC
     holoscan::core
     ai_benchmark
+    frame_prep_timing
     CUDA::cudart
 )

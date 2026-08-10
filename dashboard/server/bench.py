@@ -736,6 +736,7 @@ class Capture:
         self.sample_window = "live-first-accepted"
 
     def feed(self, frame_idx, last_frame, compute, prep, transport, ai, now, readout=None,
+             frame_prep_gpu=None,
              metric_diagnostics=()):
         if self.done:
             return
@@ -757,6 +758,8 @@ class Capture:
         self.last_at = now
         if prep is not None:
             d["prep"].append(prep)
+        if frame_prep_gpu is not None:
+            d["frame_prep_gpu"].append(frame_prep_gpu)
         # The deadline that matters is the whole host-side path: from frame arrival to result. When
         # tf is absent, compute already represents the complete t1->t2 span, so it remains eligible
         # rather than silently producing no deadline statistic.
@@ -2299,7 +2302,8 @@ class Bench:
                 continue
             if cap.done:
                 break
-            frame_idx, s_t0, s_t1, s_tf, s_t2, s_ai, _aux, s_tm = r
+            frame_idx, s_t0, s_t1, s_tf, s_t2, s_ai, _aux, s_tm = r[:8]
+            s_frame_prep_gpu = r[8] if len(r) > 8 else 0
             # v3 normally carries tf, but the decoder explicitly supports legacy emitters that
             # leave it at zero. Match the live path: in that case the complete t1->t2 host span is
             # compute instead of dropping an otherwise valid frame from the benchmark.
@@ -2314,8 +2318,9 @@ class Bench:
             readout = ((s_tm - s_t0) / NS
                        if cap.effective_source == "hsb" and s_t0 > 0 and s_tm > 0 else None)
             ai = (s_ai / NS) if s_ai > 0 else None
+            frame_prep_gpu = (s_frame_prep_gpu / NS) if s_frame_prep_gpu > 0 else None
             cap.feed(frame_idx, last_frame, compute, prep, transport, ai, s_t1 / 1e9,
-                     readout=readout,
+                     readout=readout, frame_prep_gpu=frame_prep_gpu,
                      metric_diagnostics=timestamp_diagnostics(
                          s_t0, s_t1, s_tm, cap.effective_source))
             last_frame = frame_idx
@@ -2398,6 +2403,7 @@ class Bench:
             "provenance": dict(st.get("provenance") or {}),
             "readiness": dict(st.get("readiness") or {}),
             "activation": dict(st.get("activation") or {}),
+            "wire_version": metrics_wire.VERSION,
         }
         row.update(cap.result())
         row["fps"] = getattr(cap, "fps", run_fps(st, exp["config"]))
@@ -2820,7 +2826,7 @@ class Bench:
             "qualification_policy_version": QUALIFICATION_POLICY_VERSION,
             "record_size": metrics_wire.RECORD_SIZE,
             "record_fields": ["frame_idx", "t0_ns", "t1_ns", "tf_ns", "t2_ns",
-                              "ai_ns", "aux", "tm_ns"],
+                              "ai_ns", "aux", "tm_ns", "frame_prep_gpu_ns"],
             "span_metrics": list(SPAN_METRICS),
             "state_fields": list(SPANS),
             "stored_units": {span: "ms" for span in SPANS},
@@ -3025,7 +3031,9 @@ class Bench:
             },
         }
         files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-        raw_note = manifest["raw_omission"] or "Raw wire-v3 records are included under raw/."
+        raw_note = manifest["raw_omission"] or (
+            f"Raw wire-v{metrics_wire.VERSION} records are included under raw/."
+        )
         files["README.txt"] = (f"""Determinism Lab result bundle
 ================================
 

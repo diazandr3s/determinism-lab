@@ -64,7 +64,8 @@ CaptureGraph SyntheticSource::compose(holoscan::Application& app)
         Arg("chunk_bytes", static_cast<int64_t>(cfg_.sim_chunk)),
         Arg("allocator", generator_pool), cfg_.stream);
 
-    auto stamp = app.make_operator<ArrivalStampOp>("arrival_stamp");
+    auto stamp = app.make_operator<ArrivalStampOp>("arrival_stamp",
+        Arg("timing", cfg_.frame_prep_timing), cfg_.stream);
 
     // The same RGBA8888 passthrough the webcam path uses, for the same two reasons: the critical
     // kernels need a NAMED tensor to get a TensorMap at all, and frame preparation has to be a

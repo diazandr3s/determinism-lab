@@ -46,8 +46,12 @@ ALLOWED_ROOT_MARKDOWN = {
 REQUIRED_AGENT_TEXT = {
     pathlib.Path("AGENTS.md"): (".agents/skills/", "tools/sync_skills.py"),
     pathlib.Path(".agents/skills/determinism-lab-onboard/SKILL.md"): (
-        "--approve-target-root-takeover", "--source <source>",
+        "--approve-target-root-takeover", "--source <source>", "BatchMode=yes",
+        "authorized_keys", "never silently reuse the controller username",
     ),
+    pathlib.Path(
+        ".agents/skills/determinism-lab-onboard/references/target-prerequisites.md"
+    ): ("## SSH bootstrap", "StrictHostKeyChecking=no", "ssh-keygen -t ed25519"),
     pathlib.Path(".agents/skills/determinism-lab-setup/SKILL.md"): (
         "--approve-target-root-takeover",
     ),

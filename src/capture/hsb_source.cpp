@@ -208,7 +208,8 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
         // FusaCoeCaptureOp IS the CsiConverter, so the sensor configures it directly instead of
         // a downstream CsiToBayerOp.
         camera->configure_converter(coe);
-        auto arrival_stamp = app.make_operator<ArrivalStampOp>("arrival_stamp");
+        auto arrival_stamp = app.make_operator<ArrivalStampOp>("arrival_stamp",
+            Arg("timing", cfg_.frame_prep_timing), cfg_.stream);
         app.add_flow(coe, arrival_stamp, { { "output", "input" } });
         bayer = arrival_stamp;
         built.push_back(coe);
@@ -247,7 +248,8 @@ CaptureGraph HsbSource::compose(holoscan::Application& app)
             receiver = app.make_operator<hololink::operators::LinuxReceiverOp>(
                 "receiver", cfg_.condition, receiver_common);
         }
-        auto arrival_stamp = app.make_operator<ArrivalStampOp>("arrival_stamp");
+        auto arrival_stamp = app.make_operator<ArrivalStampOp>("arrival_stamp",
+            Arg("timing", cfg_.frame_prep_timing), cfg_.stream);
         app.add_flow(receiver, arrival_stamp, { { "output", "input" } });
         app.add_flow(arrival_stamp, csi_to_bayer, { { "output", "input" } });
         bayer = csi_to_bayer;

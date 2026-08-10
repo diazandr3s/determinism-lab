@@ -30,7 +30,8 @@ def load_run(path: str) -> tuple[list[tuple[int, int, float]], dict]:
         )
     records = read_critical_records(path)
     output = []
-    for frame, _t0, t1, _tf, _t2, _ai, aux, _tm in records:
+    for record in records:
+        frame, _t0, t1, _tf, _t2, _ai, aux, _tm = record[:8]
         # roi_mean is the low 32 bits of aux, stored as IEEE-754 float bits.  ``struct`` remains
         # here only for that scalar bit-cast; the record layout comes exclusively from metrics_wire.
         roi = struct.unpack("<f", struct.pack("<I", aux & 0xFFFFFFFF))[0]

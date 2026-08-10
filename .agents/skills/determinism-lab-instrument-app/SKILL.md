@@ -53,11 +53,22 @@ clues, not proof. Present without editing:
 Label the proposal `unconfirmed` and `experimental`. A valid plan does not confirm semantics,
 authorize edits, or qualify a metric.
 
-## 3. Enforce phase 1
+## 3. Choose the supported instrumentation contract
 
-Stop before patching and propose an advanced versioned design if any span needs CUDA events/kernel
-timing, an unkeyed asynchronous handoff, multiple processes or hosts, wall/source/device/mixed
-clocks, or multiple recorder producers. Do not weaken a field to pass validation.
+Custom applications on the observe-only adapter remain phase 1 host spans. Stop before patching
+and propose an advanced versioned design if one of those spans needs CUDA events/kernel timing, an
+unkeyed asynchronous handoff, multiple processes or hosts, wall/source/device/mixed clocks, or
+multiple recorder producers. Do not weaken a field to pass validation.
+
+The repository standard application has one separately approved exception: wire v4
+`frame_prep_gpu_ns`. Reuse `FramePrepTimingPool`, `ArrivalStampOp`, `PrepStampOp`, and
+`InstrumentationOp`; do not reimplement their ABI. The start event follows the repository-owned
+post-receiver boundary, the end event follows the final preparation dependency, and the elapsed
+value is consumed only after the app's existing result synchronization. It includes CUDA queueing,
+contention, and any stream-idle interval between host enqueues; it is a completion span rather than
+active-kernel duration. It excludes the selected critical workload and adds no new synchronization.
+Preserve stable frame identity through all three points. A missing pair writes zero and must
+invalidate Frame Prep; never substitute `tf` host time or claim kernel completion.
 
 An existing explicit synchronization may define `host-visible-after-explicit-sync`; it measures
 the host path including the wait, not CUDA kernel time. Never add synchronization solely to create
@@ -113,6 +124,12 @@ container wrapper must also consume `DETERMINISM_LAB_RUNTIME_IMAGE_ID` and execu
 ID directly. Create one bounded recorder on the approved thread; emit exactly one
 valid, invalid, or dropped outcome for every expected sample/span; explicitly finalize before a
 successful exit. Keep an instrumentation-disabled runtime/build control for A/B comparison.
+
+Instrumentation changes observation only: do not change inputs, scheduler policy, workload,
+outputs, application completion, or persistent application state. CUDA event recording still has
+nonzero observer overhead, so qualify enabled versus disabled with the A/B procedure below before
+claiming the application's original performance is preserved. A rebuilt binary and process
+restart are required to install the instrumentation.
 
 Preview the complete diff, affected files, hot-path work, and build/smoke commands before any
 target mutation. Build in the application's pinned Holoscan environment. The owner must separately

@@ -512,14 +512,21 @@ ctx.refresh(90);
 const sparkSplits = els["controls-90"].innerHTML;
 assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
        /max="44"/.test(sparkSplits) && /step="4"/.test(sparkSplits) &&
+       /type="number"/.test(sparkSplits) && /min="1"/.test(sparkSplits) &&
+       /max="47"/.test(sparkSplits) && /step="1"/.test(sparkSplits) &&
        /Critical SMs:/.test(sparkSplits) && /Rest:/.test(sparkSplits),
-       "Green Context must render the original platform slider: " + sparkSplits);
+       "Green Context must render its exploration slider and exact input: " + sparkSplits);
 for (let critical = 4; critical <= 44; critical += 4) {
   vm.runInContext(`setSms(90, ${critical}, true)`, ctx);
   assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === critical,
          `the Spark slider must preserve ${critical}/${48 - critical} for runtime validation`);
 }
-console.log("ok  Green Context exposes every 4-SM Spark split and preserves runtime requests");
+for (const critical of [1, 7, 47]) {
+  vm.runInContext(`setExactSms(90, ${critical})`, ctx);
+  assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === critical,
+         `the exact Spark input must preserve ${critical}/${48 - critical}`);
+}
+console.log("ok  Green Context exposes a 4-SM slider plus exact whole-SM requests");
 
 vm.runInContext(`ui[90].pendingStart = true; ui[90].pendingSince = 1;
   last[90].last_launch_error = "green context activation failed";

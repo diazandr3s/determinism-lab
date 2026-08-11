@@ -337,6 +337,7 @@ def analyze_bundle(path: pathlib.Path) -> dict[str, Any]:
         "bundle": path.name,
         "bundle_sha256": hashlib.sha256(body).hexdigest(),
         "archive_root": archive_root,
+        "runtime_logs": manifest.get("runtime_log_counts") or {},
         "rows": output_rows,
         "note": (
             "Observed p99.9 requires at least 10000 samples per row and is a raw-tail "
@@ -366,6 +367,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(f"Bundle: {report['bundle']} ({report['archive_root'] or 'flat v1'})")
     print(f"SHA-256: {report['bundle_sha256']}")
+    if report.get("runtime_logs"):
+        counts = report["runtime_logs"]
+        print(f"Runtime logs: {counts.get('complete', 0)} complete, "
+              f"{counts.get('unavailable', 0)} unavailable")
     for row in report["rows"]:
         critical = row["critical_host_path"]
         graphics = row["graphics_enabled"]

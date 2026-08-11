@@ -4,10 +4,12 @@ No device is touched: `launch` and `host_state` are stubs, and the timing consta
 so a run that would take minutes on the bench finishes in under a second here.
 """
 import json
+import io
 import pathlib
 import sys
 import tempfile
 import time
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
 import bench as B
@@ -23,6 +25,8 @@ launches = []          # (host_id, action)
 runs = {1: None, 2: None}
 started = {1: None, 2: None}
 seq = [0]
+log_tokens = {1: None, 2: None}
+launch_commands = {1: None, 2: None}
 
 
 def launch(host_id, action, config):
@@ -30,16 +34,30 @@ def launch(host_id, action, config):
     seq[0] += 1
     runs[host_id] = f"run{seq[0]}"
     started[host_id] = time.time()
+    if action != "stop":
+        log_tokens[host_id] = f"{seq[0]:032x}"
+        launch_commands[host_id] = f"RUN_LOG_TOKEN={log_tokens[host_id]} run_app start"
 
 
 def host_state(host_id):
     return {"run_id": runs[host_id], "status": "live" if runs[host_id] else "down",
             "run_started_at": started[host_id], "clocks": {"locked": True},
-            "source": "roce", "gpu": "fake", "graphics_enabled": False}
+            "source": "roce", "gpu": "fake", "graphics_enabled": False,
+            "last_launch_log_token": log_tokens[host_id],
+            "last_launch_command": launch_commands[host_id]}
+
+
+collected_logs = []
+def collect_log(host_id, token):
+    assert all(actions[-1] == "stop" for actions in (
+        [[action for hid, action in launches if hid == current] for current in (1, 2)]
+    ) if actions), "no runtime log may be read before every touched host is stopped"
+    collected_logs.append((host_id, token))
+    return {"ok": True, "data": f"complete log for {token}\n".encode()}
 
 
 tmp = tempfile.mkdtemp()
-b = B.Bench(launch, host_state, tmp)
+b = B.Bench(launch, host_state, tmp, collect_runtime_log=collect_log)
 b.register(1, {"kernel": "roi"}, "T7000 · base", repeats=2, samples=4)
 b.register(2, {"kernel": "roi"}, "Mini · base", repeats=1, samples=4)
 
@@ -80,6 +98,19 @@ print("ok  every device is stopped when the run finishes")
 assert len(b.results) == 3, [r["label"] for r in b.results]
 assert sorted((r["host_id"], r["repeat"]) for r in b.results) == [(1, 1), (1, 2), (2, 1)]
 print("ok  three result rows across two hosts")
+assert len(collected_logs) == 3 and all(
+    row["runtime_log"]["status"] == "complete" for row in b.results), collected_logs
+assert all((pathlib.Path(tmp) / row["runtime_log"]["log_file"]).is_file()
+           for row in b.results)
+print("ok  complete per-run logs are pulled only after the entire queue stops")
+bundle = b.result_bundle()
+from labctl.api import DashboardClient
+DashboardClient._verify_bundle(bundle)
+with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+    bundled_names = archive.namelist()
+assert len([name for name in bundled_names if name.endswith(".log")]) == 3
+assert len([name for name in bundled_names if name.endswith(".command.txt")]) == 3
+print("ok  result bundles checksum-bind every complete log and exact launch command")
 
 # snapshot() hands each host only its own rows, which is what the per-host pane reads.
 assert len(b.snapshot(1)["results"]) == 2 and len(b.snapshot(2)["results"]) == 1

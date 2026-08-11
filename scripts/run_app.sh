@@ -383,7 +383,18 @@ fi
 #
 # Defined here, AFTER HOME_DIR: under `set -u` a forward reference is not a wrong path, it is an
 # immediate abort.
-APP_LOG="${APP_LOG:-$HOME_DIR/results/app_host${HOST_ID}.log}"
+RUN_LOG_TOKEN="${RUN_LOG_TOKEN:-}"
+if [ -n "$RUN_LOG_TOKEN" ] && ! [[ "$RUN_LOG_TOKEN" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "run_app.sh: RUN_LOG_TOKEN must be exactly 32 lowercase hexadecimal characters" >&2
+  exit 2
+fi
+if [ -n "$RUN_LOG_TOKEN" ]; then
+  APP_LOG="${APP_LOG:-$HOME_DIR/results/logs/run-${RUN_LOG_TOKEN}.log}"
+  UNIQUE_APP_LOG=1
+else
+  APP_LOG="${APP_LOG:-$HOME_DIR/results/app_host${HOST_ID}.log}"
+  UNIQUE_APP_LOG=0
+fi
 # append:, not truncate:. The distributed topology starts four units against this one file and the
 # second to start must not wipe the first; rotation on start is what bounds it instead.
 LOG_PROPS=(-p "StandardOutput=append:$APP_LOG" -p "StandardError=append:$APP_LOG")
@@ -395,7 +406,15 @@ SYSTEMD_LIFETIME_ARGS=()
 # Rotate ONE generation, and only when starting. Rotating on `stop` would throw away the log you
 # stopped the app in order to read, which is the moment it is most wanted.
 rotate_log() {
-  [ -f "$APP_LOG" ] && mv -f "$APP_LOG" "$APP_LOG.prev"
+  mkdir -p "$(dirname "$APP_LOG")"
+  if [ "$UNIQUE_APP_LOG" = 1 ]; then
+    [ ! -e "$APP_LOG" ] || {
+      echo "run_app.sh: refusing to overwrite unique run log $APP_LOG" >&2
+      return 1
+    }
+  else
+    [ -f "$APP_LOG" ] && mv -f "$APP_LOG" "$APP_LOG.prev"
+  fi
   : > "$APP_LOG"
 }
 

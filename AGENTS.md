@@ -47,7 +47,9 @@ requests in the order above, preserving each preview and approval boundary.
 ## Measurement invariants
 
 - Stop measurements before deploying, building, probing, reading target logs, or transferring
-  files. Reserve a physical target to one controller for the full benchmark queue.
+  files. The benchmark may collect its immutable per-launch logs only after every point and final
+  target stop in the complete queue. Reserve a physical target to one controller for the full
+  benchmark queue.
 - Controller advisory leases and the target flock coordinate this lab only. They do not exclude a
   different controller/account or a manual command.
 - A successful process start is not readiness. Require current deployment/image/binary/engine
@@ -69,8 +71,10 @@ requests in the order above, preserving each preview and approval boundary.
 - Graphical Desktop is staged per run. The target launcher applies the requested GDM state after
   stopping the old run and restores GDM ON on stop, failure, service exit, and benchmark cleanup.
   Registration must not require the device to already be in the requested state.
-- Green Context uses the reviewed platform total/minimum/step as slider geometry, but the target
-  runtime remains authoritative. Never silently snap an accepted request to a different split:
+- Green Context uses the reviewed platform total/minimum/step as convenient slider geometry. A
+  known platform also accepts an exact whole-SM critical allocation from 1 through total-minus-1;
+  an unknown platform exposes neither control until its total is reviewed. The target runtime
+  remains authoritative. Never silently snap an accepted request to a different split:
   an activation rejection must remain a failed live run or failed benchmark row, and the user
   must be directed to the exact command and device output in Logs.
 

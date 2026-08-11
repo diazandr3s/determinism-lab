@@ -148,13 +148,18 @@ The following runtime configurations can be adjusted in a host tab:
 | OS, kernel, scheduler | RT Linux enabled or disabled, Holoscan scheduler, Holoscan dispatcher, MPS |
 | Graphical Desktop | ON or temporarily OFF for a run; the device returns to ON afterward |
 | Application, operators | Distributed mode (UCXX) enabled or disabled, core and thread pinning |
-| CUDA | CUDA Green Context |
+| CUDA | CUDA Green Context, with a coarse exploration slider and an exact critical-SM input |
 | GPU | Run graphics separately on the iGPU (T7000 only) |
 
 Benchmarks can be run in two modes:
 
 1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **The live metrics stream and periodic device probes introduce some runtime overhead.** Log retrieval is manual and should be used only for debugging.
 2. **Register experiments and run them in bulk**: Register experiments across different configurations, devices, or both. All registered experiments appear on the **Experiments** page, where you can run them in bulk. **Live SSH monitoring is paused during each fixed-sample capture.** Curves can update during startup or between points, then freeze and show **Monitoring paused for benchmark** while samples are recorded.
+
+After the whole queue has stopped, the lab retrieves each run's complete device log. Verified
+result bundles include those logs and the exact launch commands for diagnosis. This happens after
+measurement, so it does not add work during a capture or between benchmark points. Logs and
+commands are not redacted; review them before sharing a bundle outside your team.
 
 ## Useful manual commands
 

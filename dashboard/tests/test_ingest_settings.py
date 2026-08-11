@@ -134,6 +134,13 @@ check("CRITICAL_SMS=44 LOAD_SMS=4" in STATE[3].get("last_launch_command", ""),
       "the exact device launch command must be retained for Logs")
 check(STATE[3].get("last_launch_command") == sent[-1],
       "Logs must retain the complete command exactly, without truncation or reconstruction")
+for critical in (1, 7, 47):
+    e = go(3, {"knobs": "k3", "critical_sms": critical})
+    check((e.get("CRITICAL_SMS"), e.get("LOAD_SMS")) ==
+          (str(critical), str(48 - critical)),
+          f"exact Green Context request {critical}/48 was changed: {e}")
+check("_ERROR" in go(3, {"knobs": "k3", "critical_sms": 48}),
+      "a critical allocation equal to total SMs must be rejected")
 
 
 class _Failing(_S):

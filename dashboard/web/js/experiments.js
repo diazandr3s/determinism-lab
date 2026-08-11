@@ -489,16 +489,23 @@ function refresh(hostId) {
         (d.greenctx && cap.greenctx && geomOf(hostId)
           ? (() => {
               const geom = geomOf(hostId);
-              const cur = clampSms(hostId, d.critical_sms);
+              const cur = clampExactSms(hostId, d.critical_sms);
+              const slider = clampSms(hostId, cur);
               return `<span class="slider tip" data-tip="` +
                 `How many SMs the CRITICAL branch gets; the AI branch gets the rest.&#10;` +
+                `Use the slider for the platform's convenient exploration grid, or type an ` +
+                `exact whole-SM request.&#10;` +
                 `The device runtime decides whether the requested split can activate. If it ` +
                 `cannot, the run is marked failed; open Logs for the device error.">` +
                 `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
                 `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
-                `step="${geom.step}" value="${cur}" ` +
+                `step="${geom.step}" value="${slider}" ` +
                 `oninput="setSms(${hostId}, this.value, false)" ` +
                 `onchange="setSms(${hostId}, this.value, true)">` +
+                `<input class="sms-exact" id="sms-input-${hostId}" type="number" ` +
+                `min="1" max="${geom.total - 1}" step="1" value="${cur}" ` +
+                `aria-label="Exact critical SM count" ` +
+                `onchange="setExactSms(${hostId}, this.value)">` +
                 `Rest: <b id="sms-rest-${hostId}">${geom.total - cur}</b></span>`;
             })()
           : "")) +

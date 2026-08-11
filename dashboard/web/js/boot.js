@@ -426,6 +426,13 @@ function defaultSms(hostId, kernel) {
   return clampSms(hostId, want);
 }
 
+function clampExactSms(hostId, v) {
+  const geom = geomOf(hostId);
+  if (!geom) return v;
+  let n = Number.isFinite(+v) ? Math.round(+v) : geom.default_critical;
+  return Math.min(Math.max(n, 1), geom.total - 1);
+}
+
 function clampSms(hostId, v) {
   const geom = geomOf(hostId);
   if (!geom) return v;
@@ -444,10 +451,21 @@ function setSms(hostId, value, live) {
   ui[hostId].desired.critical_sms = n;
   const lbl = document.getElementById(`sms-lbl-${hostId}`);
   const rest = document.getElementById(`sms-rest-${hostId}`);
+  const exact = document.getElementById(`sms-input-${hostId}`);
   if (lbl) lbl.textContent = n;
   if (rest && geom) rest.textContent = geom.total - n;
+  if (exact) exact.value = n;
   // Rebuild only on release; rebuilding while the thumb moves destroys the active slider.
   if (live) refresh(hostId);
+}
+
+function setExactSms(hostId, value) {
+  const geom = geomOf(hostId);
+  if (!geom || value === "") return;
+  const n = clampExactSms(hostId, value);
+  ui[hostId].smsTouched = true;
+  ui[hostId].desired.critical_sms = n;
+  refresh(hostId);
 }
 
 function setKernel(hostId, value) {

@@ -1332,7 +1332,11 @@ def greenctx_split(host_id: int, critical: Optional[int] = None):
         return None
     g = p.greenctx
     crit = critical if critical is not None else g.default_critical
-    crit = max(g.min, min(crit, g.total - g.min))
+    # ``min`` and ``step`` describe the convenient slider grid, not CUDA's acceptance
+    # contract.  The adjacent numeric input deliberately permits exact exploratory requests;
+    # the target runtime remains authoritative and a rejected split is reported as a failed run.
+    if type(crit) is not int or not 1 <= crit < g.total:
+        return None
     return (crit, g.total - crit)
 
 

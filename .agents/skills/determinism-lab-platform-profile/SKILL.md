@@ -73,8 +73,8 @@ device identifiers. One successful device does not prove a product family.
 
 ## 5. Qualify Green Context slider geometry explicitly
 
-K3 stays unavailable on an unknown platform until its slider total, minimum, step, and default
-have been reviewed. Obtain the measurement GPU's exact total SM count from the platform owner or
+K3 stays unavailable on an unknown platform until its total SM count and convenient slider
+minimum, step, and default have been reviewed. Obtain the measurement GPU's exact total SM count from the platform owner or
 a reviewed primary hardware/driver record. Do not infer it from a related GPU, and do not treat
 `cuDevSmResourceSplitByCount` output as proof that every slider request will activate.
 
@@ -89,10 +89,13 @@ topologies. Preview first, then obtain the normal target-mutation approval befor
 A candidate passes only when both topologies complete the exact frame count and their verified
 sidecars report K3 effective plus the exact `<critical>/<total-critical>` allocation. Record every
 failed candidate as well as every pass when selecting conservative slider geometry and a default.
-Do not assume symmetry: a passing `16/32` does not prove `32/16`. The slider is a request surface,
-not a list of certified points: runtime rejection must be preserved as a failed run and its exact
-command/device log must remain visible. K3 remains disabled until the geometry is merged and the
-device is redeployed. Workload-performance sweeps are separate from functional graph activation.
+Do not assume symmetry: a passing `16/32` does not prove `32/16`. The slider is a convenient
+exploration grid, not a list of certified points. Once the reviewed total is present, the adjacent
+numeric field may request any exact whole-SM critical allocation from 1 through total-minus-1,
+including off-grid values. Never round that typed request to the slider step. Runtime rejection
+must be preserved as a failed run and its exact command/device log must remain visible. K3 remains
+disabled until the geometry is merged and the device is redeployed. Workload-performance sweeps
+are separate from functional graph activation.
 
 ## 6. Add a reusable profile only after review
 

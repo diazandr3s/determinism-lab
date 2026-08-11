@@ -1230,9 +1230,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with _device_operation_lease([host_id]) as expected:
                     profile = expected[host_id]
+                    with _lock:
+                        log_token = state[host_id].get("last_launch_log_token")
                     text = control.ssh_logs(
                         profile.alias, lines, host_id,
-                        profile.target_fingerprint_sha256 or "")
+                        profile.target_fingerprint_sha256 or "", log_token or "",
+                        profile.results_dir)
             except ValidationError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 409)
             with _lock:

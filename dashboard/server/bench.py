@@ -131,6 +131,8 @@ STORE_SCHEMA_VERSION = 2
 QUALIFICATION_POLICY_VERSION = RESULT_QUALIFICATION_POLICY_VERSION
 MIN_P99_SAMPLES = 1000
 MAX_BUNDLE_RAW_FILE_BYTES = 32 * 1024 * 1024
+MAX_RUNTIME_LOG_BYTES = 32 * 1024 * 1024
+MAX_RUNTIME_COMMAND_BYTES = 64 * 1024
 MAX_BUNDLE_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 # Keep enough room for summaries, readiness evidence, the manifest, and checksum helpers while
@@ -881,7 +883,7 @@ class Bench:
     def __init__(self, launch, host_state, store_dir, host_name=None,
                  quiet=None, read_records=None, host_identity=None, sensitive_values=None,
                  operation_lease=None, current_readiness=None,
-                 graphics_attestation_required=False):
+                 graphics_attestation_required=False, collect_runtime_log=None):
         self._launch = launch
         self._host_state = host_state
         # (begin, end) for suspending this host's live stream, and a reader for the finished run
@@ -894,6 +896,7 @@ class Bench:
             lambda hid: {"device_uuid": f"host-id:{hid}", "name": self._host_name(hid)})
         self._sensitive_values = sensitive_values or (lambda: ())
         self._current_readiness = current_readiness or (lambda _hid: {})
+        self._collect_runtime_log = collect_runtime_log
         self._graphics_attestation_required = bool(graphics_attestation_required)
         self._operation_lease = operation_lease
         self._active_operation_lease = None
@@ -970,6 +973,7 @@ class Bench:
                 self.results = []
         identity_changed = self._migrate_identities()
         request_changed = self._migrate_run_requests()
+        runtime_changed = self._migrate_pending_runtime_logs()
         # Importing the dashboard must not create an empty, registry-hash-namespaced results
         # directory. Persist on the first mutation, or when an existing legacy generation really
         # needs migration. This also keeps repeated test/import probes from polluting results/.
@@ -977,8 +981,22 @@ class Bench:
         if persisted_generation and label_v < LABEL_VERSION:
             self._strip_baked_host_names()
             self._save()
-        elif identity_changed or request_changed or (legacy_present and not loaded_unified):
+        elif (identity_changed or request_changed or runtime_changed
+              or (legacy_present and not loaded_unified)):
             self._save()
+
+    def _migrate_pending_runtime_logs(self):
+        """Close a diagnostic half-state left by controller interruption without target I/O."""
+        changed = False
+        for row in self.results:
+            evidence = row.get("runtime_log")
+            if isinstance(evidence, dict) and evidence.get("status") == "pending":
+                row["runtime_log"] = {
+                    "status": "unavailable",
+                    "reason": "controller stopped before post-run log collection",
+                }
+                changed = True
+        return changed
 
     def _identity(self, host_id):
         try:
@@ -1281,6 +1299,15 @@ class Bench:
             retained = {rel for row in self.results for rel in (row.get("raw_files") or [])}
             removed = {rel for row in before for rel in (row.get("raw_files") or [])}
             self._purge_raw_files(removed - retained)
+            retained_diagnostics = {
+                rel for row in self.results
+                for rel in self._runtime_diagnostic_paths(row)
+            }
+            removed_diagnostics = {
+                rel for row in before
+                for rel in self._runtime_diagnostic_paths(row)
+            }
+            self._purge_diagnostic_files(removed_diagnostics - retained_diagnostics)
 
     def _purge_raw_files(self, relative_paths):
         raw_root = (self.dir / "raw").resolve()
@@ -1297,6 +1324,29 @@ class Bench:
             except (OSError, ValueError) as exc:
                 print(f"[bench] could not remove unreferenced raw artifact {rel}: {exc}",
                       flush=True)
+
+    @staticmethod
+    def _runtime_diagnostic_paths(row):
+        evidence = row.get("runtime_log") or {}
+        if not isinstance(evidence, dict):
+            return []
+        return [evidence[key] for key in ("log_file", "command_file")
+                if isinstance(evidence.get(key), str)]
+
+    def _purge_diagnostic_files(self, relative_paths):
+        root = (self.dir / "logs").resolve()
+        for rel in relative_paths:
+            path = Path(str(rel))
+            if (path.is_absolute() or len(path.parts) != 2 or path.parts[0] != "logs"
+                    or ".." in path.parts):
+                print(f"[bench] refusing unsafe runtime diagnostic path: {rel!r}", flush=True)
+                continue
+            target = (self.dir / path).resolve()
+            try:
+                target.relative_to(root)
+                target.unlink(missing_ok=True)
+            except (OSError, ValueError) as exc:
+                print(f"[bench] could not remove runtime diagnostic {rel}: {exc}", flush=True)
 
     # -- physical-source validation -----------------------------------------------------------
 
@@ -1908,6 +1958,29 @@ class Bench:
                             phase="failed",
                             message=f"{prior}; {teardown}" if prior else teardown,
                         )
+            # Runtime logs are diagnostics, never measurement input.  Fetch them only after every
+            # point is complete and every target this queue started has received its final Stop.
+            # This preserves the quiet-window contract and also avoids adding SSH/disk bursts
+            # between adjacent points whose tails are meant to be comparable.
+            try:
+                with self._lock:
+                    terminal_phase = (self.run or {}).get("phase", "done")
+                    terminal_message = (self.run or {}).get("message", "")
+                self._set(phase="collecting-logs",
+                          message="measurements stopped; collecting runtime logs")
+                self._collect_batch_runtime_logs()
+                with self._lock:
+                    if self.run and self.run.get("phase") == "collecting-logs":
+                        self.run.update(phase=terminal_phase, message=terminal_message)
+            except Exception as exc:
+                # A missing diagnostic must be explicit but does not rewrite valid measurements.
+                import traceback
+                traceback.print_exc()
+                self._mark_pending_logs_unavailable(
+                    f"post-run log collection failed: {type(exc).__name__}: {exc}")
+                with self._lock:
+                    if self.run and self.run.get("phase") == "collecting-logs":
+                        self.run.update(phase=terminal_phase, message=terminal_message)
             save_error = None
             try:
                 # Keep the public run active through its final durable write. A status waiter that
@@ -1938,6 +2011,84 @@ class Bench:
                             )
                         self.run["active"] = False
 
+    def _mark_pending_logs_unavailable(self, reason):
+        bounded = str(reason or "runtime log unavailable")[-1000:]
+        with self._lock:
+            for row in (self.run or {}).get("batch", []):
+                evidence = row.get("runtime_log") or {}
+                if evidence.get("status") == "pending":
+                    evidence["status"] = "unavailable"
+                    evidence["reason"] = bounded
+
+    def _collect_batch_runtime_logs(self):
+        """Persist exact commands and full bounded logs for this batch after all target stops."""
+        with self._lock:
+            rows = list((self.run or {}).get("batch", []))
+        by_token = {}
+        for row in rows:
+            evidence = row.get("runtime_log") or {}
+            token = evidence.get("token")
+            if evidence.get("status") == "pending" and re.fullmatch(
+                    r"[0-9a-f]{32}", str(token or "")):
+                by_token.setdefault(token, {
+                    "host_id": row.get("host_id"),
+                    "command": evidence.get("launch_command") or "",
+                })
+
+        completed = {}
+        for token, request in sorted(by_token.items()):
+            command = str(request["command"])
+            command_bytes = command.encode("utf-8")
+            if not command_bytes:
+                outcome = {"ok": False, "error": "launch command is unavailable"}
+            elif len(command_bytes) > MAX_RUNTIME_COMMAND_BYTES:
+                outcome = {"ok": False, "error": "launch command exceeded safety bound"}
+            elif self._collect_runtime_log is None:
+                outcome = {"ok": False, "error": "runtime log collector is unavailable"}
+            else:
+                try:
+                    outcome = self._collect_runtime_log(request["host_id"], token)
+                except Exception as exc:
+                    outcome = {"ok": False,
+                               "error": f"{type(exc).__name__}: {exc}"}
+            if not isinstance(outcome, dict):
+                outcome = {"ok": False, "error": "runtime log collector returned invalid data"}
+
+            command_name = f"logs/run-{token}.command.txt"
+            update = {"status": "unavailable"}
+            if command_bytes and len(command_bytes) <= MAX_RUNTIME_COMMAND_BYTES:
+                update.update(
+                    command_file=command_name,
+                    command_sha256=hashlib.sha256(command_bytes).hexdigest(),
+                    command_bytes=len(command_bytes),
+                )
+                _atomic_write(self.dir / command_name, command_bytes)
+            payload = outcome.get("data")
+            if outcome.get("ok") is True and isinstance(payload, bytes) \
+                    and len(payload) <= MAX_RUNTIME_LOG_BYTES:
+                log_name = f"logs/run-{token}.log"
+                _atomic_write(self.dir / log_name, payload)
+                update.update(
+                    status="complete", log_file=log_name,
+                    log_sha256=hashlib.sha256(payload).hexdigest(), log_bytes=len(payload),
+                )
+            else:
+                update["reason"] = str(
+                    outcome.get("error") or "runtime log was unavailable")[-1000:]
+            completed[token] = update
+
+        with self._lock:
+            for row in rows:
+                evidence = row.get("runtime_log") or {}
+                token = evidence.get("token")
+                if token in completed:
+                    row["runtime_log"] = copy.deepcopy(completed[token])
+                elif evidence.get("status") == "pending":
+                    row["runtime_log"] = {
+                        "status": "unavailable",
+                        "reason": "launch did not provide a valid per-run log identity",
+                    }
+
     def _drive_inner(self, points, primed):
         dead = set()   # hosts whose priming failed; their remaining points are skipped
         for i, (host_id, exp, repeat) in enumerate(points):
@@ -1961,7 +2112,8 @@ class Bench:
             # row per point so the table says why rather than silently missing them.
             if host_id in dead:
                 self._record_failure(host_id, exp, repeat,
-                                     "skipped: this device never came up for its priming start")
+                                     "skipped: this device never came up for its priming start",
+                                     state_at_failure={})
                 continue
 
             if host_id not in primed:
@@ -2391,6 +2543,11 @@ class Bench:
             "provenance": dict(st.get("provenance") or {}),
             "readiness": dict(st.get("readiness") or {}),
             "activation": dict(st.get("activation") or {}),
+            "runtime_log": {
+                "status": "pending",
+                "token": st.get("last_launch_log_token"),
+                "launch_command": st.get("last_launch_command") or "",
+            },
             "wire_version": metrics_wire.VERSION,
         }
         row.update(cap.result())
@@ -2420,7 +2577,8 @@ class Bench:
 
     def _record_failure(self, host_id, exp, repeat, why, state_at_failure=None,
                         graphics_attestation=None):
-        st = state_at_failure or {}
+        st = (state_at_failure if state_at_failure is not None
+              else (self._host_state(host_id) or {}))
         identity = self._identity(host_id)
         with self._lock:
             row = {"host_id": host_id, "experiment_id": exp["id"], "label": exp["label"],
@@ -2444,7 +2602,12 @@ class Bench:
                    ),
                    "graphics_attestation": copy.deepcopy(graphics_attestation),
                    "provenance": dict(st.get("provenance") or {}),
-                   "readiness": dict(st.get("readiness") or {}), "raw_files": []}
+                   "readiness": dict(st.get("readiness") or {}), "raw_files": [],
+                   "runtime_log": {
+                       "status": "pending",
+                       "token": st.get("last_launch_log_token"),
+                       "launch_command": st.get("last_launch_command") or "",
+                   }}
             row["metric_qualifications"] = qualify_metrics(row)
             row["qualification"], row["qualification_reasons"] = qualify_result(row)
             row["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
@@ -2630,6 +2793,12 @@ class Bench:
         # do not let a concurrent registry rename make CSV labels disagree with JSON host_name.
         host_names = {}
         for row in snapshot:
+            runtime_log = row.get("runtime_log")
+            if isinstance(runtime_log, dict):
+                # Exact, potentially identifying content is carried by checksum-bound diagnostic
+                # files in the bundle. JSON/CSV exports keep only portable binding metadata.
+                runtime_log.pop("token", None)
+                runtime_log.pop("launch_command", None)
             hid = row.get("host_id")
             if hid not in host_names:
                 try:
@@ -2640,7 +2809,7 @@ class Bench:
         return [self._redact(self._with_qualification(row)) for row in snapshot]
 
     def _bundle_snapshot(self, host_id=None):
-        """Close result rows and every referenced raw byte string under the same lock."""
+        """Close result rows and every referenced evidence byte string under one lock."""
         with self._lock:
             snapshot = copy.deepcopy([
                 row for row in self.results
@@ -2648,6 +2817,7 @@ class Bench:
             ])
             raw_payloads = {}
             raw_payload_bytes = 0
+            diagnostic_payloads = {}
             raw_root_unresolved = self.dir / "raw"
             if raw_root_unresolved.is_symlink():
                 raise ValueError("raw evidence directory must not be a symbolic link")
@@ -2692,7 +2862,46 @@ class Bench:
                         raw_payload_bytes += len(payload)
                     elif prior != payload:
                         raise ValueError("raw evidence bundle names collide")
-        return self._export_rows_from_snapshot(snapshot), raw_payloads
+
+                runtime_log = row.get("runtime_log") or {}
+                if not isinstance(runtime_log, dict):
+                    raise ValueError("result row has malformed runtime-log evidence")
+                for field, sha_field, bytes_field, maximum in (
+                        ("log_file", "log_sha256", "log_bytes", MAX_RUNTIME_LOG_BYTES),
+                        ("command_file", "command_sha256", "command_bytes",
+                         MAX_RUNTIME_COMMAND_BYTES)):
+                    rel = runtime_log.get(field)
+                    if rel is None:
+                        continue
+                    path = Path(str(rel))
+                    if (path.is_absolute() or len(path.parts) != 2 or path.parts[0] != "logs"
+                            or ".." in path.parts):
+                        raise ValueError(f"result row has unsafe runtime diagnostic {rel!r}")
+                    root_unresolved = self.dir / "logs"
+                    if root_unresolved.is_symlink():
+                        raise ValueError("runtime diagnostics directory must not be a symbolic link")
+                    unresolved = self.dir / path
+                    if unresolved.is_symlink():
+                        raise ValueError(f"runtime diagnostic {rel!r} must not be a symbolic link")
+                    candidate = unresolved.resolve()
+                    try:
+                        candidate.relative_to(root_unresolved.resolve())
+                    except ValueError as exc:
+                        raise ValueError("runtime diagnostic escapes benchmark store") from exc
+                    if not candidate.is_file():
+                        raise ValueError(f"referenced runtime diagnostic {rel!r} is missing")
+                    size = candidate.stat().st_size
+                    if size < 0 or size > maximum or runtime_log.get(bytes_field) != size:
+                        raise ValueError(f"runtime diagnostic {rel!r} has an invalid size")
+                    payload = candidate.read_bytes()
+                    digest = hashlib.sha256(payload).hexdigest()
+                    if len(payload) != size or runtime_log.get(sha_field) != digest:
+                        raise ValueError(f"runtime diagnostic {rel!r} failed its row binding")
+                    prior = diagnostic_payloads.get(str(path))
+                    if prior is not None and prior != payload:
+                        raise ValueError("runtime diagnostic bundle names collide")
+                    diagnostic_payloads[str(path)] = payload
+        return self._export_rows_from_snapshot(snapshot), raw_payloads, diagnostic_payloads
 
     def csv(self, host_id=None, *, rows=None):
         # Apply the same recursive policy as JSON and bundle exports before flattening. Config and
@@ -2801,7 +3010,7 @@ class Bench:
 
     def result_bundle(self, host_id=None):
         """Return a provenance-complete, redacted ZIP for sharing with colleagues."""
-        rows, raw_payloads = self._bundle_snapshot(host_id)
+        rows, raw_payloads, diagnostic_payloads = self._bundle_snapshot(host_id)
         created_unix_s = int(time.time())
         files = {}
         files["summary.json"] = (json.dumps(rows, indent=2, sort_keys=True) + "\n").encode()
@@ -2952,6 +3161,13 @@ class Bench:
             files[name] = payload
             bundle_bytes += len(payload)
             copied_raw.append(name)
+        copied_diagnostics = []
+        for name, payload in sorted(diagnostic_payloads.items()):
+            if bundle_bytes + len(payload) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                raise ValueError("result bundle exceeds the 256 MiB uncompressed limit")
+            files[name] = payload
+            bundle_bytes += len(payload)
+            copied_diagnostics.append(name)
         validated_engine_build_snapshots = any(
             (row.get("readiness") or {}).get("status") == "ready"
             and isinstance(identity, dict) and isinstance(identity.get("build"), dict)
@@ -2980,6 +3196,12 @@ class Bench:
                                     if r.get("device_uuid")}),
             "wire_version": metrics_wire.VERSION,
             "raw_files": sorted(copied_raw),
+            "runtime_diagnostics": sorted(copied_diagnostics),
+            "runtime_log_counts": {
+                status: sum((row.get("runtime_log") or {}).get("status") == status
+                            for row in rows)
+                for status in ("complete", "unavailable")
+            },
             "effective_sidecars": sorted(run_sidecars),
             "catalog_snapshots": ["catalog/catalog.json", "catalog/dependency-lock.json"],
             "catalog_snapshot_sha256": {
@@ -3068,6 +3290,13 @@ Sampling:
 Raw data:
   {raw_note}
 
+Runtime diagnostics:
+  New benchmark rows bind their complete per-launch device log and exact launch command under
+  logs/. These files are collected only after the entire queue has stopped, so no log SSH or disk
+  read is added during capture or between measurement points. A row reports "unavailable" rather
+  than silently substituting a partial log when collection fails or the 32 MiB safety bound is
+  exceeded.
+
 Engine provenance:
   Export does not contact a measurement target. When onboarding-captured, validated TensorRT
   build metadata is present in summary.json under each row's readiness.engine_identities model
@@ -3076,7 +3305,8 @@ Engine provenance:
 
 Privacy:
   Structured address fields, IPv4 literals, and current registered aliases/addresses are
-  redacted. Review free-form labels and errors before sharing with another person.
+  redacted from summaries. Runtime logs and command files are intentionally exact and unredacted
+  because they are diagnostic evidence; review them before sharing with another person.
 
 Start with manifest.json, summary.csv, and runs/*/effective-sidecar.json. Canonical descriptor
 and dependency-lock snapshots are under catalog/. A host-specific modern export also includes a

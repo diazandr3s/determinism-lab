@@ -50,7 +50,7 @@ _MAX_RESULT_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 _MAX_LEGACY_RESULT_JSON_BYTES = 64 * 1024 * 1024
 _BENCHMARK_RUN_PHASES = frozenset({
     "starting", "launching", "priming", "settling", "capturing", "reading",
-    "done", "failed", "stopped",
+    "collecting-logs", "done", "failed", "stopped",
 })
 _BENCHMARK_TERMINAL_PHASES = frozenset({"done", "failed", "stopped"})
 
@@ -143,6 +143,52 @@ def _verify_readiness_bindings(
         raise LabctlError(
             f"result bundle {schema_label} row qualification policy does not match manifest"
         )
+
+    diagnostic_names = manifest.get("runtime_diagnostics", [])
+    if (not isinstance(diagnostic_names, list)
+            or any(not isinstance(name, str) or name not in logical_names
+                   for name in diagnostic_names)
+            or len(diagnostic_names) != len(set(diagnostic_names))):
+        raise LabctlError("result bundle runtime diagnostic declarations are invalid")
+    embedded_diagnostics = {
+        name for name in logical_names
+        if re.fullmatch(r"logs/run-[0-9a-f]{32}\.(?:log|command\.txt)", name)
+    }
+    if embedded_diagnostics != set(diagnostic_names):
+        raise LabctlError("result bundle contains undeclared runtime diagnostics")
+    referenced_diagnostics = set()
+    runtime_counts = {"complete": 0, "unavailable": 0}
+    for row in summary:
+        evidence = row.get("runtime_log")
+        if evidence is None:  # compatible with result rows captured before log preservation
+            continue
+        if not isinstance(evidence, dict) or evidence.get("status") not in runtime_counts:
+            raise LabctlError("result bundle runtime-log row binding is invalid")
+        runtime_counts[evidence["status"]] += 1
+        for field, sha_field, bytes_field in (
+                ("log_file", "log_sha256", "log_bytes"),
+                ("command_file", "command_sha256", "command_bytes")):
+            name = evidence.get(field)
+            if name is None:
+                if evidence["status"] == "complete":
+                    raise LabctlError("complete runtime-log evidence is missing a member")
+                continue
+            expected_sha = evidence.get(sha_field)
+            expected_size = evidence.get(bytes_field)
+            if (name not in diagnostic_names
+                    or not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha)
+                    or type(expected_size) is not int or expected_size < 0):
+                raise LabctlError("result bundle runtime-log member binding is invalid")
+            payload = archive.read(logical_names[name])
+            if (len(payload) != expected_size
+                    or hashlib.sha256(payload).hexdigest() != expected_sha):
+                raise LabctlError("result bundle runtime-log member binding mismatches")
+            referenced_diagnostics.add(name)
+    if referenced_diagnostics != set(diagnostic_names):
+        raise LabctlError("result bundle runtime diagnostics are not bound by result rows")
+    declared_counts = manifest.get("runtime_log_counts")
+    if declared_counts is not None and declared_counts != runtime_counts:
+        raise LabctlError("result bundle runtime-log counts are inconsistent")
 
     # These keys are part of the v3/v4 contract even when all three arrays are empty. Omitting them
     # must not silently downgrade a current archive to v2's permissive readiness semantics.

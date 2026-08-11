@@ -14,6 +14,7 @@ un-coerced field is a shell injection.
 import math
 import ipaddress
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -553,6 +554,7 @@ def launch(host_id, action, body, hosts, state, lock):
                 return failed("remote launcher command exceeds the controller safety bound")
             with lock:
                 state[host_id]["last_launch_command"] = command
+                state[host_id]["last_launch_log_token"] = run_log_token
                 state[host_id]["last_launch_error"] = None
                 state[host_id]["last_launch_error_at"] = None
 
@@ -922,6 +924,7 @@ def launch(host_id, action, body, hosts, state, lock):
         if sim_bytes:
             sim_env += f" SIM_BYTES={sim_bytes}"
     device_uuid = profile.device_uuid if profile else ""
+    run_log_token = secrets.token_hex(16)
     env = (f"SOURCE={source} HOST_ID={host_id} DEVICE_UUID={device_uuid} "
            "APPROVE_UNMARKED_TAKEOVER=0 "
            f"TARGET_FINGERPRINT_SHA256={profile.target_fingerprint_sha256} "
@@ -935,6 +938,7 @@ def launch(host_id, action, body, hosts, state, lock):
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} AI_MODEL={ai_model} "
            f"DISTRIBUTED={distributed} MPS={mps} "
+           f"RUN_LOG_TOKEN={run_log_token} APP_LOG={rdir}/logs/run-{run_log_token}.log "
            f"GRAPHICAL_DESKTOP={1 if graphical_desktop else 0}") + clock_env + hsb_env + engine_env \
         + video_env + sim_env + hsb_transport_env
     # Green-context split: the slider request wins, otherwise use the platform default.  Do not
@@ -995,7 +999,8 @@ APP_LOG = "~/determinism-lab/results/app_host{host_id}.log"
 APP_LOG_MAX_BYTES = 1024 * 1024
 
 
-def ssh_logs(alias, lines=200, host_id=1, target_fingerprint_sha256=""):
+def ssh_logs(alias, lines=200, host_id=1, target_fingerprint_sha256="", log_token="",
+             results_dir="~/determinism-lab/results"):
     """The measurement app's own output, read the cheap way.
 
     WHY A FILE AND NOT `journalctl`. Measured on an IGX Thor T7000:
@@ -1013,7 +1018,16 @@ def ssh_logs(alias, lines=200, host_id=1, target_fingerprint_sha256=""):
     been started since the launcher learned to write one.
     """
     n = max(50, min(5000, int(lines)))
-    path = APP_LOG.format(host_id=int(host_id))
+    if log_token:
+        if not re.fullmatch(r"[0-9a-f]{32}", str(log_token)):
+            return "(invalid run-log identity)"
+        try:
+            result_root = validate_remote_path(results_dir)
+        except ValueError as exc:
+            return f"({exc})"
+        path = f"{result_root}/logs/run-{log_token}.log"
+    else:
+        path = APP_LOG.format(host_id=int(host_id))
     # `.prev` too when the current file is short: a crash on startup leaves almost nothing in the
     # new log and everything you want in the previous one, and that is exactly when someone opens
     # this. Cheap enough to always look.
@@ -1028,8 +1042,9 @@ def ssh_logs(alias, lines=200, host_id=1, target_fingerprint_sha256=""):
                 f"if [ \"$bytes\" -gt {APP_LOG_MAX_BYTES} ]; then "
                 f"echo '--- truncated to final {APP_LOG_MAX_BYTES} bytes ---'; fi; "
                 f"tail -n {n} \"$log_file\" | tail -c {APP_LOG_MAX_BYTES}")
+    previous = "false" if log_token else f"[ -f {path}.prev ]"
     cmd = (guard + f"if [ -s {path} ]; then log_file={path}; {tail_cmd}; "
-           f"elif [ -f {path}.prev ]; then echo '--- previous run ---'; "
+           f"elif {previous}; then echo '--- previous run ---'; "
            f"log_file={path}.prev; {tail_cmd}; "
            f"else echo '(no log yet: this host has not been started since the launcher began "
            f"writing one, or its results directory was cleared)'; fi")

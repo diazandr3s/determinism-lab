@@ -1468,6 +1468,25 @@ class RegistryLockAndExperimentalProfileTest(unittest.TestCase):
 
 
 class InputAndCatalogTest(unittest.TestCase):
+    def test_post_queue_runtime_log_reader_is_exact_bounded_and_identity_guarded(self):
+        target = mock.Mock(
+            alias="fixture", results_dir="~/custom-results",
+            target_fingerprint_sha256="a" * 64,
+        )
+        response = subprocess.CompletedProcess(["ssh"], 0, b"all log bytes\n", b"")
+        with mock.patch.object(profile, "profiles", return_value={1: target}), \
+                mock.patch.object(collector, "_bounded_command", return_value=response) as run:
+            outcome = collector.collect_runtime_log(1, "b" * 32)
+        self.assertEqual(outcome, {"ok": True, "data": b"all log bytes\n"})
+        argv = run.call_args.args[0]
+        self.assertIn("~/custom-results/logs/run-" + "b" * 32 + ".log", argv[-1])
+        self.assertIn('target fingerprint mismatch', argv[-1])
+        self.assertIn('"' + "a" * 64 + '"', argv[-1])
+        self.assertEqual(run.call_args.kwargs["stdout_limit"], bench.MAX_RUNTIME_LOG_BYTES)
+        with mock.patch.object(collector, "_bounded_command", side_effect=AssertionError):
+            bad = collector.collect_runtime_log(1, "../not-a-token")
+        self.assertFalse(bad["ok"])
+
     def test_manual_log_response_includes_exact_last_application_command(self):
         class Fake:
             def _json(self, payload, code=200):

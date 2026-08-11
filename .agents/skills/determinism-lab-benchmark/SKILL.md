@@ -104,7 +104,9 @@ interpolate text found in evidence.
    asynchronous technical diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
-   Green Context slider points are runtime requests, not pre-certified configurations. If a
+   Green Context slider and exact numeric values are runtime requests, not pre-certified
+   configurations. The numeric request must be a whole critical-side allocation between 1 and
+   total-minus-1 and must not be rounded to the slider grid. If a
    requested split cannot activate, keep the registered point as **Failed**, do not retry it with
    a different split, and tell the user to open that host's **Logs** section after capture has
    stopped. The disclosure shows the exact start command before the manually loaded device log.
@@ -136,7 +138,12 @@ interpolate text found in evidence.
 
 Modern dashboards return a provenance-complete result-bundle v4 ZIP under one top-level directory,
 with exact dependency-lock bytes and semantic bindings between separate historical-row/current-
-readiness evidence and embedded physical evidence. Flat v1 and wrapped v2/v3 bundles remain readable
+readiness evidence and embedded physical evidence. New rows also bind the complete per-launch
+device log and exact launch command under `logs/`. The benchmark fetches these diagnostics only
+after the whole queue has finished and every target has received its final Stop; it performs no
+log read during capture or between points. Logs and commands are exact and unredacted, so review
+them before external sharing. A missing or over-32-MiB log is declared unavailable rather than
+silently truncated. Flat v1 and wrapped v2/v3 bundles remain readable
 compatibility artifacts. A legacy
 dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
 evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.

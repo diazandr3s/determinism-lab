@@ -95,7 +95,7 @@ the CoE critical host path is experimental for cross-transport comparison. A run
 | `show_camera` | boolean | Enables the camera viewer; default is `false`. Viewer activation is not durable evidence, so such a row is invalid until a native ready signal exists. |
 | `show_depth` | boolean | Enables the depth viewer and therefore also enables AI; default is `false`. |
 | `knobs` | string | Empty string or a unique comma-list of `k1`, `k2`, and `k3`. `k1` needs a verified PREEMPT_RT kernel; `k3` needs reviewed Green Context slider geometry in the platform profile. |
-| `critical_sms` | integer | Requested critical-side Green Context SM count, 1–10,000. Omit it to use the reviewed platform default. The profile bounds the request but does not certify activation; the device runtime may reject a slider point, which remains a failed run and is never silently replaced. |
+| `critical_sms` | integer | Requested critical-side Green Context SM count. On a reviewed platform it must be 1 through total-minus-1; omit it to use the reviewed default. The slider uses the profile's convenient grid, while the adjacent numeric field can request any exact whole-SM value in that range. Never round an exact request. The device runtime may reject either kind of request, which remains a failed run and is never silently replaced. Unknown platforms expose no K3 control until their total is reviewed. |
 | `mps` | boolean | Requests the repository-owned CUDA MPS lifecycle; default is `false`. It is restart-gated and must be supported by the target. |
 | `graphical_desktop` | boolean | Requested GDM state during this run. Defaults to `true`; `false` is temporary and is restored to ON after every terminal path. Viewers require `true`. |
 

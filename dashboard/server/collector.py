@@ -456,6 +456,7 @@ state = defaultdict(
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "last_launch_command": None,  # exact most recent application start/restart command
+        "last_launch_log_token": None,  # controller-generated immutable per-launch log identity
         "last_launch_error": None,    # immediate launcher failure, if any
         "last_launch_error_at": None,
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
@@ -632,6 +633,42 @@ def _bounded_command(command, *, stdout_limit, timeout):
         raise ValueError(f"remote response exceeds the {stdout_limit}-byte bound")
     return subprocess.CompletedProcess(
         list(command), process.returncode, bytes(retained[0]), bytes(retained[1]))
+
+
+def collect_runtime_log(host_id, token):
+    """Fetch one complete bounded per-launch log after the benchmark queue has stopped."""
+    if type(host_id) is not int or not re.fullmatch(r"[0-9a-f]{32}", str(token or "")):
+        return {"ok": False, "error": "invalid runtime-log request"}
+    profile = platform_profile.profiles().get(host_id)
+    if profile is None:
+        return {"ok": False, "error": "benchmark target is no longer registered"}
+    try:
+        alias = control.validate_ssh_target(profile.alias)
+        results_dir = control.validate_remote_path(profile.results_dir)
+        guard = control.target_fingerprint_guard(profile.target_fingerprint_sha256 or "")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    path = f"{results_dir}/logs/run-{token}.log"
+    command = (
+        guard
+        + f"log_file={path}; "
+        + "[ -f \"$log_file\" ] || { echo 'runtime log is missing' >&2; exit 4; }; "
+        + "[ ! -L \"$log_file\" ] || { echo 'runtime log is a symlink' >&2; exit 5; }; "
+        + "bytes=$(stat -c%s \"$log_file\" 2>/dev/null) || exit 6; "
+        + f"[ \"$bytes\" -le {bench.MAX_RUNTIME_LOG_BYTES} ] || "
+          "{ echo 'runtime log exceeds the 32 MiB safety bound' >&2; exit 7; }; "
+        + "cat \"$log_file\""
+    )
+    try:
+        response = _bounded_command(
+            control.ssh_argv(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+            + [command], stdout_limit=bench.MAX_RUNTIME_LOG_BYTES, timeout=120)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if response.returncode:
+        error = response.stderr.decode("utf-8", errors="replace").strip()[-1000:]
+        return {"ok": False, "error": error or "remote runtime-log read failed"}
+    return {"ok": True, "data": response.stdout}
 
 
 def _unique_json_pairs(pairs):
@@ -2619,6 +2656,7 @@ def host_view(host_id):
             "graphics_observed_at": st.get("graphics_observed_at"),
             "graphics_observation_source": st.get("graphics_observation_source"),
             "last_launch_command": st.get("last_launch_command"),
+            "last_launch_log_token": st.get("last_launch_log_token"),
             "last_launch_error": st.get("last_launch_error"),
             "last_launch_error_at": st.get("last_launch_error_at"),
             "fps": cfg.get("fps"),
@@ -2694,6 +2732,7 @@ def _new_bench():
         ],
         operation_lease=_benchmark_operation_lease,
         current_readiness=platform_profile.current_readiness_evidence,
+        collect_runtime_log=collect_runtime_log,
         graphics_attestation_required=True,
         store_dir=benchmark_store_dir(platform_profile.REGISTRY_PATH),
     )
@@ -2846,6 +2885,7 @@ def snapshot():
                 "graphics_observed_at": st.get("graphics_observed_at"),
                 "graphics_observation_source": st.get("graphics_observation_source"),
                 "last_launch_command": st.get("last_launch_command"),
+                "last_launch_log_token": st.get("last_launch_log_token"),
                 "last_launch_error": st.get("last_launch_error"),
                 "last_launch_error_at": st.get("last_launch_error_at"),
                 "reachable": st.get("reachable") is True,

@@ -1517,6 +1517,10 @@ class InputAndCatalogTest(unittest.TestCase):
         with collector._lock:
             collector.state[1]["last_launch_log_token"] = "c" * 32
             collector.state[1]["dashboard_launch_active"] = True
+            collector.state[1]["last_launch_command"] = (
+                "SOURCE=v4l2 bash run_app.sh start --show-camera")
+            collector.state[1]["last_launch_error"] = None
+            collector.state[1]["last_launch_diagnostic_error"] = None
         try:
             with mock.patch.object(server, "_benchmark_active", return_value=False), \
                     mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
@@ -1540,11 +1544,32 @@ class InputAndCatalogTest(unittest.TestCase):
             self.assertEqual(response.code, 200)
             self.assertEqual(response.wfile.getvalue(), exact)
             self.assertIn("attachment", response.headers["Content-Disposition"])
+
+            failed = Fake()
+            with collector._lock:
+                collector.state[1]["last_launch_error"] = None
+                collector.state[1]["last_launch_diagnostic_error"] = (
+                    "run_app.sh: viewer Xauthority preflight failed")
+            with mock.patch.object(server, "_benchmark_active", return_value=False), \
+                    mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
+                    mock.patch.object(collector, "host_view", return_value={"status": "not-live"}), \
+                    mock.patch.object(collector, "collect_runtime_log", return_value={
+                        "ok": False, "error": "runtime log is missing"}):
+                server.Handler._download_log(failed, 1)
+            diagnostic = failed.wfile.getvalue().decode("utf-8")
+            self.assertEqual(failed.code, 200)
+            self.assertIn("no application runtime log was created", diagnostic)
+            self.assertIn("viewer Xauthority preflight failed", diagnostic)
+            self.assertIn("SOURCE=v4l2 bash run_app.sh start --show-camera", diagnostic)
+            self.assertIn("-launch-", failed.headers["Content-Disposition"])
         finally:
             server.HOSTS = old_hosts
             with collector._lock:
                 collector.state[1]["last_launch_log_token"] = None
                 collector.state[1]["dashboard_launch_active"] = False
+                collector.state[1]["last_launch_command"] = None
+                collector.state[1]["last_launch_error"] = None
+                collector.state[1]["last_launch_diagnostic_error"] = None
 
     def test_post_queue_runtime_log_reader_is_exact_bounded_and_identity_guarded(self):
         target = mock.Mock(
@@ -1580,6 +1605,8 @@ class InputAndCatalogTest(unittest.TestCase):
         command = "SOURCE=sim CRITICAL_SMS=32 LOAD_SMS=16 bash /lab/run_app.sh start"
         with collector._lock:
             collector.state[1]["last_launch_command"] = command
+            collector.state[1]["last_launch_error"] = None
+            collector.state[1]["last_launch_diagnostic_error"] = None
         try:
             with mock.patch.object(server, "_benchmark_active", return_value=False), \
                     mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
@@ -1592,6 +1619,26 @@ class InputAndCatalogTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(payload["command"], command)
         self.assertEqual(payload["text"], "device output")
+
+        server.HOSTS = {1: ("fixture", "~/determinism-lab/results")}
+        with collector._lock:
+            collector.state[1]["last_launch_command"] = command
+            collector.state[1]["last_launch_error"] = None
+            collector.state[1]["last_launch_diagnostic_error"] = "viewer preflight failed"
+        try:
+            with mock.patch.object(server, "_benchmark_active", return_value=False), \
+                    mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
+                    mock.patch.object(control, "ssh_logs", return_value="(empty)"):
+                code, payload = server.Handler._logs(Fake(), 1, {"lines": 200})
+        finally:
+            server.HOSTS = old_hosts
+            with collector._lock:
+                collector.state[1]["last_launch_command"] = None
+                collector.state[1]["last_launch_error"] = None
+                collector.state[1]["last_launch_diagnostic_error"] = None
+        self.assertEqual(code, 200)
+        self.assertIn("no application runtime log was created", payload["text"])
+        self.assertIn("viewer preflight failed", payload["text"])
 
     def test_benchmark_status_get_is_loopback_bounded_and_never_remote(self):
         calls = []

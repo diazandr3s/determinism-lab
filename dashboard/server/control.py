@@ -543,6 +543,7 @@ def launch(host_id, action, body, hosts, state, lock):
                 with lock:
                     state[host_id]["last_launch_error"] = message
                     state[host_id]["last_launch_error_at"] = time.time()
+                    state[host_id]["last_launch_diagnostic_error"] = message
             return {"ok": False, "action": action, "host_id": host_id, "error": message}
 
         # Preserve the exact remote application command for the on-demand Logs disclosure.  It is
@@ -557,6 +558,7 @@ def launch(host_id, action, body, hosts, state, lock):
                 state[host_id]["last_launch_log_token"] = run_log_token
                 state[host_id]["last_launch_error"] = None
                 state[host_id]["last_launch_error_at"] = None
+                state[host_id]["last_launch_diagnostic_error"] = None
 
         try:
             proc = subprocess.Popen(

@@ -460,6 +460,8 @@ state = defaultdict(
         "dashboard_launch_active": False,  # accepted dashboard start not yet successfully stopped
         "last_launch_error": None,    # immediate launcher failure, if any
         "last_launch_error_at": None,
+        # Retained for Logs after Stop clears the live failure status; replaced by the next start.
+        "last_launch_diagnostic_error": None,
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
         "graphics_observed_at": None,  # wall time of an actual host probe/control verification
         "graphics_observation_source": None,

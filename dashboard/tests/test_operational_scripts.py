@@ -381,6 +381,17 @@ exit 91
         ]
         self.assertIn("restore_graphical_desktop", cleanup)
 
+    def test_viewer_preflight_accepts_private_gdm_authority(self):
+        launcher = (ROOT / "scripts/run_app.sh").read_text(encoding="utf-8")
+        viewer = launcher[
+            launcher.index("# Viewer capability is part of the requested graph"):
+            launcher.index("# When either Holoviz viz flag is passed")
+        ]
+        self.assertIn('sudo -n test -f "$VIZ_XAUTH"', viewer)
+        self.assertIn('sudo -n test -r "$VIZ_XAUTH"', viewer)
+        self.assertIn('sudo -n -E xhost', viewer)
+        self.assertNotIn('if ! [ -f "$VIZ_XAUTH" ]', viewer)
+
 
 if __name__ == "__main__":
     unittest.main()

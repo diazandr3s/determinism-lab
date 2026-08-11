@@ -83,6 +83,36 @@ TEST_MODE = (__name__ != "__main__"
 _HOST_MUTATION_LEASE = threading.RLock()
 
 
+def _failed_launch_log(error, device_log="", command=None, *, downloadable=False):
+    """Preserve a launcher failure when no managed unit existed to create a device log."""
+    error = str(error or "remote launcher failed").strip()[-4000:]
+    device_log = str(device_log or "").strip()
+    if downloadable:
+        parts = [
+            "Determinism Lab launch diagnostic",
+            "",
+            "The application did not start, so no application runtime log was created.",
+            "",
+            "Device command:",
+            str(command or "(unavailable)"),
+            "",
+            "Launcher error:",
+            error,
+        ]
+        if device_log:
+            parts.extend(("", "Runtime log read:", device_log[-1000:]))
+        return "\n".join(parts) + "\n"
+    parts = [
+        "The application did not start, so no application runtime log was created.",
+        "",
+        "Launcher error:",
+        error,
+    ]
+    if device_log and device_log != "(empty)":
+        parts.extend(("", "Runtime log read:", device_log))
+    return "\n".join(parts)
+
+
 @contextlib.contextmanager
 def _device_operation_lease(host_ids):
     """Lease immutable identities and reject a recycled host slot after acquisition."""
@@ -1243,6 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
                     profile = expected[host_id]
                     with _lock:
                         log_token = state[host_id].get("last_launch_log_token")
+                        launch_error = (state[host_id].get("last_launch_diagnostic_error")
+                                        or state[host_id].get("last_launch_error"))
                     text = control.ssh_logs(
                         profile.alias, lines, host_id,
                         profile.target_fingerprint_sha256 or "", log_token or "",
@@ -1251,6 +1283,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": str(exc)}, 409)
             with _lock:
                 command = state[host_id].get("last_launch_command")
+            if launch_error:
+                text = _failed_launch_log(launch_error, text)
             return self._json({"ok": True, "text": text, "command": command})
 
     def _download_log(self, host_id):
@@ -1267,6 +1301,9 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     launch_active = bool(state[host_id].get("dashboard_launch_active"))
                     token = state[host_id].get("last_launch_log_token")
+                    command = state[host_id].get("last_launch_command")
+                    launch_error = (state[host_id].get("last_launch_diagnostic_error")
+                                    or state[host_id].get("last_launch_error"))
                 if launch_active or collector.host_view(host_id).get("status") == "live":
                     return self._json({
                         "ok": False,
@@ -1283,13 +1320,23 @@ class Handler(BaseHTTPRequestHandler):
                 outcome = collector.collect_runtime_log(host_id, token)
         except ValidationError as exc:
             return self._json({"ok": False, "error": str(exc)}, 409)
-        if not outcome.get("ok") or not isinstance(outcome.get("data"), bytes):
+        runtime_bytes = outcome.get("data")
+        if (not outcome.get("ok") or not isinstance(runtime_bytes, bytes) or not runtime_bytes) \
+                and launch_error:
+            read_error = "" if outcome.get("ok") else str(
+                outcome.get("error") or "The complete device log is unavailable.")
+            payload = _failed_launch_log(
+                launch_error, read_error, command, downloadable=True).encode("utf-8")
+            name = f"determinism-lab-host{host_id}-launch-{token}.log"
+        elif not outcome.get("ok") or not isinstance(runtime_bytes, bytes) or not runtime_bytes:
             return self._json({
                 "ok": False,
-                "error": str(outcome.get("error") or "The complete device log is unavailable."),
+                "error": str(outcome.get("error") or
+                             "The complete device log is empty or unavailable."),
             }, 404)
-        payload = outcome["data"]
-        name = f"determinism-lab-host{host_id}-run-{token}.log"
+        else:
+            payload = runtime_bytes
+            name = f"determinism-lab-host{host_id}-run-{token}.log"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Disposition", f'attachment; filename="{name}"')

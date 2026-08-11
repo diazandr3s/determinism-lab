@@ -1350,8 +1350,17 @@ case "$ACTION" in
         done
       fi
       [ -n "$VIZ_XAUTH" ] || VIZ_XAUTH="/run/user/$UID/gdm/Xauthority"
-      if ! [ -f "$VIZ_XAUTH" ]; then
+      # GDM's seat Xorg runs as the private system user (for example uid 126 on DGX Spark), so its
+      # runtime directory correctly rejects the SSH user's direct traversal.  Docker and the
+      # xhost call below use the privileged path; validate through that same path rather than
+      # incorrectly rejecting a real authority file with an unprivileged `test -f`.
+      if ! sudo -n test -f "$VIZ_XAUTH" || ! sudo -n test -r "$VIZ_XAUTH"; then
         echo "run_app.sh: a viewer was requested but Xauthority is unavailable at $VIZ_XAUTH." >&2
+        exit 2
+      fi
+      if ! DISPLAY="$VIZ_DISPLAY" XAUTHORITY="$VIZ_XAUTH" \
+           sudo -n -E xhost >/dev/null 2>&1; then
+        echo "run_app.sh: a viewer was requested but Xauthority cannot authenticate display $VIZ_DISPLAY." >&2
         exit 2
       fi
     fi

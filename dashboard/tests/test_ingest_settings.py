@@ -160,9 +160,16 @@ check(not failed.get("ok") and "activation failed" in failed.get("error", ""),
       f"runtime Green Context failure was not returned: {failed}")
 check("activation failed" in (STATE[3].get("last_launch_error") or ""),
       "runtime launch failure must persist for the live failed status")
+check("activation failed" in (STATE[3].get("last_launch_diagnostic_error") or ""),
+      "runtime launch failure must remain available after Stop clears the live failed status")
 check("CRITICAL_SMS=44 LOAD_SMS=4" in STATE[3].get("last_launch_command", ""),
       "failure must retain the exact attempted device command")
 control.subprocess = _S()
+stopped = control.launch(3, "stop", {}, HOSTS, STATE, _NoLock())
+check(stopped.get("ok") and not STATE[3].get("last_launch_error"),
+      f"successful Stop did not clear the live failure status: {stopped}")
+check("activation failed" in (STATE[3].get("last_launch_diagnostic_error") or ""),
+      "successful Stop must not erase the failed launch diagnostic from Logs")
 print("ok  Green Context slider requests reach runtime and retain exact failure evidence")
 
 # --- HSB transport: never exposed before, and `auto` must stay the default ----------------------

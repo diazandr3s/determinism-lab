@@ -39,6 +39,7 @@ Symptom routing:
 | USB produces no frames | `v4l2-ctl` present and a `/dev/videoN` that enumerates capture formats; a node alone is not detection |
 | Distributed alone fails | `dist-critical` first; then UCXX port and `dist-ai` lifecycle |
 | AI chart empty | both approved engines exist for the actual target architecture |
+| Camera/depth viewer rejects Xauthority | active seat X socket, Xorg `-auth` path, then sudo-backed read and no-argument `xhost` authentication; a GDM-owned `/run/user/<gdm-uid>/gdm/Xauthority` is normally not traversable by the SSH user and must not be chmod/chowned |
 | Source→memory observation drifts | PTP evidence and timestamp coherence; keep HSB result experimental because receiver-event semantics are unresolved |
 | Results rejected | effective manifest mismatch, schema/wire version, invalid timestamp/frame counts |
 | Frame Prep invalid/empty | rebuild wire-v4 binaries; verify the shared event pool reaches Arrival, PrepStamp, and Instrumentation and frame IDs stay correlated |
@@ -46,3 +47,6 @@ Symptom routing:
 
 Do not fix by disabling a requested workload, changing the source, accepting unknown arguments, or
 editing a sidecar. Any mutation returns to its owning setup skill and its approval boundary.
+For a dashboard launch rejected before systemd creates an application unit, **Logs** and
+**Download full log** return the controller-captured launch diagnostic (exact command and bounded
+launcher error) rather than claiming that an application runtime log exists.

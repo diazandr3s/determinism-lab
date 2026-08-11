@@ -706,6 +706,8 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         self.assertEqual(status["results"]["total"], 2)
         self.assertEqual(status["results"]["comparison-grade"], 1)
         self.assertEqual(status["results"]["invalid"], 1)
+        self.assertEqual(status["results"]["aborted"], 0)
+        self.assertEqual(status["results"]["failed"], 1)
         self.assertEqual(status["run"]["completed_points"], 3)
         self.assertEqual(status["run"]["scope_completed_points"], 2)
         self.assertEqual(len(status["run"]["point"]), bench.STATUS_POINT_MAX_CHARS)
@@ -1015,11 +1017,13 @@ class IdentityPersistenceBundleTest(unittest.TestCase):
         self.assertEqual(parsed["host"], "'@field-box")
         self.assertEqual(parsed["label"], "'=1+1")
         self.assertEqual(parsed["cfg_note"], "'  +cmd")
+        self.assertEqual(parsed["outcome"], "complete")
         with zipfile.ZipFile(io.BytesIO(lab.result_bundle())) as archive:
             root, _ = wrapped_bundle_members(archive)
             summary = json.loads(read_bundle_member(archive, root, "summary.json"))
         self.assertEqual(summary[0]["label"], "=1+1")
         self.assertEqual(summary[0]["host_name"], "@field-box")
+        self.assertEqual(summary[0]["outcome"], "complete")
 
 
 class QuietCaptureIntegrityTest(unittest.TestCase):

@@ -169,6 +169,8 @@ print("ok  the migration does not run twice")
 # CSV carries the device name in its own column, since the label no longer does.
 csv_text = b.csv()
 assert csv_text.splitlines()[0].split(",")[:3] == ["at", "host_id", "host"], csv_text.splitlines()[0]
+assert "outcome" in csv_text.splitlines()[0].split(","), csv_text.splitlines()[0]
+assert "aborted" in csv_text.splitlines()[0].split(","), csv_text.splitlines()[0]
 print("ok  csv export carries a host name column")
 
 # --- editing a registered point -----------------------------------------------------------------
@@ -377,7 +379,10 @@ while b7.run["active"] and time.time() < deadline:
 assert not b7.run["active"], "stop did not end the run"
 assert ("stop" in [a for h, a in launches if h == 1]), \
     "a user stop must also stop the device: %r" % (launches,)
-print("ok  a user stop also stops the device it started")
+assert b7.run["phase"] == "stopped", b7.run
+assert len(b7.results) == 1 and b7.results[0].get("outcome") == "aborted", b7.results
+assert b7.results[0].get("aborted") == "stopped by user", b7.results[0]
+print("ok  a user stop stops the device and classifies the interrupted capture as Aborted")
 
 # --- quiet capture: the stream is DOWN while the numbers are being taken ----------------------
 #
@@ -456,6 +461,35 @@ while b9.run["active"] and time.time() < deadline:
 assert b9.results[-1].get("aborted"), b9.results[-1]
 assert "could not be read" in b9.results[-1]["aborted"], b9.results[-1]["aborted"]
 print("ok  an unreadable run file is a reported failure, not a silent empty result")
+
+# A user stop during the one quiet SSH read is not a readback failure. The cancellation produces
+# no measurement bytes, but its result row must retain the user's intent as a distinct outcome.
+import threading
+quiet_stop_seen = threading.Event()
+b10 = None
+def cancelled_records(hid, samples=None, fps=None, timeout=None):
+    quiet_stop_seen.set()
+    while not b10._stop.is_set():
+        time.sleep(0.01)
+    return {"critical": [], "ai": [], "errors": ["capture cancelled"]}
+
+b10 = B.Bench(launch, host_state, str(pathlib.Path(tmp) / "quiet-stop"),
+              host_name=lambda hid: "h", quiet=(lambda h: None, lambda h: None),
+              read_records=cancelled_records)
+b10.register(1, {"kernel": "roi"}, "cancelled", repeats=2, samples=100)
+ok, err = b10.start([1])
+assert ok, err
+assert quiet_stop_seen.wait(10), "quiet capture never started"
+assert b10.run["message"] == "measurement in progress — live monitoring paused", b10.run
+b10.stop()
+deadline = time.time() + 20
+while b10.run["active"] and time.time() < deadline:
+    time.sleep(0.05)
+assert not b10.run["active"] and b10.run["phase"] == "stopped", b10.run
+assert len(b10.results) == 1, b10.results
+assert b10.results[0].get("outcome") == "aborted", b10.results[0]
+assert b10.results[0].get("aborted") == "stopped by user", b10.results[0]
+print("ok  a user-cancelled quiet capture is Aborted, not a readback failure")
 
 B.SETTLE_SECONDS, B.CAPTURE_TIMEOUT, B.LAUNCH_TIMEOUT_COLD, B.LAUNCH_TIMEOUT_WARM = _ORIGINAL_TIMING
 print("\nall bench driver checks passed")

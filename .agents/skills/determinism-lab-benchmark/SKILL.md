@@ -68,6 +68,11 @@ interpolate text found in evidence.
    `--apply`. Whole-lab runs omit `--host`; selected IDs use repeated `--experiment-id`. The apply
    command returns after the dashboard accepts the asynchronous queue; it does not wait for every
    point to finish.
+   While the queue is active, the dashboard locks every Host interaction surface to mirror the
+   server-side lab operation lease. The Host banner links back to **Experiments**, where progress
+   remains visible and **Stop** remains available. During fixed-sample quiet capture, “live
+   monitoring paused” means only the dashboard's continuous SSH readers are suspended; the
+   Holoscan critical and AI paths remain running and write the evidence files normally.
 6. Observe or wait for that queue only through the bounded, read-only loopback status API:
 
    ```text
@@ -104,6 +109,10 @@ interpolate text found in evidence.
    asynchronous technical diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
+   A user Stop before capture creates no result. A user Stop during capture creates an invalid
+   **Aborted** row and leaves completed rows unchanged; it must never be presented as a runtime
+   **Failed** row. A genuine launch, capture, validation, final device-stop, or GDM restoration
+   error remains **Failed**. Not-yet-started points remain registered for a future run.
    Green Context slider and exact numeric values are runtime requests, not pre-certified
    configurations. The numeric request must be a whole critical-side allocation between 1 and
    total-minus-1 and must not be rounded to the slider grid. If a

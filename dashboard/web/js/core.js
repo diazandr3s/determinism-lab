@@ -561,6 +561,13 @@ function mkPane(hostId) {
       <span class="gpus" id="gpuload-${hostId}"></span>
       <span class="monitorpaused" id="monitorpaused-${hostId}" hidden>Live charts paused for benchmark</span>
     </div>
+    <div class="benchlock" id="benchlock-${hostId}" role="status" hidden>
+      <div><b>Host controls temporarily locked</b><br>
+        Registered experiments are running. Device controls are locked, and live monitoring may
+        pause during capture, to protect the measurement.</div>
+      <button class="pagebtn" onclick="showPage('experiments')">View Experiments</button>
+    </div>
+    <div class="hostwork" id="hostwork-${hostId}">
     <!-- RUN CONTROLS on their own row, not crowded into the status line. Start/Stop on the left
          because they are what you reach for; registering on the right because it is the other
          thing you do to a configured device. -->
@@ -611,6 +618,7 @@ function mkPane(hostId) {
         </div>
         <pre class="logpre" id="logpre-${hostId}">not loaded yet</pre>
       </details>
+    </div>
     </div>`;
   document.getElementById("panes").appendChild(el);
 

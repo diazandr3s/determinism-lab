@@ -161,6 +161,14 @@
      single unwrappable row, so the chips were squeezed against the run buttons instead of moving
      to a second line, and the dGPU one -- the longest, "dGPU 0% - 78/300 W" -- was what got lost. */
   .panehead { display: flex; align-items: center; gap: 14px; margin: 0 0 4px; flex-wrap: wrap; }
+  .benchlock { display: flex; align-items: center; justify-content: space-between; gap: 16px;
+               margin: 10px 0; padding: 10px 12px; border: 1px solid #9e6a00;
+               border-radius: 8px; background: #241d0f; color: #d29922;
+               font-size: 12px; line-height: 1.45; }
+  .benchlock[hidden] { display: none; }
+  .benchlock .pagebtn { flex: none; }
+  .hostwork.benchmark-locked { opacity: .38; filter: grayscale(.35); pointer-events: none;
+                               user-select: none; }
   /* The chips live inside ONE span, so panehead's gap applies to that span as a single flex item
      and never between the chips. Give the container its own layout. */
   .gpus { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -561,6 +569,7 @@
   .rflag { font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 999px;
            border: 1px solid var(--tran); color: var(--tran); margin-left: 6px; }
   .rflag.bad { border-color: #f85149; color: #f85149; }
+  .rflag.aborted { border-color: #d29922; color: #d29922; }
   /* Clock evidence, in the Source Timestamp->Memory row header. The pill is the same component as the GPU
      chips, scaled down: it sits inside an h3 between the yellow title and the grey subtitle, so
      it has to read as an inline badge rather than as a header-strip chip. */

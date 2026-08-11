@@ -663,6 +663,12 @@ function renderExperiments(hosts) {
     // what you compare DOWN a column, and giving both equal width would bury the comparison.
     if (r.res) {
       if (r.res.aborted) {
+        const userAborted = r.res.outcome === "aborted" ||
+          (!r.res.outcome && r.res.aborted === "stopped by user");
+        if (userAborted) {
+          return `<span class="rflag aborted" ` +
+            `title="Stopped by user; no valid result.">Aborted</span>`;
+        }
         const reason = `${r.res.aborted}\nCheck the host Logs section for device details.`;
         return `<span class="rflag bad" title="${esc(reason)}">Failed</span>`;
       }

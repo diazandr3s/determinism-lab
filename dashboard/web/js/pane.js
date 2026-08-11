@@ -206,7 +206,19 @@ function renderHome(hosts) {
     : `<div class="homecard">${next}</div>${setupCard}`;
 }
 
+function setHostBenchmarkLock(hostId, active) {
+  const notice = document.getElementById(`benchlock-${hostId}`);
+  const work = document.getElementById(`hostwork-${hostId}`);
+  if (notice) notice.hidden = !active;
+  if (!work) return;
+  work.classList.toggle("benchmark-locked", active);
+  work.inert = active;
+  work.setAttribute("aria-disabled", active ? "true" : "false");
+}
+
 function render(msg) {
+  const benchmarkActive = Object.values(msg.hosts).some(
+    h => h && h.bench && h.bench.run && h.bench.run.active);
   renderHome(msg.hosts);
   renderExperiments(msg.hosts);
   updatePendingDot(msg.hosts);
@@ -317,6 +329,7 @@ function render(msg) {
 
     // tags + controls render from the desired state (see refresh)
     refresh(hostId);
+    setHostBenchmarkLock(hostId, benchmarkActive);
 
     // operator flow diagram reflects the DESIRED config so it previews what Start will run;
     // once live, desired == running so it also mirrors reality. Source/GPU come from server.

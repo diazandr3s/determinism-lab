@@ -255,15 +255,41 @@ assert(!/regedit"[^>]*>/.test(h.split("</table>")[0].replace(/disabled/g, "")) |
 console.log("ok  a measured row, a live row, and editing locked during a run");
 
 const failedRes = Object.assign({}, res, {
-  aborted: "green context activation failed", qualification: "invalid",
+  aborted: "green context activation failed", outcome: "failed", qualification: "invalid",
   qualification_reasons: ["capture aborted before samples arrived"], spans: {},
 });
 R({1: {bench: {queue: [q(11, "bad split", 1)], results: [failedRes], run: null}}});
 h = body.innerHTML;
 assert(/>Failed<\//.test(h) && /green context activation failed/.test(h) &&
        /Check the host Logs section/.test(h),
-       "an aborted registered point must be a Failed row with a Logs invitation: " + h.slice(-900));
-console.log("ok  aborted registered points remain visible as Failed with log guidance");
+       "an operationally failed point must remain Failed with a Logs invitation: " + h.slice(-900));
+
+const userAbortedRes = Object.assign({}, failedRes, {
+  experiment_id: 12, label: "stopped", aborted: "stopped by user", outcome: "aborted",
+});
+R({1: {bench: {queue: [q(12, "stopped", 1)], results: [userAbortedRes], run: null}}});
+h = body.innerHTML;
+assert(/>Aborted<\//.test(h) && /Stopped by user; no valid result/.test(h) &&
+       !/>Failed<\//.test(h),
+       "a user-stopped capture must be Aborted rather than Failed: " + h.slice(-900));
+console.log("ok  failures and user-aborted captures have distinct result statuses");
+
+// A registered queue owns the lab's host-operation lease. The browser must mirror that contract
+// instead of leaving controls clickable only for the server to reject them.
+const lockNotice = mkEl("benchlock-96");
+const lockedWork = mkEl("hostwork-96");
+ctx.setHostBenchmarkLock(96, true);
+assert(lockNotice.hidden === false && lockedWork.inert === true &&
+       lockedWork.classList.contains("benchmark-locked"),
+       "an active benchmark must visibly lock every host interaction surface");
+ctx.setHostBenchmarkLock(96, false);
+assert(lockNotice.hidden === true && lockedWork.inert === false &&
+       !lockedWork.classList.contains("benchmark-locked"),
+       "the host interaction surface must unlock after benchmark cleanup finishes");
+assert(/Host controls temporarily locked/.test(src) && /View Experiments/.test(src) &&
+       /\.hostwork\.benchmark-locked[^}]*pointer-events:\s*none/s.test(css),
+       "the lock needs a clear explanation, escape route, and visual interaction guard");
+console.log("ok  registered runs lock host interactions with clear progress guidance");
 
 ctx.setExpStat("p99");
 R(snap3);

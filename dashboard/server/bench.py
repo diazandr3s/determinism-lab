@@ -406,6 +406,16 @@ def timestamp_diagnostics(t0, t1, tm, effective_source=None):
     return diagnostics
 
 
+def _result_outcome(row):
+    """Return the additive lifecycle outcome, including deterministic legacy fallback."""
+    outcome = row.get("outcome")
+    if outcome in {"complete", "failed", "aborted"}:
+        return outcome
+    if row.get("aborted") == "stopped by user":
+        return "aborted"
+    return "failed" if row.get("aborted") else "complete"
+
+
 def _environment_reasons(row):
     """Return row-wide invalid and experimental reasons shared by every measured metric."""
     invalid = []
@@ -727,6 +737,7 @@ class Capture:
         self.last_at = None      # time of the most recent accepted sample (live or record clock)
         self.done = False
         self.aborted = None      # reason string, or None
+        self.outcome = "complete"  # complete, failed, or explicitly aborted by the user
         self.metric_diagnostics = {}
         # The independent AI stream stores a cumulative admission-drop counter in aux.  Keep the
         # counter endpoints alongside the accepted latency samples: a fixed-N accepted set without
@@ -815,10 +826,11 @@ class Capture:
         self.done = (len(self.data["compute"]) >= self.target
                      and (not self.require_ai or len(self.data["ai"]) >= self.target))
 
-    def finish(self, reason=None):
+    def finish(self, reason=None, outcome="failed"):
         self.done = True
         if reason:
             self.aborted = reason
+            self.outcome = "aborted" if outcome == "aborted" else "failed"
 
     def result(self):
         ai_n = len(self.data["ai"])
@@ -861,6 +873,7 @@ class Capture:
             "short": (len(self.data["compute"]) < self.target
                       or (self.require_ai and ai_n < self.target)),
             "aborted": self.aborted,
+            "outcome": self.outcome,
             "metric_diagnostics": {
                 metric_id: dict(values)
                 for metric_id, values in self.metric_diagnostics.items()
@@ -1057,6 +1070,11 @@ class Bench:
     @staticmethod
     def _with_qualification(row):
         value = dict(row)
+        # ``aborted`` predates the explicit lifecycle outcome and stores the reason for every
+        # incomplete row, including genuine runtime failures.  Normalize legacy exports without
+        # rewriting historical measurement evidence in place: only an explicit user stop is an
+        # Aborted outcome; other incomplete rows are Failed.
+        value["outcome"] = _result_outcome(value)
         value["metric_qualifications"] = qualify_metrics(value)
         value["qualification"], value["qualification_reasons"] = qualify_result(value)
         value["qualification_policy_version"] = QUALIFICATION_POLICY_VERSION
@@ -1910,7 +1928,7 @@ class Bench:
         self._stop.set()
         cap = self._captures.get((self.run or {}).get("host_id"))
         if cap:
-            cap.finish("stopped by user")
+            cap.finish("stopped by user", outcome="aborted")
 
     def _set(self, **kw):
         with self._lock:
@@ -2297,7 +2315,7 @@ class Bench:
                     graphics_capture_error = (
                         "GDM pre-capture observation became stale while entering quiet mode"
                     )
-                self._set(message="measuring with critical and AI streams down")
+                self._set(message="measurement in progress — live monitoring paused")
                 # Exactly one SSH read. The collector-side callback waits on the target until the
                 # file contains the requested post-settle count, then transfers both role files in
                 # that same command. No repeated whole-file copies perturb the measured host.
@@ -2308,6 +2326,16 @@ class Bench:
                 self._quiet_end(host_id)
                 quiet_ended_at = time.time()
             self._set(message="")
+
+            # Stop cancels the one quiet SSH read. That is an intentional user outcome, not an
+            # unreadable-run failure. Record it distinctly before any readback or qualification
+            # checks can translate the empty cancelled response into a red Failed row.
+            if self._stop.is_set():
+                self._record_failure(
+                    host_id, exp, repeat, "stopped by user", state_at_failure=st,
+                    graphics_attestation=graphics_attestation, outcome="aborted")
+                self._set(phase="stopped", message="stopped by user")
+                return
 
             if graphics_capture_error:
                 self._record_failure(
@@ -2587,7 +2615,7 @@ class Bench:
                 raise
 
     def _record_failure(self, host_id, exp, repeat, why, state_at_failure=None,
-                        graphics_attestation=None):
+                        graphics_attestation=None, outcome="failed"):
         st = (state_at_failure if state_at_failure is not None
               else (self._host_state(host_id) or {}))
         identity = self._identity(host_id)
@@ -2605,6 +2633,7 @@ class Bench:
                    "manifest_error": st.get("manifest_error"),
                    "spans": {}, "gaps": 0, "deadline_miss_pct": None, "seconds": 0.0,
                    "samples_target": exp["samples"], "short": True, "aborted": why,
+                   "outcome": "aborted" if outcome == "aborted" else "failed",
                    "clocks": {}, "source": None, "gpu": None,
                    "graphics_expected": exp.get("graphics_expected"),
                    "graphics_enabled": (
@@ -2761,7 +2790,8 @@ class Bench:
             "results": {
                 "total": len(results),
                 **qualification_counts,
-                "aborted": sum(bool(row.get("aborted")) for row in results),
+                "aborted": sum(_result_outcome(row) == "aborted" for row in results),
+                "failed": sum(_result_outcome(row) == "failed" for row in results),
                 "legacy_unverified": sum(bool(row.get("legacy_unverified")) for row in results),
             },
         }
@@ -2920,6 +2950,7 @@ class Bench:
         # field would make CSV the accidental unredacted export.
         rows = self.export_rows(host_id) if rows is None else rows
         cols = ["at", "host_id", "host", "device_uuid", "label", "repeat", "run_id",
+                "outcome", "aborted",
                 "manifest_status", "qualification", "qualification_policy_version",
                 "qualification_reasons",
                 "fps", "samples_target", "short",

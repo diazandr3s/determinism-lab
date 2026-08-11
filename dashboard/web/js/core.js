@@ -436,15 +436,10 @@ const measuredGpuIndex = hostId => {
   const p = profileOf(hostId) || {};
   return Number.isInteger(p.nvsmi_index) ? p.nvsmi_index : undefined;
 };
-// Green-context choices are exact application-validated pairs. Driver geometry is descriptive
-// only: GB10 is the counterexample where a driver-shaped [8,40] request fails at Holoscan graph
-// activation. Unknown platforms get no K3 control rather than a guessed range.
-// Determined by LAUNCHING the app at each candidate split and checking frames actually flow, not
-// by asking the driver: cuDevSmResourceSplitByCount answers a different question than the one that
-// matters. Holoscan derives its own min_sm_count from the requested pair and picks a `flags` value
-// that is not predictable from outside — observed flags:1 on Thor and flags:0 on GB10 for
-// otherwise similar requests — and a split the driver calls realizable can still die at graph
-// activation. scripts/probe_greenctx.py reports candidates; validated_critical is what ran.
+// Green-context geometry defines the slider request surface, not a promise that every point will
+// activate. Unknown platforms get no K3 control rather than guessed geometry; known platforms
+// send the selected split unchanged and let the target runtime decide. A rejection is shown as a
+// failed run, with the exact command and device output available under Logs.
 // Green-context geometry, the measured N-body floor and the device family now arrive FROM THE
 // SERVER, in each host's payload under `profile` (see dashboard/server/platform_profile.py).
 //
@@ -499,7 +494,8 @@ const ui = {};
 // "idle" (not "offline") because the status describes the measurement APP, not the machine — the
 // host is up and its graphics switch still works. "unreachable" is the genuinely-offline case.
 const STATUS_LABEL = {live: "live", starting: "starting up", restarting: "restarting",
-                      stopping: "shutting down", offline: "idle", unreachable: "unreachable"};
+                      stopping: "shutting down", offline: "idle", unreachable: "unreachable",
+                      failed: "failed"};
 // Global, but drawn per pane at the end of each measurement tab strip -- see setLockY.
 // `var`, not `let`: charts.js assigns it and loads after this file, and a `let` in one
 // script is still one binding across the shared global scope, but the assignment reads
@@ -656,8 +652,17 @@ function onLogsToggle(hostId, open) {
   if (!open) return;
   const when = document.getElementById(`logwhen-${hostId}`);
   const pre = document.getElementById(`logpre-${hostId}`);
-  if (pre && !pre.dataset.loaded) pre.textContent = "press Load log to read it from the device";
+  if (pre) {
+    const logText = pre._deviceLogText || "press Load log to read it from the device";
+    pre.textContent = formatDeviceLog(hostId, logText);
+  }
   if (when) when.textContent = "";
+}
+
+function formatDeviceLog(hostId, logText, command) {
+  const exact = command || (last[hostId] || {}).last_launch_command;
+  return `Device command:\n${exact || "(no application command launched in this dashboard session)"}` +
+    `\n\nDevice log:\n${logText || "(empty)"}`;
 }
 
 async function fetchLogs(hostId) {
@@ -670,8 +675,9 @@ async function fetchLogs(hostId) {
     // Says why, where the answer would have appeared. The server refuses too -- this is the
     // courteous half, not the enforcement.
     if (when) when.textContent = "";
-    pre.textContent = "A benchmark is capturing. The device is left alone while it measures — "
-      + "stop the run, or wait for it to finish.";
+    pre.textContent = formatDeviceLog(hostId,
+      "A benchmark is capturing. The device is left alone while it measures — " +
+      "stop the run, or wait for it to finish.");
     return;
   }
   // Only says "loading" on the FIRST fetch. On a refresh the old text stays put until the new one
@@ -681,10 +687,11 @@ async function fetchLogs(hostId) {
   try {
     const j = await apiJson("/logs", {host_id: hostId, lines});
     if (j && j.ok) {
+      const rendered = formatDeviceLog(hostId, j.text || "(empty)", j.command);
       // NOTHING NEW -> NO DOM WRITE. Between runs the journal does not move, so an auto-refresh
       // would otherwise replace a few thousand lines of identical text every 5 s and force a full
       // relayout of the pane for no change at all. This is the common case, not the rare one.
-      if (pre.dataset.loaded && pre.textContent === (j.text || "(empty)")) {
+      if (pre.dataset.loaded && pre.textContent === rendered) {
         if (when) when.textContent = new Date().toLocaleTimeString() + " · unchanged";
         return;
       }
@@ -692,16 +699,19 @@ async function fetchLogs(hostId) {
       // what "follow the log" means. If the user has scrolled up to read something, leave them
       // where they are; yanking them back is the thing that makes a live log unusable.
       const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-      pre.textContent = j.text || "(empty)";
+      pre._deviceLogText = j.text || "(empty)";
+      pre.textContent = rendered;
       pre.dataset.loaded = "1";
       if (atBottom) pre.scrollTop = pre.scrollHeight;
       if (when) when.textContent = new Date().toLocaleTimeString();
     } else {
-      pre.textContent = (j && j.error) || "could not read the log";
+      pre.textContent = formatDeviceLog(hostId, (j && j.error) || "could not read the log",
+                                        j && j.command);
       if (when) when.textContent = "failed";
     }
   } catch (e) {
-    pre.textContent = (e && e.message) ? e.message : "could not read the log";
+    pre.textContent = formatDeviceLog(hostId,
+      (e && e.message) ? e.message : "could not read the log");
     if (when) when.textContent = "failed";
   }
 }

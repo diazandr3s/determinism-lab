@@ -429,23 +429,25 @@ function defaultSms(hostId, kernel) {
 function clampSms(hostId, v) {
   const geom = geomOf(hostId);
   if (!geom) return v;
-  const choices = Array.isArray(geom.validated_critical) ? geom.validated_critical.map(Number) : [];
-  if (!choices.length) return v;
-  const requested = Number.isFinite(+v) ? +v : geom.default_critical;
-  if (choices.includes(requested)) return requested;
-  return choices.reduce((best, candidate) =>
-    Math.abs(candidate - requested) < Math.abs(best - requested) ? candidate : best,
-  choices[0]);
+  let n = Number.isFinite(+v) ? +v : geom.step * Math.max(1, Math.round(16 / geom.step));
+  n = Math.round(n / geom.step) * geom.step;
+  return Math.min(Math.max(n, geom.min), geom.total - geom.step);
 }
 
-function setSms(hostId, value) {
+function setSms(hostId, value, live) {
+  const geom = geomOf(hostId);
   const n = clampSms(hostId, value);
   // Once the slider has been moved by hand, the kernel-dependent default stops applying: the
   // point of a sweep is to sit on a value the default disagrees with, and having it snap back
   // when you change kernel would make that impossible.
   ui[hostId].smsTouched = true;
   ui[hostId].desired.critical_sms = n;
-  refresh(hostId);
+  const lbl = document.getElementById(`sms-lbl-${hostId}`);
+  const rest = document.getElementById(`sms-rest-${hostId}`);
+  if (lbl) lbl.textContent = n;
+  if (rest && geom) rest.textContent = geom.total - n;
+  // Rebuild only on release; rebuilding while the thumb moves destroys the active slider.
+  if (live) refresh(hostId);
 }
 
 function setKernel(hostId, value) {
@@ -504,6 +506,7 @@ async function apply(hostId) {
     return;
   }
   const running = ["live", "starting", "restarting"].includes(displayStatus(hostId, h));
+  u.runFailure = null;
   u.pendingStop = false;
   u.pendingStart = true; u.pendingIsRestart = running;
   u.pendingSince = Date.now(); u.runIdAtClick = h.run_id ?? null;
@@ -513,7 +516,9 @@ async function apply(hostId) {
     u.applied = { ...u.desired };
   } catch (err) {
     u.pendingStart = false;
-    toast("Run failed", err.message || String(err));
+    const reason = err.message || String(err);
+    u.runFailure = `${reason} Check Logs for details.`;
+    toast("Run failed", u.runFailure);
   }
   refresh(hostId);
 }
@@ -527,6 +532,7 @@ async function stop(hostId) {
     return;
   }
   u.pendingStart = false;
+  u.runFailure = null;
   u.pendingStop = true; u.stopSince = Date.now();
   refresh(hostId);
   try { await ctl(hostId, "stop", u.desired); }

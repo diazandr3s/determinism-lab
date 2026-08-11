@@ -125,6 +125,39 @@ check("_ERROR" in e and "require Graphical Desktop ON" in e["_ERROR"],
       "viewer plus desktop OFF must fail before launch")
 print("ok  Graphical Desktop is a staged, validated launcher field")
 
+# The slider is a request surface: Spark's 32/16 endpoint must reach the runtime rather than being
+# rejected or silently changed by a controller-side allow-list.
+e = go(3, {"knobs": "k3", "critical_sms": 32})
+check((e.get("CRITICAL_SMS"), e.get("LOAD_SMS")) == ("32", "16"),
+      f"Green Context slider request was not preserved: {e}")
+check("CRITICAL_SMS=32 LOAD_SMS=16" in STATE[3].get("last_launch_command", ""),
+      "the exact device launch command must be retained for Logs")
+check(STATE[3].get("last_launch_command") == sent[-1],
+      "Logs must retain the complete command exactly, without truncation or reconstruction")
+
+
+class _Failing(_S):
+    @staticmethod
+    def Popen(argv, **kw):
+        sent.append(argv[-1])
+        return type("P", (), {
+            "returncode": 1,
+            "communicate": lambda self, timeout=None: ("", "green context activation failed"),
+        })()
+
+
+control.subprocess = _Failing()
+failed = control.launch(3, "start", {"knobs": "k3", "critical_sms": 32},
+                        HOSTS, STATE, _NoLock())
+check(not failed.get("ok") and "activation failed" in failed.get("error", ""),
+      f"runtime Green Context failure was not returned: {failed}")
+check("activation failed" in (STATE[3].get("last_launch_error") or ""),
+      "runtime launch failure must persist for the live failed status")
+check("CRITICAL_SMS=32 LOAD_SMS=16" in STATE[3].get("last_launch_command", ""),
+      "failure must retain the exact attempted device command")
+control.subprocess = _S()
+print("ok  Green Context slider requests reach runtime and retain exact failure evidence")
+
 # --- HSB transport: never exposed before, and `auto` must stay the default ----------------------
 e = go(1, {"transport": "sockets"})
 check(e.get("TRANSPORT") == "sockets", f"staged transport not passed: {e.get('TRANSPORT')}")

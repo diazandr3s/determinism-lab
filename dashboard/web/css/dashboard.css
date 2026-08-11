@@ -152,6 +152,7 @@
   .tab .tdot.live { color: var(--ok); }
   .tab .tdot.starting, .tab .tdot.restarting { color: #d29922; }
   .tab .tdot.stopping { color: #da3633; }
+  .tab .tdot.failed { color: #ff7b72; }
   .pane { display: none; background: var(--panel); border: 1px solid var(--edge);
           border-radius: 0 0 10px 10px; padding: 14px; margin: 0 18px; }
   .pane.active { display: block; }
@@ -176,6 +177,7 @@
      "this machine is off", which is what "unreachable" means. */
   .status.offline { color: var(--tran); }
   .status.unreachable { color: #da3633; }
+  .status.failed { color: #ff7b72; }
   .tab .tdot.offline { color: var(--tran); }
   .tab .tdot.unreachable { color: #da3633; }
   .tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
@@ -629,7 +631,8 @@
   .buildstamp { font-size: 10px; color: #6e7681; margin-left: 10px; letter-spacing: .02em; }
   .monitorpaused { margin-left: auto; color: #d29922; border: 1px solid #9e6a00;
                    border-radius: 999px; padding: 2px 8px; font-size: 10px; font-weight: 700; }
-  .mtabs { display: flex; gap: 6px; margin: 10px 0 6px; flex-wrap: wrap; }
+  .mtabs { display: flex; align-items: flex-start; gap: 6px; margin: 10px 0 6px;
+           flex-wrap: wrap; }
   .mtab { background: #0d1117; border: 1px solid #21262d; color: var(--muted); cursor: pointer;
           padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 600;
           font-family: inherit; letter-spacing: .01em; display: flex; align-items: center; gap: 6px; }
@@ -642,9 +645,11 @@
   .ylock:hover { color: var(--text); }
   .mtab .mdot { width: 7px; height: 7px; border-radius: 50%;
                 background: var(--measure-color, currentColor); opacity: .55; }
-  .metricdetails { color: var(--muted); font-size: 11px; }
+  .metricdetails { color: var(--muted); font-size: 11px; align-self: flex-start;
+                   white-space: nowrap; }
+  .metricdetails[open] { display: inline-flex; align-items: flex-start; gap: 6px; }
   .metricdetails summary { cursor: pointer; padding: 5px 4px; }
-  .metricdetailtabs { display: inline-flex; gap: 6px; flex-wrap: wrap; margin-left: 6px; }
+  .metricdetailtabs { display: inline-flex; gap: 6px; flex-wrap: wrap; }
   .mtab.dim .mdot { background: #6e7681; }
   /* Only the selected measurement is rendered. */
   .mrow { display: none; }

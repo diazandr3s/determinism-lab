@@ -54,12 +54,34 @@ function displayStatus(hostId, h) {
     return "stopping";
   }
   if (u.pendingStart) {
+    const failedAt = Number(h.last_launch_error_at || 0) * 1000;
+    if (h.last_launch_error && failedAt >= u.pendingSince) {
+      u.pendingStart = false;
+      u.runFailure = `${h.last_launch_error} Check Logs for details.`;
+      return "failed";
+    }
     if (h.status === "live" && h.run_id != null && h.run_id !== u.runIdAtClick) {
       u.pendingStart = false;
+      u.runFailure = null;
       return "live";
     }
-    if (Date.now() - u.pendingSince > 90000) { u.pendingStart = false; return h.status; }
+    if (Date.now() - u.pendingSince > 90000) {
+      u.pendingStart = false;
+      u.runFailure = "The application did not become live. Check Logs for details.";
+      return "failed";
+    }
     return u.pendingIsRestart ? "restarting" : "starting";
+  }
+  // A newly observed live run is stronger evidence than a stale failure remembered from an older
+  // attempt (including an application started outside this browser session).
+  if (h.status === "live") {
+    u.runFailure = null;
+    return "live";
+  }
+  if (u.runFailure) return "failed";
+  if (h.status !== "live" && h.last_launch_error) {
+    u.runFailure = `${h.last_launch_error} Check Logs for details.`;
+    return "failed";
   }
   return h.status;
 }

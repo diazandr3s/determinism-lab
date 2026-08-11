@@ -1468,6 +1468,34 @@ class RegistryLockAndExperimentalProfileTest(unittest.TestCase):
 
 
 class InputAndCatalogTest(unittest.TestCase):
+    def test_manual_log_response_includes_exact_last_application_command(self):
+        class Fake:
+            def _json(self, payload, code=200):
+                return code, payload
+
+        @contextlib.contextmanager
+        def leased(_host_ids):
+            target = mock.Mock(alias="fixture", target_fingerprint_sha256="a" * 64)
+            yield {1: target}
+
+        old_hosts = server.HOSTS
+        server.HOSTS = {1: ("fixture", "~/determinism-lab/results")}
+        command = "SOURCE=sim CRITICAL_SMS=32 LOAD_SMS=16 bash /lab/run_app.sh start"
+        with collector._lock:
+            collector.state[1]["last_launch_command"] = command
+        try:
+            with mock.patch.object(server, "_benchmark_active", return_value=False), \
+                    mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
+                    mock.patch.object(control, "ssh_logs", return_value="device output"):
+                code, payload = server.Handler._logs(Fake(), 1, {"lines": 200})
+        finally:
+            server.HOSTS = old_hosts
+            with collector._lock:
+                collector.state[1]["last_launch_command"] = None
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["command"], command)
+        self.assertEqual(payload["text"], "device output")
+
     def test_benchmark_status_get_is_loopback_bounded_and_never_remote(self):
         calls = []
 

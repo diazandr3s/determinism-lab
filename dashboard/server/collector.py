@@ -455,6 +455,9 @@ state = defaultdict(
         "run_max_ai": 0.0,
         "run_started_at": None,  # wall time of this run's first record
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
+        "last_launch_command": None,  # exact most recent application start/restart command
+        "last_launch_error": None,    # immediate launcher failure, if any
+        "last_launch_error_at": None,
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet
         "graphics_observed_at": None,  # wall time of an actual host probe/control verification
         "graphics_observation_source": None,
@@ -2328,6 +2331,11 @@ def host_worker(host_id, alias, rdir, device_uuid=None):
                                      else "not_requested"),
                 }
                 if manifest_status == "verified":
+                    # A verified new run supersedes an older immediate launcher failure.  The
+                    # attempted command remains available in Logs; only the stale failure state is
+                    # cleared.
+                    st["last_launch_error"] = None
+                    st["last_launch_error_at"] = None
                     app_id = normalized["application_id"]
                     app = descriptor_catalog.application_descriptor(app_id)
                     # Effective sidecar wins over remembered launch intent. This also handles an
@@ -2610,6 +2618,9 @@ def host_view(host_id):
             "graphics_enabled": st["graphics"],
             "graphics_observed_at": st.get("graphics_observed_at"),
             "graphics_observation_source": st.get("graphics_observation_source"),
+            "last_launch_command": st.get("last_launch_command"),
+            "last_launch_error": st.get("last_launch_error"),
+            "last_launch_error_at": st.get("last_launch_error_at"),
             "fps": cfg.get("fps"),
             "deadline_ms": cfg.get("deadline_ms"),
             "effective_config": dict(cfg),
@@ -2834,6 +2845,9 @@ def snapshot():
                 "graphics_enabled": st["graphics"],
                 "graphics_observed_at": st.get("graphics_observed_at"),
                 "graphics_observation_source": st.get("graphics_observation_source"),
+                "last_launch_command": st.get("last_launch_command"),
+                "last_launch_error": st.get("last_launch_error"),
+                "last_launch_error_at": st.get("last_launch_error_at"),
                 "reachable": st.get("reachable") is True,
                 "gpu_load": st["gpu"],
                 "gpus": st["gpus"],

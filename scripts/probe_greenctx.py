@@ -9,7 +9,7 @@ This asks the driver directly, via cuDevSmResourceSplitByCount, rather than infe
 for each requested group count it reports how many groups the driver would actually create and how
 many SMs each would get. What comes back is a candidate set only. Qualify each explicit pair with
 the typed `labctl smoke --greenctx-total-sms ... --greenctx-critical-sms ...` workflow in the
-platform-profile skill before adding it to `validated_critical`.
+platform-profile skill before choosing the platform slider geometry and default.
 
 Run inside the container on the target machine:
 

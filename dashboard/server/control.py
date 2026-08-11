@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import platform_profile
-from platform_profile import AI_MODELS, PROFILES, greenctx_realizable, greenctx_split
+from platform_profile import AI_MODELS, PROFILES, greenctx_split
+
+MAX_LAUNCH_COMMAND_BYTES = 64 * 1024
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -534,6 +536,26 @@ def launch(host_id, action, body, hosts, state, lock):
     script = rdir.rsplit("/", 1)[0] + "/scripts/run_app.sh"  # validated path alphabet above
 
     def execute_launcher(command, accepted):
+        def failed(message):
+            message = str(message or "remote launcher failed").strip()[-4000:]
+            if action != "stop":
+                with lock:
+                    state[host_id]["last_launch_error"] = message
+                    state[host_id]["last_launch_error_at"] = time.time()
+            return {"ok": False, "action": action, "host_id": host_id, "error": message}
+
+        # Preserve the exact remote application command for the on-demand Logs disclosure.  It is
+        # controller-local state only (never written into a result artifact), bounded, and shown as
+        # text rather than HTML.  Stop commands deliberately do not replace it: after a failed run,
+        # the command the user needs to diagnose is the start/restart command, not cleanup.
+        if action != "stop":
+            if len(command.encode("utf-8")) > MAX_LAUNCH_COMMAND_BYTES:
+                return failed("remote launcher command exceeds the controller safety bound")
+            with lock:
+                state[host_id]["last_launch_command"] = command
+                state[host_id]["last_launch_error"] = None
+                state[host_id]["last_launch_error_at"] = None
+
         try:
             proc = subprocess.Popen(
                 _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [command],
@@ -542,9 +564,9 @@ def launch(host_id, action, body, hosts, state, lock):
                 stdout, stderr = proc.communicate(timeout=45)
                 rc = int(getattr(proc, "returncode", 0) or 0)
                 if rc:
-                    return {"ok": False, "action": action, "host_id": host_id,
-                            "returncode": rc,
-                            "error": (stderr or stdout or "remote launcher failed").strip()[-4000:]}
+                    result = failed(stderr or stdout or "remote launcher failed")
+                    result["returncode"] = rc
+                    return result
                 accepted(stdout or "")
                 return {"ok": True, "accepted": True, "action": action, "host_id": host_id,
                         "output": (stdout or "").strip()[-2000:]}
@@ -559,11 +581,9 @@ def launch(host_id, action, body, hosts, state, lock):
                 proc.communicate()
             except Exception:
                 pass
-            return {"ok": False, "action": action, "host_id": host_id,
-                    "error": "remote launcher did not return within 45 seconds"}
+            return failed("remote launcher did not return within 45 seconds")
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            return {"ok": False, "action": action, "host_id": host_id,
-                    "error": f"{type(exc).__name__}: {exc}"}
+            return failed(f"{type(exc).__name__}: {exc}")
 
     if action == "stop":
         try:
@@ -588,6 +608,10 @@ def launch(host_id, action, body, hosts, state, lock):
         def mark_stopped(output=""):
             with lock:
                 state[host_id]["starting_requested_at"] = 0.0
+                # Keep the attempted start command for diagnosis, but an explicit successful Stop
+                # resolves the live failure state so the host returns to idle.
+                state[host_id]["last_launch_error"] = None
+                state[host_id]["last_launch_error_at"] = None
                 observed = re.search(
                     r"^graphics_state=(active|inactive)$", output, re.MULTILINE)
                 if observed:
@@ -913,9 +937,9 @@ def launch(host_id, action, body, hosts, state, lock):
            f"DISTRIBUTED={distributed} MPS={mps} "
            f"GRAPHICAL_DESKTOP={1 if graphical_desktop else 0}") + clock_env + hsb_env + engine_env \
         + video_env + sim_env + hsb_transport_env
-    # Green-context split: an exact requested choice wins, otherwise use the reviewed platform
-    # default. Only application-validated pairs are accepted; a driver-shaped candidate can still
-    # die at graph activation.
+    # Green-context split: the slider request wins, otherwise use the platform default.  Do not
+    # claim here that a geometrically valid split will activate; the device runtime is the
+    # authority and its rejection is returned as a failed run with the command and log available.
     split = greenctx_split(host_id)
     if "k3" in knobs.split(",") and not split:
         return {"ok": False, "action": action, "host_id": host_id,
@@ -929,11 +953,12 @@ def launch(host_id, action, body, hosts, state, lock):
             req = int(body.get("critical_sms") or 0)
         except (TypeError, ValueError):
             req = 0
-        if 0 < req < total:
-            if not greenctx_realizable(host_id, req):
+        if req > 0:
+            requested_split = greenctx_split(host_id, req)
+            if req >= total or not requested_split or requested_split[0] != req:
                 return {"ok": False, "action": action, "host_id": host_id,
-                        "error": f"K3 split {req}/{total - req} is not application-validated"}
-            crit_sms, load_sms = req, total - req
+                        "error": f"K3 split {req}/{total - req} is outside the platform range"}
+            crit_sms, load_sms = requested_split
         env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
     if action == "stop":
         cmd = f"{env} bash {script} stop"

@@ -94,8 +94,8 @@ the CoE critical host path is experimental for cross-transport comparison. A run
 | `ai_size` | integer | AI input size from 294 through 1,400, divisible by 14; default is 714. Meaningful when AI is enabled. |
 | `show_camera` | boolean | Enables the camera viewer; default is `false`. Viewer activation is not durable evidence, so such a row is invalid until a native ready signal exists. |
 | `show_depth` | boolean | Enables the depth viewer and therefore also enables AI; default is `false`. |
-| `knobs` | string | Empty string or a unique comma-list of `k1`, `k2`, and `k3`. `k1` needs a verified PREEMPT_RT kernel; `k3` needs an application-validated Green Context split from the reviewed platform profile. |
-| `critical_sms` | integer | Requested critical-side Green Context SM count, 1–10,000. Omit it to use the reviewed platform default. With `k3`, the value must be one of the platform profile's exact application-validated choices; no range or reverse pair is inferred. |
+| `knobs` | string | Empty string or a unique comma-list of `k1`, `k2`, and `k3`. `k1` needs a verified PREEMPT_RT kernel; `k3` needs reviewed Green Context slider geometry in the platform profile. |
+| `critical_sms` | integer | Requested critical-side Green Context SM count, 1–10,000. Omit it to use the reviewed platform default. The profile bounds the request but does not certify activation; the device runtime may reject a slider point, which remains a failed run and is never silently replaced. |
 | `mps` | boolean | Requests the repository-owned CUDA MPS lifecycle; default is `false`. It is restart-gated and must be supported by the target. |
 | `graphical_desktop` | boolean | Requested GDM state during this run. Defaults to `true`; `false` is temporary and is restored to ON after every terminal path. Viewers require `true`. |
 

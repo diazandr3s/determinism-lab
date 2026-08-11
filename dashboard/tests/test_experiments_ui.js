@@ -245,6 +245,17 @@ assert(!/regedit"[^>]*>/.test(h.split("</table>")[0].replace(/disabled/g, "")) |
        "editing must be disabled while a run is active");
 console.log("ok  a measured row, a live row, and editing locked during a run");
 
+const failedRes = Object.assign({}, res, {
+  aborted: "green context activation failed", qualification: "invalid",
+  qualification_reasons: ["capture aborted before samples arrived"], spans: {},
+});
+R({1: {bench: {queue: [q(11, "bad split", 1)], results: [failedRes], run: null}}});
+h = body.innerHTML;
+assert(/>Failed<\//.test(h) && /green context activation failed/.test(h) &&
+       /Check the host Logs section/.test(h),
+       "an aborted registered point must be a Failed row with a Logs invitation: " + h.slice(-900));
+console.log("ok  aborted registered points remain visible as Failed with log guidance");
+
 ctx.setExpStat("p99");
 R(snap3);
 h = body.innerHTML;
@@ -491,7 +502,7 @@ console.log("ok  graphical desktop staging is distinct from observed GDM evidenc
 
 vm.runInContext(`
   last[90].profile.greenctx = {
-    total:48, step:16, min:16, default_critical:16, validated_critical:[4,12,16,24]
+    total:48, step:16, min:16, default_critical:16
   };
   last[90].profile.capabilities.greenctx = true;
   ui[90].desired.greenctx = true;
@@ -499,10 +510,32 @@ vm.runInContext(`
 `, ctx);
 ctx.refresh(90);
 const sparkSplits = els["controls-90"].innerHTML;
-assert(/Critical 4 \/ AI 44/.test(sparkSplits) && /Critical 24 \/ AI 24/.test(sparkSplits) &&
-       !/Critical 32 \/ AI 16/.test(sparkSplits) && !/type="range"[^>]*critical/i.test(sparkSplits),
-       "Green Context must offer only exact application-validated pairs: " + sparkSplits);
-console.log("ok  Green Context renders exact validated pairs instead of an inferred slider grid");
+assert(/type="range"/.test(sparkSplits) && /min="16"/.test(sparkSplits) &&
+       /max="32"/.test(sparkSplits) && /step="16"/.test(sparkSplits) &&
+       /Critical SMs:/.test(sparkSplits) && /Rest:/.test(sparkSplits),
+       "Green Context must render the original platform slider: " + sparkSplits);
+vm.runInContext(`setSms(90, 32, true)`, ctx);
+assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === 32,
+       "the Spark slider must preserve the requested 32/16 split for runtime validation");
+console.log("ok  Green Context renders the original slider and preserves its runtime request");
+
+vm.runInContext(`ui[90].pendingStart = true; ui[90].pendingSince = 1;
+  last[90].last_launch_error = "green context activation failed";
+  last[90].last_launch_error_at = 2;`, ctx);
+assert(ctx.displayStatus(90, vm.runInContext(`last[90]`, ctx)) === "failed" &&
+       /Check Logs for details/.test(vm.runInContext(`ui[90].runFailure`, ctx)),
+       "a live runtime rejection must become a failed status with Logs guidance");
+vm.runInContext(`ui[90].runFailure = null; last[90].last_launch_error = null;
+  ui[90].pendingStart = false;`, ctx);
+console.log("ok  live runtime rejection becomes a failed status with log guidance");
+
+ctx.drawFlow(90, vm.runInContext(`last[90]`, ctx), vm.runInContext(`ui[90].desired`, ctx));
+const flowGraph = els["flow-90"].innerHTML;
+assert(/<text class="band" x="436" y="12"[^>]*>Critical Path<\/text>/.test(flowGraph) &&
+       /<rect class="node [^"]+" x="436" y="19" width="96" height="42"/.test(flowGraph),
+       "Critical Path must be aligned directly above its N-Body/critical node: " +
+       flowGraph.slice(0, 900));
+console.log("ok  Critical Path label is aligned with the critical-workload node");
 
 // --- 6c. host-span applications are selectable viewers, never dashboard launch targets --------
 // A custom application can describe a topology for which this host has no reference launcher
@@ -1108,7 +1141,14 @@ console.log("ok  the Home page always offers Set Up New Host Device");
 // The SERVER refuses too (see _serve_logs); this is the half that explains rather than enforces.
 const logPre = mkEl("logpre-1");
 mkEl("logwhen-1");
-vm.runInContext(`last[1] = last[1] || {}; last[1].bench = {run: null}`, ctx);
+vm.runInContext(`last[1] = last[1] || {};
+  last[1].last_launch_command = "SOURCE=sim CRITICAL_SMS=32 LOAD_SMS=16 bash /lab/run_app.sh start";
+  last[1].bench = {run: null}`, ctx);
+ctx.onLogsToggle(1, true);
+assert(/Device command:\nSOURCE=sim CRITICAL_SMS=32 LOAD_SMS=16/.test(logPre.textContent) &&
+       /press Load log/.test(logPre.textContent),
+       "opening Logs must show the exact launch command before any device read: " +
+       logPre.textContent);
 assert(ctx.benchRunning() === false, "no run -> not running");
 assert(typeof ctx.setLogAuto === "undefined",
        "the auto-refresh timer is gone, not merely disabled");

@@ -305,6 +305,7 @@ function render(msg) {
         sections: {cfg: true, knobs: true},
         pendingStart: false, pendingSince: 0, runIdAtClick: null,
         pendingStop: false, stopSince: 0,
+        runFailure: null,
       };
     }
 
@@ -478,7 +479,9 @@ function drawFlow(hostId, h, u) {
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
     <text class="band" x="8" y="57" fill="#d29922">source to memory</text>
     <text class="band" x="288" y="57" fill="#3fb950">Frame Prep</text>
-    <text class="band" x="288" y="12" fill="#58a6ff">Critical Path</text>
+    <!-- Start the band label at the critical-workload node, not at Frame Prep.  Keeping both at
+         x=288 made Critical Path look translated one box to the left of N-Body/ROI. -->
+    <text class="band" x="436" y="12" fill="#58a6ff">Critical Path</text>
     <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
     <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI Path${loadOn ? "" : " (off)"}</text>
     <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>

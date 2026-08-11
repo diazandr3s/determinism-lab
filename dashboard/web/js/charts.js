@@ -659,6 +659,10 @@ function renderExperiments(hosts) {
     // row can be TRUSTED, which is a question you ask about one row at a time; the metrics are
     // what you compare DOWN a column, and giving both equal width would bury the comparison.
     if (r.res) {
+      if (r.res.aborted) {
+        const reason = `${r.res.aborted}\nCheck the host Logs section for device details.`;
+        return `<span class="rflag bad" title="${esc(reason)}">Failed</span>`;
+      }
       const g = (r.res.spans || {}).compute || {};
       const aiDrops = r.res.ai_admission_drops;
       const aiAttempts = r.res.ai_input_attempts;

@@ -102,17 +102,14 @@ def registry_file_lock(timeout=10.0, retry=0.05):
 class GreenContext:
     """K3's realizable SM geometry for this GPU.
 
-    `validated_critical` is the finite set of critical-side allocations that completed an
-    application-level validation run.  Driver discovery alone is not enough: a split the CUDA
-    API calls realizable can still die while Holoscan activates the graph.  `step` and `min` are
-    retained as descriptive compatibility fields, but no control or validator may derive choices
-    from them.
+    `step` and `min` define the platform slider.  They intentionally do not promise that every
+    requested split will activate: the CUDA driver and the application graph are the authority,
+    and a rejected split is surfaced as a run failure with its device log left available.
     """
     total: int              # SMs on the device
-    step: int               # granularity the driver realizes
-    min: int                # smallest partition that works
+    step: int               # slider granularity for this platform
+    min: int                # smallest partition the slider offers
     default_critical: int   # selected by default, absent a kernel-specific reviewed choice
-    validated_critical: tuple = ()  # exact application-validated critical-side SM counts
     note: str = ""
 
 
@@ -229,8 +226,7 @@ FAMILIES = {
         engine_arch="dgpu",
         greenctx=GreenContext(
             total=188, step=4, min=4, default_critical=16,
-            validated_critical=(16, 47, 94, 141),
-            note="RTX PRO 6000 dGPU. These four choices completed application validation.",
+            note="RTX PRO 6000 dGPU.",
         ),
         # Reviewed T7000 sweep (188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
         # nothing measurable above it, while 16 costs 2x even at 16k bodies and ~6x from 64k up.
@@ -251,8 +247,7 @@ FAMILIES = {
         engine_arch="igpu",
         greenctx=GreenContext(
             total=20, step=2, min=2, default_critical=4,
-            validated_critical=tuple(range(2, 20, 2)),
-            note="Thor iGPU. All nine even splits 2..18 launched and ran at 60 fps.",
+            note="Thor iGPU.",
         ),
         # An eighth of the T7000's body count and well under half its AI resolution: the Thor iGPU
         # is a fundamentally smaller device, and the dGPU numbers do not stress it, they queue it.
@@ -265,11 +260,7 @@ FAMILIES = {
         engine_arch="gb10",
         greenctx=GreenContext(
             total=48, step=16, min=16, default_critical=16,
-            validated_critical=(4, 12, 16, 24),
-            note=("GB10's realizable set is NOT a uniform grid: 4, 12, 16 and 24 work but 8 FAILS "
-                  "(the derived min_sm_count of 8 needs six groups and the driver offers four). "
-                  "Driver granularity cannot express that set; only these exact passing choices "
-                  "are exposed."),
+            note="GB10 coarse Green Context slider geometry.",
         ),
         bodies=16384, ai_size=294,
         # No device tree on this one, so DMI is what identifies it. P4242 is its board.
@@ -1340,22 +1331,9 @@ def greenctx_split(host_id: int, critical: Optional[int] = None):
     if not p or not p.greenctx:
         return None
     g = p.greenctx
-    choices = tuple(int(value) for value in g.validated_critical)
-    if not choices:
-        return None
     crit = critical if critical is not None else g.default_critical
-    if crit not in choices:
-        return None
+    crit = max(g.min, min(crit, g.total - g.min))
     return (crit, g.total - crit)
-
-
-def greenctx_realizable(host_id: int, critical: int) -> bool:
-    """Whether a requested K3 split is in the platform's probe-validated geometry."""
-    profile = profiles().get(host_id)
-    if not profile or not profile.greenctx:
-        return False
-    g = profile.greenctx
-    return critical in tuple(int(value) for value in g.validated_critical)
 
 
 class _ProfileView(dict):

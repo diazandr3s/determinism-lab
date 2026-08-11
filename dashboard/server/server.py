@@ -1235,7 +1235,9 @@ class Handler(BaseHTTPRequestHandler):
                         profile.target_fingerprint_sha256 or "")
             except ValidationError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 409)
-            return self._json({"ok": True, "text": text})
+            with _lock:
+                command = state[host_id].get("last_launch_command")
+            return self._json({"ok": True, "text": text, "command": command})
 
     def _serve_export(self, request):
         host_id = request.get("host_id")

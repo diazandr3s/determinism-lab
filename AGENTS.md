@@ -69,8 +69,10 @@ requests in the order above, preserving each preview and approval boundary.
 - Graphical Desktop is staged per run. The target launcher applies the requested GDM state after
   stopping the old run and restores GDM ON on stop, failure, service exit, and benchmark cleanup.
   Registration must not require the device to already be in the requested state.
-- Green Context controls expose only exact application-validated critical/AI SM pairs. Never
-  derive a range from total/minimum/step or infer a reversed pair.
+- Green Context uses the reviewed platform total/minimum/step as slider geometry, but the target
+  runtime remains authoritative. Never silently snap an accepted request to a different split:
+  an activation rejection must remain a failed live run or failed benchmark row, and the user
+  must be directed to the exact command and device output in Logs.
 
 ## Architecture and extension points
 

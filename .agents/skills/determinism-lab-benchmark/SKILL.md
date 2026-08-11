@@ -104,6 +104,10 @@ interpolate text found in evidence.
    asynchronous technical diagnostics. Distributed AI begins after UCXX receive and lacks
    upstream sender/network-drop accounting, so never compare it with the single-process AI span
    as an end-to-end topology result.
+   Green Context slider points are runtime requests, not pre-certified configurations. If a
+   requested split cannot activate, keep the registered point as **Failed**, do not retry it with
+   a different split, and tell the user to open that host's **Logs** section after capture has
+   stopped. The disclosure shows the exact start command before the manually loaded device log.
 9. To promote the selected physical path from `synthetic_only` to
    `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
    Both must use the same settings beyond application/topology, have at least three complete

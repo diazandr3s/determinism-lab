@@ -159,10 +159,14 @@ function refresh(hostId) {
   const running = ds === "live" || ds === "starting" || ds === "restarting";
 
   // big status next to the title — rebuilt only on change so the flashing animation persists
-  if (p.lastStatus !== ds) {
+  const statusTip = ds === "failed"
+    ? (u.runFailure || h.last_launch_error || "Run failed. Check Logs for details.") : "";
+  if (p.lastStatus !== ds || p.lastStatusTip !== statusTip) {
     p.lastStatus = ds;
+    p.lastStatusTip = statusTip;
     document.getElementById(`status-${hostId}`).outerHTML =
-      `<span class="status ${ds}" id="status-${hostId}">${STATUS_LABEL[ds]}</span>`;
+      `<span class="status ${ds}" id="status-${hostId}"` +
+      `${statusTip ? ` title="${esc(statusTip)}"` : ""}>${STATUS_LABEL[ds]}</span>`;
     const td = document.getElementById(`tab-dot-${hostId}`);  // mirror onto the tab's status dot
     if (td) td.className = `tdot ${ds}`;
   }
@@ -479,21 +483,23 @@ function refresh(hostId) {
           "By 32k its p99 is worse too.&#10;" +
           "ROI Mean does not care at all: flat at ~0.5 ms across the whole SM range."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
-        // Offer only application-validated pairs. A numeric range implied that every intermediate
-        // point worked, which is false on GB10 and caused graph-activation failures.
+        // The SM slider only appears when the knob is on, mirroring the N-Body bodies dial.
+        // Runtime activation is authoritative: a rejected split becomes a visible failed run and
+        // leaves the exact command and device output in Logs.
         (d.greenctx && cap.greenctx && geomOf(hostId)
           ? (() => {
               const geom = geomOf(hostId);
               const cur = clampSms(hostId, d.critical_sms);
-              const choices = Array.isArray(geom.validated_critical)
-                ? geom.validated_critical.map(Number) : [];
-              return `<select class="sel tip" onchange="setSms(${hostId}, this.value)" ` +
-                `data-tip="Exact critical/AI SM pairs that completed application-level ` +
-                `validation on this platform. Driver discovery alone is not sufficient.">` +
-                choices.map(critical =>
-                  `<option value="${critical}"${critical === cur ? " selected" : ""}>` +
-                  `Critical ${critical} / AI ${geom.total - critical}</option>`).join("") +
-                `</select>`;
+              return `<span class="slider tip" data-tip="` +
+                `How many SMs the CRITICAL branch gets; the AI branch gets the rest.&#10;` +
+                `The device runtime decides whether the requested split can activate. If it ` +
+                `cannot, the run is marked failed; open Logs for the device error.">` +
+                `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
+                `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
+                `step="${geom.step}" value="${cur}" ` +
+                `oninput="setSms(${hostId}, this.value, false)" ` +
+                `onchange="setSms(${hostId}, this.value, true)">` +
+                `Rest: <b id="sms-rest-${hostId}">${geom.total - cur}</b></span>`;
             })()
           : "")) +
       `</div></details>`;

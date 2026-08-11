@@ -502,7 +502,7 @@ console.log("ok  graphical desktop staging is distinct from observed GDM evidenc
 
 vm.runInContext(`
   last[90].profile.greenctx = {
-    total:48, step:16, min:16, default_critical:16
+    total:48, step:4, min:4, default_critical:16
   };
   last[90].profile.capabilities.greenctx = true;
   ui[90].desired.greenctx = true;
@@ -510,14 +510,16 @@ vm.runInContext(`
 `, ctx);
 ctx.refresh(90);
 const sparkSplits = els["controls-90"].innerHTML;
-assert(/type="range"/.test(sparkSplits) && /min="16"/.test(sparkSplits) &&
-       /max="32"/.test(sparkSplits) && /step="16"/.test(sparkSplits) &&
+assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
+       /max="44"/.test(sparkSplits) && /step="4"/.test(sparkSplits) &&
        /Critical SMs:/.test(sparkSplits) && /Rest:/.test(sparkSplits),
        "Green Context must render the original platform slider: " + sparkSplits);
-vm.runInContext(`setSms(90, 32, true)`, ctx);
-assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === 32,
-       "the Spark slider must preserve the requested 32/16 split for runtime validation");
-console.log("ok  Green Context renders the original slider and preserves its runtime request");
+for (let critical = 4; critical <= 44; critical += 4) {
+  vm.runInContext(`setSms(90, ${critical}, true)`, ctx);
+  assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === critical,
+         `the Spark slider must preserve ${critical}/${48 - critical} for runtime validation`);
+}
+console.log("ok  Green Context exposes every 4-SM Spark split and preserves runtime requests");
 
 vm.runInContext(`ui[90].pendingStart = true; ui[90].pendingSince = 1;
   last[90].last_launch_error = "green context activation failed";

@@ -259,8 +259,8 @@ FAMILIES = {
         label="DGX Spark",
         engine_arch="gb10",
         greenctx=GreenContext(
-            total=48, step=16, min=16, default_critical=16,
-            note="GB10 coarse Green Context slider geometry.",
+            total=48, step=4, min=4, default_critical=16,
+            note="GB10 exploratory Green Context slider; runtime activation is authoritative.",
         ),
         bodies=16384, ai_size=294,
         # No device tree on this one, so DMI is what identifies it. P4242 is its board.

@@ -85,7 +85,7 @@ print("ok  no family claims a GPU that ships in more than one platform")
 expected_geometry = {
     "igx-thor-t7000": (188, 4, 4, 16),
     "igx-thor-t5000": (20, 2, 2, 4),
-    "dgx-spark": (48, 16, 16, 16),
+    "dgx-spark": (48, 4, 4, 16),
 }
 for slug, expected in expected_geometry.items():
     g = pp.FAMILIES[slug].greenctx

@@ -214,11 +214,11 @@ const res = {
     critical_compute: {status: "comparison-grade", reasons: []},
     ai_workload: {status: "comparison-grade", reasons: []},
   },
-  spans: {host_path: {n: 2000, p50: 1.73, p99: 2.90, std: 0.12, max: 10.2},
-          frame_prep_gpu: {n: 2000, p50: 0.42, p99: 0.80, std: 0.04, max: 2.8},
-          compute: {n: 2000, p50: 1.23, p99: 2.34, std: 0.11, max: 9.9},
-          prep: {n: 2000, p50: 0.5, p99: 0.9, std: 0.05, max: 3.0},
-          ai: {n: 2000, p50: 12.0, p99: 14.0, std: 0.4, max: 20.0}},
+  spans: {host_path: {n: 2000, p50: 1.73, p99: 2.90, mean: 1.91, std: 0.12, max: 10.2},
+          frame_prep_gpu: {n: 2000, p50: 0.42, p99: 0.80, mean: 0.55, std: 0.04, max: 2.8},
+          compute: {n: 2000, p50: 1.23, p99: 2.34, mean: 1.50, std: 0.11, max: 9.9},
+          prep: {n: 2000, p50: 0.5, p99: 0.9, mean: 0.6, std: 0.05, max: 3.0},
+          ai: {n: 2000, p50: 12.0, p99: 14.0, mean: 13.0, std: 0.4, max: 20.0}},
 };
 const snap3 = {
   1: {bench: {queue: [q(11, "baseline", 2)], results: [res],
@@ -291,12 +291,37 @@ assert(/Host controls temporarily locked/.test(src) && /View Experiments/.test(s
        "the lock needs a clear explanation, escape route, and visual interaction guard");
 console.log("ok  registered runs lock host interactions with clear progress guidance");
 
+ctx.setExpStat("mean");
+R(snap3);
+h = body.innerHTML;
+const statButtons = [...h.matchAll(/class="mbtn(?: on)?"[^>]*>([^<]+)<\/button>/g)]
+  .map(match => match[1]);
+assert.deepStrictEqual(statButtons, ["p50", "p99", "mean", "std", "max", "abs jitter"],
+       "result statistic buttons have the wrong order: " + JSON.stringify(statButtons));
+assert(/1\.91/.test(h) && /0\.55/.test(h), "mean selector did not show arithmetic means");
+assert(/mean ms/.test(h), "unit row did not follow the mean selector");
+console.log("ok  results expose mean in the requested statistic order");
+
 ctx.setExpStat("p99");
 R(snap3);
 h = body.innerHTML;
 assert(/2\.90/.test(h) && !/1\.73/.test(h), "statistic selector did not switch to p99");
 assert(/p99 ms/.test(h), "unit row did not follow the selector");
 console.log("ok  statistic selector switches every column");
+
+const liveStats = ctx.statCells({
+  p50: 1.0, p99: 2.0, mean: 1.2, std: 0.2, min: 0.5, max: 3.0, n: 2000,
+});
+const liveLabels = [...liveStats.matchAll(/<div class="k">([^<]+)(?:<|$)/g)]
+  .map(match => match[1].trim());
+assert.deepStrictEqual(liveLabels,
+  ["P50", "P99", "MEAN", "STD", "MAX ⟨run⟩", "ABS jitter", "SAMPLES"],
+  "live statistics have the wrong order: " + JSON.stringify(liveLabels));
+assert(/class="stat jitter"[\s\S]*class="v">2\.5</.test(liveStats),
+       "live ABS jitter must equal max minus min when no stored value is present: " + liveStats);
+assert(/\.stats\s*\{[^}]*repeat\(7,/s.test(css),
+       "the live statistics grid must make room for all seven values");
+console.log("ok  live statistics match the Results order and include ABS jitter");
 
 const hsbRes = Object.assign({}, res, {
   spans: Object.assign({}, res.spans, {

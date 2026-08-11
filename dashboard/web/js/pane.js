@@ -379,9 +379,13 @@ function render(msg) {
 
 // stat cells shared by both rows (values are milliseconds).
 function statCells(s) {
+  const absoluteJitter = s.abs_jitter ??
+    (s.max != null && s.min != null ? s.max - s.min : null);
   const cells = [
-    ["p50", "P50", s.p50, "ms"], ["mean", "MEAN", s.mean, "ms"], ["p99", "P99", s.p99, "ms"],
-    ["max", "MAX ⟨run⟩", s.max, "ms"], ["std", "STD", s.std, "ms"], ["n", "SAMPLES", s.n, ""],
+    ["p50", "P50", s.p50, "ms"], ["p99", "P99", s.p99, "ms"],
+    ["mean", "MEAN", s.mean, "ms"], ["std", "STD", s.std, "ms"],
+    ["max", "MAX ⟨run⟩", s.max, "ms"],
+    ["jitter", "ABS jitter", absoluteJitter, "ms"], ["n", "SAMPLES", s.n, ""],
   ];
   return cells.map(([cls, name, v, unit]) =>
     `<div class="stat ${cls}"><div class="v">${esc(v ?? "–")}</div>` +

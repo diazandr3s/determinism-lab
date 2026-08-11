@@ -611,7 +611,7 @@ function renderExperiments(hosts) {
     return;
   }
 
-  const M = expStat;   // p50 | p99 | std | max | jitter, from the selector above the table
+  const M = expStat;   // p50 | p99 | mean | std | max | jitter, from the table selector
   const running = (r) => run && run.active && run.host_id === r.hid
                          && run.point === expLabel(r.hid, r.exp.label, r.exp.seq)
                          && run.repeat === r.rep;
@@ -754,7 +754,8 @@ function renderExperiments(hosts) {
         ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
         <span class="spacer"></span>
         <span class="expmeasure">show
-          ${[["p50", "median"], ["p99", "99th percentile"], ["std", "standard deviation"],
+          ${[["p50", "median"], ["p99", "99th percentile"], ["mean", "arithmetic mean"],
+             ["std", "standard deviation"],
              ["max", "worst single frame"],
              ["jitter", "absolute jitter — max minus min, the full observed spread. std says how " +
                         "wide the distribution usually is; this says how bad it ever got, which " +
@@ -848,7 +849,7 @@ async function clearAllExperiments() {
 
 // Which STATISTIC the experiments table shows, across all four span columns at once.
 //
-// The spans are the columns, so the only choice left is p50 / p99 / std / max -- and it is
+// The spans are the columns, so the only choice left is p50 / p99 / mean / std / max / jitter -- and it is
 // deliberately ONE choice for the whole table, because reading p50 on one row against p99 on
 // another is precisely the error this page exists to prevent. p50 by default: it is the number
 // people mean by "how fast is it", and the tail lives one click away.

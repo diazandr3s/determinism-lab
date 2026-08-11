@@ -193,7 +193,8 @@
          color: var(--muted); }
   .tag.on { color: var(--bg); background: var(--load); border-color: var(--load); font-weight: 600; }
   .tag.knob { color: var(--bg); background: var(--ok); border-color: var(--ok); font-weight: 600; }
-  .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 10px 0 12px; }
+  .stats { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px;
+           margin: 10px 0 12px; }
   .stat { text-align: center; }
   .stat .v { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .stat.p99 .v { color: var(--p99); }

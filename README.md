@@ -39,7 +39,7 @@ are useful for investigation, but they are not additional headline measurements.
 
 Each span can be benchmarked over a specific number of frames using the following metrics:
 
-- Latency: p50, p99, and maximum.
+- Latency: p50 (median), mean, p99, and maximum.
 - Determinism: standard deviation and absolute jitter (maximum latency minus minimum latency).
 
 You can also bring your own custom application with the agent skills described below.

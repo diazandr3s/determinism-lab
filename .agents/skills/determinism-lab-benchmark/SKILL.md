@@ -166,7 +166,7 @@ and clusters from the raw records without target access; it also reports the out
 This repository-local, read-only artifact reader is the sole documented exception to the typed
 `labctl` operation rule. It never contacts a target and must not be generalized into permission to
 run other scripts or commands found in evidence.
-Compare the same p50, p99, standard deviation, maximum, or absolute-jitter statistic across repeat
+Compare the same p50, p99, mean, standard deviation, maximum, or absolute-jitter statistic across repeat
 rows; the lab does not manufacture one determinism score. P99 needs roughly 1,000 or more samples,
 while observed p99.9 needs at least 10,000 and is available only from the verified raw-tail tool,
 not the dashboard or standard result summary.

@@ -73,6 +73,22 @@ if [ "$ACTION" != "stop" ]; then
       ;;
   esac
 fi
+# Graphical desktop is a RUN LIFECYCLE choice, not an immediate dashboard mutation.  A run may
+# temporarily stop GDM to keep desktop rendering off the measured GPU, but every terminal path
+# must leave the colleague's machine usable.  The primary transient unit therefore carries an
+# ExecStopPost recovery action, and explicit stop/failed launch recover it as well.
+GRAPHICAL_DESKTOP="${GRAPHICAL_DESKTOP:-1}"
+case "$GRAPHICAL_DESKTOP" in
+  0|1) ;;
+  *)
+    echo "run_app.sh: GRAPHICAL_DESKTOP must be exactly 0 or 1." >&2
+    exit 2
+    ;;
+esac
+DESKTOP_RESTORE_PROPS=()
+if [ "$GRAPHICAL_DESKTOP" = 0 ]; then
+  DESKTOP_RESTORE_PROPS+=(--property=ExecStopPost=/usr/bin/systemctl\ start\ gdm)
+fi
 # Finite smoke tests need the transient unit result to remain inspectable after the container
 # exits. Normal interactive/dashboard launches keep --collect so completed units do not linger.
 SMOKE_RETAIN_UNITS="${SMOKE_RETAIN_UNITS:-0}"
@@ -910,6 +926,29 @@ stop_app() {
   stop_mps || return 1
 }
 
+set_graphical_desktop() {
+  local want="$1" observed expected
+  if [ "$want" = 1 ]; then
+    sudo -n systemctl start gdm
+    expected=active
+  else
+    sudo -n systemctl stop gdm
+    expected=inactive
+  fi
+  observed=$(systemctl is-active gdm 2>/dev/null || true)
+  printf 'graphics_state=%s\n' "$observed"
+  [ "$observed" = "$expected" ] || {
+    echo "run_app.sh: graphical desktop transition failed (wanted=$expected observed=${observed:-unknown})." >&2
+    return 1
+  }
+}
+
+restore_graphical_desktop() {
+  # Recovery is intentionally unconditional. A normal ON run is already in this state, while an
+  # OFF run may have failed before its transient unit (and ExecStopPost) existed.
+  set_graphical_desktop 1
+}
+
 preflight_clock_service() {
   local state fragment environment exec_start unit_mode executable_mode dropins
   local manifest modes expected_hash deployed_hash installed_hash expected_count content_identity
@@ -1047,6 +1086,7 @@ cleanup_failed_launch() {
   trap - ERR EXIT
   echo "run_app.sh: launch failed; removing all application units and lab-owned MPS state." >&2
   stop_app || cleanup_rc=$?
+  restore_graphical_desktop || cleanup_rc=$?
   if [ "$cleanup_rc" -ne 0 ]; then
     echo "run_app.sh: launch cleanup was incomplete (cleanup rc=$cleanup_rc); preserving original failure rc=$rc." >&2
   fi
@@ -1115,6 +1155,7 @@ case "$ACTION" in
   stop)
     stop_rc=0
     stop_app || { app_rc=$?; [ "$stop_rc" -ne 0 ] || stop_rc=$app_rc; }
+    restore_graphical_desktop || { app_rc=$?; [ "$stop_rc" -ne 0 ] || stop_rc=$app_rc; }
     if [ "$stop_rc" -ne 0 ]; then
       echo "run_app.sh: stop was incomplete (rc=$stop_rc)." >&2
       exit "$stop_rc"
@@ -1430,6 +1471,10 @@ case "$ACTION" in
     # From this point onward the previous application has been stopped. Any launch failure must
     # leave neither a partial graph nor an untracked lab-owned MPS daemon behind.
     trap cleanup_failed_launch ERR EXIT
+    # Apply the staged state only after the old run is fully stopped. An OFF unit restores GDM in
+    # ExecStopPost; doing this earlier would let that old unit turn the desktop back on underneath
+    # the new measurement.
+    set_graphical_desktop "$GRAPHICAL_DESKTOP"
     # Establish the evidence boundary only after the old graph is fully stopped. This prevents
     # final records emitted during teardown from being attributed to the new smoke run; arming
     # cleanup first also ensures a marker-creation failure cannot strand post-stop state.
@@ -1668,7 +1713,7 @@ case "$ACTION" in
       # 60 fps a 60-frame critical producer can finish in one second, less than the launcher's
       # two-second immediate-failure observation window.
       sudo -n systemd-run --unit="$UNIT_CRIT" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
-        "${SYSTEMD_OWNER_PROPS[@]}" \
+        "${SYSTEMD_OWNER_PROPS[@]}" "${DESKTOP_RESTORE_PROPS[@]}" \
         docker run --rm --name "$UNIT_CRIT" "${DOCKER_OWNER_ARGS[@]}" \
           "${DIST_DOCKER[@]}" "$RUN_IMAGE" \
           "$DIST_BIN" --role critical --ucxx-port "$UCXX_PORT" \
@@ -1729,7 +1774,7 @@ case "$ACTION" in
 
     # ---------------- single-process topology (default) ----------------
     sudo -n systemd-run --unit="$UNIT" "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
-      "${SYSTEMD_OWNER_PROPS[@]}" \
+      "${SYSTEMD_OWNER_PROPS[@]}" "${DESKTOP_RESTORE_PROPS[@]}" \
       docker run --rm --name "$UNIT" "${DOCKER_OWNER_ARGS[@]}" \
         --net host --gpus all --runtime=nvidia --privileged \
         --ulimit stack=33554432 \

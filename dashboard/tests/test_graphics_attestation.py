@@ -55,28 +55,23 @@ class GraphicsAttestationTest(unittest.TestCase):
         self.assertIsNone(graphics)
         self.assertIsNone(gpu)
 
-    def test_strict_registration_and_start_fail_closed(self):
+    def test_registration_captures_requested_state_without_requiring_current_match(self):
         current = observed_state(False)
         with tempfile.TemporaryDirectory() as raw:
             lab = bench.Bench(
                 lambda *_: None, lambda _hid: dict(current), raw,
                 graphics_attestation_required=True,
             )
-            experiment = lab.register(
-                1, {"source": "sim"}, samples=100, graphics_expected=False)
-            current.update(observed_state(True))
-            ok, error = lab.start([1], [experiment["id"]])
-            self.assertFalse(ok)
-            self.assertIn("does not match", error)
-
-            current.update(observed_state(False, time.time() - 60))
-            ok, error = lab.start([1], [experiment["id"]])
-            self.assertFalse(ok)
-            self.assertIn("stale", error)
-
-            current.clear()
-            with self.assertRaisesRegex(ValueError, "GDM state is unknown"):
-                lab.register(1, {"source": "sim"}, samples=100)
+            off = lab.register(
+                1, {"source": "sim", "graphical_desktop": False}, samples=100)
+            on = lab.register(1, {"source": "sim"}, samples=100)
+            self.assertFalse(off["graphics_expected"])
+            self.assertTrue(on["graphics_expected"])
+            current.clear()  # registration intent does not depend on a fresh current probe
+            with mock.patch.object(bench.threading, "Thread") as thread:
+                ok, error = lab.start([1], [off["id"], on["id"]])
+            self.assertTrue(ok, error)
+            thread.assert_called_once()
 
     def test_post_capture_requires_a_new_matching_observation(self):
         post_state = observed_state(True, 30.0)

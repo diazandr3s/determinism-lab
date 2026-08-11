@@ -71,9 +71,8 @@ const body = els["experiments-body"];
 const R = ctx.renderExperiments;
 assert(typeof R === "function", "renderExperiments not defined");
 const measureLabels = vm.runInContext(`BENCHMARK_MEASURES.map(metric => metric.label)`, ctx);
-assert.deepStrictEqual(Array.from(measureLabels), ["Source Timestamp → Memory",
-                                                   "Critical Host Path", "Frame Prep",
-                                                   "AI Accepted Work"]);
+assert.deepStrictEqual(Array.from(measureLabels), ["Source to Memory", "Critical Path",
+                                                   "Frame Prep", "AI Path"]);
 assert(ctx.readinessView({readiness: {status: "ready"}}).label === "operationally ready",
        "setup readiness must not imply scientific qualification");
 const exercised = ctx.readinessView({readiness: {
@@ -149,8 +148,8 @@ console.log("ok  registered points list above");
 
 R({1: {bench: {queue: [Object.assign(q(12, "gdm-axis", 1), {graphics_expected: true})],
                     results: [], run: null}}});
-assert(/GDM active/.test(body.innerHTML),
-       "registered rows must expose their immutable expected GDM axis");
+assert(/Graphical Desktop ON/.test(body.innerHTML),
+       "registered rows must expose their requested graphical-desktop axis");
 
 // Exactly two selected points on one device enable the preview/apply physical validation action.
 vm.runInContext('selectedExps.clear(); selectedExps.add("1:31"); selectedExps.add("1:32")', ctx);
@@ -235,7 +234,7 @@ assert(/AI DROP/.test(h) && /7 AI inputs were intentionally rejected/.test(h),
        "AI admission loss must be a visible row flag with its exact counter delta");
 assert(/AI admission: 7 dropped of 2007 inputs/.test(h),
        "AI admission denominator is missing from the result tooltip");
-assert(/Source Timestamp → Memory/.test(h) && /Frame Prep/.test(h) &&
+assert(/Source to Memory/.test(h) && /Frame Prep/.test(h) &&
        !/Sensor Readout/.test(h),
        "results must show the four primary metrics and hide technical breakdowns");
 assert(/Diagnostic only/.test(h), "plain-language result qualification must be visible");
@@ -411,15 +410,13 @@ const chips = ctx.gpuLoadHtml({gpus: [], clocks: {}, transport_available: true,
 assert(!/CLOCK DRIFT/.test(chips), "drift pill still in the status strip: " + chips);
 console.log("ok  the status strip no longer carries the drift pill");
 
-// --- 6b. GDM state and GPU inventory are observations, not display/isolation attestations -------
-// graphics_enabled is the result of `systemctl is-active gdm`. It is tri-state and cannot prove
-// that a display server or viewer is usable, nor which detected GPU those processes render on.
-function controlsForGdm(state, multiGpu) {
+// --- 6b. Graphical Desktop is staged; GDM remains observed evidence ----------------------------
+function controlsForGdm(state, multiGpu, hasDisplay = true) {
   const stateJson = JSON.stringify(state);
   vm.runInContext(`
     last[90] = {
       status: "offline", reachable: true, graphics_enabled: ${stateJson},
-      profile: {source: "sim", setup_complete: true,
+      profile: {source: "sim", setup_complete: true, has_display: ${!!hasDisplay},
                 capabilities: {separate_graphics_gpu: ${!!multiGpu}}},
       capabilities: {graphics_separate_gpu: ${!!multiGpu}}, distributed_built: true,
       gpus: ${multiGpu
@@ -430,12 +427,14 @@ function controlsForGdm(state, multiGpu) {
     panes[90] = {};
     ui[90] = {
       desired: {load:false, cam:false, depth:false, application_id:"critical-path",
+        graphical_desktop:true,
         distributed:false, mps:false, rtos:false, pin:false, greenctx:false, critical_sms:0,
         kernel:"roi", bodies:65536, ai_size:714, ai_model:"DA3-BASE", igpu:false,
         source:"sim", sim_transport:"memory", sim_width:1920, sim_height:1080,
         sim_bytes:0, sim_fps:60, sim_chunk:8192, transport:"auto", hsb_digital_gain:4,
         video_format:"MJPG", video_width:1920, video_height:1080, video_fps:30},
       applied: {load:false, cam:false, depth:false, application_id:"critical-path",
+        graphical_desktop:true,
         distributed:false, mps:false, rtos:false, pin:false, greenctx:false, critical_sms:0,
         kernel:"roi", bodies:65536, ai_size:714, ai_model:"DA3-BASE", igpu:false,
         source:"sim", sim_transport:"memory", sim_width:1920, sim_height:1080,
@@ -449,13 +448,14 @@ function controlsForGdm(state, multiGpu) {
 }
 
 const activeGdm = controlsForGdm(true, true);
-assert(/Desktop graphics/.test(activeGdm) &&
-       /gdmstate active">Desktop graphics: active</.test(activeGdm),
-       "active desktop graphics state must be visible: " + activeGdm.slice(0, 1200));
-assert(/aria-label="Desktop graphics active"/.test(activeGdm),
-       "active switch lacks its exact state");
-assert(/desktop graphics service \(GDM\)/i.test(activeGdm) && /does not prove/.test(activeGdm),
-       "the desktop graphics tooltip must limit what the service state establishes");
+assert(/Graphical Desktop/.test(activeGdm) &&
+       /aria-label="Graphical Desktop ON"/.test(activeGdm) &&
+       /gdmstate active">Device now: active</.test(activeGdm),
+       "requested and observed desktop states must both be visible: " + activeGdm.slice(0, 1400));
+assert(!/<span class="rowlabel">Application<\/span>/.test(activeGdm),
+       "the redundant Application row must stay hidden while only the reference app exists");
+assert(/does not change the device immediately/i.test(activeGdm) && /always restores GDM ON/.test(activeGdm),
+       "the staged lifecycle contract must be explicit");
 assert(!/70\s*(?:ms|%)|3\.15\s*ms|zero spikes/i.test(activeGdm),
        "historical measurements must not be presented as a general GDM fact");
 assert(/Desktop GPU Isolation: N\/A/.test(activeGdm) &&
@@ -464,22 +464,22 @@ assert(/Desktop GPU Isolation: N\/A/.test(activeGdm) &&
        "multi-GPU inventory must not claim desktop isolation");
 
 const inactiveGdm = controlsForGdm(false, false);
-assert(/gdmstate inactive">Desktop graphics: inactive</.test(inactiveGdm) &&
-       /aria-label="Desktop graphics inactive"/.test(inactiveGdm),
-       "inactive desktop graphics must be explicit");
-assert(/recorded GDM desktop service state is inactive/i.test(inactiveGdm) &&
-       !/there is no display server/i.test(inactiveGdm),
-       "inactive service state must not claim universal display-server absence");
+assert(/gdmstate inactive">Device now: inactive</.test(inactiveGdm) &&
+       /aria-label="Graphical Desktop ON"/.test(inactiveGdm),
+       "observed inactive state must not change the staged ON default");
 
 const unknownGdm = controlsForGdm(null, true);
-assert(/gdmstate unknown">Desktop graphics: unknown</.test(unknownGdm) &&
-       /aria-label="Desktop graphics unknown"/.test(unknownGdm),
-       "unknown desktop graphics must remain distinct from active and inactive");
-assert(!/class="swi tip on/.test(unknownGdm), "unknown GDM must not paint the switch active");
-assert(/class="swi tip\s+unknown"/.test(unknownGdm) &&
-       !/class="swi tip\s+unknown" disabled/.test(unknownGdm) &&
-       /Starts or stops/.test(unknownGdm),
-       "reachable unknown desktop state must offer an explicit control action");
+assert(/gdmstate unknown">Device now: unknown</.test(unknownGdm) &&
+       /aria-label="Graphical Desktop ON"/.test(unknownGdm),
+       "unknown observed state must remain distinct from staged intent");
+const noViewerDisplay = controlsForGdm(false, false, false);
+assert(/aria-label="Graphical Desktop ON">ON<\/button>/.test(noViewerDisplay),
+       "GDM must remain a benchmark axis when viewers have no usable display");
+assert(/No usable display is configured for viewers/.test(noViewerDisplay),
+       "viewer availability must remain separate from the GDM service state");
+vm.runInContext(`toggle(90, "graphical_desktop")`, ctx);
+assert(vm.runInContext(`ui[90].desired.graphical_desktop`, ctx) === false,
+       "the button must stage OFF without issuing an immediate host-control request");
 
 const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
   {index: 0, name: "Thor iGPU", util: 1}, {index: 1, name: "RTX dGPU", util: 2}
@@ -487,7 +487,22 @@ const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
 assert(/GPU inventory and utilization do not prove/.test(inventoryTip) &&
        /not evidence that desktop rendering is isolated/.test(inventoryTip),
        "GPU status chips must describe inventory without asserting isolation");
-console.log("ok  GDM states and GPU inventory carry explicit scientific limits");
+console.log("ok  graphical desktop staging is distinct from observed GDM evidence");
+
+vm.runInContext(`
+  last[90].profile.greenctx = {
+    total:48, step:16, min:16, default_critical:16, validated_critical:[4,12,16,24]
+  };
+  last[90].profile.capabilities.greenctx = true;
+  ui[90].desired.greenctx = true;
+  ui[90].desired.critical_sms = 16;
+`, ctx);
+ctx.refresh(90);
+const sparkSplits = els["controls-90"].innerHTML;
+assert(/Critical 4 \/ AI 44/.test(sparkSplits) && /Critical 24 \/ AI 24/.test(sparkSplits) &&
+       !/Critical 32 \/ AI 16/.test(sparkSplits) && !/type="range"[^>]*critical/i.test(sparkSplits),
+       "Green Context must offer only exact application-validated pairs: " + sparkSplits);
+console.log("ok  Green Context renders exact validated pairs instead of an inferred slider grid");
 
 // --- 6c. host-span applications are selectable viewers, never dashboard launch targets --------
 // A custom application can describe a topology for which this host has no reference launcher
@@ -584,7 +599,7 @@ assert(vm.runInContext(`ui[91].desired.application_id`, ctx) === "critical-path"
 assert(/onclick="apply\(91\)"/.test(els["actions-91"].innerHTML) &&
        !/Observe only/.test(els["actions-91"].innerHTML),
        "launch controls must return as soon as a launchable app is selected");
-assert(/Desktop graphics/.test(els["controls-91"].innerHTML) &&
+assert(/Graphical Desktop/.test(els["controls-91"].innerHTML) &&
        /Critical Workload/.test(els["controls-91"].innerHTML) &&
        els["flow-91"].hidden === false && /<svg/.test(els["flow-91"].innerHTML) &&
        els["logsec-91"].hidden === false,
@@ -651,7 +666,7 @@ assert(Object.values(ctx.measureAvailability(vm.runInContext(`last[91]`, ctx)))
 // repaint must not snap the colleague back into the observer pane.
 ctx.setApplication(91, "critical-path");
 ctx.refresh(91);
-assert(/Desktop graphics/.test(els["controls-91"].innerHTML) &&
+assert(/Graphical Desktop/.test(els["controls-91"].innerHTML) &&
        /onclick="apply\(91\)"/.test(els["actions-91"].innerHTML),
        "a launchable selection must remain restored after another tick of the same invalid artifact");
 console.log("ok  rejected host-span artifacts are explicit, escaped and recoverable");
@@ -1179,12 +1194,12 @@ let customTabs = els["mtabs-92"].innerHTML;
 let referenceTabs = els["mtabs-94"].innerHTML;
 assert((customTabs.match(/<button class="mtab/g) || []).length === 1 &&
        /class="mtab on"[^>]*onclick="setMeasure\(92,'ex'\)"/.test(customTabs) &&
-       /Example Source → Sink/.test(customTabs) && !/Critical Host Path/.test(customTabs),
+       /Example Source → Sink/.test(customTabs) && !/Critical Path/.test(customTabs),
        "custom panes must default to and render only their first declared metric: " + customTabs);
 assert((referenceTabs.match(/<button class="mtab/g) || []).length === 7 &&
        /class="mtab on"[^>]*onclick="setMeasure\(94,'h'\)"/.test(referenceTabs) &&
-       /Critical Host Path/.test(referenceTabs) && !/Example Source → Sink/.test(referenceTabs),
-       "reference panes must default to Critical Host Path and retain seven declared tabs: " +
+       /Critical Path/.test(referenceTabs) && !/Example Source → Sink/.test(referenceTabs),
+       "reference panes must default to Critical Path and retain seven declared tabs: " +
        referenceTabs);
 assert(/class="mtab dim"[^>]*onclick="setMeasure\(94,'t'\)"/.test(referenceTabs),
        "a declared but source-unavailable metric must stay visible and dimmed: " + referenceTabs);

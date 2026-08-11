@@ -8,6 +8,7 @@
   "show_depth": false,
   "knobs": "",
   "mps": false,
+  "graphical_desktop": true,
   "hsb_digital_gain": 4,
   "exposure": -1,
   "analog_gain": -1

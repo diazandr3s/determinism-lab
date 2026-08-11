@@ -8,7 +8,7 @@
  *
  * That means: DO NOT REORDER THE TAGS in index.html.
  */
-// The clock-evidence pill, between Source Timestamp→Memory and its grey subtitle, plus the
+// The clock-evidence pill, between Source to Memory and its grey subtitle, plus the
 // consequence line after that subtitle.
 //
 // Only this row crosses source/host domains on HSB. Sensor Readout is same-FPGA-clock and the host
@@ -142,7 +142,7 @@ function sourceRow(hostId) {
         `Frames are manufactured on this machine -- no sensor, no camera, no cable.&#10;` +
         `${sim.width}×${sim.height} RGBA (${mb} MB) at ${sim.fps} fps over ${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}.&#10;` +
         `The source schedule and receiver observation share one projected host anchor, so ` +
-        `Source Timestamp→Memory is a same-anchor elapsed observation with no cross-clock drift.&#10;` +
+        `Source to Memory is a same-anchor elapsed observation with no cross-clock drift.&#10;` +
         `NOT sensor latency: there is no lens, no exposure and no readout.">◆</span>` +
       `<span class="qmeta">${sim.width}×${sim.height} · ${mb} MB · ${sim.fps} fps · ` +
         `${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}</span>` +
@@ -216,7 +216,7 @@ function bridgeIcon(hostId, b) {
   if (b.serving === true) {
     return wrap("ok", "✓", who +
       `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests).\n` +
-      `This is supporting clock evidence only: HSB Source Timestamp→Memory remains an ` +
+      `This is supporting clock evidence only: HSB Source to Memory remains an ` +
       `EXPERIMENTAL cross-clock observation because t1 receiver semantics are unresolved.`);
   }
   if (b.serving === false) {
@@ -225,9 +225,9 @@ function bridgeIcon(hostId, b) {
       `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
       `clock; everyone else measures their own arrival times against it. If no host is on that ` +
       `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
-      `Critical Host Path and its two hand-off diagnostics remain same-host-clock observations; ` +
+      `Critical Path and its two hand-off diagnostics remain same-host-clock observations; ` +
       `Sensor Readout remains same-FPGA-clock. AI accepted-work timing is topology-local. ` +
-      `Source Timestamp→Memory remains experimental in either PTP state. ` +
+      `Source to Memory remains experimental in either PTP state. ` +
       `Fix the cabling to improve clock evidence, not to promote it to qualified latency.`);
   }
   return wrap("ok", "✓", who +

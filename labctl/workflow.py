@@ -2370,6 +2370,8 @@ fi
         engine_sha256: str | None = None,
         binary_identities: dict[str, str] | None = None,
         clock_attestation: dict[str, Any] | None = None,
+        greenctx_total_sms: int | None = None,
+        greenctx_critical_sms: int | None = None,
         approve_unmarked_takeover: bool = False,
         target_fingerprint_sha256: str | None = None,
     ) -> dict[str, Any]:
@@ -2387,9 +2389,24 @@ fi
             raise ValidationError("smoke target fingerprint must be 64 lowercase hex")
         if not 30 <= frames <= 5000:
             raise ValidationError("smoke frames must be between 30 and 5000")
+        if (greenctx_total_sms is None) != (greenctx_critical_sms is None):
+            raise ValidationError(
+                "Green Context smoke requires both total and critical SM counts")
+        greenctx_split = None
+        if greenctx_total_sms is not None:
+            if (isinstance(greenctx_total_sms, bool) or not isinstance(greenctx_total_sms, int)
+                    or not 2 <= greenctx_total_sms <= 10000
+                    or isinstance(greenctx_critical_sms, bool)
+                    or not isinstance(greenctx_critical_sms, int)
+                    or not 1 <= greenctx_critical_sms < greenctx_total_sms):
+                raise ValidationError(
+                    "Green Context counts must be integers with 1 <= critical < total <= 10000")
+            greenctx_split = (greenctx_critical_sms,
+                              greenctx_total_sms - greenctx_critical_sms)
         if not apply:
             return {"target": target, "source": "synthetic", "frames": frames,
                     "device_uuid": canonical_uuid, "load": load,
+                    "greenctx_split": list(greenctx_split) if greenctx_split else None,
                     "topologies": ["single_process", "distributed"], "status": "dry_run",
                     "applied": False}
         if not _IMAGE_ID_RE.fullmatch(str(image_id or "")):
@@ -2455,9 +2472,12 @@ fi
                 "VIDEO_DEVICE": "/dev/video0", "VIDEO_WIDTH": "1920",
                 "VIDEO_HEIGHT": "1080", "VIDEO_FORMAT": "MJPG", "VIDEO_FPS": "30",
                 "STATIC_ENGINE": "", "STATIC_ENGINE_SIZE": "", "AI_SIZE": "714",
-                "KERNEL": "roi", "BODIES": "65536", "KNOBS": "",
+                "KERNEL": "roi", "BODIES": "65536",
+                "KNOBS": "k3" if greenctx_split else "",
                 "CRITICAL_CORE": "", "LOAD_CORE": "", "DISPATCHER_CORE": "",
-                "CRITICAL_SMS": "", "LOAD_SMS": "", "TRANSPORT": "",
+                "CRITICAL_SMS": str(greenctx_split[0]) if greenctx_split else "",
+                "LOAD_SMS": str(greenctx_split[1]) if greenctx_split else "",
+                "GRAPHICAL_DESKTOP": "1", "TRANSPORT": "",
                 "PTP_MONITOR": "", "LATENCY_PROBE": "", "SKIP_RESET": "",
                 "VIZ_DISPLAY": "", "VIZ_XAUTH": "", "APP_LOG": "",
                 "SOURCE_PROVENANCE_FILE": "", "GIT_REVISION": "", "GIT_DIRTY": "",
@@ -2546,6 +2566,7 @@ fi
                     expected_run_id=pathlib.PurePosixPath(
                         fields.get("smoke_file", "")
                     ).stem,
+                    expected_greenctx_split=greenctx_split,
                 )
                 results.append({
                     "topology": topology, "ok": True,
@@ -2570,6 +2591,7 @@ fi
                     else:
                         raise RemoteError(cleanup_error)
         return {"target": target, "source": "synthetic", "load": load,
+                "greenctx_split": list(greenctx_split) if greenctx_split else None,
                 "topologies": results,
                 "ok": all(result["ok"] for result in results), "applied": True}
 

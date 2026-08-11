@@ -141,7 +141,8 @@ def _host_maintenance(host_id):
     """
     quiet_started = False
     try:
-        quiet_started = collector.quiet_begin(host_id, require_reader_ack=False)
+        quiet_started = collector.quiet_begin(
+            host_id, require_reader_ack=False, reason="maintenance")
         if not quiet_started:
             raise ValidationError(
                 "live monitoring did not pause in time; no device action was performed")
@@ -981,36 +982,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({
                         "ok": False, "error": "graphics_expected must be a boolean",
                     }, 400)
-                with _lock:
-                    observed_graphics = state[host_id].get("graphics")
-                    observed_at = state[host_id].get("graphics_observed_at")
-                    observation_source = state[host_id].get("graphics_observation_source")
-                observation_age = (
-                    time.time() - observed_at
-                    if (not isinstance(observed_at, bool)
-                        and isinstance(observed_at, (int, float))
-                        and math.isfinite(observed_at))
-                    else None
-                )
-                if (type(observed_graphics) is not bool or observation_age is None
-                        or not 0 <= observation_age <= collector.bench.GRAPHICS_OBSERVATION_MAX_AGE
-                        or observation_source not in
-                        collector.bench.GRAPHICS_ATTESTATION_SOURCES):
+                graphics_expected = body.get(
+                    "graphics_expected", bool(config.get("graphical_desktop", True)))
+                if graphics_expected != bool(config.get("graphical_desktop", True)):
                     return self._json({
                         "ok": False,
-                        "error": (
-                            "current GDM state is not freshly verified; wait for the host probe "
-                            "or use benchmark graphics, then register again"
-                        ),
-                    }, 409)
-                graphics_expected = body.get("graphics_expected", observed_graphics)
-                if graphics_expected != observed_graphics:
-                    return self._json({
-                        "ok": False,
-                        "error": (
-                            "requested GDM expectation does not match the current verified state"
-                        ),
-                    }, 409)
+                        "error": "graphics_expected must match config.graphical_desktop",
+                    }, 400)
                 with _benchmark_state_lease([host_id]):
                     exp = BENCH.register(host_id, config, label,
                                          repeats, samples, graphics_expected)

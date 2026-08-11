@@ -16,7 +16,8 @@ from typing import Any
 RUN_REQUEST_FIELDS = frozenset({
     "application_id", "distributed", "source", "transport", "sim_transport",
     "kernel", "bodies", "load", "ai_model", "ai_size", "show_camera", "show_depth",
-    "knobs", "critical_sms", "mps", "video_format", "video_width", "video_height",
+    "knobs", "critical_sms", "mps", "graphical_desktop",
+    "video_format", "video_width", "video_height",
     "video_fps", "sim_width", "sim_height", "sim_bytes", "sim_fps", "sim_chunk",
     "hsb_digital_gain", "digital_gain", "exposure", "analog_gain",
     # Browser-only presentation aliases. Canonical agent requests should omit them.
@@ -192,7 +193,7 @@ def validate_run_request(
             normalized, application_topologies, legacy_application_ids)
     except ValueError as exc:
         return str(exc)
-    for key in ("load", "show_camera", "show_depth", "mps", "distributed",
+    for key in ("load", "show_camera", "show_depth", "mps", "graphical_desktop", "distributed",
                 "rtos", "pin", "greenctx", "cam", "depth"):
         if key in normalized and not isinstance(normalized[key], bool):
             return f"{key} must be a boolean"
@@ -207,6 +208,9 @@ def validate_run_request(
     for alias, canonical_key in (("cam", "show_camera"), ("depth", "show_depth")):
         if alias in normalized and normalized[alias] != bool(normalized.get(canonical_key)):
             return f"{alias} conflicts with {canonical_key}"
+    if normalized.get("graphical_desktop") is False \
+            and (normalized.get("show_camera") or normalized.get("show_depth")):
+        return "camera and depth viewers require Graphical Desktop ON"
     enums = {
         "source": ("roce", "v4l2", "sim"),
         "transport": ("auto", "roce", "sockets", "coe"),

@@ -7,6 +7,7 @@
   "show_depth": false,
   "knobs": "",
   "mps": false,
+  "graphical_desktop": true,
   "video_format": "MJPG",
   "video_width": 1920,
   "video_height": 1080,

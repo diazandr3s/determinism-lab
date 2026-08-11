@@ -86,14 +86,14 @@ CUSTOM_ARTIFACT_READ_RETRIES = 3
 # capture window the dashboard stops streaming from that host and reads the run file afterwards
 # instead. The app is already writing the whole run to disk; nothing is lost but the live chart,
 # and only for that host, and only while it is measuring.
-_QUIET = set()
+_QUIET = {}  # host_id -> benchmark|maintenance; only benchmark pauses are user-facing
 _quiet_lock = threading.Lock()
 _quiet_changed = threading.Condition(_quiet_lock)
 _quiet_ack = defaultdict(set)
 _remote_activity = defaultdict(int)
 
 
-def quiet_begin(host_id, timeout=8.0, require_reader_ack=True):
+def quiet_begin(host_id, timeout=8.0, require_reader_ack=True, reason="benchmark"):
     """Suspend new remote work and wait for the requested quietness contract.
 
     Benchmark capture requires both long-lived metric readers to acknowledge that their SSH
@@ -103,7 +103,7 @@ def quiet_begin(host_id, timeout=8.0, require_reader_ack=True):
     """
     with _quiet_changed:
         _quiet_ack[host_id].clear()
-        _QUIET.add(host_id)
+        _QUIET[host_id] = reason if reason in ("benchmark", "maintenance") else "maintenance"
         _quiet_changed.notify_all()
         deadline = time.monotonic() + timeout
         required = {"critical", "ai"} if require_reader_ack else set()
@@ -120,7 +120,7 @@ def quiet_begin(host_id, timeout=8.0, require_reader_ack=True):
 
 def quiet_end(host_id):
     with _quiet_changed:
-        _QUIET.discard(host_id)
+        _QUIET.pop(host_id, None)
         _quiet_ack.pop(host_id, None)
         _quiet_changed.notify_all()
 
@@ -128,6 +128,11 @@ def quiet_end(host_id):
 def is_quiet(host_id):
     with _quiet_lock:
         return host_id in _QUIET
+
+
+def quiet_reason(host_id):
+    with _quiet_lock:
+        return _QUIET.get(host_id)
 
 
 def _ack_quiet(host_id, component):
@@ -2767,6 +2772,7 @@ def snapshot():
 
             out["hosts"][host_id] = {
                 "monitoring_paused": is_quiet(host_id),
+                "monitoring_pause_reason": quiet_reason(host_id),
                 "status": status,
                 "online": status == "live",  # kept for button enable/disable
                 "source": run_source,

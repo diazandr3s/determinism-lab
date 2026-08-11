@@ -545,10 +545,10 @@ def launch(host_id, action, body, hosts, state, lock):
                     return {"ok": False, "action": action, "host_id": host_id,
                             "returncode": rc,
                             "error": (stderr or stdout or "remote launcher failed").strip()[-4000:]}
-                accepted()
+                accepted(stdout or "")
                 return {"ok": True, "accepted": True, "action": action, "host_id": host_id,
                         "output": (stdout or "").strip()[-2000:]}
-            accepted()  # compatibility seam for injected test doubles
+            accepted("")  # compatibility seam for injected test doubles
             return {"ok": True, "accepted": True, "action": action, "host_id": host_id}
         except subprocess.TimeoutExpired:
             try:
@@ -585,9 +585,15 @@ def launch(host_id, action, body, hosts, state, lock):
         command = (f"TARGET_FINGERPRINT_SHA256={profile.target_fingerprint_sha256} "
                    f"APPROVE_UNMARKED_TAKEOVER=0 bash {script} stop")
 
-        def mark_stopped():
+        def mark_stopped(output=""):
             with lock:
                 state[host_id]["starting_requested_at"] = 0.0
+                observed = re.search(
+                    r"^graphics_state=(active|inactive)$", output, re.MULTILINE)
+                if observed:
+                    state[host_id]["graphics"] = observed.group(1) == "active"
+                    state[host_id]["graphics_observed_at"] = time.time()
+                    state[host_id]["graphics_observation_source"] = "control_verified"
 
         return execute_launcher(command, mark_stopped)
 
@@ -612,6 +618,7 @@ def launch(host_id, action, body, hosts, state, lock):
     load = bool(body.get("load", False))
     show_camera = bool(body.get("show_camera", False))
     show_depth = bool(body.get("show_depth", False))
+    graphical_desktop = body.get("graphical_desktop", True)
     if show_depth:
         load = True  # depth map comes from the Depth Anything branch
     topology_key = "distributed" if adapter.distributed else "single_process"
@@ -903,11 +910,12 @@ def launch(host_id, action, body, hosts, state, lock):
            f"APPLICATION_ID={adapter.application_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} AI_MODEL={ai_model} "
-           f"DISTRIBUTED={distributed} MPS={mps}") + clock_env + hsb_env + engine_env \
+           f"DISTRIBUTED={distributed} MPS={mps} "
+           f"GRAPHICAL_DESKTOP={1 if graphical_desktop else 0}") + clock_env + hsb_env + engine_env \
         + video_env + sim_env + hsb_transport_env
-    # Green-context split: the UI slider wins when it sends one, otherwise fall back to the
-    # per-host default. Clamped server-side too -- an unrealizable split does not fail
-    # politely, it dies at graph activation.
+    # Green-context split: an exact requested choice wins, otherwise use the reviewed platform
+    # default. Only application-validated pairs are accepted; a driver-shaped candidate can still
+    # die at graph activation.
     split = greenctx_split(host_id)
     if "k3" in knobs.split(",") and not split:
         return {"ok": False, "action": action, "host_id": host_id,
@@ -924,7 +932,7 @@ def launch(host_id, action, body, hosts, state, lock):
         if 0 < req < total:
             if not greenctx_realizable(host_id, req):
                 return {"ok": False, "action": action, "host_id": host_id,
-                        "error": f"K3 split {req}/{total - req} is not probe-validated"}
+                        "error": f"K3 split {req}/{total - req} is not application-validated"}
             crit_sms, load_sms = req, total - req
         env += f" CRITICAL_SMS={crit_sms} LOAD_SMS={load_sms}"
     if action == "stop":
@@ -934,7 +942,7 @@ def launch(host_id, action, body, hosts, state, lock):
                                          ("--show-depth", show_depth)] if on)
         cmd = f"{env} bash {script} start {flags}"
 
-    def mark_accepted():
+    def mark_accepted(output=""):
         with lock:
             state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
             if action != "stop":
@@ -943,6 +951,12 @@ def launch(host_id, action, body, hosts, state, lock):
                 state[host_id]["runner_adapter"] = adapter.runner_adapter
                 state[host_id]["mps"] = bool(mps)
                 state[host_id]["ai_model"] = ai_model
+                observed = re.search(
+                    r"^graphics_state=(active|inactive)$", output, re.MULTILINE)
+                if observed:
+                    state[host_id]["graphics"] = observed.group(1) == "active"
+                    state[host_id]["graphics_observed_at"] = time.time()
+                    state[host_id]["graphics_observation_source"] = "control_verified"
     # Wait only for the launcher command to be accepted. `systemd-run` returns after creating the
     # remote unit; application readiness is still confirmed from a new effective sidecar/record.
     # This closes the old blind spot where ssh, sudo, Docker, or argument validation failed and the

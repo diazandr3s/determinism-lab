@@ -436,16 +436,15 @@ const measuredGpuIndex = hostId => {
   const p = profileOf(hostId) || {};
   return Number.isInteger(p.nvsmi_index) ? p.nvsmi_index : undefined;
 };
-// Green-context SM geometry per host. `step` is the smallest group the driver will realize:
-// the dGPU splits 188 SMs into 4-SM groups; the GB10 realizes 16-SM groups, which is why [8,40]
-// crashes there while [16,32] works. Hosts whose granularity has NOT been probed get no slider
-// rather than a guess -- an unrealizable split fails at graph activation, not at set-up.
+// Green-context choices are exact application-validated pairs. Driver geometry is descriptive
+// only: GB10 is the counterexample where a driver-shaped [8,40] request fails at Holoscan graph
+// activation. Unknown platforms get no K3 control rather than a guessed range.
 // Determined by LAUNCHING the app at each candidate split and checking frames actually flow, not
 // by asking the driver: cuDevSmResourceSplitByCount answers a different question than the one that
 // matters. Holoscan derives its own min_sm_count from the requested pair and picks a `flags` value
 // that is not predictable from outside — observed flags:1 on Thor and flags:0 on GB10 for
 // otherwise similar requests — and a split the driver calls realizable can still die at graph
-// activation. scripts/probe_greenctx.py reports the driver's view; the grid below is what ran.
+// activation. scripts/probe_greenctx.py reports candidates; validated_critical is what ran.
 // Green-context geometry, the measured N-body floor and the device family now arrive FROM THE
 // SERVER, in each host's payload under `profile` (see dashboard/server/platform_profile.py).
 //
@@ -493,13 +492,6 @@ const panes = {};   // host_id -> {el, plot, data, hist}
 const tabs = {};    // host_id -> tab element
 let activeHost = null;
 const last = {};    // host_id -> last server snapshot (drives status/stats/chart)
-// Optimistic GDM service state, held until the SERVER agrees. The legacy `graphics_enabled` field
-// is refreshed by a host probe every 5 s, but SSE snapshots arrive at 15 Hz -- so writing it into
-// `last` survived about 67 ms before a snapshot still carrying the OLD value overwrote it. The
-// switch visibly flipped on and straight back off, and the click looked ignored, so you had to
-// click again. One frame of optimism is useless against a 5 s confirmation; hold the intent for
-// as long as confirmation can take. host_id -> {want, until}.
-const gfxPending = {};
 // Desired config the buttons reflect, decoupled from the server. Buttons flip this
 // instantly; whether that restarts the pipeline depends on whether it's running.
 // host_id -> {load, cam, depth, pendingStart, pendingSince, runIdAtClick}
@@ -569,7 +561,7 @@ function mkPane(hostId) {
       <h2>Status:</h2>
       <span class="status" id="status-${hostId}"></span>
       <span class="gpus" id="gpuload-${hostId}"></span>
-      <span class="monitorpaused" id="monitorpaused-${hostId}" hidden>Live charts paused for measurement</span>
+      <span class="monitorpaused" id="monitorpaused-${hostId}" hidden>Live charts paused for benchmark</span>
     </div>
     <!-- RUN CONTROLS on their own row, not crowded into the status line. Start/Stop on the left
          because they are what you reach for; registering on the right because it is the other

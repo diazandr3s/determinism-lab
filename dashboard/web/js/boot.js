@@ -25,6 +25,7 @@ function registerExperiment(hostId) {
   const config = {application_id: d.application_id, load: !!d.load,
                   show_camera: !!d.cam, show_depth: !!d.depth,
                   knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
+                  graphical_desktop: d.graphical_desktop !== false,
                   kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                   critical_sms: d.critical_sms, ai_size: d.ai_size || 714,
                   ai_model: d.ai_model || DEFAULT_AI_MODEL,
@@ -76,11 +77,10 @@ function registerExperiment(hostId) {
    * The label comes back from the SERVER, not from `f.label` -- left blank the server generates
    * one from the config, and echoing the empty string would confirm a name that is not the row's.
    */
-  const observedGraphics = last[hostId] && last[hostId].graphics_enabled;
   const registration = {
-    action: "register", config, label: f.label, repeats: 1, samples: 2000
+    action: "register", config, label: f.label, repeats: 1, samples: 2000,
+    graphics_expected: d.graphical_desktop !== false
   };
-  if (typeof observedGraphics === "boolean") registration.graphics_expected = observedGraphics;
   benchPost(hostId, registration)
     .then(res => {
       const name = (res && res.experiment && res.experiment.label) || f.label || "experiment";
@@ -217,7 +217,7 @@ function gpuLoadHtml(h) {
   }).join("") + clockChip(h.clocks);
 }
 
-// Source Timestamp→Memory crosses FPGA PTP and host realtime domains on HSB. This pill reports
+// Source to Memory crosses FPGA PTP and host realtime domains on HSB. This pill reports
 // clock-rate evidence only. Even perfect rate/offset evidence cannot establish the exact receiver
 // event represented by t1, so the HSB metric remains an experimental timestamp observation.
 function bridgeChip(h) {
@@ -225,7 +225,7 @@ function bridgeChip(h) {
   if ((h.source || "").toLowerCase() === "sim") {
     return `<span class="gpuload tip" data-tip="` +
       `Synthetic t0 is projected from the producer's monotonic schedule onto the host realtime ` +
-      `anchor used by t1. Source Timestamp→Memory is therefore a same-anchor elapsed observation ` +
+      `anchor used by t1. Source to Memory is therefore a same-anchor elapsed observation ` +
       `with no HSB cross-clock drift term. It is not physical sensor latency.` +
       `"><span class="lbl">CLOCK</span> same anchor</span>`;
   }
@@ -249,15 +249,15 @@ function bridgeChip(h) {
     ? `HOST AND BRIDGE CLOCKS ARE RUNNING AT DIFFERENT RATES: ${ppm > 0 ? "+" : ""}${ppm} ppm.&#10;` +
       `That contributes ${perDay > 0 ? "+" : ""}${perDay} ms/day to the cross-clock t1−t0 ` +
       `observation — ${Math.abs(c.drift_this_run_ms)} ms during this run.&#10;` +
-      `HSB Source Timestamp→Memory is experimental regardless of this value because the t1 ` +
+      `HSB Source to Memory is experimental regardless of this value because the t1 ` +
       `receiver event semantics are unresolved.&#10;` +
-      `Critical Host Path and its hand-off diagnostics are UNAFFECTED — those are host-clock ` +
+      `Critical Path and its hand-off diagnostics are UNAFFECTED — those are host-clock ` +
       `differences taken in a single clock domain. AI accepted-work timing is also local to its ` +
       `topology, though distributed and single-process entry boundaries differ.&#10;` +
       `Sensor Readout is also unaffected because t0 and tm share the FPGA clock.`
     : `Host and bridge clocks are tracking each other (${ppm > 0 ? "+" : ""}${ppm} ppm, ` +
       `${perDay > 0 ? "+" : ""}${perDay} ms/day).&#10;` +
-      `This is useful alignment evidence, but HSB Source Timestamp→Memory remains experimental: ` +
+      `This is useful alignment evidence, but HSB Source to Memory remains experimental: ` +
       `PTP/rate agreement does not establish the t1 receiver event. Measured over ` +
       `${Math.round(c.span_s)} s.`;
   return `<span class="gpuload tip${bad ? " clkbad" : ""}" data-tip="${tip}">` +
@@ -344,6 +344,7 @@ function gpuChip(label, g, fullName, isMeasured) {
 // need one. A list next to the payload is checkable at a glance; a chain is not.
 const DIRTY_KEYS = [
   "load", "cam", "depth", "application_id", "distributed", "mps",
+  "graphical_desktop",
   "rtos", "pin", "greenctx", "critical_sms",
   "kernel", "bodies", "ai_size", "ai_model",
   // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
@@ -422,34 +423,29 @@ function defaultSms(hostId, kernel) {
   const base = (geom && geom.default_critical) ?? 16;
   const want = kernel === "nbody" ? ((prof && prof.nbody_critical_sms) ?? base) : base;
   if (!geom) return want;
-  // Snapped onto the host's realizable grid, so e.g. the measured 47 lands on 48 on the dGPU's
-  // 4-SM grid. Rounding UP past the floor is the safe direction; an unrealizable split does not
-  // fail politely, it dies at graph activation.
   return clampSms(hostId, want);
 }
 
 function clampSms(hostId, v) {
   const geom = geomOf(hostId);
   if (!geom) return v;
-  let n = Number.isFinite(+v) ? +v : geom.step * Math.max(1, Math.round(16 / geom.step));
-  n = Math.round(n / geom.step) * geom.step;
-  return Math.min(Math.max(n, geom.min), geom.total - geom.step);
+  const choices = Array.isArray(geom.validated_critical) ? geom.validated_critical.map(Number) : [];
+  if (!choices.length) return v;
+  const requested = Number.isFinite(+v) ? +v : geom.default_critical;
+  if (choices.includes(requested)) return requested;
+  return choices.reduce((best, candidate) =>
+    Math.abs(candidate - requested) < Math.abs(best - requested) ? candidate : best,
+  choices[0]);
 }
 
-function setSms(hostId, value, live) {
-  const geom = geomOf(hostId);
+function setSms(hostId, value) {
   const n = clampSms(hostId, value);
   // Once the slider has been moved by hand, the kernel-dependent default stops applying: the
   // point of a sweep is to sit on a value the default disagrees with, and having it snap back
   // when you change kernel would make that impossible.
   ui[hostId].smsTouched = true;
   ui[hostId].desired.critical_sms = n;
-  const lbl = document.getElementById(`sms-lbl-${hostId}`);
-  const rest = document.getElementById(`sms-rest-${hostId}`);
-  if (lbl) lbl.textContent = n;
-  if (rest && geom) rest.textContent = geom.total - n;
-  // Only re-render on release: rebuilding the row mid-drag would destroy the slider.
-  if (live) refresh(hostId);
+  refresh(hostId);
 }
 
 function setKernel(hostId, value) {
@@ -472,25 +468,6 @@ function setBodies(hostId, value, commit) {
   if (commit) refresh(hostId);
 }
 
-// GDM service state is host-level, not staged config. Stopping it takes effect immediately and can
-// disconnect a remote desktop; it does not by itself prove that any GPU has become compute-only.
-async function toggleGraphics(hostId) {
-  const h = last[hostId] || {}, u = ui[hostId];
-  const enable = h.graphics_enabled !== true;  // inactive or unknown -> explicit recovery start
-  if (!enable) { u.desired.cam = false; u.desired.depth = false; }
-  try {
-    await apiJson("/control", {host_id: hostId, action: "graphics", enabled: enable});
-  } catch (err) {
-    toast("Desktop graphics change failed", err.message || String(err));
-    return;
-  }
-  // 20 s: the probe runs every 5 s and stopping/starting gdm is not instant, so give confirmation
-  // room. If it never arrives the switch reverts on its own rather than lying about host state.
-  gfxPending[hostId] = {want: enable, until: Date.now() + 20000};
-  if (last[hostId]) last[hostId].graphics_enabled = enable;  // optimistic; poller confirms
-  refresh(hostId);
-}
-
 // A toggle flips the desired bit ONLY — it never restarts the pipeline (uniform whether the
 // pipeline is running or not). The change is applied later via Start/Restart. Depth map implies
 // AI Workload; turning AI Workload off also drops Depth map (depth comes from the AI branch).
@@ -508,6 +485,10 @@ function toggle(hostId, which) {
   if (which === "rtos")     { d.rtos = !d.rtos; }
   if (which === "pin")      { d.pin = !d.pin; }
   if (which === "greenctx") { d.greenctx = !d.greenctx; }
+  if (which === "graphical_desktop") {
+    d.graphical_desktop = !d.graphical_desktop;
+    if (!d.graphical_desktop) { d.cam = false; d.depth = false; }
+  }
   // "igpu" is a disabled placeholder — not toggleable yet.
   if (which === "mps")         { d.mps = !d.mps; }
   refresh(hostId);
@@ -568,6 +549,7 @@ function ctl(hostId, action, d) {
                           load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
+                          graphical_desktop: d.graphical_desktop !== false,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           critical_sms: d.critical_sms,
                           ai_size: d.ai_size || 714,

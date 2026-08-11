@@ -1128,8 +1128,7 @@ class Bench:
         label = validate_benchmark_label(label)
         identity = self._identity(host_id)
         if graphics_expected is None:
-            observed = (self._host_state(host_id) or {}).get("graphics_enabled")
-            graphics_expected = observed if type(observed) is bool else None
+            graphics_expected = bool(config.get("graphical_desktop", True))
         if graphics_expected is not None and type(graphics_expected) is not bool:
             raise ValueError("graphics_expected must be a boolean")
         if self._graphics_attestation_required and type(graphics_expected) is not bool:
@@ -1807,17 +1806,6 @@ class Bench:
             if not points:
                 return False, ("none of the selected experiments are still registered"
                                if wanted is not None else "no experiments registered")
-            if self._graphics_attestation_required:
-                checked = set()
-                for host_id, exp, _repeat in points:
-                    key = (host_id, exp["id"])
-                    if key in checked:
-                        continue
-                    checked.add(key)
-                    _attestation, error = self._graphics_before(
-                        exp, self._host_state(host_id) or {})
-                    if error:
-                        return False, f"experiment {exp['id']} cannot start: {error}"
             expected_identities = {}
             for host_id, exp, _repeat in points:
                 expected_identities.setdefault(host_id, exp.get("device_uuid"))

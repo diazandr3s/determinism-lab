@@ -223,9 +223,6 @@ function refresh(hostId) {
       d.distributed = false;
     }
   }
-  // The probe reports only the GDM systemd service. Inactive GDM makes this demo's viewer path
-  // unavailable, but neither active nor unknown is evidence that X/Wayland or a viewer is ready.
-  if (h.graphics_enabled === false) { d.cam = false; d.depth = false; }
   const dirty = isDirty(u);
   // ONE label, always "Run". It was "Start" then "Restart", which made the same button look like
   // two different actions and made the fixed width necessary in the first place -- and "Restart"
@@ -234,15 +231,12 @@ function refresh(hostId) {
   const primaryLabel = "Run";
   const primaryEnabled = !observeOnly && (running ? dirty : true);
   const primaryCls = running ? (dirty ? "btn restart pending" : "btn restart") : "btn start";
-  // This is the server's tri-state GDM service probe, not a staged application setting and not a
-  // display/viewer readiness attestation. Toggling the service takes effect immediately.
+  // Requested state and observed service state are deliberately separate. The button stages what
+  // the next run will use; the probe is evidence of what the machine is doing right now.
   const gdmState = h.graphics_enabled === true ? "active"
     : h.graphics_enabled === false ? "inactive" : "unknown";
-  const gdmActive = gdmState === "active";
-  // Unknown is recoverable: when the host itself is reachable, clicking an unknown switch makes
-  // the explicit safe choice to start GDM, whose terminal state the server then verifies.
-  const gdmControllable = h.reachable === true && ds !== "unreachable";
-  const gfxOff = gdmState === "inactive";
+  const hasDisplay = (profileOf(hostId) || {}).has_display !== false;
+  const gfxOff = d.graphical_desktop === false;
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release.
@@ -262,6 +256,7 @@ function refresh(hostId) {
   }) : "";
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
                + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gdmState}`
+               + `|${d.graphical_desktop}|${hasDisplay}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
                + `|${JSON.stringify(cabling.video || null)}`
                + `|${JSON.stringify(h.bridge || null)}|${JSON.stringify(h.camera || null)}`
@@ -278,11 +273,10 @@ function refresh(hostId) {
       // No ON/OFF suffix: the colour already says it. Disabled controls keep "N/A" because
       // "unavailable on this machine" is not something colour alone conveys.
       `${label}${opt.disabled ? ": N/A" : ""}</button>`;
-    const vizTip = (what) => gfxOff
-      ? {disabled: true, tip: "The recorded GDM desktop service state is inactive, so this demo " +
-                              "disables its viewers. Starting GDM is required by this viewer path, " +
-                              "but an active service alone would not prove X/Wayland or Holoviz " +
-                              "viewer readiness."}
+    const vizTip = (what) => !hasDisplay
+      ? {disabled: true, tip: "No usable display is configured for viewers on this device."}
+      : gfxOff
+      ? {disabled: true, tip: "Viewers require Graphical Desktop ON for this run."}
       : {tip: `Opens a Holoviz window on the machine showing ${what}.&#10;` +
               `Recorded GDM desktop service state: ${gdmState}. This service state does not prove ` +
               `X/Wayland or Holoviz viewer readiness.&#10;` +
@@ -291,6 +285,26 @@ function refresh(hostId) {
               `separately.`};
     const row = (label, ...items) =>
       `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
+    const applicationChoices = APPLICATIONS.filter(app =>
+      app.id !== "critical-path-distributed" &&
+      (app.runner_adapter !== "host-span-artifact" ||
+       (h.runner_adapter === "host-span-artifact" && h.application_id === app.id)));
+    const applicationRow = applicationChoices.length > 1 ? row("Application",
+      `<select class="sel tip" onchange="setApplication(${hostId}, this.value)" ` +
+      `data-tip="Selects the Holoscan application. The Distributed knob selects the topology ` +
+      `of the standard Critical Path application.">` +
+      applicationChoices.map(app => {
+        const optionObserveOnly = app.runner_adapter === "host-span-artifact";
+        const disabled = (!optionObserveOnly && app.topology === "distributed" && !distOk) ||
+          (optionObserveOnly &&
+           !(h.runner_adapter === "host-span-artifact" && h.application_id === app.id));
+        const selected = d.application_id === app.id ||
+          (app.id === "critical-path" && d.application_id === "critical-path-distributed");
+        return `<option value="${esc(app.id)}"${selected ? " selected" : ""}` +
+          `${disabled ? " disabled" : ""}>${esc(app.label)}` +
+          `${optionObserveOnly
+            ? (disabled ? " (no current artifact)" : " (observe only)") : ""}</option>`;
+      }).join("") + `</select>`) : "";
 
     const controls = document.getElementById(`controls-${hostId}`);
     if (observeOnly) {
@@ -301,24 +315,16 @@ function refresh(hostId) {
       `<details class="ctlsec"${sec.cfg ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'cfg',this.open)">` +
       `<summary>App Configuration</summary><div class="ctlrows">` +
-      row("Application",
-        `<select class="sel tip" onchange="setApplication(${hostId}, this.value)" ` +
-        `data-tip="Selects what runs. For the standard Critical Path application, choose ` +
-        `single-process or distributed execution with the Distributed knob.">` +
-        APPLICATIONS.filter(app => app.id !== "critical-path-distributed").map(app => {
-          const optionObserveOnly = app.runner_adapter === "host-span-artifact";
-          // Artifact-backed applications describe the newest observed artifact. A different
-          // observer entry is not a historical-data selector and must not relabel existing data.
-          const disabled = (!optionObserveOnly && app.topology === "distributed" && !distOk) ||
-            (optionObserveOnly &&
-             !(h.runner_adapter === "host-span-artifact" && h.application_id === app.id));
-          const selected = d.application_id === app.id ||
-            (app.id === "critical-path" && d.application_id === "critical-path-distributed");
-          return `<option value="${esc(app.id)}"${selected ? " selected" : ""}` +
-            `${disabled ? " disabled" : ""}>${esc(app.label)}` +
-            `${optionObserveOnly
-              ? (disabled ? " (no current artifact)" : " (observe only)") : ""}</option>`;
-        }).join("") + `</select>`) +
+      applicationRow +
+      row("Graphical Desktop",
+        `<button class="btn toggle tip ${d.graphical_desktop !== false ? "knob-on" : ""}" ` +
+        `onclick="toggle(${hostId},'graphical_desktop')" ` +
+        `data-tip="Stages the desktop state for the next Run or registered experiment. ` +
+        `OFF temporarily stops GDM before the application starts. Stop, failure, or benchmark ` +
+        `completion always restores GDM ON. This does not change the device immediately." ` +
+        `aria-label="Graphical Desktop ${d.graphical_desktop !== false ? "ON" : "OFF"}">` +
+        `${d.graphical_desktop !== false ? "ON" : "OFF"}</button>` +
+        `<span class="gdmstate ${gdmState}">Device now: ${gdmState}</span>`) +
       row("Viewers",
         tog("cam", "Camera", d.cam, "cam-on", vizTip("the live camera feed")),
         tog("depth", "Depth Map", d.depth, "depth-on",
@@ -423,19 +429,6 @@ function refresh(hostId) {
           "Host-level, like the desktop graphics service: the daemon must be running BEFORE an app " +
           "creates its CUDA context, so this applies on Restart rather than instantly."})) +
 
-      row("Runtime",
-        `<button class="swi tip ${gdmActive ? "on" : ""}${gdmState === "unknown" ? " unknown" : ""}" ` +
-        `${gdmControllable ? "" : "disabled"} ` +
-        `onclick="toggleGraphics(${hostId})" data-tip="` +
-        (!gdmControllable
-          ? `The host is unreachable, so desktop graphics cannot be controlled.`
-          : `Starts or stops the host's desktop graphics service (GDM). This applies immediately ` +
-            `and may disconnect a remote desktop session. Desktop and viewer activity can ` +
-            `perturb latency when it shares benchmark resources; use paired runs to measure it. ` +
-            `Service state does not prove which GPU renders the desktop.`) +
-        `" aria-label="Desktop graphics ${gdmState}"></button>` +
-        `<span class="gdmstate ${gdmState}">Desktop graphics: ${gdmState}</span>`) +
-
       row("CPU",
         tog("rtos", "RT Scheduler", d.rtos, "knob-on", cap.rt ? {tip:
           "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
@@ -486,30 +479,21 @@ function refresh(hostId) {
           "By 32k its p99 is worse too.&#10;" +
           "ROI Mean does not care at all: flat at ~0.5 ms across the whole SM range."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
-        // The SM slider only appears when the knob is on, mirroring the N-Body bodies dial.
+        // Offer only application-validated pairs. A numeric range implied that every intermediate
+        // point worked, which is false on GB10 and caused graph-activation failures.
         (d.greenctx && cap.greenctx && geomOf(hostId)
           ? (() => {
               const geom = geomOf(hostId);
               const cur = clampSms(hostId, d.critical_sms);
-              return `<span class="slider tip" data-tip="` +
-                `How many SMs the CRITICAL branch gets; the AI branch gets the rest.&#10;` +
-                `Steps of ${geom.step} because that is the smallest group this driver will ` +
-                `realize on this GPU — an unrealizable split does not fail politely, it dies at ` +
-                `graph activation.&#10;` +
-                `The slider starts at the measured default for the selected kernel — 16 for ROI, ` +
-                `which is flat across 16→141, and ` +
-                `${(profileOf(hostId) || {}).nbody_critical_sms || geom.default_critical} ` +
-                `for N-Body. Move it and it stays where you put it, including across a kernel ` +
-                `change.&#10;` +
-                `Below its floor N-Body does not fall off a cliff, it hits a CEILING: the cost is ` +
-                `there at every body count (2x even at 16k) and saturates at ~6x rather than ` +
-                `appearing suddenly when the kernel gets heavy.">` +
-                `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
-                `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
-                `step="${geom.step}" value="${cur}" ` +
-                `oninput="setSms(${hostId}, this.value, false)" ` +
-                `onchange="setSms(${hostId}, this.value, true)">` +
-                `Rest: <b id="sms-rest-${hostId}">${geom.total - cur}</b></span>`;
+              const choices = Array.isArray(geom.validated_critical)
+                ? geom.validated_critical.map(Number) : [];
+              return `<select class="sel tip" onchange="setSms(${hostId}, this.value)" ` +
+                `data-tip="Exact critical/AI SM pairs that completed application-level ` +
+                `validation on this platform. Driver discovery alone is not sufficient.">` +
+                choices.map(critical =>
+                  `<option value="${critical}"${critical === cur ? " selected" : ""}>` +
+                  `Critical ${critical} / AI ${geom.total - critical}</option>`).join("") +
+                `</select>`;
             })()
           : "")) +
       `</div></details>`;

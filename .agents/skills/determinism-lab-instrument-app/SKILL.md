@@ -129,7 +129,10 @@ Instrumentation changes observation only: do not change inputs, scheduler policy
 outputs, application completion, or persistent application state. CUDA event recording still has
 nonzero observer overhead, so qualify enabled versus disabled with the A/B procedure below before
 claiming the application's original performance is preserved. A rebuilt binary and process
-restart are required to install the instrumentation.
+restart are required to install the instrumentation. Graphical Desktop is not instrumentation:
+a launchable adapter stages it as `graphical_desktop`, applies it before the run, and restores GDM
+ON afterward. Never insert GDM control into customer application code, and keep the same requested
+desktop state in instrumentation-enabled and instrumentation-disabled A/B points.
 
 Preview the complete diff, affected files, hot-path work, and build/smoke commands before any
 target mutation. Build in the application's pinned Holoscan environment. The owner must separately

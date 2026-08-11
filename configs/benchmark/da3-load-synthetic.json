@@ -15,5 +15,6 @@
   "show_camera": false,
   "show_depth": false,
   "knobs": "",
-  "mps": false
+  "mps": false,
+  "graphical_desktop": true
 }

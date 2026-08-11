@@ -54,7 +54,7 @@ requests in the order above, preserving each preview and approval boundary.
   identities and exact-count loaded synthetic smoke in both reference topologies.
 - Readiness and metric qualification are different. Unlocked clocks are experimental. HSB
   source-to-host timing is an experimental cross-clock observation; HSB Sensor Readout and the
-  same-clock Critical Host Path have separate qualification.
+  same-clock Critical Path have separate qualification.
 - For a determinism comparison, use at least three repeats, the same statistic, and one changed
   independent variable. The default 2,000 frames supports p99; use verified raw evidence and at
   least 10,000 frames for an observed p99.9 investigation.
@@ -66,6 +66,11 @@ requests in the order above, preserving each preview and approval boundary.
   post-receiver dependency through the final preparation dependency without adding a sync. The
   older `tf` host handoff split remains diagnostic only. Missing event correlation invalidates
   Frame Prep rather than being estimated from host timestamps.
+- Graphical Desktop is staged per run. The target launcher applies the requested GDM state after
+  stopping the old run and restores GDM ON on stop, failure, service exit, and benchmark cleanup.
+  Registration must not require the device to already be in the requested state.
+- Green Context controls expose only exact application-validated critical/AI SM pairs. Never
+  derive a range from total/minimum/step or infer a reversed pair.
 
 ## Architecture and extension points
 

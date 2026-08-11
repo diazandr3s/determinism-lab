@@ -260,7 +260,7 @@ class CatalogContractTest(unittest.TestCase):
     def test_source_timestamp_and_sensor_readout_qualification_are_explicit(self):
         metrics = {metric["id"]: metric for metric in self.catalog["metrics"]}
         source = metrics["photon_to_memory"]
-        self.assertEqual(source["label"], "Source Timestamp → Memory")
+        self.assertEqual(source["label"], "Source to Memory")
         self.assertEqual(source["clock_domain"], "source-to-host")
         self.assertNotIn("photon", " ".join((source["label"], source["chart_label"],
                                                source["ui_subtitle"])).lower())

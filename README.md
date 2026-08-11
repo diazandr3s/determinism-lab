@@ -24,14 +24,14 @@ The sample Holoscan application is a classic camera pipeline with configurable o
 
 Four primary spans are benchmarked for the sample application:
 
-1. **Source Timestamp → Memory**, available only for HSB and simulated input sources. The HSB
+1. **Source to Memory**, available only for HSB and simulated input sources. The HSB
    value crosses device and host clocks, so the UI treats it as a diagnostic observation.
 2. **Frame Prep**, measured with CUDA events from the post-receiver dependency through completed
    input conversion and preparation. It includes queueing, contention, and stream-idle time; it
    is the completion span, not active-kernel duration.
-3. **Critical Host Path**, from the post-receiver host boundary to the synchronized critical
+3. **Critical Path**, from the post-receiver host boundary to the synchronized critical
    result.
-4. **AI Accepted Work**, for inputs admitted by the optional AI branch; admission drops are
+4. **AI Path**, for inputs admitted by the optional AI branch; admission drops are
    reported separately.
 
 The UI keeps lower-level host enqueue/result timing under **Technical details**. Those diagnostics
@@ -146,7 +146,7 @@ The following runtime configurations can be adjusted in a host tab:
 | Component | Options |
 | --- | --- |
 | OS, kernel, scheduler | RT Linux enabled or disabled, Holoscan scheduler, Holoscan dispatcher, MPS |
-| Graphics | Enabled or disabled |
+| Graphical Desktop | ON or temporarily OFF for a run; the device returns to ON afterward |
 | Application, operators | Distributed mode (UCXX) enabled or disabled, core and thread pinning |
 | CUDA | CUDA Green Context |
 | GPU | Run graphics separately on the iGPU (T7000 only) |

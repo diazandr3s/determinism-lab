@@ -217,14 +217,9 @@ function render(msg) {
     const p = panes[hostId];
     // Keep showing what the user asked for until the probe confirms it (or we time out and let
     // the truth back in, so a failed gdm stop/start is not hidden forever).
-    const gp = gfxPending[hostId];
-    if (gp) {
-      if (h.graphics_enabled === gp.want || Date.now() > gp.until) delete gfxPending[hostId];
-      else h.graphics_enabled = gp.want;
-    }
     last[hostId] = h;
     const paused = document.getElementById(`monitorpaused-${hostId}`);
-    if (paused) paused.hidden = h.monitoring_paused !== true;
+    if (paused) paused.hidden = h.monitoring_pause_reason !== "benchmark";
     // Refresh the tab label now that the profile is in hand. Cheap, and it is also how a rename
     // from Settings shows up -- the next payload carries the new name and the tab follows.
     const tn = document.getElementById(`tab-name-${hostId}`);
@@ -241,6 +236,7 @@ function render(msg) {
           ((applicationForTopology(!!h.distributed) || DEFAULT_APPLICATION || {}).id || ""),
         distributed: !!h.distributed,     // compatibility field derived from application_id below
         mps: !!h.mps,                     // CUDA MPS (host daemon; restart-gated)
+        graphical_desktop: true,          // staged per run; terminal paths always restore ON
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
@@ -462,10 +458,8 @@ function drawFlow(hostId, h, u) {
                  + " receiver",
            how: u.transport === "auto" || !u.transport ? "auto" : u.transport});
   const rxLabel = [sl.rx, sl.how + " → " + gpu];
-  // tf is a hand-off stamp after the asynchronous preparation work has been enqueued. It is not
-  // a CUDA-completion boundary, so this node and the corresponding metric must say "enqueue".
-  const prepLabel = (isUsb || isSim) ? ["Prep Enqueue", "RGBA work queued"]
-                                     : ["Prep Enqueue", "unpack + demosaic queued"];
+  const prepLabel = (isUsb || isSim) ? ["Frame Prep", "RGBA complete"]
+                                     : ["Frame Prep", "unpack + demosaic"];
   const aiSize = u.ai_size || 714;
   // Name the model actually selected. This said "V3 BASE" unconditionally, which was wrong the
   // moment the antagonist became switchable -- and the graph is the thing people screenshot.
@@ -482,11 +476,11 @@ function drawFlow(hostId, h, u) {
   const svg = `<svg viewBox="0 0 940 ${loadOn ? 212 : 168}" preserveAspectRatio="xMidYMid meet">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"
       orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-    <text class="band" x="8" y="57" fill="#d29922">source stamp &#8594; memory</text>
-    <text class="band" x="288" y="57" fill="#3fb950">to prep enqueue</text>
-    <text class="band" x="436" y="12" fill="#58a6ff">enqueue &#8594; result</text>
+    <text class="band" x="8" y="57" fill="#d29922">source to memory</text>
+    <text class="band" x="288" y="57" fill="#3fb950">Frame Prep</text>
+    <text class="band" x="288" y="12" fill="#58a6ff">Critical Path</text>
     <text class="band" x="712" y="12" fill="${camOn ? "#39c5cf" : "#6e7681"}">camera view${camOn ? "" : " (off)"}</text>
-    <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI path${loadOn ? "" : " (off)"}</text>
+    <text class="band" x="436" y="104" fill="${loadOn ? "#f85149" : "#6e7681"}">AI Path${loadOn ? "" : " (off)"}</text>
     <text class="band" x="746" y="104" fill="${depthOn ? "#a371f7" : "#6e7681"}">depth view${depthOn ? "" : " (off)"}</text>
     ${dist ? `
     <!-- STEPPED, not a rectangle. Process 1 straddles two rows: the sensor row (y=66..108,
@@ -585,7 +579,7 @@ function drawFlow(hostId, h, u) {
       `${pipe}.\n` +
       `Preparation is asynchronous, so pending unpack/demosaic or format-conversion work can ` +
       `finish inside this interval. It is therefore NOT kernel-only time.\n` +
-      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path only when its row is qualified.`;
+      `EXPERIMENTAL DIAGNOSTIC: use Critical Path only when its row is qualified.`;
   }
 
   // t1->tf ends at asynchronous enqueue and does not prove that preparation completed.
@@ -598,7 +592,7 @@ function drawFlow(hostId, h, u) {
              : `CSI/Bayer unpack, optical-black correction and demosaic are queued.\n`) +
       `tf is a hand-off stamp, not a CUDA completion event, so this does NOT mean the frame is ` +
       `ready on the GPU. Pending work can appear in Prep Enqueue → Result.\n` +
-      `EXPERIMENTAL DIAGNOSTIC: use Critical Host Path only when its row is qualified.`;
+      `EXPERIMENTAL DIAGNOSTIC: use Critical Path only when its row is qualified.`;
   }
 
   // AI timing covers accepted work inside the local role; the distributed entry point differs.
@@ -613,9 +607,9 @@ function drawFlow(hostId, h, u) {
           `pre-workload boundary as end-to-end branch latency.\n`
         : `In single-process mode the entry boundary is before the local AI workload.\n`) +
       `Deliberately SOFT real-time: it is frame-paced at 60 fps, so it should keep up, but a ` +
-      `miss degrades only its own output. Critical Host Path is the HARD real-time metric.\n` +
+      `miss degrades only its own output. Critical Path is the HARD real-time metric.\n` +
       `The 16.7 ms line is one frame period. Raise the input resolution until this row crosses ` +
-      `it while Critical Host Path holds — that contrast is the demo.`;
+      `it while Critical Path holds — that contrast is the demo.`;
   }
 
   // Source timestamp -> post-receiver observation. Qualification depends on the source contract.

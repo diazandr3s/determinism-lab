@@ -310,9 +310,9 @@ function registeredTable(hosts, run) {
       // reads -- the cell already says it in words, and a hover that repeats the visible text as
       // machine syntax is noise. The full config is one export away.
       `<td class="lbl qmeta cfgcol">${esc(
-        describeCfg(e.config || {}) + ` · GDM ${
-          e.graphics_expected === true ? "active" :
-          e.graphics_expected === false ? "inactive" : "unattested"
+        describeCfg(e.config || {}) + ` · Graphical Desktop ${
+          e.graphics_expected === true ? "ON" :
+          e.graphics_expected === false ? "OFF" : "unattested"
         }`
       )}</td>` +
       `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
@@ -686,9 +686,9 @@ function renderExperiments(hosts) {
         : r.res.graphics_enabled === false ? "INACTIVE" : "UNKNOWN";
       const gdmStatus = attestation.status || "legacy/unattested";
       const gdmTip =
-        `GDM expected: ${r.res.graphics_expected === true ? "active"
-          : r.res.graphics_expected === false ? "inactive" : "unknown"}\n` +
-        `GDM observed: ${gdmState.toLowerCase()}\n` +
+        `Graphical Desktop requested: ${r.res.graphics_expected === true ? "ON"
+          : r.res.graphics_expected === false ? "OFF" : "unknown"}\n` +
+        `GDM service observed: ${gdmState.toLowerCase()}\n` +
         `attestation: ${gdmStatus}\n` +
         `before: ${attestation.before_observed_at ?? "?"}\n` +
         `capture: ${attestation.capture_started_at ?? "?"} → ` +

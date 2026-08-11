@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Probe a GPU's green-context SM geometry: total SMs, and the smallest group the driver realizes.
+"""Discover driver-level Green Context candidates; this does not qualify an application split.
 
-The dashboard's SM slider needs three numbers per machine — total, step and minimum — and there is
-no way to guess them. The step is not a property you can derive from the SM count: the dGPU splits
-188 SMs into 4-SM groups while the GB10 realizes 16-SM groups, so [8,40] crashes there while
-[16,32] works. And an unrealizable split does not fail politely, it dies at graph activation, well
-after the point where you could report a useful error. So the slider is simply not offered for a
-machine whose geometry has not been probed.
+The dashboard exposes a finite list of pairs that completed application-level validation; it does
+not derive a slider from this output. A driver-reported candidate can still fail during Holoscan
+graph activation, as observed with [8,40] on GB10.
 
 This asks the driver directly, via cuDevSmResourceSplitByCount, rather than inferring anything:
 for each requested group count it reports how many groups the driver would actually create and how
-many SMs each would get. What comes back is the realizable grid.
+many SMs each would get. What comes back is a candidate set only. Qualify each explicit pair with
+the typed `labctl smoke --greenctx-total-sms ... --greenctx-critical-sms ...` workflow in the
+platform-profile skill before adding it to `validated_critical`.
 
 Run inside the container on the target machine:
 
@@ -94,8 +93,8 @@ def main():
         print(f"of those, splittable at least two ways: {two_way or 'NONE'}")
         if two_way:
             step = min(two_way)
-            print(f"  dashboard entry:  {{total: {total}, step: {step}, min: {step}}}")
-            print(f"  critical-branch choices: "
+            print(f"  driver candidate step (not a dashboard range): {step}")
+            print(f"  candidates requiring application validation: "
                   f"{[s for s in range(step, total - step + 1, step)]}")
         else:
             print("  -> a critical/antagonist SPLIT is not realizable on this GPU; "

@@ -98,6 +98,7 @@ def validate_smoke_evidence(
     expected_engine_sha256: str | None = None,
     expected_run_id: str | None = None,
     ai_b64: str | None = None,
+    expected_greenctx_split: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     if (isinstance(host_id, bool) or not isinstance(host_id, int) or not 1 <= host_id <= 255
             or isinstance(expected_frames, bool) or not isinstance(expected_frames, int)
@@ -129,6 +130,7 @@ def validate_smoke_evidence(
 
     application = "critical-path-distributed" if distributed else "critical-path"
     topology = "distributed" if distributed else "single"
+    expected_knobs = (1 if load else 0) | (8 if expected_greenctx_split else 0)
     exact = {
         "schema_version": 1,
         "wire_version": wire.VERSION,
@@ -159,11 +161,11 @@ def validate_smoke_evidence(
         "dynamic_input_dims": True,
         "scheduler": "busypoll",
         "workers": 3,
-        "knobs": 1 if load else 0,
-        "knobs_requested": "",
-        "knobs_effective": 1 if load else 0,
-        "critical_sms": 0,
-        "load_sms": 0,
+        "knobs": expected_knobs,
+        "knobs_requested": "k3" if expected_greenctx_split else "",
+        "knobs_effective": expected_knobs,
+        "critical_sms": expected_greenctx_split[0] if expected_greenctx_split else 0,
+        "load_sms": expected_greenctx_split[1] if expected_greenctx_split else 0,
         "cuda_mps_requested": False,
         "cuda_mps_active": False,
         "pattern_enabled": False,

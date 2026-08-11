@@ -182,6 +182,10 @@ def build_parser() -> argparse.ArgumentParser:
     smoke.add_argument("--single-binary-sha256", help="just-built single-process executable digest")
     smoke.add_argument("--distributed-binary-sha256",
                        help="just-built distributed executable digest")
+    smoke.add_argument("--greenctx-total-sms", type=int,
+                       help="owner-reviewed total SMs for application-level K3 validation")
+    smoke.add_argument("--greenctx-critical-sms", type=int,
+                       help="critical-side SMs for application-level K3 validation")
     _add_unmarked_takeover(smoke)
     _add_apply(smoke)
 
@@ -271,7 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="fixed sample count (100..50000)")
     register.add_argument(
         "--graphics-state", choices=("enabled", "disabled"),
-        help="bind the experiment to the current verified GDM state",
+        help="compatibility alias; must match config.graphical_desktop",
     )
     _add_apply(register)
     run = benchmark_sub.add_parser("run")
@@ -296,7 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="status poll interval in seconds (0.1..60; default: 2)",
     )
     graphics = benchmark_sub.add_parser(
-        "graphics", help="enable or disable the measured host desktop between benchmark queues"
+        "graphics", help="explicit GDM recovery/maintenance outside a run"
     )
     graphics.add_argument("host")
     graphics_state = graphics.add_mutually_exclusive_group(required=True)
@@ -825,6 +829,8 @@ def main(argv: list[str] | None = None) -> int:
                                             or default_binaries.get("distributed")),
                         },
                         clock_attestation=(readiness.get("clock_lock_attestation") or {}),
+                        greenctx_total_sms=args.greenctx_total_sms,
+                        greenctx_critical_sms=args.greenctx_critical_sms,
                     )
                 if host is not None and args.apply:
                     updated = _record_lifecycle_readiness(
@@ -981,9 +987,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.benchmark_action == "register":
                 host = registry.resolve(args.host)
                 config = _validate_benchmark_config(repo, _load_config(args), host)
-                graphics_expected = (
-                    None if args.graphics_state is None else args.graphics_state == "enabled"
-                )
+                requested_desktop = bool(config.get("graphical_desktop", True))
+                graphics_expected = (requested_desktop if args.graphics_state is None
+                                     else args.graphics_state == "enabled")
+                if graphics_expected != requested_desktop:
+                    raise ValidationError(
+                        "--graphics-state must match config.graphical_desktop")
                 if not args.apply:
                     result = {"status": "dry_run", "host_id": host["host_id"],
                               "config": config, "label": args.label,

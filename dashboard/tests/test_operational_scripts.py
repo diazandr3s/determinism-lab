@@ -351,6 +351,9 @@ exit 91
             stop_app() {{
               printf 'application-units\nlab-owned-mps\n' > "$CLEANUP_MARKER"
             }}
+            restore_graphical_desktop() {{
+              printf 'graphical-desktop-on\n' >> "$CLEANUP_MARKER"
+            }}
             trap cleanup_failed_launch ERR EXIT
             exit 23
         ''')
@@ -361,9 +364,22 @@ exit 91
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertEqual(
             marker.read_text(encoding="utf-8"),
-            "application-units\nlab-owned-mps\n",
+            "application-units\nlab-owned-mps\ngraphical-desktop-on\n",
         )
         self.assertEqual(result.stderr.count("launch failed; removing"), 1)
+
+    def test_run_launcher_stages_and_restores_graphical_desktop(self):
+        launcher = (ROOT / "scripts/run_app.sh").read_text(encoding="utf-8")
+        self.assertIn('GRAPHICAL_DESKTOP="${GRAPHICAL_DESKTOP:-1}"', launcher)
+        self.assertIn("--property=ExecStopPost=/usr/bin/systemctl\\ start\\ gdm", launcher)
+        self.assertIn('set_graphical_desktop "$GRAPHICAL_DESKTOP"', launcher)
+        stop_case = launcher[launcher.index("  stop)"):launcher.index("  start|restart)")]
+        self.assertIn("restore_graphical_desktop", stop_case)
+        cleanup = launcher[
+            launcher.index("cleanup_failed_launch() {"):
+            launcher.index("acquire_lifecycle_lock() {")
+        ]
+        self.assertIn("restore_graphical_desktop", cleanup)
 
 
 if __name__ == "__main__":

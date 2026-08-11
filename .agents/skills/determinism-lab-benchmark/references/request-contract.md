@@ -3,9 +3,10 @@
 A benchmark request is the JSON object replayed as the dashboard's application start request. It
 describes what the target should run. It does **not** contain the host, label, repeat count, sample
 count, or an API `action`; those are registration arguments supplied by `labctl`.
-GDM desktop state is also registration metadata, supplied with
-`--graphics-state enabled|disabled`; it is verified around capture and is never forwarded as an
-application option.
+Graphical Desktop is a staged run field: `graphical_desktop: true|false`. The launcher applies it
+before each run and restores GDM ON after stop, failure, or benchmark completion. The legacy
+`--graphics-state` registration option remains only as a compatibility assertion and must match
+the JSON field.
 
 Use real JSON types: booleans such as `false`, integer numbers without quotes, and strings for enum
 values. Unknown fields are rejected locally/server-side; they are not an extension mechanism and
@@ -42,7 +43,8 @@ with a host's saved ingest defaults while leaving AI and platform-specific sched
   "show_camera": false,
   "show_depth": false,
   "knobs": "",
-  "mps": false
+  "mps": false,
+  "graphical_desktop": true
 }
 ```
 
@@ -50,22 +52,16 @@ with a host's saved ingest defaults while leaving AI and platform-specific sched
 identical even if a host has a different saved synthetic height. Keep `sim_width` and `sim_height`
 too so the requested configuration remains readable in exported tables.
 
-Save the object as `request.json`. First retain the initial desktop state, then preview/apply the
-intended state to create a fresh host-scoped observation and confirm `graphics.fresh: true` plus
-the expected `graphics.enabled` value. This example uses graphics disabled; use `--enable` and
-`--graphics-state enabled` together when graphics is the intended axis. Preview and apply
-registration with that explicit state:
+Save the object as `request.json`. Set `graphical_desktop` to `false` for a paired desktop-OFF
+point; do not mutate GDM first. Preview and apply registration with the staged state:
 
 Here and in other platform-neutral docs, use Python 3.11–3.14. On Windows select `py -3.14`,
 `py -3.13`, `py -3.12`, or `py -3.11` explicitly rather than `py -3`; on macOS/Linux use a
 `python3` whose version is `>=3.11,<3.15`.
 
 ```text
-<python> -m labctl benchmark graphics <host> --disable
-<python> -m labctl benchmark graphics <host> --disable --apply
-<python> -m labctl --json benchmark status --host <host>
-<python> -m labctl benchmark register <host> --config-file "request.json" --label baseline --repeats 3 --samples 2000 --graphics-state disabled
-<python> -m labctl benchmark register <host> --config-file "request.json" --label baseline --repeats 3 --samples 2000 --graphics-state disabled --apply
+<python> -m labctl benchmark register <host> --config-file "request.json" --label baseline --repeats 3 --samples 2000
+<python> -m labctl benchmark register <host> --config-file "request.json" --label baseline --repeats 3 --samples 2000 --apply
 ```
 
 Registration accepts only 1–20 repeats and 100–50,000 samples; values outside those bounds are
@@ -98,9 +94,10 @@ the CoE critical host path is experimental for cross-transport comparison. A run
 | `ai_size` | integer | AI input size from 294 through 1,400, divisible by 14; default is 714. Meaningful when AI is enabled. |
 | `show_camera` | boolean | Enables the camera viewer; default is `false`. Viewer activation is not durable evidence, so such a row is invalid until a native ready signal exists. |
 | `show_depth` | boolean | Enables the depth viewer and therefore also enables AI; default is `false`. |
-| `knobs` | string | Empty string or a unique comma-list of `k1`, `k2`, and `k3`. `k1` needs a verified PREEMPT_RT kernel; `k3` needs a qualified, probe-validated Green Context split. |
-| `critical_sms` | integer | Requested critical-side Green Context SM count, 1–10,000. Omit it to use the reviewed platform default. With `k3`, an in-range custom split must also be probe-realizable or launch fails. |
+| `knobs` | string | Empty string or a unique comma-list of `k1`, `k2`, and `k3`. `k1` needs a verified PREEMPT_RT kernel; `k3` needs an application-validated Green Context split from the reviewed platform profile. |
+| `critical_sms` | integer | Requested critical-side Green Context SM count, 1–10,000. Omit it to use the reviewed platform default. With `k3`, the value must be one of the platform profile's exact application-validated choices; no range or reverse pair is inferred. |
 | `mps` | boolean | Requests the repository-owned CUDA MPS lifecycle; default is `false`. It is restart-gated and must be supported by the target. |
+| `graphical_desktop` | boolean | Requested GDM state during this run. Defaults to `true`; `false` is temporary and is restored to ON after every terminal path. Viewers require `true`. |
 
 The browser also stores display aliases such as `rtos`, `pin`, `greenctx`, `cam`, and `depth` in
 its queue rows. They are not launcher controls and, when present, validation requires them to agree
@@ -173,9 +170,8 @@ recorded HSB or V4L2 source, `kernel: "roi"`, and explicitly set `load`, `show_c
 `show_depth`, and `mps` to `false` and `knobs` to the empty string. Register each for at least three
 repeats and 2,000 samples, run them, then pass the two resulting experiment IDs explicitly:
 
-Immediately before registering each baseline, create and verify a fresh graphics observation as in
-the canonical sequence above. Both registrations must include the matching
-`--graphics-state enabled|disabled`; do not rely on an old row or an omitted expectation.
+Set the same explicit `graphical_desktop` value in both baseline requests. The driver applies it
+per run; each result still requires fresh matching pre/post-capture GDM observations.
 
 ```text
 <python> -m labctl benchmark validate-source <host> --source <hsb|v4l2> --experiment-id <single-id> --experiment-id <distributed-id>

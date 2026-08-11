@@ -102,16 +102,17 @@ def registry_file_lock(timeout=10.0, retry=0.05):
 class GreenContext:
     """K3's realizable SM geometry for this GPU.
 
-    `step` and `min` describe what the DRIVER will actually hand out, which is not always a
-    uniform grid and is not always what `cuDevSmResourceSplitByCount` claims -- a split the driver
-    calls realizable can still die at graph activation. These values are what has been LAUNCHED,
-    established empirically by running the app at every candidate split (scripts/probe_greenctx.py
-    reports the driver's view; this is the subset that ran).
+    `validated_critical` is the finite set of critical-side allocations that completed an
+    application-level validation run.  Driver discovery alone is not enough: a split the CUDA
+    API calls realizable can still die while Holoscan activates the graph.  `step` and `min` are
+    retained as descriptive compatibility fields, but no control or validator may derive choices
+    from them.
     """
     total: int              # SMs on the device
     step: int               # granularity the driver realizes
     min: int                # smallest partition that works
-    default_critical: int   # where the slider starts, absent a kernel-specific floor
+    default_critical: int   # selected by default, absent a kernel-specific reviewed choice
+    validated_critical: tuple = ()  # exact application-validated critical-side SM counts
     note: str = ""
 
 
@@ -228,7 +229,8 @@ FAMILIES = {
         engine_arch="dgpu",
         greenctx=GreenContext(
             total=188, step=4, min=4, default_critical=16,
-            note="RTX PRO 6000 dGPU. 16/47/94/141 all validated in use.",
+            validated_critical=(16, 47, 94, 141),
+            note="RTX PRO 6000 dGPU. These four choices completed application validation.",
         ),
         # Reviewed T7000 sweep (188 SMs, 2000 samples/point): N-Body needs ~47 SMs and gains
         # nothing measurable above it, while 16 costs 2x even at 16k bodies and ~6x from 64k up.
@@ -249,6 +251,7 @@ FAMILIES = {
         engine_arch="igpu",
         greenctx=GreenContext(
             total=20, step=2, min=2, default_critical=4,
+            validated_critical=tuple(range(2, 20, 2)),
             note="Thor iGPU. All nine even splits 2..18 launched and ran at 60 fps.",
         ),
         # An eighth of the T7000's body count and well under half its AI resolution: the Thor iGPU
@@ -262,10 +265,11 @@ FAMILIES = {
         engine_arch="gb10",
         greenctx=GreenContext(
             total=48, step=16, min=16, default_critical=16,
+            validated_critical=(4, 12, 16, 24),
             note=("GB10's realizable set is NOT a uniform grid: 4, 12, 16 and 24 work but 8 FAILS "
                   "(the derived min_sm_count of 8 needs six groups and the driver offers four). "
-                  "`step` cannot express that, so it stays at the coarse value whose points are "
-                  "all known good rather than offering 8 and crashing."),
+                  "Driver granularity cannot express that set; only these exact passing choices "
+                  "are exposed."),
         ),
         bodies=16384, ai_size=294,
         # No device tree on this one, so DMI is what identifies it. P4242 is its board.
@@ -501,6 +505,7 @@ class PlatformProfile:
             "device_family": self.device_family,
             "family_slug": self.family_slug,
             "known_family": self.known_family,
+            "has_display": self.has_display,
             "setup_complete": self.setup_complete,
             "readiness": dict(self.readiness),
             "reported_product": self.reported_product,
@@ -1335,8 +1340,12 @@ def greenctx_split(host_id: int, critical: Optional[int] = None):
     if not p or not p.greenctx:
         return None
     g = p.greenctx
+    choices = tuple(int(value) for value in g.validated_critical)
+    if not choices:
+        return None
     crit = critical if critical is not None else g.default_critical
-    crit = max(g.min, min(crit, g.total - g.min))
+    if crit not in choices:
+        return None
     return (crit, g.total - crit)
 
 
@@ -1346,15 +1355,7 @@ def greenctx_realizable(host_id: int, critical: int) -> bool:
     if not profile or not profile.greenctx:
         return False
     g = profile.greenctx
-    if critical <= 0 or critical >= g.total:
-        return False
-    # GB10 is explicitly non-uniform; offering 8 is the known graph-activation failure.
-    if g.total == 48:
-        return critical in (4, 12, 16, 24)
-    # The T7000 driver exposes the quarter points in addition to its regular four-SM grid.
-    if g.total == 188 and critical in (47, 94, 141):
-        return True
-    return critical >= g.min and (g.total - critical) >= g.min and critical % g.step == 0
+    return critical in tuple(int(value) for value in g.validated_critical)
 
 
 class _ProfileView(dict):

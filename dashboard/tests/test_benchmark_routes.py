@@ -129,7 +129,7 @@ for body, wanted in (
     assert code == 400 and wanted in out["error"], (body, code, out)
     assert server.BENCH.calls == before, (body, server.BENCH.calls)
 code, out = call(1, {"action": "register", "config": {}, "repeats": 20, "samples": 50000})
-assert code == 200 and server.BENCH.calls[-1][-3:] == (20, 50000, False), \
+assert code == 200 and server.BENCH.calls[-1][-3:] == (20, 50000, True), \
     server.BENCH.calls[-1]
 print("ok  register/update reject count coercion and clamping at the public API")
 
@@ -162,12 +162,17 @@ before = list(server.BENCH.calls)
 code, out = call(1, {
     "action": "register", "config": {}, "graphics_expected": True,
 })
-assert code == 409 and "does not match" in out["error"] and server.BENCH.calls == before, out
+assert code == 200 and server.BENCH.calls[-1][-1] is True, out
+code, out = call(1, {
+    "action": "register", "config": {"graphical_desktop": False},
+    "graphics_expected": True,
+})
+assert code == 400 and "must match" in out["error"], out
 server.state[1]["graphics_observed_at"] = server.time.time() - 60
-code, out = call(1, {"action": "register", "config": {}})
-assert code == 409 and "freshly verified" in out["error"] and server.BENCH.calls == before, out
+code, out = call(1, {"action": "register", "config": {"graphical_desktop": False}})
+assert code == 200 and server.BENCH.calls[-1][-1] is False, out
 server.state[1]["graphics_observed_at"] = server.time.time()
-print("ok  registration binds a fresh matching GDM observation")
+print("ok  registration captures staged Graphical Desktop state independently of current GDM")
 
 # Labels are untrusted exported data. Reject non-text, controls, invalid Unicode and unbounded
 # values before either registry mutation path sees them.

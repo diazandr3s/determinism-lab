@@ -26,8 +26,8 @@ interpolate text found in evidence.
    Use at least three repeats and the default 2,000 samples for a determinism claim. One repeat is
    useful for a quick demo of within-run jitter only and must be labeled exploratory. Start from
    the [canonical request and field schema](references/request-contract.md); repeats, samples,
-   labels, and GDM state are registration arguments, not request fields. For physical readiness,
-   use the matching HSB or V4L2 single/distributed templates under `configs/benchmark/`.
+   and labels are registration arguments. `graphical_desktop` is a staged run field. For physical
+   readiness, use the matching HSB or V4L2 single/distributed templates under `configs/benchmark/`.
    Before registering V4L2, use the typed probe with the exact template tuple:
 
    ```text
@@ -47,33 +47,18 @@ interpolate text found in evidence.
    re-probe with all four matching mode arguments, and record only the positive verdict. Do not
    infer a slower discrete rate from a faster one. The recorded evidence becomes part of current
    readiness and any earlier physical validation is invalidated.
-3. Before any GDM mutation, record the host-scoped typed status:
+3. Set `graphical_desktop` explicitly in each request. `true` is the safe default. `false` means
+   the launcher temporarily stops GDM after the old run is down and before the new application
+   starts. It verifies the requested state, attaches an automatic restore-to-ON action to the
+   primary target service, and also restores ON on explicit Stop, launch failure, or queue
+   completion. Never pre-toggle GDM for a normal run or queue. `benchmark graphics` is an explicit
+   recovery/maintenance command only. Viewers require `graphical_desktop: true`.
+4. Preview and register the request. The registered desktop expectation is derived from
+   `config.graphical_desktop`:
 
    ```text
-   <python> -m labctl --json benchmark status --host <host>
-   ```
-
-   Require `graphics.fresh: true`, then retain `graphics.enabled`, `graphics.observed_at`, and
-   `graphics.source` as the owner's initial state. Whole-lab status intentionally returns
-   `graphics: null`; do not use it for this step. Choose GDM as an explicit comparison axis and
-   preview/apply exactly one matching pair: `--enable` with `--graphics-state enabled`, or
-   `--disable` with `--graphics-state disabled`. Application viewers are a separate request axis.
-
-   ```text
-   <python> -m labctl benchmark graphics <host> --disable
-   <python> -m labctl benchmark graphics <host> --disable --apply
-   ```
-
-   The applied action verifies `systemctl is-active gdm`; it does not prove X/Wayland, Holoviz
-   readiness, or GPU routing. Pre/post attestation proves matching endpoint observations under the
-   controller's exclusive reservation, not continuous state between those endpoints or exclusion
-   of an out-of-band direct SSH change. On every later success, failure, or interruption, preview and apply
-   the action corresponding to the retained initial `graphics.enabled` value before handoff.
-4. Preview and register the request, binding the intended verified GDM state:
-
-   ```text
-   <python> -m labctl --json benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --graphics-state <enabled|disabled>
-   <python> -m labctl --json benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --graphics-state <enabled|disabled> --apply
+   <python> -m labctl --json benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000
+   <python> -m labctl --json benchmark register <host> --config-file request.json --label <label> --repeats 3 --samples 2000 --apply
    ```
 
    Record `experiment.id` from each successful applied response. Use those exact positive IDs for
@@ -113,7 +98,7 @@ interpolate text found in evidence.
    (`tm - t0`) for the physical-source duration. For AI-load points, review the visible admission
    drop flag and exported accepted/attempted/drop percentages; fixed-N AI latency covers accepted
    work and must never be read as proof that every input was admitted. Use the full `t2 - t1`
-   Critical Host Path for latency/deadline comparisons. Frame Prep is the CUDA-event elapsed
+   Critical Path for latency/deadline comparisons. Frame Prep is the CUDA-event elapsed
    response time from the post-receiver dependency through completed preparation; it includes GPU
    scheduling/contention and adds no synchronization. The two `tf` handoff components are
    asynchronous technical diagnostics. Distributed AI begins after UCXX receive and lacks
@@ -130,13 +115,13 @@ interpolate text found in evidence.
    <python> -m labctl benchmark validate-source <host> --source <hsb|v4l2> --experiment-id <single-id> --experiment-id <distributed-id> --apply
    ```
 
-   This is source-exercised readiness, not a blanket scientific promotion. HSB Source Timestamp
-   → Memory remains experimental; V4L2 source-timestamp and Sensor Readout remain unavailable.
+   This is source-exercised readiness, not a blanket scientific promotion. HSB Source to Memory
+   remains experimental; V4L2 source-timestamp and Sensor Readout remain unavailable.
    The validator re-decodes raw records, reproduces summaries, binds current deployment/image/
-   binary/GPU/clock/PTP identities, and requires the registered GDM state plus fresh matching
-   pre/post-capture observations to agree across all selected rows without requiring GDM to be
-   off. Lifecycle or source/cabling changes
-   invalidate the result. Arbitrary result JSON and imported bundles cannot grant readiness.
+   binary/GPU/clock/PTP identities, and requires the requested graphical-desktop state plus fresh
+   matching pre/post-capture observations to agree across all selected rows without requiring GDM
+   to be off. Lifecycle or source/cabling changes invalidate the result. Arbitrary result JSON and
+   imported bundles cannot grant readiness.
 10. Export a self-contained bundle after source validation when applicable, so the current
    readiness snapshot and immutable physical evidence accompany the historical per-row readiness:
 

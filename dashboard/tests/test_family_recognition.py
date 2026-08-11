@@ -80,6 +80,19 @@ for slug, fam in pp.FAMILIES.items():
               f"it will mislabel every other machine carrying that card")
 print("ok  no family claims a GPU that ships in more than one platform")
 
+# Green Context is a finite application-validated set, never a range inferred from geometry.
+expected_splits = {
+    "igx-thor-t7000": (16, 47, 94, 141),
+    "igx-thor-t5000": tuple(range(2, 20, 2)),
+    "dgx-spark": (4, 12, 16, 24),
+}
+for slug, expected in expected_splits.items():
+    check(pp.FAMILIES[slug].greenctx.validated_critical == expected,
+          f"{slug}: exact validated Green Context choices drifted")
+check(32 not in pp.FAMILIES["dgx-spark"].greenctx.validated_critical,
+      "Spark must not infer the unvalidated reversed 32/16 split")
+print("ok  known platforms expose only exact application-validated Green Context pairs")
+
 # --- an unrecognised host is USABLE, not broken ---------------------------------------------------
 # The point of returning None: the machine still onboards. It just gets no green context, no
 # real-time claim, and its own reported name rather than a borrowed one.

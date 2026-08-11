@@ -1527,9 +1527,23 @@ class WorkflowTests(unittest.TestCase):
         smoke = workflow.smoke(
             "device", host_id=1, device_uuid=str(uuid.uuid4()), apply=False
         )
+        green = workflow.smoke(
+            "device", host_id=1, device_uuid=str(uuid.uuid4()), apply=False,
+            load=True, greenctx_total_sms=48, greenctx_critical_sms=16,
+        )
         self.assertEqual(apps["status"], "dry_run")
         self.assertEqual(smoke["topologies"], ["single_process", "distributed"])
+        self.assertEqual(green["greenctx_split"], [16, 32])
         self.assertEqual(fake.calls, [])
+
+    def test_green_context_smoke_requires_one_complete_explicit_pair(self):
+        workflow = self.workflow(FakeSSH())
+        common = {"target": "device", "host_id": 1,
+                  "device_uuid": str(uuid.uuid4()), "apply": False}
+        with self.assertRaisesRegex(ValidationError, "requires both"):
+            workflow.smoke(**common, greenctx_total_sms=48)
+        with self.assertRaisesRegex(ValidationError, "critical < total"):
+            workflow.smoke(**common, greenctx_total_sms=48, greenctx_critical_sms=48)
 
     def test_clock_configuration_binds_selected_profile_on_mixed_gpu_host(self):
         class ClockSSH(FakeSSH):
@@ -3646,14 +3660,27 @@ class CliTests(unittest.TestCase):
             ):
                 self.assertEqual(main([*common, "--apply"]), 0)
             register.assert_called_once_with(
-                int(host["host_id"]), {"source": "sim"}, "boundary", 20, 50000, None)
+                int(host["host_id"]), {"source": "sim"}, "boundary", 20, 50000, True
+            )
 
+            disabled_common = list(common)
+            disabled_common[disabled_common.index("--config") + 1] = (
+                '{"source":"sim","graphical_desktop":false}'
+            )
             with mock.patch.object(
                     DashboardClient, "benchmark_register", return_value={"ok": True}
             ) as register, contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main([*common, "--graphics-state", "disabled", "--apply"]), 0)
+                self.assertEqual(
+                    main([*disabled_common, "--graphics-state", "disabled", "--apply"]), 0
+                )
             register.assert_called_once_with(
-                int(host["host_id"]), {"source": "sim"}, "boundary", 20, 50000, False)
+                int(host["host_id"]),
+                {"source": "sim", "graphical_desktop": False},
+                "boundary",
+                20,
+                50000,
+                False,
+            )
 
     def test_benchmark_config_schema_matches_in_preview_and_apply(self):
         with tempfile.TemporaryDirectory() as raw:

@@ -113,6 +113,18 @@ def go(hid, body):
         return {"_ERROR": outcome.get("error")}
     return dict(kv.split("=", 1) for kv in sent[-1].split() if "=" in kv)
 
+
+# Graphical Desktop is staged into the target launcher; it is never an immediate browser-only
+# mutation. The default is the safe ON state, and viewers cannot be requested while it is OFF.
+e = go(3, {})
+check(e.get("GRAPHICAL_DESKTOP") == "1", "default launch must request Graphical Desktop ON")
+e = go(3, {"graphical_desktop": False})
+check(e.get("GRAPHICAL_DESKTOP") == "0", "staged desktop OFF must reach run_app")
+e = go(3, {"graphical_desktop": False, "show_camera": True})
+check("_ERROR" in e and "require Graphical Desktop ON" in e["_ERROR"],
+      "viewer plus desktop OFF must fail before launch")
+print("ok  Graphical Desktop is a staged, validated launcher field")
+
 # --- HSB transport: never exposed before, and `auto` must stay the default ----------------------
 e = go(1, {"transport": "sockets"})
 check(e.get("TRANSPORT") == "sockets", f"staged transport not passed: {e.get('TRANSPORT')}")

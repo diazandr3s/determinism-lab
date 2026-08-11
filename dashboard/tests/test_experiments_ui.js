@@ -526,6 +526,20 @@ assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
        /sms-input-90[\s\S]*>Set<\/button>[\s\S]*type="range"/.test(sparkSplits) &&
        /Critical SMs:/.test(sparkSplits) && /Rest:/.test(sparkSplits),
        "Green Context must render its exploration slider and exact input: " + sparkSplits);
+
+// Reproduce the browser failure that motivated this test: Green Context has already made the
+// panel dirty, so changing the exact value does not change the dirty boolean. Set must still
+// invalidate the controls cache and repaint the exact label, approximate slider, and remainder.
+mkEl("sms-input-90").value = 7;
+ctx.applyExactSms(90);
+const exactSeven = els["controls-90"].innerHTML;
+assert(/Critical SMs: <b id="sms-lbl-90">7<\/b>/.test(exactSeven) &&
+       /sms-input-90"[^>]*value="7"/.test(exactSeven) &&
+       /sms-slider-90"[^>]*value="8"/.test(exactSeven) &&
+       /sms-rest-90">41<\/b>/.test(exactSeven),
+       "Set must visibly synchronize exact value, nearest slider position, and rest: " +
+       exactSeven.slice(-1500));
+
 for (let critical = 4; critical <= 44; critical += 4) {
   vm.runInContext(`setSms(90, ${critical}, true)`, ctx);
   assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === critical,

@@ -243,7 +243,9 @@ function refresh(hostId) {
   const gfxOff = d.graphical_desktop === false;
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
-  // the slider. setBodies() updates the label live and refreshes only on release.
+  // the slider. setBodies() updates the label live and refreshes only on release. critical_sms
+  // IS included: its exact input applies through Set and must rebuild the label and coarse slider
+  // even when the panel was already dirty before Set was pressed.
   // The Source row's inputs are in here too, so a probe result or a re-cabling repaints them.
   // They are REGISTRY values rather than staged config, so they change from outside this tick --
   // without them the row would keep showing the old bridge until something else happened to move.
@@ -259,7 +261,7 @@ function refresh(hostId) {
     record_count: (h.effective_config || {}).record_count,
   }) : "";
   const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
-               + `|${d.kernel}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gdmState}`
+               + `|${d.kernel}|${d.critical_sms}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gdmState}`
                + `|${d.graphical_desktop}|${hasDisplay}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
                + `|${JSON.stringify(cabling.video || null)}`
@@ -505,7 +507,8 @@ function refresh(hostId) {
                 `onkeydown="if (event.key === 'Enter') applyExactSms(${hostId})">` +
                 `<button class="sms-set" type="button" ` +
                 `onclick="applyExactSms(${hostId})">Set</button>` +
-                `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
+                `<input id="sms-slider-${hostId}" type="range" ` +
+                `min="${geom.min}" max="${geom.total - geom.step}" ` +
                 `step="${geom.step}" value="${slider}" ` +
                 `oninput="setSms(${hostId}, this.value, false)" ` +
                 `onchange="setSms(${hostId}, this.value, true)">` +

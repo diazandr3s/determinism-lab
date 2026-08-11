@@ -468,10 +468,20 @@ function boundExactSms(hostId, input) {
 function applyExactSms(hostId) {
   const input = document.getElementById(`sms-input-${hostId}`);
   if (!input) return;
+  const geom = geomOf(hostId);
   const n = clampExactSms(hostId, input.value);
   input.value = n;
   ui[hostId].smsTouched = true;
   ui[hostId].desired.critical_sms = n;
+  // Keep every visible representation synchronized immediately. refresh() then rebuilds the
+  // controls from desired state, but these assignments make the Set action atomic even if a
+  // future render-cache change decides that no rebuild is needed.
+  const label = document.getElementById(`sms-lbl-${hostId}`);
+  const rest = document.getElementById(`sms-rest-${hostId}`);
+  const slider = document.getElementById(`sms-slider-${hostId}`);
+  if (label) label.textContent = n;
+  if (rest && geom) rest.textContent = geom.total - n;
+  if (slider) slider.value = clampSms(hostId, n);
   refresh(hostId);
 }
 

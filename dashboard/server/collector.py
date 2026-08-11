@@ -457,6 +457,7 @@ state = defaultdict(
         "starting_requested_at": 0.0,  # wall time a start/restart was requested
         "last_launch_command": None,  # exact most recent application start/restart command
         "last_launch_log_token": None,  # controller-generated immutable per-launch log identity
+        "dashboard_launch_active": False,  # accepted dashboard start not yet successfully stopped
         "last_launch_error": None,    # immediate launcher failure, if any
         "last_launch_error_at": None,
         "graphics": None,   # is the desktop (gdm) running on this host? None = unknown yet

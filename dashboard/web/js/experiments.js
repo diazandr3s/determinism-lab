@@ -498,14 +498,17 @@ function refresh(hostId) {
                 `The device runtime decides whether the requested split can activate. If it ` +
                 `cannot, the run is marked failed; open Logs for the device error.">` +
                 `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
+                `<input class="sms-exact" id="sms-input-${hostId}" type="number" ` +
+                `min="1" max="${geom.total - 1}" step="1" value="${cur}" ` +
+                `aria-label="Exact critical SM count" ` +
+                `oninput="boundExactSms(${hostId}, this)" ` +
+                `onkeydown="if (event.key === 'Enter') applyExactSms(${hostId})">` +
+                `<button class="sms-set" type="button" ` +
+                `onclick="applyExactSms(${hostId})">Set</button>` +
                 `<input type="range" min="${geom.min}" max="${geom.total - geom.step}" ` +
                 `step="${geom.step}" value="${slider}" ` +
                 `oninput="setSms(${hostId}, this.value, false)" ` +
                 `onchange="setSms(${hostId}, this.value, true)">` +
-                `<input class="sms-exact" id="sms-input-${hostId}" type="number" ` +
-                `min="1" max="${geom.total - 1}" step="1" value="${cur}" ` +
-                `aria-label="Exact critical SM count" ` +
-                `onchange="setExactSms(${hostId}, this.value)">` +
                 `Rest: <b id="sms-rest-${hostId}">${geom.total - cur}</b></span>`;
             })()
           : "")) +

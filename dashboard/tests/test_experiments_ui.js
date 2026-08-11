@@ -9,6 +9,7 @@ const html = fs.readFileSync(
   process.argv[2] || path.join(__dirname, "..", "web", "index.html"), "utf8");
 const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "catalog",
                                                      "catalog.json"), "utf8"));
+const css = fs.readFileSync(path.join(WEB, "css", "dashboard.css"), "utf8");
 // The page's scripts, IN TAG ORDER. index.html no longer inlines them, and the order is load-
 // bearing: the files were split by line range out of one script, so top-level execution order is
 // what it always was. Concatenating them here reproduces exactly what the browser runs.
@@ -107,6 +108,10 @@ assert((h0.match(/class="na">n\/a/g) || []).length >= 12,
 assert(/>1\/3</.test(h0) && />2\/3</.test(h0) && />3\/3</.test(h0),
        "one row per outstanding repeat: " + h0.slice(-600));
 assert(/data-exp="1:5"/.test(h0), "result rows carry the link key for the hover highlight");
+assert(/Clear All<\/button>/.test(h0), "registered experiments need one whole-table clear action");
+assert(/Download bundle ZIP<\/button>/.test(h0) &&
+       /class="rtab" disabled[\s\S]*exportResults\('bundle'\)/.test(h0),
+       "bundle download must be named clearly and disabled before any result exists");
 console.log("ok  the results table is drawn from registration, not from the first measurement");
 
 // --- 2. registered but not yet run --------------------------------------------------------------
@@ -126,6 +131,10 @@ assert((h.match(/<input class="txt regedit"/g) || []).length === 2,
 assert(/nbody 32k · K1,K2/.test(h) || /nbody 32k/.test(h), "the configuration is summarised");
 assert(/>Start All</.test(h) && />Start Selected</.test(h),
        "both Start buttons belong to the registered section");
+assert(/queueclear"[^>]*onclick="clearAllExperiments\(\)"/.test(h),
+       "Clear All must sit in the registered header and clear the complete queue");
+assert(/\.selall[^}]*width:\s*76px/s.test(css),
+       "Select All and Unselect All need one fixed button width");
 // Start All comes FIRST: it is the common case, and the selected variant is the
 // qualified one you reach for after ticking something.
 assert(h.indexOf(">Start All<") < h.indexOf(">Start Selected<"),
@@ -514,6 +523,7 @@ assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
        /max="44"/.test(sparkSplits) && /step="4"/.test(sparkSplits) &&
        /type="number"/.test(sparkSplits) && /min="1"/.test(sparkSplits) &&
        /max="47"/.test(sparkSplits) && /step="1"/.test(sparkSplits) &&
+       /sms-input-90[\s\S]*>Set<\/button>[\s\S]*type="range"/.test(sparkSplits) &&
        /Critical SMs:/.test(sparkSplits) && /Rest:/.test(sparkSplits),
        "Green Context must render its exploration slider and exact input: " + sparkSplits);
 for (let critical = 4; critical <= 44; critical += 4) {
@@ -522,11 +532,21 @@ for (let critical = 4; critical <= 44; critical += 4) {
          `the Spark slider must preserve ${critical}/${48 - critical} for runtime validation`);
 }
 for (const critical of [1, 7, 47]) {
-  vm.runInContext(`setExactSms(90, ${critical})`, ctx);
+  const before = vm.runInContext(`ui[90].desired.critical_sms`, ctx);
+  const input = els["sms-input-90"];
+  input.value = critical;
+  ctx.boundExactSms(90, input);
+  assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === before,
+         "typing an exact value must not apply it before Set is pressed");
+  ctx.applyExactSms(90);
   assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === critical,
          `the exact Spark input must preserve ${critical}/${48 - critical}`);
 }
-console.log("ok  Green Context exposes a 4-SM slider plus exact whole-SM requests");
+els["sms-input-90"].value = 999;
+ctx.boundExactSms(90, els["sms-input-90"]);
+assert(+els["sms-input-90"].value === 47,
+       "the exact input must visibly clamp to total-minus-one while typing");
+console.log("ok  Green Context exact input is bounded and applies only through Set");
 
 vm.runInContext(`ui[90].pendingStart = true; ui[90].pendingSince = 1;
   last[90].last_launch_error = "green context activation failed";
@@ -1161,6 +1181,8 @@ assert(/Device command:\nSOURCE=sim CRITICAL_SMS=32 LOAD_SMS=16/.test(logPre.tex
 assert(ctx.benchRunning() === false, "no run -> not running");
 assert(typeof ctx.setLogAuto === "undefined",
        "the auto-refresh timer is gone, not merely disabled");
+assert(typeof ctx.downloadFullLog === "function" && /Download full log/.test(src),
+       "Logs must offer an explicit complete-file download after a live run stops");
 
 vm.runInContext(`last[1].bench = {run: {active: true, host_id: 1}}`, ctx);
 assert(ctx.benchRunning() === true, "an active run must be visible lab-wide");

@@ -24,6 +24,7 @@ The routes:
     GET  /stream              server-sent events, one snapshot at 15 Hz
     GET  /api/benchmark/status bounded controller-local benchmark progress, no target I/O
     POST /benchmark/export    token-protected CSV, JSON, or bounded evidence bundle
+    POST /logs/download       complete log for the latest stopped dashboard-launched live run
     POST /control             start / restart / stop the app, toggle the desktop
     POST /benchmark           register, run and clear experiments
     POST /hosts               the device registry: probe, add, rename, remove
@@ -430,7 +431,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not TEST_MODE and not _valid_http_host(self.headers.get("Host")):
             return self._json({"ok": False, "error": "request Host is not this loopback server"}, 403)
-        if self.path not in ("/control", "/benchmark", "/benchmark/export", "/hosts", "/logs"):
+        if self.path not in (
+                "/control", "/benchmark", "/benchmark/export", "/hosts", "/logs",
+                "/logs/download"):
             self.send_error(404)
             return
         if not TEST_MODE:
@@ -476,7 +479,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._hosts(body)
         action = body.get("action", "")
         global_benchmark = (self.path == "/benchmark"
-                            and action in ("run_all", "stop", "clear_results_all"))
+                            and action in (
+                                "run_all", "stop", "clear_queue_all", "clear_results_all"))
         if not global_benchmark and "host_id" not in body:
             return self._json({"ok": False, "error": "host_id is required for this action"}, 400)
         try:
@@ -497,6 +501,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/logs":
             with _HOST_MUTATION_LEASE:
                 return self._logs(host_id, body)
+        if self.path == "/logs/download":
+            with _HOST_MUTATION_LEASE:
+                return self._download_log(host_id)
         with _HOST_MUTATION_LEASE:
             if _benchmark_active():
                 return self._json({
@@ -915,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
         action = body.get("action", "")
         if action in {
             "register", "update_exp", "unregister", "clear_queue", "clear_results",
-            "clear_results_all", "validate_source",
+            "clear_queue_all", "clear_results_all", "validate_source",
         } and _benchmark_active():
             return self._json({
                 "ok": False,
@@ -940,6 +947,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": ok, "error": err}, 200 if ok else 409)
         if action == "stop":
             BENCH.stop()
+            return self._json({"ok": True})
+        if action == "clear_queue_all":
+            with _benchmark_state_lease(sorted(HOSTS)):
+                BENCH.clear_queue_all()
             return self._json({"ok": True})
         if action == "clear_results_all":
             with _benchmark_state_lease(sorted(HOSTS)):
@@ -1242,6 +1253,51 @@ class Handler(BaseHTTPRequestHandler):
                 command = state[host_id].get("last_launch_command")
             return self._json({"ok": True, "text": text, "command": command})
 
+    def _download_log(self, host_id):
+        """Download the complete bounded log only after its application is no longer live."""
+        if host_id not in HOSTS:
+            return self._json({"ok": False, "error": f"unknown host {host_id}"}, 400)
+        if _benchmark_active():
+            return self._json({
+                "ok": False,
+                "error": "Wait for the benchmark to finish before downloading a device log.",
+            }, 409)
+        try:
+            with _device_operation_lease([host_id]):
+                with _lock:
+                    launch_active = bool(state[host_id].get("dashboard_launch_active"))
+                    token = state[host_id].get("last_launch_log_token")
+                if launch_active or collector.host_view(host_id).get("status") == "live":
+                    return self._json({
+                        "ok": False,
+                        "error": (
+                            "Stop the live run before downloading its full log. If it was just "
+                            "stopped, wait a few seconds and try again."
+                        ),
+                    }, 409)
+                if not re.fullmatch(r"[0-9a-f]{32}", str(token or "")):
+                    return self._json({
+                        "ok": False,
+                        "error": "No dashboard-launched run log is available for this device.",
+                    }, 404)
+                outcome = collector.collect_runtime_log(host_id, token)
+        except ValidationError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 409)
+        if not outcome.get("ok") or not isinstance(outcome.get("data"), bytes):
+            return self._json({
+                "ok": False,
+                "error": str(outcome.get("error") or "The complete device log is unavailable."),
+            }, 404)
+        payload = outcome["data"]
+        name = f"determinism-lab-host{host_id}-run-{token}.log"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _serve_export(self, request):
         host_id = request.get("host_id")
         if host_id is not None and (type(host_id) is not int or not 1 <= host_id <= 255):
@@ -1250,9 +1306,16 @@ class Handler(BaseHTTPRequestHandler):
             }, 400)
         fmt = request.get("fmt", "csv")
         if not isinstance(fmt, str):
-            return self._json({"ok": False, "error": "fmt must be csv, json, or bundle"}, 400)
+            return self._json({
+                "ok": False, "error": "download format must be CSV, JSON, or bundle ZIP"
+            }, 400)
         try:
             if fmt == "bundle":
+                if not BENCH.export_rows(host_id):
+                    return self._json({
+                        "ok": False,
+                        "error": "There are no benchmark results to download yet.",
+                    }, 409)
                 body = BENCH.result_bundle(host_id)
                 ctype, ext = "application/zip", "zip"
             elif fmt == "json":
@@ -1262,7 +1325,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = BENCH.csv(host_id).encode()
                 ctype, ext = "text/csv", "csv"
             else:
-                return self._json({"ok": False, "error": "fmt must be csv, json, or bundle"}, 400)
+                return self._json({
+                    "ok": False, "error": "download format must be CSV, JSON, or bundle ZIP"
+                }, 400)
         except (OSError, ValueError) as exc:
             return self._json({"ok": False, "error": str(exc)}, 413)
         name = f"determinism-lab-benchmark{'-host' + str(host_id) if host_id else ''}.{ext}"

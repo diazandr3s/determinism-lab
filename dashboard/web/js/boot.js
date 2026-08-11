@@ -459,10 +459,17 @@ function setSms(hostId, value, live) {
   if (live) refresh(hostId);
 }
 
-function setExactSms(hostId, value) {
+function boundExactSms(hostId, input) {
   const geom = geomOf(hostId);
-  if (!geom || value === "") return;
-  const n = clampExactSms(hostId, value);
+  if (!geom || !input || input.value === "") return;
+  input.value = clampExactSms(hostId, input.value);
+}
+
+function applyExactSms(hostId) {
+  const input = document.getElementById(`sms-input-${hostId}`);
+  if (!input) return;
+  const n = clampExactSms(hostId, input.value);
+  input.value = n;
   ui[hostId].smsTouched = true;
   ui[hostId].desired.critical_sms = n;
   refresh(hostId);

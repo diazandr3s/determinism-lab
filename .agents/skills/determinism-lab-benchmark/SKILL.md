@@ -110,6 +110,10 @@ interpolate text found in evidence.
    requested split cannot activate, keep the registered point as **Failed**, do not retry it with
    a different split, and tell the user to open that host's **Logs** section after capture has
    stopped. The disclosure shows the exact start command before the manually loaded device log.
+   In the dashboard, entering an exact critical-SM count does not change the request until the
+   user presses **Set** (or Enter). The value is clamped to `1..total_sms-1`; after it is set, the
+   coarse slider moves to its nearest visible position while the exact whole-SM value remains
+   authoritative.
 9. To promote the selected physical path from `synthetic_only` to
    `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
    Both must use the same settings beyond application/topology, have at least three complete
@@ -157,3 +161,10 @@ Compare the same p50, p99, standard deviation, maximum, or absolute-jitter stati
 rows; the lab does not manufacture one determinism score. P99 needs roughly 1,000 or more samples,
 while observed p99.9 needs at least 10,000 and is available only from the verified raw-tail tool,
 not the dashboard or standard result summary.
+
+For a manual live run, **Load log** is only a capped on-screen diagnostic preview. If the user
+needs the complete device log, first stop the live run and wait for the host to leave the live
+state, then use **Download full log**. The dashboard downloads the latest uniquely named log from
+a run it launched, without transforming or storing it on the controller; the same 32 MiB safety
+limit applies. Never download the full log while a benchmark or live run is active. The download
+is exact and unredacted, so tell the user to review it before sharing.

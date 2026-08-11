@@ -1,7 +1,7 @@
 """Check /benchmark routing for the whole-lab actions the Experiments page sends.
 
-The page has no host_id to send -- it drives every device -- so run_all / stop / clear_results_all
-must be answered before the per-host lookup that would otherwise 400 them.
+The page has no host_id to send -- it drives every device -- so run_all / stop / clear_queue_all /
+clear_results_all must be answered before the per-host lookup that would otherwise 400 them.
 """
 import pathlib
 import sys
@@ -24,6 +24,9 @@ class FakeBench:
 
     def clear_results(self, host_id=None):
         self.calls.append(("clear_results", host_id))
+
+    def clear_queue_all(self):
+        self.calls.append(("clear_queue_all",))
 
     def register(self, *a):
         self.calls.append(("register",) + a)
@@ -99,6 +102,11 @@ code, out = call(0, {"action": "stop"})
 assert code == 200 and out["ok"], out
 assert server.BENCH.calls[-1] == ("stop",)
 print("ok  stop does not need a host")
+
+code, out = call(0, {"action": "clear_queue_all"})
+assert code == 200 and out["ok"], out
+assert server.BENCH.calls[-1] == ("clear_queue_all",)
+print("ok  clear_queue_all atomically clears the whole registered table")
 
 code, out = call(0, {"action": "clear_results_all"})
 assert code == 200 and out["ok"], out

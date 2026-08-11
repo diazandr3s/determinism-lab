@@ -1468,6 +1468,80 @@ class RegistryLockAndExperimentalProfileTest(unittest.TestCase):
 
 
 class InputAndCatalogTest(unittest.TestCase):
+    def test_empty_bundle_download_has_a_human_error(self):
+        class Fake:
+            def _json(self, payload, code=200):
+                return code, payload
+
+        empty = mock.Mock()
+        empty.export_rows.return_value = []
+        old_bench = server.BENCH
+        server.BENCH = empty
+        try:
+            code, payload = server.Handler._serve_export(Fake(), {"fmt": "bundle"})
+        finally:
+            server.BENCH = old_bench
+        self.assertEqual(code, 409)
+        self.assertEqual(payload["error"], "There are no benchmark results to download yet.")
+        empty.result_bundle.assert_not_called()
+
+    def test_full_log_download_requires_stopped_app_and_returns_exact_bytes(self):
+        class Fake:
+            def __init__(self):
+                self.code = None
+                self.headers = {}
+                self.wfile = io.BytesIO()
+
+            def _json(self, payload, code=200):
+                return code, payload
+
+            def send_response(self, code):
+                self.code = code
+
+            def send_header(self, key, value):
+                self.headers[key] = value
+
+            def end_headers(self):
+                pass
+
+        @contextlib.contextmanager
+        def leased(_host_ids):
+            yield {1: mock.Mock()}
+
+        old_hosts = server.HOSTS
+        server.HOSTS = {1: ("fixture", "~/results")}
+        with collector._lock:
+            collector.state[1]["last_launch_log_token"] = "c" * 32
+            collector.state[1]["dashboard_launch_active"] = True
+        try:
+            with mock.patch.object(server, "_benchmark_active", return_value=False), \
+                    mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
+                    mock.patch.object(collector, "host_view", return_value={"status": "not-live"}), \
+                    mock.patch.object(collector, "collect_runtime_log",
+                                      side_effect=AssertionError):
+                code, payload = server.Handler._download_log(Fake(), 1)
+                self.assertEqual(code, 409)
+                self.assertIn("Stop the live run", payload["error"])
+
+            response = Fake()
+            exact = b"line one\nline two\x00\n"
+            with collector._lock:
+                collector.state[1]["dashboard_launch_active"] = False
+            with mock.patch.object(server, "_benchmark_active", return_value=False), \
+                    mock.patch.object(server, "_device_operation_lease", side_effect=leased), \
+                    mock.patch.object(collector, "host_view", return_value={"status": "not-live"}), \
+                    mock.patch.object(collector, "collect_runtime_log",
+                                      return_value={"ok": True, "data": exact}):
+                server.Handler._download_log(response, 1)
+            self.assertEqual(response.code, 200)
+            self.assertEqual(response.wfile.getvalue(), exact)
+            self.assertIn("attachment", response.headers["Content-Disposition"])
+        finally:
+            server.HOSTS = old_hosts
+            with collector._lock:
+                collector.state[1]["last_launch_log_token"] = None
+                collector.state[1]["dashboard_launch_active"] = False
+
     def test_post_queue_runtime_log_reader_is_exact_bounded_and_identity_guarded(self):
         target = mock.Mock(
             alias="fixture", results_dir="~/custom-results",
@@ -1868,11 +1942,11 @@ class InputAndCatalogTest(unittest.TestCase):
         try:
             for action in (
                 "register", "update_exp", "unregister", "clear_queue", "clear_results",
-                "clear_results_all",
+                "clear_queue_all", "clear_results_all",
             ):
                 with self.subTest(action=action):
                     code, payload = server.Handler._benchmark(
-                        Fake(), None if action == "clear_results_all" else 1,
+                        Fake(), None if action in {"clear_queue_all", "clear_results_all"} else 1,
                         {"action": action},
                     )
                     self.assertEqual(code, 409)

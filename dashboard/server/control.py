@@ -610,6 +610,7 @@ def launch(host_id, action, body, hosts, state, lock):
         def mark_stopped(output=""):
             with lock:
                 state[host_id]["starting_requested_at"] = 0.0
+                state[host_id]["dashboard_launch_active"] = False
                 # Keep the attempted start command for diagnosis, but an explicit successful Stop
                 # resolves the live failure state so the host returns to idle.
                 state[host_id]["last_launch_error"] = None
@@ -975,6 +976,7 @@ def launch(host_id, action, body, hosts, state, lock):
         with lock:
             state[host_id]["starting_requested_at"] = 0.0 if action == "stop" else time.time()
             if action != "stop":
+                state[host_id]["dashboard_launch_active"] = True
                 state[host_id]["distributed"] = bool(distributed)
                 state[host_id]["application_id"] = adapter.application_id
                 state[host_id]["runner_adapter"] = adapter.runner_adapter

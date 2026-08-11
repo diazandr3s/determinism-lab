@@ -1285,6 +1285,17 @@ class Bench:
                 self.queue = before
                 raise
 
+    def clear_queue_all(self):
+        """Atomically remove every registered experiment in the visible lab queue."""
+        with self._lock:
+            before = copy.deepcopy(self.queue)
+            self.queue = {}
+            try:
+                self._save()
+            except OSError:
+                self.queue = before
+                raise
+
     def clear_results(self, host_id=None):
         with self._lock:
             before = copy.deepcopy(self.results)

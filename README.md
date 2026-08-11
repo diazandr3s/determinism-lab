@@ -153,7 +153,7 @@ The following runtime configurations can be adjusted in a host tab:
 
 Benchmarks can be run in two modes:
 
-1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **The live metrics stream and periodic device probes introduce some runtime overhead.** Log retrieval is manual and should be used only for debugging.
+1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **The live metrics stream and periodic device probes introduce some runtime overhead.** Use **Load log** for a capped on-screen preview while debugging. After you stop the run, **Download full log** retrieves the complete log from that latest dashboard-launched run (up to the 32 MiB safety limit). Full-log downloads are blocked while a live run or benchmark is active, so they cannot disturb a measurement.
 2. **Register experiments and run them in bulk**: Register experiments across different configurations, devices, or both. All registered experiments appear on the **Experiments** page, where you can run them in bulk. **Live SSH monitoring is paused during each fixed-sample capture.** Curves can update during startup or between points, then freeze and show **Monitoring paused for benchmark** while samples are recorded.
 
 After the whole queue has stopped, the lab retrieves each run's complete device log. Verified

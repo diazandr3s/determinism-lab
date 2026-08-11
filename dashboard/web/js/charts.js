@@ -216,10 +216,13 @@ function registeredTable(hosts, run) {
   const physicalPair = selectedPhysicalPair(hosts);
   const head =
     `<div class="exphead">` +
-      `<b class="secttl">Registered Experiments</b>` +
-      `<span class="qmeta">${rows.length ? `${rows.length} point${rows.length > 1 ? "s" : ""} · ` +
-        `${rows.reduce((a, r) => a + (r.e.repeats || 1), 0)} run${
-          rows.reduce((a, r) => a + (r.e.repeats || 1), 0) > 1 ? "s" : ""}` : ``}</span>` +
+      `<div class="expidentity"><b class="secttl">Registered Experiments</b>` +
+        `<span class="qmeta">${rows.length ? `${rows.length} point${rows.length > 1 ? "s" : ""} · ` +
+          `${rows.reduce((a, r) => a + (r.e.repeats || 1), 0)} run${
+            rows.reduce((a, r) => a + (r.e.repeats || 1), 0) > 1 ? "s" : ""}` : ``}</span>` +
+      `</div>` +
+      `<button class="rtab queueclear" ${rows.length && !active ? "" : "disabled"} ` +
+        `onclick="clearAllExperiments()">Clear All</button>` +
       `<span class="spacer"></span>` +
       (active
         ? `<button class="btn stop" onclick="benchRunAll('stop')">Stop</button>`
@@ -736,7 +739,10 @@ function renderExperiments(hosts) {
              constantly while reading the table -- so the two destinations one pixel away were a
              download you did not want and, worse, Clear results. Putting them at the other end
              separates "change what I am looking at" from "act on the whole result set". -->
-        <button class="rtab" onclick="exportResults('zip')">Share result ZIP</button>
+        <button class="rtab" ${rows.some(row => row.res) ? "" : "disabled"}
+          onclick="exportResults('bundle')"
+          title="Download all measured results and their verification evidence">
+          Download bundle ZIP</button>
         <button class="rtab" onclick="exportResults('csv')">Export CSV</button>
         <button class="rtab" onclick="exportResults('json')">Export JSON</button>
         ${run ? `` : `<button class="rtab" onclick="clearAllResults()">Clear results</button>`}
@@ -819,6 +825,19 @@ function benchRunAll(action) {
 // table, not the measurements — but a table someone spent bench minutes on still deserves the ask.
 function clearAllResults() {
   if (confirm("Delete all benchmark results, on every device?")) benchRunAll("clear_results_all");
+}
+
+async function clearAllExperiments() {
+  if (!confirm("Remove all registered experiments from every device? Existing results remain.")) {
+    return;
+  }
+  try {
+    await apiJson("/benchmark", {action: "clear_queue_all"});
+    selectedExps.clear();
+    repaintExperiments();
+  } catch (err) {
+    alert(err.message || "could not clear registered experiments");
+  }
 }
 
 // Which STATISTIC the experiments table shows, across all four span columns at once.

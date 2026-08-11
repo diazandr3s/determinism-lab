@@ -57,7 +57,8 @@ async function downloadExport(fmt, hostId = null) {
   const headers = {"Accept": "application/octet-stream", "Content-Type": "application/json"};
   const token = sessionToken();
   if (token) headers["X-Determinism-Token"] = token;
-  const payload = {fmt};
+  const wireFmt = fmt === "zip" ? "bundle" : fmt;
+  const payload = {fmt: wireFmt};
   if (hostId !== null) payload.host_id = hostId;
   const response = await fetch("/benchmark/export", {
     method: "POST", headers, body: JSON.stringify(payload)
@@ -70,7 +71,8 @@ async function downloadExport(fmt, hostId = null) {
   const blob = await response.blob();
   const disposition = response.headers.get("Content-Disposition") || "";
   const match = disposition.match(/filename="([A-Za-z0-9_.-]+)"/);
-  const filename = match ? match[1] : `determinism-lab-benchmark.${fmt}`;
+  const fallbackExt = wireFmt === "bundle" ? "zip" : wireFmt;
+  const filename = match ? match[1] : `determinism-lab-benchmark.${fallbackExt}`;
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -86,7 +88,7 @@ async function exportResults(fmt, hostId = null) {
   try {
     const result = await downloadExport(fmt, hostId);
     let detail = result.filename;
-    if (fmt === "zip" && globalThis.crypto && crypto.subtle) {
+    if ((fmt === "bundle" || fmt === "zip") && globalThis.crypto && crypto.subtle) {
       const digest = await crypto.subtle.digest("SHA-256", await result.blob.arrayBuffer());
       const sha256 = Array.from(new Uint8Array(digest), byte =>
         byte.toString(16).padStart(2, "0")).join("");
@@ -597,6 +599,8 @@ function mkPane(hostId) {
         <summary>Logs</summary>
         <div class="logbar">
           <button class="pagebtn" onclick="fetchLogs(${hostId})">Load log</button>
+          <button class="pagebtn" onclick="downloadFullLog(${hostId})">` +
+            `Download full log</button>
           <select class="sel" id="loglines-${hostId}">
             <option value="200" selected>last 200 lines</option>
             <option value="500">last 500 lines</option>
@@ -713,5 +717,40 @@ async function fetchLogs(hostId) {
     pre.textContent = formatDeviceLog(hostId,
       (e && e.message) ? e.message : "could not read the log");
     if (when) when.textContent = "failed";
+  }
+}
+
+async function downloadFullLog(hostId) {
+  if (benchRunning()) {
+    toast("Log download unavailable", "Wait for the benchmark to finish first.");
+    return;
+  }
+  const headers = {"Accept": "application/octet-stream", "Content-Type": "application/json"};
+  const token = sessionToken();
+  if (token) headers["X-Determinism-Token"] = token;
+  try {
+    const response = await fetch("/logs/download", {
+      method: "POST", headers, body: JSON.stringify({host_id: hostId})
+    });
+    if (!response.ok) {
+      let message = `log download failed (${response.status})`;
+      try { message = (await response.json()).error || message; } catch (_) {}
+      throw new Error(message);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="([A-Za-z0-9_.-]+)"/);
+    const filename = match ? match[1] : `determinism-lab-host-${hostId}.log`;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    toast("Full log downloaded", filename);
+  } catch (err) {
+    toast("Log download failed", err.message || String(err));
   }
 }

@@ -349,6 +349,9 @@
             padding: 0 4px; }
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider .sms-exact { width: 58px; box-sizing: border-box; }
+  .slider .sms-set { padding: 2px 7px; border: 1px solid var(--edge); border-radius: 4px;
+                    background: #21262d; color: var(--text); cursor: pointer; font-size: 10px; }
+  .slider .sms-set:hover { border-color: var(--crit); }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
   .btn.sm { font-size: 11px; padding: 4px 9px; }
@@ -382,6 +385,7 @@
           cursor: pointer; border: 1px solid var(--edge); background: #21262d; color: var(--muted);
           text-decoration: none; display: inline-block; line-height: 1.5; }
   .rtab:hover { border-color: #58a6ff; }
+  .rtab:disabled { opacity: .45; cursor: not-allowed; border-color: var(--edge); }
   .rwrap { overflow-x: auto; }
   table.res { border-collapse: collapse; font-size: 11.5px; width: 100%;
               font-variant-numeric: tabular-nums; }
@@ -473,7 +477,8 @@
   .seldot.on { background: #3fb950; border-color: #3fb950; box-shadow: 0 0 0 2px #12291b; }
   .selall { background: transparent; border: 1px solid var(--edge); border-radius: 5px;
             color: var(--muted); font-size: 9.5px; font-weight: 600; cursor: pointer;
-            padding: 2px 5px; letter-spacing: .02em; white-space: nowrap; }
+            padding: 2px 5px; letter-spacing: .02em; white-space: nowrap;
+            width: 76px; box-sizing: border-box; }
   .selall:hover { color: var(--text); border-color: #7ee2a8; }
 
   /* ---- the link between the two tables ------------------------------------------------------
@@ -502,6 +507,9 @@
   /* Start/Stop, the statistic selector and the exports live on one line above the table, because
      they are the only three things you do here and none of them is worth a section. */
   .exphead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .expidentity { display: flex; align-items: baseline; gap: 8px; flex: 0 1 auto;
+                 min-width: 0; flex-wrap: wrap; }
+  .queueclear { flex: none; margin-left: 12px; }
   .exphead .spacer { flex: 1 1 auto; }
   /* Section titles, so the two tables on this page are visibly two answers to two questions:
      what WILL run, and what DID. */

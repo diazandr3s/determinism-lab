@@ -72,6 +72,24 @@
   <div id="host-rows"></div>
 </aside>
 
+<!-- Runtime advanced settings use their own transactional drawer. Values in this drawer are a
+     draft until Apply is pressed; closing it by any other route discards the draft. -->
+<div id="runtime-scrim" hidden></div>
+<aside id="runtime-drawer" role="dialog" aria-modal="true" aria-labelledby="runtime-title" hidden>
+  <div class="sethead">
+    <b id="runtime-title">Advanced Settings</b>
+    <button id="runtime-close" class="pagebtn" aria-label="Close advanced settings">✕</button>
+  </div>
+  <div id="runtime-body"></div>
+  <div id="runtime-error" role="alert" hidden></div>
+  <div class="runtime-actions">
+    <button id="runtime-reset" class="pagebtn">Reset to defaults</button>
+    <span></span>
+    <button id="runtime-cancel" class="pagebtn">Cancel</button>
+    <button id="runtime-apply" class="pagebtn go">Apply</button>
+  </div>
+</aside>
+
 <!-- Toasts. Fixed to the viewport, so a confirmation is visible wherever you had scrolled to --
      which is the whole reason this exists: registering an experiment changes a table on ANOTHER
      page, and every in-place signal we tried (the button's own label, a flashing counter) was

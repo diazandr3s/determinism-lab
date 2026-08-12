@@ -65,6 +65,7 @@
 #include "operators/instrumentation/instrumentation.hpp"
 #include "operators/nbody/nbody.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
+#include "operators/branch_flow/branch_flow.hpp"
 #include "capture/capture_source.hpp"
 // Only for resolve_sim_geometry(), so the startup line can print the geometry that --sim-bytes
 // actually produced rather than the one that was asked for.
@@ -261,7 +262,18 @@ public:
         // begins. Everything from here down -- PrepStampOp (tf), the critical kernel,
         // InstrumentationOp -- is identical on every platform, which is what makes the
         // cross-platform comparison mean anything.
-        add_flow(capture_graph.prepared, prep_stamp, { { capture_graph.prepared_port, "input" } });
+        std::shared_ptr<Operator> critical_ingress = capture_graph.prepared;
+        std::string critical_ingress_port = capture_graph.prepared_port;
+        std::shared_ptr<determinism_lab::BranchFlowGateOp> critical_flow_gate;
+        if (knobs_.critical_flow != "backpressure") {
+            critical_flow_gate = make_operator<determinism_lab::BranchFlowGateOp>(
+                "critical_flow_gate");
+            add_flow(critical_ingress, critical_flow_gate,
+                { { critical_ingress_port, "input" } });
+            critical_ingress = critical_flow_gate;
+            critical_ingress_port = "output";
+        }
+        add_flow(critical_ingress, prep_stamp, { { critical_ingress_port, "input" } });
         if (critical_op) {
             add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation_operator, { { "output", "input" } });
@@ -278,6 +290,9 @@ public:
         std::vector<std::shared_ptr<Operator>> critical_ops = capture_graph.operators;
         critical_ops.push_back(std::static_pointer_cast<Operator>(prep_stamp));
         critical_ops.push_back(std::static_pointer_cast<Operator>(instrumentation_operator));
+        if (critical_flow_gate) {
+            critical_ops.push_back(std::static_pointer_cast<Operator>(critical_flow_gate));
+        }
         if (critical_op) {
             critical_ops.push_back(critical_op);
         }
@@ -385,7 +400,18 @@ public:
         auto ai_stamp = make_operator<determinism_lab::AiStampOp>(
             "ai_stamp", Arg("channel", ai_channel));
         ai_stamp->enable_metadata(false);
-        add_flow(image_processor, ai_stamp, { { tee_port, "input" } });
+        std::shared_ptr<Operator> ai_ingress = image_processor;
+        std::string ai_ingress_port = tee_port;
+        std::shared_ptr<determinism_lab::BranchFlowGateOp> ai_flow_gate;
+        if (knobs_.load_flow != "backpressure") {
+            ai_flow_gate = make_operator<determinism_lab::BranchFlowGateOp>("ai_flow_gate");
+            ai_flow_gate->enable_metadata(false);
+            add_flow(ai_ingress, ai_flow_gate, { { ai_ingress_port, "input" } });
+            ai_ingress = ai_flow_gate;
+            ai_ingress_port = "output";
+            load_ops.push_back(std::static_pointer_cast<Operator>(ai_flow_gate));
+        }
+        add_flow(ai_ingress, ai_stamp, { { ai_ingress_port, "input" } });
         add_flow(ai_stamp, wl.entry, { { "output", wl.entry_port } });
 
         // AiBenchmarkOp consumes the inference output, syncs the stream and publishes the AI
@@ -732,6 +758,54 @@ int main(int argc, char** argv)
     knobs.critical_sms = o.critical_sms;
     knobs.load_sms = o.load_sms;
     knobs.dev_id = 0;
+    knobs.scheduler_workers = o.scheduler_workers;
+    knobs.greedy_check_recession_ms = o.greedy_check_recession_ms;
+    knobs.scheduler = o.scheduler_mode == "greedy"
+        ? determinism_lab::RuntimeScheduler::kGreedy
+        : determinism_lab::RuntimeScheduler::kEventBased;
+    knobs.ebs_queue_stealing = o.scheduler_mode == "simple" ? false : o.ebs_queue_stealing;
+    knobs.ebs_worker_postcheck_fastpath
+        = o.scheduler_mode == "simple" ? false : o.ebs_worker_postcheck_fastpath;
+    knobs.ebs_log_perf_stats = o.ebs_log_perf_stats;
+    if (o.runtime_controls_explicit) {
+        knobs.dispatcher_policy = determinism_lab::parse_thread_policy(o.dispatcher_policy);
+        knobs.dispatcher_priority = static_cast<uint32_t>(o.dispatcher_priority);
+        knobs.configured_dispatcher_core = o.dispatcher_cpu;
+        knobs.critical_role.dedicated_pool = o.critical_pool == "dedicated";
+        knobs.critical_role.policy = determinism_lab::parse_thread_policy(o.critical_policy);
+        knobs.critical_role.priority = static_cast<uint32_t>(o.critical_priority);
+        knobs.critical_role.cpus = determinism_lab::parse_cpu_set(o.critical_cpus);
+        knobs.critical_role.deadline = { o.critical_runtime_us, o.critical_deadline_us,
+            o.critical_period_us };
+        knobs.load_role.dedicated_pool = o.ai_pool == "dedicated";
+        knobs.load_role.policy = determinism_lab::parse_thread_policy(o.ai_policy);
+        knobs.load_role.priority = static_cast<uint32_t>(o.ai_priority);
+        knobs.load_role.cpus = determinism_lab::parse_cpu_set(o.ai_cpus);
+        knobs.load_role.deadline = { o.ai_runtime_us, o.ai_deadline_us, o.ai_period_us };
+        knobs.pm_qos_latency_us = o.pm_qos_latency_us;
+        knobs.critical_flow = o.critical_flow;
+        knobs.critical_flow_capacity = o.critical_flow_capacity;
+        knobs.load_flow = o.ai_flow;
+        knobs.load_flow_capacity = o.ai_flow_capacity;
+    } else {
+        // Released compatibility: K1 was critical FIFO80 + dispatcher FIFO80@CPU5 + PM-QoS 0;
+        // K2 added dedicated normal pools pinned to CPU7/CPU9. Preserve those exact bytes.
+        if (o.knob_k1) {
+            knobs.dispatcher_policy = determinism_lab::ThreadSchedulingPolicy::kFifo;
+            knobs.dispatcher_priority = 80;
+            knobs.configured_dispatcher_core = o.dispatcher_core;
+            knobs.critical_role.dedicated_pool = true;
+            knobs.critical_role.policy = determinism_lab::ThreadSchedulingPolicy::kFifo;
+            knobs.critical_role.priority = 80;
+            knobs.pm_qos_latency_us = 0;
+        }
+        if (o.knob_k2) {
+            knobs.critical_role.dedicated_pool = true;
+            knobs.critical_role.cpus = { static_cast<uint32_t>(o.critical_core) };
+            knobs.load_role.dedicated_pool = true;
+            knobs.load_role.cpus = { static_cast<uint32_t>(o.load_core) };
+        }
+    }
     {
         struct utsname un {};
         knobs.have_rt_kernel = (uname(&un) == 0)
@@ -913,6 +987,11 @@ int main(int argc, char** argv)
         run.result_sync = o.metrics.result_sync;
         run.scheduler = o.scheduler_mode;
         run.workers = o.scheduler_workers;
+        if (o.runtime_controls_explicit) {
+            run.scheduling_requested_json = determinism_lab::scheduling_json(knobs);
+            run.scheduling_effective_json = run.scheduling_requested_json;
+            run.runtime_attestation_status = "pending";
+        }
         run.knobs_requested = (o.knob_k1 ? "k1" : "")
             + std::string(o.knob_k1 && (o.knob_k2 || o.knob_k3) ? "," : "")
             + (o.knob_k2 ? "k2" : "")
@@ -948,11 +1027,12 @@ int main(int argc, char** argv)
             knobs, o.workload);
         // t0/t1 flow to InstrumentationOp through the app metadata dictionary.
         application->enable_metadata(true);
-        determinism_lab::configure_scheduler(*application, o.scheduler_mode, o.scheduler_workers);
+        determinism_lab::configure_scheduler(*application, knobs);
         // K1 (must precede run(), which activates the graph + reads the dispatcher env). K1 has
         // already been rejected if this is not a PREEMPT_RT host.
         determinism_lab::apply_dispatcher_env(knobs);
         determinism_lab::apply_pm_qos(knobs);
+        determinism_lab::apply_branch_flow_environment(knobs);
         // Compose builds the requested K1/K2 thread-pool resources. Publish provenance only after
         // that succeeds; run() sees the graph is already composed and proceeds to activation.
         application->compose_graph();

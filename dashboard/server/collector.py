@@ -72,6 +72,10 @@ QUIET_CAPTURE = os.environ.get("DETERMINISM_LAB_QUIET_CAPTURE", "1") != "0"
 MAX_REMOTE_SIDECAR_BYTES = 256 * 1024
 MAX_REMOTE_ERROR_BYTES = 16 * 1024
 CUSTOM_ARTIFACT_READ_RETRIES = 3
+# The flat sidecar field predates the structured scheduling/v1 object. Keep its two released EBS
+# modes readable while accepting the native identities emitted by current binaries. This is a
+# closed set: an unknown value still means the controller cannot safely interpret the run.
+EFFECTIVE_SCHEDULERS = frozenset({"busypoll", "simple", "event_based", "greedy"})
 
 # ---------------------------------------------------------------------------------------------
 # QUIET CAPTURE: hosts whose live stream is suspended because a benchmark point is being measured.
@@ -1142,7 +1146,7 @@ def validate_sidecar(cfg, host_id, path):
         return "invalid", "effective digital_gain is not supported by the sensor", normalized
     if cfg.get("kernel") is not None and cfg["kernel"] not in ("off", "roi", "nbody"):
         return "invalid", "effective kernel is unknown", normalized
-    if cfg.get("scheduler") is not None and cfg["scheduler"] not in ("busypoll", "simple"):
+    if cfg.get("scheduler") is not None and cfg["scheduler"] not in EFFECTIVE_SCHEDULERS:
         return "invalid", "effective scheduler is unknown", normalized
     if cfg.get("knobs") is not None and (
             type(cfg["knobs"]) is not int or cfg["knobs"] < 0):

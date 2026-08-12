@@ -30,6 +30,7 @@ target_link_libraries(critical_path
     knobs
     prep_stamp
     ai_benchmark
+    branch_flow
     gpu_load
     depth_colorize
     CUDA::cuda_driver

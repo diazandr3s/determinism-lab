@@ -490,6 +490,17 @@ def validate_catalog(catalog):
             raise ValueError(f"application {app_id!r} has invalid binary")
         if not _string_list(app.get("roles"), exact=contract["roles"]):
             raise ValueError(f"application {app_id!r} has invalid roles")
+        scheduling_roles = app.get("scheduling_roles")
+        if (not isinstance(scheduling_roles, list)
+                or any(not isinstance(role, str) or role not in app["roles"]
+                       for role in scheduling_roles)
+                or len(scheduling_roles) != len(set(scheduling_roles))):
+            raise ValueError(f"application {app_id!r} has invalid scheduling_roles")
+        if runner_adapter != "host-span-artifact" and not scheduling_roles:
+            raise ValueError(f"application {app_id!r} has no scheduling roles")
+        if runner_adapter == "host-span-artifact" and scheduling_roles:
+            raise ValueError(
+                f"observe-only application {app_id!r} cannot declare scheduling roles")
         capabilities = app.get("required_capabilities")
         required_capabilities = {"nvidia-gpu", "holoscan-sdk"}
         if topology == "distributed":

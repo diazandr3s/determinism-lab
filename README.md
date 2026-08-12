@@ -76,10 +76,10 @@ This will first set up the web UI on your local PC. The agent will then probe th
 >
 > Benchmarking is more convenient through the web UI, but it can also be performed through agent prompts.
 
-Study the effects of RT Linux, the scheduler, and the Holoscan dispatcher:
+Study the effects of Linux real-time scheduling, the Holoscan scheduler, and operator placement:
 
 ```text
-Run two experiments on my T7000, each for 20,000 frames, using the workload currently selected in the UI. Compare RT Linux with a pinned Holoscan dispatcher and pinned operators against a configuration without any of these settings.
+Run two experiments on my T7000, each for 20,000 frames, using the workload currently selected in the UI. Compare EventBasedScheduler with a FIFO-90 dispatcher on CPU 5 and a dedicated FIFO-80 critical role on CPU 7 against the normal-policy shared-worker baseline. Set PM-QoS to zero in the tuned point and change no other setting.
 ```
 
 Graphics on versus off:
@@ -95,6 +95,15 @@ Single-process versus distributed applications:
 ```text
 Benchmark V4L2 on my T7000 with graphics disabled. Compare the single-process
 and distributed applications with three 2,000-frame runs, then export and verify the results.
+```
+
+### Redeploy after changing the code
+
+When you customize the application or run scripts, refresh the existing device deployment:
+
+```text
+Refresh my existing T7000 deployment from the current code, rebuild the reference applications,
+and run the load smoke tests.
 ```
 
 ### Bringing another Holoscan application
@@ -145,21 +154,33 @@ The following runtime configurations can be adjusted in a host tab:
 
 | Component | Options |
 | --- | --- |
-| OS, kernel, scheduler | RT Linux enabled or disabled, Holoscan scheduler, Holoscan dispatcher, MPS |
+| OS and kernel | Verified PREEMPT_RT availability and process-scoped PM-QoS latency target |
+| Holoscan scheduler | GreedyScheduler or EventBasedScheduler; EBS worker count, queue stealing, post-check fast path, and performance logging |
+| EBS dispatcher | Normal, SCHED_FIFO, or SCHED_RR policy; priority and CPU affinity |
+| Operator roles | Shared or dedicated critical/AI pools; normal, FIFO, RR, or Deadline policy; priority, CPU set, and Deadline timing |
+| Branch flow | Backpressure, drop-new, or keep-latest input behavior with bounded capacity |
 | Graphical Desktop | ON or temporarily OFF for a run; the device returns to ON afterward |
-| Application, operators | Distributed mode (UCXX) enabled or disabled, core and thread pinning |
-| CUDA | CUDA Green Context, with a coarse exploration slider and an exact critical-SM input |
-| GPU | Run graphics separately on the iGPU (T7000 only) |
+| Topology | Single-process or distributed UCXX topology |
+| CUDA | CUDA Green Context with a coarse exploration slider and exact critical-SM input |
+
+The UI keeps the common choices visible in **Runtime Settings**. Use the advanced gears for
+operator and scheduler details. **Input & Workload** holds the source, viewers, and workloads.
+FIFO, RR, and Deadline
+choices are available only after the device has reported a PREEMPT_RT kernel. Every run records
+the requested settings and inspects the live dispatcher and worker threads before measurement.
+If a request cannot be verified, startup fails, the managed processes are stopped, and the
+sidecar and full log retain the diagnostic evidence. Kernel admission still has final authority:
+for example, a device may report PREEMPT_RT yet reject SCHED_DEADLINE with `EPERM` because of its
+runtime or cgroup policy.
+
+Drop-new and keep-latest are one deliberate exception: they may run for exploration, but remain
+**Experimental** until their offered/accepted/dropped/depth counters are observable. Their results
+cannot be promoted to comparison-grade evidence.
 
 Benchmarks can be run in two modes:
 
 1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **The live metrics stream and periodic device probes introduce some runtime overhead.** Use **Load log** for a capped on-screen preview while debugging. After you stop the run, **Download full log** retrieves the complete log from that latest dashboard-launched run (up to the 32 MiB safety limit). Full-log downloads are blocked while a live run or benchmark is active, so they cannot disturb a measurement.
 2. **Register experiments and run them in bulk**: Register experiments across different configurations, devices, or both. All registered experiments appear on the **Experiments** page, where you can run them in bulk. Host controls are temporarily locked for the complete queue; use the **Experiments** page to view progress or stop it. **Live SSH monitoring is paused during each fixed-sample capture.** The application continues measuring and writing its fixed-sample evidence, while live curves freeze and show **Live monitoring paused**. A capture interrupted with **Stop** is reported as **Aborted**, separately from an operational failure.
-
-After the whole queue has stopped, the lab retrieves each run's complete device log. Verified
-result bundles include those logs and the exact launch commands for diagnosis. This happens after
-measurement, so it does not add work during a capture or between benchmark points. Logs and
-commands are not redacted; review them before sharing a bundle outside your team.
 
 ## Useful manual commands
 

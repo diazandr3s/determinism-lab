@@ -71,6 +71,7 @@ class CatalogContractTest(unittest.TestCase):
             "topology": "single-process", "runner_adapter": "host-span-artifact",
             "runtime_kind": "native",
             "binary": "fixture_observer", "roles": ["measurement"],
+            "scheduling_roles": [],
             "source_ids": ["synthetic"], "workload_ids": ["off"],
             "metric_ids": ["fixture_host_span"],
             "required_capabilities": ["nvidia-gpu", "holoscan-sdk"],

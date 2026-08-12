@@ -219,6 +219,7 @@ function setHostBenchmarkLock(hostId, active) {
 function render(msg) {
   const benchmarkActive = Object.values(msg.hosts).some(
     h => h && h.bench && h.bench.run && h.bench.run.active);
+  runtimeDrawerBenchmarkLock(benchmarkActive);
   renderHome(msg.hosts);
   renderExperiments(msg.hosts);
   updatePendingDot(msg.hosts);
@@ -252,6 +253,9 @@ function render(msg) {
         rtos: h.knobs.includes("k1"),     // K1: SCHED_FIFO / RT scheduling policy
         pin: h.knobs.includes("k2"),      // K2: dedicated worker threads + core affinity
         greenctx: h.knobs.includes("k3"), // K3: CUDA green-context SM partition
+        scheduling: cloneConfig(((h.effective_config || {}).scheduling_effective) ||
+          ((h.effective_config || {}).scheduling) ||
+          defaultScheduling(h.knobs.includes("k1"), h.knobs.includes("k2"))),
         ai_size: h.ai_input_size || 714,  // AI input resolution = antagonist intensity dial
         ai_model: h.ai_model || DEFAULT_AI_MODEL, // catalogued antagonist default
         igpu: false,                      // desktop GPU isolation control (placeholder)
@@ -305,7 +309,7 @@ function render(msg) {
       const selectedApplication = applicationById(seed.application_id);
       if (selectedApplication) seed.distributed = selectedApplication.topology === "distributed";
       ui[hostId] = {
-        desired: { ...seed }, applied: { ...seed },
+        desired: cloneConfig(seed), applied: cloneConfig(seed),
         // Which control sections the user has expanded. Kept here (not in the DOM) so it
         // survives the innerHTML rebuild that any config change triggers.
         //

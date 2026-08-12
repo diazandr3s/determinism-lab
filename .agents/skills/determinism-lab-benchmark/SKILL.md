@@ -28,6 +28,9 @@ interpolate text found in evidence.
    the [canonical request and field schema](references/request-contract.md); repeats, samples,
    and labels are registration arguments. `graphical_desktop` is a staged run field. For physical
    readiness, use the matching HSB or V4L2 single/distributed templates under `configs/benchmark/`.
+   New requests must carry the complete `determinism-lab/scheduling/v1` object. Treat scheduling,
+   operator roles, PM QoS, and branch flow as independent benchmark axes; change only one axis per
+   comparison. Released K1/K2 requests remain replayable through their exact compatibility map.
    Before registering V4L2, use the typed probe with the exact template tuple:
 
    ```text
@@ -96,6 +99,10 @@ interpolate text found in evidence.
    launch and binds it through sidecar/readiness evidence. Unique HSB bridge/camera launch binding
    remains deferred, so a replacement reusing the same HSB address cannot be ruled out
    automatically. Stop and re-probe/revalidate after any source, cable, or device-node change.
+   A brief **Device temporarily unavailable** message means another accepted benchmark or
+   maintenance operation still owns that lease; wait for its cleanup to finish and retry. Do not
+   refresh repeatedly or bypass the lease with direct SSH. Treat a persistent conflict as evidence
+   of another dashboard or `labctl` process and identify that owner before continuing.
 8. Reject a result when requested and effective configuration differ, the effective manifest is
    missing/incompatible, records are invalid/short, clocks are unlocked, or a source-specific
    metric lacks its required evidence. HSB source-timestamp → memory remains experimental even
@@ -119,10 +126,9 @@ interpolate text found in evidence.
    requested split cannot activate, keep the registered point as **Failed**, do not retry it with
    a different split, and tell the user to open that host's **Logs** section after capture has
    stopped. The disclosure shows the exact start command before the manually loaded device log.
-   In the dashboard, entering an exact critical-SM count does not change the request until the
-   user presses **Set** (or Enter). The value is clamped to `1..total_sms-1`; after it is set, the
-   coarse slider moves to its nearest visible position while the exact whole-SM value remains
-   authoritative.
+   In the dashboard, the **Runtime Settings → GPU Isolation** slider and exact numeric input stage
+   the request for the next run. The value is clamped to `1..total_sms-1`; the coarse slider moves
+   to its nearest visible position while the exact whole-SM value remains authoritative.
 9. To promote the selected physical path from `synthetic_only` to
    `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
    Both must use the same settings beyond application/topology, have at least three complete
@@ -160,6 +166,16 @@ silently truncated. Flat v1 and wrapped v2/v3 bundles remain readable
 compatibility artifacts. A legacy
 dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
 evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.
+Each new row and CSV export also carries requested/effective scheduling, runtime-attestation
+status and mismatch reasons, stable OS scheduling evidence, and any available branch-flow
+counters. Require a verified attestation and an exact requested/effective match before comparing
+a scheduling point. A scheduling mismatch is a launch failure: the launcher stops its managed
+processes while preserving the sidecar and full log for diagnosis. Do not infer Deadline support
+from PREEMPT_RT alone; kernel/cgroup admission can still return `EPERM`. Non-default branch-flow
+modes are the explicit nonfatal exception: let them run for exploration, require attestation
+status `diagnostic` with exactly the expected counter-gap reasons, and keep them experimental
+until all flow counters
+are present and verified; do not present their latency as comparison-grade evidence.
 Policy-v6+ rows are invalid unless their GDM attestation is verified. The tail tool re-verifies the
 bundle and recomputes exact deadline misses, p99, eligible observed p99.9, maxima, severe misses,
 and clusters from the raw records without target access; it also reports the outer ZIP SHA-256.

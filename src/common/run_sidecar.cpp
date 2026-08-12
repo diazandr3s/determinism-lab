@@ -327,6 +327,15 @@ PreparedRunSidecar prepare_run_sidecar(
     json << "\"result_sync\":" << (run.result_sync ? "true" : "false") << ',';
     string_field(json, "scheduler", run.scheduler);
     json << "\"workers\":" << run.workers << ',';
+    if (!run.scheduling_requested_json.empty()) {
+        json << "\"scheduling_requested\":" << run.scheduling_requested_json << ',';
+        json << "\"scheduling_effective\":" << run.scheduling_effective_json << ',';
+        string_field(json, "runtime_attestation_status", run.runtime_attestation_status);
+        json << "\"runtime_attestation_differences\":"
+             << run.runtime_attestation_differences_json << ',';
+        json << "\"branch_flow_counters\":" << run.branch_flow_counters_json << ',';
+        json << "\"os_scheduling_evidence\":" << run.os_scheduling_evidence_json << ',';
+    }
     string_field(json, "knobs_requested", run.knobs_requested);
     json << "\"knobs_effective\":" << run.knobs_effective << ',';
     json << "\"critical_sms\":" << run.critical_sms << ',';

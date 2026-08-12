@@ -38,6 +38,13 @@ for raw_arg in "$@"; do
     --role|--ucxx-host|--ucxx-port|--validate-only|--skip-reset|\
     --critical-kernel|--bodies|--knobs|--critical-core|--load-core|--dispatcher-core|\
     --critical-sms|--load-sms|--transport|--ptp-monitor|--latency-probe|\
+    --scheduler|--workers|--greedy-recession-ms|--ebs-workers|--ebs-queue-stealing|\
+    --ebs-postcheck-fastpath|--ebs-log-perf-stats|--dispatcher-policy|\
+    --dispatcher-priority|--dispatcher-cpu|--critical-pool|--critical-policy|\
+    --critical-priority|--critical-cpus|--critical-runtime-us|--critical-deadline-us|\
+    --critical-period-us|--ai-pool|--ai-policy|--ai-priority|--ai-cpus|--ai-runtime-us|\
+    --ai-deadline-us|--ai-period-us|--pm-qos-latency-us|--critical-flow|\
+    --critical-flow-capacity|--ai-flow|--ai-flow-capacity|\
     --cuda-mps-requested|--cuda-mps-active)
       echo "run_app.sh: $raw_option is launcher-owned; configure it through the documented environment/registry field." >&2
       exit 2
@@ -293,6 +300,26 @@ VIDEO_HEIGHT="${VIDEO_HEIGHT:-1080}"
 VIDEO_FORMAT="${VIDEO_FORMAT:-MJPG}"
 VIDEO_FPS="${VIDEO_FPS:-30}"
 HOME_DIR="$HOME/determinism-lab"
+
+# Fine-grained runtime controls are optional so released manual K1/K2 commands retain their exact
+# behavior. When SCHEDULER_TYPE is present the controller sends the complete structured contract.
+SCHEDULER_TYPE="${SCHEDULER_TYPE:-}"
+if [ "$ACTION" != "stop" ] && [ -n "$SCHEDULER_TYPE" ]; then
+  case "$SCHEDULER_TYPE" in greedy|event_based) ;; *) echo "run_app.sh: invalid scheduler type." >&2; exit 2;; esac
+  case "${DISPATCHER_POLICY:-other}" in other|fifo|rr) ;; *) echo "run_app.sh: invalid dispatcher policy." >&2; exit 2;; esac
+  for runtime_role in CRITICAL AI; do
+    runtime_name="${runtime_role}_POOL"; runtime_pool="${!runtime_name:-shared}"
+    runtime_name="${runtime_role}_POLICY"; runtime_policy="${!runtime_name:-other}"
+    runtime_name="${runtime_role}_CPUS"; runtime_cpus="${!runtime_name:-}"
+    runtime_name="${runtime_role}_FLOW"; runtime_flow="${!runtime_name:-backpressure}"
+    case "$runtime_pool" in shared|dedicated) ;; *) echo "run_app.sh: invalid $runtime_role pool." >&2; exit 2;; esac
+    case "$runtime_policy" in other|fifo|rr|deadline) ;; *) echo "run_app.sh: invalid $runtime_role policy." >&2; exit 2;; esac
+    case "$runtime_flow" in backpressure|drop_new|keep_latest) ;; *) echo "run_app.sh: invalid $runtime_role flow." >&2; exit 2;; esac
+    if [ -n "$runtime_cpus" ] && ! [[ "$runtime_cpus" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
+      echo "run_app.sh: invalid $runtime_role CPU set." >&2; exit 2
+    fi
+  done
+fi
 
 v4l2_endpoint_fingerprint() {
   local node="$1" leaf class device driver cursor depth key value
@@ -1457,6 +1484,40 @@ case "$ACTION" in
     [ -n "${AI_SIZE:-}" ]         && APP_FLAGS+=(--ai-input-size "$AI_SIZE")
 
     [ -n "${KNOBS:-}" ]           && APP_FLAGS+=(--knobs "$KNOBS")
+    if [ -n "$SCHEDULER_TYPE" ]; then
+      APP_FLAGS+=(--scheduler "$SCHEDULER_TYPE")
+      if [ "$SCHEDULER_TYPE" = greedy ]; then
+        APP_FLAGS+=(--greedy-recession-ms "${GREEDY_RECESSION_MS:-0}")
+      else
+        APP_FLAGS+=(--ebs-workers "${EBS_WORKERS:-3}"
+                    --ebs-queue-stealing "${EBS_QUEUE_STEALING:-1}"
+                    --ebs-postcheck-fastpath "${EBS_POSTCHECK_FASTPATH:-1}"
+                    --ebs-log-perf-stats "${EBS_LOG_PERF_STATS:-0}")
+      fi
+      APP_FLAGS+=(--dispatcher-policy "${DISPATCHER_POLICY:-other}"
+                  --dispatcher-priority "${DISPATCHER_PRIORITY:-0}")
+      [ -z "${DISPATCHER_CPU:-}" ] || APP_FLAGS+=(--dispatcher-cpu "$DISPATCHER_CPU")
+      APP_FLAGS+=(--critical-pool "${CRITICAL_POOL:-shared}"
+                  --critical-policy "${CRITICAL_POLICY:-other}"
+                  --critical-priority "${CRITICAL_PRIORITY:-0}"
+                  --critical-cpus "${CRITICAL_CPUS:-}"
+                  --critical-runtime-us "${CRITICAL_RUNTIME_US:-0}"
+                  --critical-deadline-us "${CRITICAL_DEADLINE_US:-0}"
+                  --critical-period-us "${CRITICAL_PERIOD_US:-0}"
+                  --ai-pool "${AI_POOL:-shared}"
+                  --ai-policy "${AI_POLICY:-other}"
+                  --ai-priority "${AI_PRIORITY:-0}"
+                  --ai-cpus "${AI_CPUS:-}"
+                  --ai-runtime-us "${AI_RUNTIME_US:-0}"
+                  --ai-deadline-us "${AI_DEADLINE_US:-0}"
+                  --ai-period-us "${AI_PERIOD_US:-0}"
+                  --critical-flow "${CRITICAL_FLOW:-backpressure}"
+                  --critical-flow-capacity "${CRITICAL_FLOW_CAPACITY:-1}"
+                  --ai-flow "${AI_FLOW:-backpressure}"
+                  --ai-flow-capacity "${AI_FLOW_CAPACITY:-1}")
+      [ -z "${PM_QOS_LATENCY_US:-}" ] || \
+        APP_FLAGS+=(--pm-qos-latency-us "$PM_QOS_LATENCY_US")
+    fi
     [ -n "${CRITICAL_CORE:-}" ]   && APP_FLAGS+=(--critical-core "$CRITICAL_CORE")
     [ -n "${LOAD_CORE:-}" ]       && APP_FLAGS+=(--load-core "$LOAD_CORE")
     [ -n "${DISPATCHER_CORE:-}" ] && APP_FLAGS+=(--dispatcher-core "$DISPATCHER_CORE")
@@ -1795,6 +1856,15 @@ case "$ACTION" in
       for requested_unit in "${REQUESTED_ROLE_UNITS[@]}"; do
         verify_unit_started "$requested_unit"
       done
+      if [ -n "$SCHEDULER_TYPE" ]; then
+        ATTEST_CONTAINERS=(--container "$UNIT_CRIT")
+        [ -z "${WANT_LOAD:-}" ] || ATTEST_CONTAINERS+=(--container "$UNIT_AI")
+        python3 "$HOME_DIR/scripts/attest_runtime.py" "${ATTEST_CONTAINERS[@]}" \
+          --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+            echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
+            exit 1
+          }
+      fi
       trap - ERR EXIT
       echo "started distributed (host_id=$HOST_ID gpu=$GPU_DESC frames=$FRAMES flags=$* load=${WANT_LOAD:-0} cam=${WANT_CAM:-0} depth=${WANT_DEPTH:-0})"
       exit 0
@@ -1816,6 +1886,13 @@ case "$ACTION" in
         --frame-limit "$FRAMES" "${APP_FLAGS[@]}" --metrics-dir /work/results \
         --host-id "$HOST_ID" "$@"
     verify_unit_started "$UNIT"
+    if [ -n "$SCHEDULER_TYPE" ]; then
+      python3 "$HOME_DIR/scripts/attest_runtime.py" --container "$UNIT" \
+        --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+          echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
+          exit 1
+        }
+    fi
     trap - ERR EXIT
     echo "started (host_id=$HOST_ID gpu=$GPU frames=$FRAMES flags=$*)"
     ;;

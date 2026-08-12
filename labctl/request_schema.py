@@ -12,11 +12,14 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .scheduling import normalize_scheduling, scheduling_from_request
+
 
 RUN_REQUEST_FIELDS = frozenset({
     "application_id", "distributed", "source", "transport", "sim_transport",
     "kernel", "bodies", "load", "ai_model", "ai_size", "show_camera", "show_depth",
-    "knobs", "critical_sms", "mps", "graphical_desktop",
+    "knobs", "scheduler", "workers", "scheduling", "critical_sms", "mps",
+    "graphical_desktop",
     "video_format", "video_width", "video_height",
     "video_fps", "sim_width", "sim_height", "sim_bytes", "sim_fps", "sim_chunk",
     "hsb_digital_gain", "digital_gain", "exposure", "analog_gain",
@@ -133,6 +136,13 @@ def application_support_contract(
                     or len(values) != len(set(values))):
                 raise ValueError(f"catalog application {app_id!r} has invalid {field}")
             support[field] = frozenset(values)
+        scheduling_roles = application.get("scheduling_roles", [])
+        if (not isinstance(scheduling_roles, list)
+                or any(not isinstance(value, str) or not value for value in scheduling_roles)
+                or len(scheduling_roles) != len(set(scheduling_roles))):
+            raise ValueError(
+                f"catalog application {app_id!r} has invalid scheduling_roles")
+        support["scheduling_roles"] = frozenset(scheduling_roles)
         output[app_id] = support
     return output
 
@@ -180,6 +190,7 @@ def validate_run_request(
     application_support: Mapping[str, Mapping[str, Iterable[str]]] | None = None,
     ai_models: Iterable[str],
     default_source: str = "roce",
+    scheduling_roles: Iterable[str] | None = None,
 ) -> str:
     """Return an empty string for a valid request, otherwise one stable operator error."""
     if not isinstance(body, dict):
@@ -205,6 +216,25 @@ def validate_run_request(
     for alias, token in (("rtos", "k1"), ("pin", "k2"), ("greenctx", "k3")):
         if alias in normalized and normalized[alias] != (token in knobs):
             return f"{alias} conflicts with canonical knobs"
+    if "scheduler" in body and body["scheduler"] not in ("busypoll", "simple"):
+        return "scheduler must be busypoll or simple"
+    if "workers" in body:
+        if type(body["workers"]) is not int or not 1 <= body["workers"] <= 256:
+            return "workers must be an integer between 1 and 256"
+    declared_scheduling_roles = (tuple(scheduling_roles)
+        if scheduling_roles is not None
+        else tuple((application_support or {}).get(application_id, {}).get(
+            "scheduling_roles", ("critical", "ai"))))
+    try:
+        if "scheduling" in normalized:
+            if not declared_scheduling_roles:
+                return f"application {application_id!r} does not support runtime scheduling"
+            normalize_scheduling(
+                normalized["scheduling"], allowed_roles=declared_scheduling_roles)
+        elif declared_scheduling_roles:
+            scheduling_from_request(normalized, allowed_roles=declared_scheduling_roles)
+    except ValueError as exc:
+        return str(exc)
     for alias, canonical_key in (("cam", "show_camera"), ("depth", "show_depth")):
         if alias in normalized and normalized[alias] != bool(normalized.get(canonical_key)):
             return f"{alias} conflicts with {canonical_key}"

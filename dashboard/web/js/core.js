@@ -53,6 +53,36 @@ async function apiJson(path, payload, options = {}) {
   return result;
 }
 
+// A device lease conflict is an expected coordination outcome, not a JavaScript failure. It can
+// happen when another dashboard/labctl command owns the target, or in the narrow hand-off after a
+// benchmark reports its last sample but before teardown releases the lease. Keep that distinction
+// in one place so every button gives the same useful answer and no rejected click promise reaches
+// the global JS-error banner.
+function isDeviceReservationError(error) {
+  const message = error && error.message ? error.message : String(error || "");
+  return /device is reserved|(?:operations?|controls?) (?:are|is) locked|temporarily unavailable/i
+    .test(message);
+}
+
+function reportUiActionError(title, error) {
+  const message = error && error.message ? error.message : String(error || "request failed");
+  if (isDeviceReservationError(error)) {
+    toast("Device temporarily unavailable",
+          "Another benchmark or maintenance operation is still finishing. Wait a moment, then try again.");
+    return;
+  }
+  toast(title, message);
+}
+
+// Inline onclick handlers do not await returned promises. Public async UI actions therefore must
+// terminate their own rejection path; otherwise browsers correctly report an unhandled promise.
+function runUiAction(title, action) {
+  return Promise.resolve().then(action).catch(error => {
+    reportUiActionError(title, error);
+    return null;
+  });
+}
+
 async function downloadExport(fmt, hostId = null) {
   const headers = {"Accept": "application/octet-stream", "Content-Type": "application/json"};
   const token = sessionToken();
@@ -255,7 +285,7 @@ document.addEventListener("input", (e) => {
 // A repaint is REQUIRED after saving, not merely nice: the achieved geometry is computed on the
 // server (one rule, not two), so the "1920×1093" beside the byte count is only correct once the
 // registry has come back round through the profile.
-document.addEventListener("change", async (e) => {
+document.addEventListener("change", (e) => runUiAction("Device update failed", async () => {
   const row = e.target.closest(".hostcard");
   if (!row) return;
   const hid = +row.dataset.host;
@@ -273,14 +303,14 @@ document.addEventListener("change", async (e) => {
     if (panes[hid]) panes[hid].lastFlowKey = null;
   }
   renderSettings();
-});
+}));
 
 async function hostsApi(payload) {
   return apiJson("/hosts", payload);
 }
 
-document.addEventListener("click", async (e) => {
-  if (e.target.id === "settings-btn") return settingsOpen(true);
+document.addEventListener("click", (e) => runUiAction("Settings action failed", async () => {
+  if (e.target.id === "settings-btn") return await settingsOpen(true);
   if (e.target.id === "settings-close" || e.target.id === "settings-scrim") return settingsOpen(false);
 
   const row = e.target.closest(".hostcard");
@@ -350,7 +380,7 @@ document.addEventListener("click", async (e) => {
     }
     return;
   }
-});
+}));
 // The server injects the validated catalog from catalog/catalog.json into the page.
 // Runtime capability and identity never come from the catalog or a numeric host slot: they are
 // facts reported in the host profile. Unknown/unprobed capability is conservative (off), because
@@ -432,6 +462,36 @@ const AI_SIZES = (AI_SPEC.input_sizes || [294, 504, 714, 1008, 1400])
   .map((size, i) => [size, `${size}² · ${AI_SIZE_TIERS[i] || "custom"}`]);
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
+const SCHEDULING_SCHEMA = "determinism-lab/scheduling/v1";
+function defaultScheduling(rtos = false, pin = false) {
+  const cfg = {
+    schema: SCHEDULING_SCHEMA,
+    scheduler: {type: "event_based", event_based: {worker_threads: 3,
+      queue_stealing: true, worker_postcheck_fastpath: true, log_perf_stats: false}},
+    dispatcher: {policy: "other", cpu: null},
+    roles: {
+      critical: {pool: "shared", policy: "other", cpu_set: []},
+      ai: {pool: "shared", policy: "other", cpu_set: []},
+    },
+    branch_flow: {
+      critical: {mode: "backpressure", capacity: 1},
+      ai: {mode: "backpressure", capacity: 1},
+    },
+    pm_qos_latency_us: null,
+  };
+  if (rtos) {
+    cfg.dispatcher = {policy: "fifo", priority: 80, cpu: CORES.dispatcher};
+    cfg.roles.critical = {pool: "dedicated", policy: "fifo", priority: 80, cpu_set: []};
+    cfg.pm_qos_latency_us = 0;
+  }
+  if (pin) {
+    cfg.roles.critical.pool = "dedicated";
+    cfg.roles.critical.cpu_set = [CORES.critical];
+    cfg.roles.ai = {pool: "dedicated", policy: "other", cpu_set: [CORES.load]};
+  }
+  return cfg;
+}
+function cloneConfig(value) { return JSON.parse(JSON.stringify(value)); }
 // nvidia-smi index is a probed/profile fact, not a host-id convention. NOTE this is not the CUDA
 // ordinal; on multi-GPU systems those indices can differ.
 const measuredGpuIndex = hostId => {

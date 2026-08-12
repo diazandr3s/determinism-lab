@@ -26,6 +26,7 @@ target_link_libraries(critical_path_distributed
     arrival_stamp
     prep_stamp
     ai_benchmark
+    branch_flow
     knobs
     gpu_load
     CUDA::cuda_driver

@@ -187,6 +187,8 @@ int main(int argc, char** argv) {
     const std::vector<int> available {3, 5};
     determinism_lab::validate_cpu_roles_against_online_ids(
         {{"critical", 3}, {"dispatcher", 5}}, available);
+    determinism_lab::validate_cpu_roles_against_online_ids(
+        {{"critical", 3}, {"critical", 5}}, available);
     try {
         determinism_lab::validate_cpu_roles_against_online_ids(
             {{"critical", 3}, {"load", 3}}, available);
@@ -255,7 +257,7 @@ int main(int argc, char** argv) {
         uuids: set[str] = set()
         for sidecar in sidecars:
             data = json.loads(sidecar.read_text(encoding="utf-8"))
-            require(data["schema_version"] == 1 and data["wire_version"] == 3,
+            require(data["schema_version"] == 1 and data["wire_version"] == 4,
                     "sidecar schema/wire version mismatch")
             require(type(data["cuda_mps_requested"]) is bool
                     and type(data["cuda_mps_active"]) is bool
@@ -843,18 +845,23 @@ def test_static_fail_closed_contracts() -> None:
     )
     require('K4 is not implemented' in single_options and 'K4 is not implemented' in distributed,
             "K4 is not rejected in both topologies")
+    require(
+        launcher.count(
+            'run_app.sh: requested runtime scheduling was not effective; check Logs.') == 2,
+        "both reference topologies must fail the launch when runtime attestation mismatches",
+    )
     require('validate_knob_config(knobs)' in (ROOT / "src/apps/critical_path/main.cpp").read_text(),
             "single app does not preflight knobs")
     require('validate_knob_config(cfg.knob_cfg)' in distributed,
             "distributed app does not preflight knobs")
     require('throw std::runtime_error("K3:' in knobs,
             "unrealizable K3 still silently degrades")
-    require('!cfg.k1_rt || !cfg.have_rt_kernel' in knobs,
-            "K1 PM-QoS is not gated by PREEMPT_RT")
+    require('if (cfg.pm_qos_latency_us < 0)' in knobs,
+            "PM-QoS cannot be disabled independently")
     require('could not activate PM QoS' in knobs
-            and 'could not activate the zero-latency PM QoS request' in knobs
+            and 'int32_t target = cfg.pm_qos_latency_us' in knobs
             and 'HOLOSCAN_LOG_WARN("K1:' not in knobs,
-            "K1 can still publish effective provenance after PM-QoS activation fails")
+            "PM-QoS can still publish effective provenance after activation fails")
     require('cfg_.dynamic_input_dims' in distributed
             and 'capture_cfg.sim_chunk = cfg.sim_chunk' in distributed,
             "distributed static-engine or sim-chunk setting is not applied")
@@ -915,11 +922,11 @@ def test_static_fail_closed_contracts() -> None:
             and 'upstream_received_s != upstream_received_ns' in arrival
             and 'metadata_policy(' not in arrival,
             "arrival t1 does not precisely replace a complete vendor timestamp pair")
-    require(hsb.count('make_operator<ArrivalStampOp>("arrival_stamp")') == 2
+    require(hsb.count('make_operator<ArrivalStampOp>("arrival_stamp",') == 2
             and 'app.add_flow(receiver, arrival_stamp' in hsb
             and 'app.add_flow(coe, arrival_stamp' in hsb,
             "HSB transports do not stamp t1 immediately after their receivers")
-    require('make_operator<ArrivalStampOp>("arrival_stamp")' in synthetic_source
+    require('make_operator<ArrivalStampOp>("arrival_stamp",' in synthetic_source
             and 'app.add_flow(generator, stamp' in synthetic_source,
             "synthetic frames bypass the repository arrival anchor")
     require('CLOCK_MONOTONIC' in synthetic_op and 'CLOCK_REALTIME' not in synthetic_op
@@ -952,10 +959,18 @@ def test_static_fail_closed_contracts() -> None:
             "K2 does not cover both AI measurement endpoints in both topologies")
     require('validate_cpu_roles_against_online_ids' in (
                 ROOT / "src/common/cpu_contract.hpp").read_text()
-            and 'roles must use distinct CPU cores' in (
+            and 'roles must use disjoint CPU sets' in (
                 ROOT / "src/common/cpu_contract.hpp").read_text()
             and 'sched_getaffinity' in knobs and 'validate_cpu_roles(cfg)' in knobs,
-            "K1/K2 CPU roles are not checked against online distinct cores")
+            "runtime CPU roles are not checked against online disjoint CPU sets")
+    require('holoscan::Arg("log_perf_stats", cfg.ebs_log_perf_stats)' in knobs
+            and 'holoscan::Arg("stop_on_deadlock", false)' not in knobs,
+            "EBS controls use an unknown argument or prevent finite runs from terminating")
+    require('cfg.role == "critical" || cfg.role == "ai"' in distributed
+            and 'apply_dispatcher_env(cfg.knob_cfg)' in distributed
+            and 'apply_pm_qos(cfg.knob_cfg)' in distributed
+            and 'apply_branch_flow_environment(cfg.knob_cfg)' in distributed,
+            "distributed measured roles do not apply the same process-local scheduling controls")
     require(single_main.index('application->compose_graph()')
             < single_main.index('publish_run_sidecar(prepared_sidecar)')
             and distributed.index('app->compose_graph()', distributed.index('role == "critical"'))

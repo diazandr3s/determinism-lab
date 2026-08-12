@@ -44,6 +44,11 @@ Symptom routing:
 | Results rejected | effective manifest mismatch, schema/wire version, invalid timestamp/frame counts |
 | Frame Prep invalid/empty | rebuild wire-v4 binaries; verify the shared event pool reaches Arrival, PrepStamp, and Instrumentation and frame IDs stay correlated |
 | Smoke asks for old hashes | registered lifecycle readiness; rerun deploy/build stages, then `smoke --load` |
+| Scheduler request rejected before launch | application-declared roles, Greedy/EventBased field compatibility, priority ordering, PREEMPT_RT gate, online/allowed CPUs, and Deadline tuple |
+| Dashboard skips a run with “effective scheduler is unknown” | controller/device revision agreement; released sidecars use `busypoll`/`simple`, current sidecars use `event_based`/`greedy`, and anything else remains invalid |
+| Run says runtime scheduling was not verified | requested/effective scheduling in the sidecar, exact attestation mismatches, observed thread names/policies/affinities, and OS scheduling evidence |
+| PM QoS was requested but not verified | launcher log for `/dev/cpu_dma_latency`, container host PID, and attested open descriptor; never infer success from the request |
+| Non-default branch flow is diagnostic | requested/effective mode and capacity; flow-counter completeness is required before comparison-grade use |
 
 Do not fix by disabling a requested workload, changing the source, accepting unknown arguments, or
 editing a sidecar. Any mutation returns to its owning setup skill and its approval boundary.

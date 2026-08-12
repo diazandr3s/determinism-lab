@@ -19,12 +19,11 @@ function registerExperiment(hostId) {
     return;
   }
   const ks = [];
-  if (d.rtos) ks.push("k1");
-  if (d.pin) ks.push("k2");
   if (d.greenctx) ks.push("k3");
   const config = {application_id: d.application_id, load: !!d.load,
                   show_camera: !!d.cam, show_depth: !!d.depth,
                   knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
+                  scheduling: cloneConfig(d.scheduling || defaultScheduling(!!d.rtos, !!d.pin)),
                   graphical_desktop: d.graphical_desktop !== false,
                   kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                   critical_sms: d.critical_sms, ai_size: d.ai_size || 714,
@@ -48,7 +47,7 @@ function registerExperiment(hostId) {
                   video_format: d.video_format, video_width: d.video_width,
                   video_height: d.video_height, video_fps: d.video_fps,
                   // Carried for the label and the exported table, not for the launcher.
-                  rtos: !!d.rtos, pin: !!d.pin, greenctx: !!d.greenctx,
+                  greenctx: !!d.greenctx,
                   cam: !!d.cam, depth: !!d.depth};
   // The device's name is NOT baked in here -- see expLabel(), which prepends it at render time
   // from the registry. Storing it would freeze the name as it was on the day you registered, so a
@@ -345,7 +344,7 @@ function gpuChip(label, g, fullName, isMeasured) {
 const DIRTY_KEYS = [
   "load", "cam", "depth", "application_id", "distributed", "mps",
   "graphical_desktop",
-  "rtos", "pin", "greenctx", "critical_sms",
+  "greenctx", "critical_sms",
   "kernel", "bodies", "ai_size", "ai_model",
   // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
   // pane's per-tick sync) -- it is compared here because what MATTERS is whether the running
@@ -356,7 +355,8 @@ const DIRTY_KEYS = [
 ];
 
 function isDirty(u) {
-  return DIRTY_KEYS.some(k => u.desired[k] !== u.applied[k]);
+  return DIRTY_KEYS.some(k => u.desired[k] !== u.applied[k]) ||
+    JSON.stringify(u.desired.scheduling) !== JSON.stringify(u.applied.scheduling);
 }
 
 // Remember which control sections are expanded. Deliberately does NOT call refresh(): the
@@ -364,6 +364,66 @@ function isDirty(u) {
 function setSection(hostId, key, open) {
   const u = ui[hostId];
   if (u) (u.sections || (u.sections = {}))[key] = open;
+}
+
+function parseCpuSetInput(value) {
+  const cpus = [];
+  for (const item of String(value).split(",").map(x => x.trim()).filter(Boolean)) {
+    const match = item.match(/^(\d+)(?:-(\d+))?$/);
+    if (!match) return null;
+    const first = +match[1], last = match[2] === undefined ? first : +match[2];
+    if (last < first || last > 65535 || cpus.length + last - first + 1 > 256) return null;
+    for (let cpu = first; cpu <= last; cpu++) {
+      if (cpus.includes(cpu)) return null;
+      cpus.push(cpu);
+    }
+  }
+  return cpus.sort((a, b) => a - b);
+}
+
+function setPmQos(hostId, value) {
+  ui[hostId].desired.scheduling.pm_qos_latency_us = value === "" ? null : +value;
+  refresh(hostId);
+}
+
+function setPmQosMode(hostId, value) {
+  const scheduling = ui[hostId].desired.scheduling;
+  scheduling.pm_qos_latency_us = value === "off" ? null : 0;
+  refresh(hostId);
+}
+
+function setSchedulerPreset(hostId, value) {
+  const scheduling = ui[hostId].desired.scheduling;
+  const base = defaultScheduling();
+  scheduling.scheduler = value === "greedy"
+    ? {type: "greedy", greedy: {check_recession_period_ms: 0}}
+    : cloneConfig(base.scheduler);
+  scheduling.dispatcher = cloneConfig(base.dispatcher);
+  // Greedy cannot express dispatcher or operator-pool controls. Returning to either standard
+  // scheduler preset clears those axes so the staged request always remains valid.
+  scheduling.roles = cloneConfig(base.roles);
+  refresh(hostId);
+}
+
+function setOperatorPreset(hostId) {
+  const desired = ui[hostId].desired;
+  if (!caps(hostId).rt) {
+    toast("Operator preset unavailable", "This device has no verified PREEMPT_RT kernel.");
+    return;
+  }
+  const preset = operatorPresetConfig();
+  if (operatorPresetActive(desired.scheduling)) {
+    const base = defaultScheduling();
+    desired.scheduling.dispatcher = cloneConfig(base.dispatcher);
+    desired.scheduling.roles = cloneConfig(base.roles);
+    desired.scheduling.branch_flow = cloneConfig(base.branch_flow);
+  } else {
+    desired.scheduling.scheduler = cloneConfig(defaultScheduling().scheduler);
+    desired.scheduling.dispatcher = cloneConfig(preset.dispatcher);
+    desired.scheduling.roles = cloneConfig(preset.roles);
+    desired.scheduling.branch_flow = cloneConfig(preset.branch_flow);
+  }
+  refresh(hostId);
 }
 
 // Critical-kernel selection + its dial. Both are sticky config: they stage into `desired` and
@@ -441,47 +501,31 @@ function clampSms(hostId, v) {
   return Math.min(Math.max(n, geom.min), geom.total - geom.step);
 }
 
-function setSms(hostId, value, live) {
+function updateInlineSms(hostId, exact) {
   const geom = geomOf(hostId);
-  const n = clampSms(hostId, value);
-  // Once the slider has been moved by hand, the kernel-dependent default stops applying: the
-  // point of a sweep is to sit on a value the default disagrees with, and having it snap back
-  // when you change kernel would make that impossible.
-  ui[hostId].smsTouched = true;
-  ui[hostId].desired.critical_sms = n;
-  const lbl = document.getElementById(`sms-lbl-${hostId}`);
-  const rest = document.getElementById(`sms-rest-${hostId}`);
-  const exact = document.getElementById(`sms-input-${hostId}`);
-  if (lbl) lbl.textContent = n;
-  if (rest && geom) rest.textContent = geom.total - n;
-  if (exact) exact.value = n;
-  // Rebuild only on release; rebuilding while the thumb moves destroys the active slider.
-  if (live) refresh(hostId);
-}
-
-function boundExactSms(hostId, input) {
-  const geom = geomOf(hostId);
-  if (!geom || !input || input.value === "") return;
-  input.value = clampExactSms(hostId, input.value);
-}
-
-function applyExactSms(hostId) {
-  const input = document.getElementById(`sms-input-${hostId}`);
-  if (!input) return;
-  const geom = geomOf(hostId);
-  const n = clampExactSms(hostId, input.value);
-  input.value = n;
-  ui[hostId].smsTouched = true;
-  ui[hostId].desired.critical_sms = n;
-  // Keep every visible representation synchronized immediately. refresh() then rebuilds the
-  // controls from desired state, but these assignments make the Set action atomic even if a
-  // future render-cache change decides that no rebuild is needed.
-  const label = document.getElementById(`sms-lbl-${hostId}`);
-  const rest = document.getElementById(`sms-rest-${hostId}`);
   const slider = document.getElementById(`sms-slider-${hostId}`);
-  if (label) label.textContent = n;
-  if (rest && geom) rest.textContent = geom.total - n;
-  if (slider) slider.value = clampSms(hostId, n);
+  const input = document.getElementById(`sms-input-${hostId}`);
+  const critical = document.getElementById(`sms-lbl-${hostId}`);
+  const rest = document.getElementById(`sms-rest-${hostId}`);
+  if (slider) slider.value = clampSms(hostId, exact);
+  if (input) input.value = exact;
+  if (critical) critical.textContent = exact;
+  if (rest && geom) rest.textContent = geom.total - exact;
+}
+
+function setSmsInline(hostId, value, commit) {
+  const exact = clampSms(hostId, value);
+  ui[hostId].smsTouched = true;
+  ui[hostId].desired.critical_sms = exact;
+  updateInlineSms(hostId, exact);
+  if (commit) refresh(hostId);
+}
+
+function setSmsExactInline(hostId, value) {
+  const exact = clampExactSms(hostId, value);
+  ui[hostId].smsTouched = true;
+  ui[hostId].desired.critical_sms = exact;
+  updateInlineSms(hostId, exact);
   refresh(hostId);
 }
 
@@ -531,6 +575,14 @@ function toggle(hostId, which) {
   refresh(hostId);
 }
 
+function setTopology(hostId, distributed) {
+  const d = ui[hostId].desired;
+  d.distributed = !!distributed;
+  const standard = applicationForTopology(d.distributed);
+  if (standard) d.application_id = standard.id;
+  refresh(hostId);
+}
+
 // Apply the desired config: Start when offline, Restart when running. Sets applied = desired so
 // the config is no longer "dirty". load/cam/depth + the determinism knobs (K1+K2, Green Context)
 // and the selected application topology are all sent through the same validated request.
@@ -548,12 +600,17 @@ async function apply(hostId) {
   refresh(hostId);
   try {
     await ctl(hostId, running ? "restart" : "start", u.desired);
-    u.applied = { ...u.desired };
+    u.applied = cloneConfig(u.desired);
   } catch (err) {
     u.pendingStart = false;
     const reason = err.message || String(err);
-    u.runFailure = `${reason} Check Logs for details.`;
-    toast("Run failed", u.runFailure);
+    if (isDeviceReservationError(err)) {
+      u.runFailure = null;
+      reportUiActionError("Run failed", err);
+    } else {
+      u.runFailure = `${reason} Check Logs for details.`;
+      toast("Run failed", u.runFailure);
+    }
   }
   refresh(hostId);
 }
@@ -573,7 +630,7 @@ async function stop(hostId) {
   try { await ctl(hostId, "stop", u.desired); }
   catch (err) {
     u.pendingStop = false;
-    toast("Stop failed", err.message || String(err));
+    reportUiActionError("Stop failed", err);
     refresh(hostId);
   }
 }
@@ -583,13 +640,12 @@ function ctl(hostId, action, d) {
   // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. `distributed` selects the
   // critical_path_distributed two-process build instead of critical_path (aggregator -> DISTRIBUTED).
   const ks = [];
-  if (d.rtos) ks.push("k1");      // RT scheduling policy
-  if (d.pin) ks.push("k2");       // dedicated worker threads + core affinity
   if (d.greenctx) ks.push("k3");  // green-context SM partition
   return apiJson("/control", {host_id: hostId, action, application_id: d.application_id,
                           load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
+                          scheduling: cloneConfig(d.scheduling || defaultScheduling(!!d.rtos, !!d.pin)),
                           graphical_desktop: d.graphical_desktop !== false,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           critical_sms: d.critical_sms,

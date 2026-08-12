@@ -91,12 +91,12 @@ function displayStatus(hostId, h) {
 /*
  * SOURCE: what is cabled to this machine, and how it is configured.
  *
- * Lives in App Configuration between GDM Desktop and Critical Workload, because it describes the
+ * Lives in Input & Workload before Critical Workload, because it describes the
  * front of the same pipeline the rows below describe. The dropdown comes first and the rest of the
  * line belongs to whichever source is selected -- so adding the synthetic front-end, or USB with
  * detection, is adding an entry and its own tail rather than another row.
  *
- * Unlike the rest of App Configuration these are NOT staged: `source`, `hsb_ip` and `expander` are
+ * Unlike the rest of Input & Workload these are NOT staged: `source`, `hsb_ip` and `expander` are
  * cabling, and the launcher and the smoke test read them from the registry rather than from a run.
  * Staging them would leave the registry stale and the smoke test disagreeing with the UI, so they
  * are written the moment they change; the EFFECT still lands on the next start, like everything
@@ -437,42 +437,50 @@ function openCamCfg(hostId) {
 }
 
 async function camSave(hostId) {
-  const dev = document.getElementById("cfg-dev").value;
-  const d = (ui[hostId] || {}).desired || {};
-  // The capture MODE is saved here too, not just the device node. It has always had a home in the
-  // registry -- nothing in the UI ever wrote to it, so picking MJPG 1080p30 held until the next
-  // reload and then quietly reverted to whatever was stored. On the C615 that is the difference
-  // between 30 fps and 5, i.e. the webcam silently becoming the slowest stage measured.
-  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
-                              video_format: d.video_format, video_width: d.video_width,
-                              video_height: d.video_height, video_fps: d.video_fps});
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  srcCfgCommit();
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  refresh(hostId);
+  return runUiAction("Camera settings were not saved", async () => {
+    const dev = document.getElementById("cfg-dev").value;
+    const d = (ui[hostId] || {}).desired || {};
+    // The capture MODE is saved here too, not just the device node. It has always had a home in the
+    // registry -- nothing in the UI ever wrote to it, so picking MJPG 1080p30 held until the next
+    // reload and then quietly reverted to whatever was stored. On the C615 that is the difference
+    // between 30 fps and 5, i.e. the webcam silently becoming the slowest stage measured.
+    const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
+                                video_format: d.video_format, video_width: d.video_width,
+                                video_height: d.video_height, video_fps: d.video_fps});
+    const btn = document.getElementById("cfg-save");
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    srcCfgCommit();
+    if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
 }
 
 async function camDetect(hostId) {
   const btn = document.getElementById("cfg-camdetect");
   if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
-  const res = await hostsApi({op: "probe_camera", host_id: hostId});
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  openCamCfg(hostId);          // redraw the panel with the modes it just learned
-  // AFTER the redraw: that rebuilt the button, so arming it before would be undone. Detection
-  // filled the form and wrote nothing; Save is what commits.
-  if (res && res.camera && res.camera.device) srcDirty();
-  refresh(hostId);
+  return runUiAction("Camera detection failed", async () => {
+    try {
+      const res = await hostsApi({op: "probe_camera", host_id: hostId});
+      if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+      if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
+      if (panes[hostId]) panes[hostId].lastCtlKey = null;
+      openCamCfg(hostId);          // redraw the panel with the modes it just learned
+      // AFTER the redraw: that rebuilt the button, so arming it before would be undone. Detection
+      // filled the form and wrote nothing; Save is what commits.
+      if (res && res.camera && res.camera.device) srcDirty();
+      refresh(hostId);
+    } finally {
+      const current = document.getElementById("cfg-camdetect");
+      if (current) { current.disabled = false; current.textContent = "Detect"; }
+    }
+  });
 }
 
 /*
- * Synthetic front-end config. Two dials, because they are the two things that decide what ingest
- * costs: how much data, and what carries it. Nothing here is detected -- there is no hardware to
- * ask -- so unlike the other two panels these are the source of truth, not an override.
+ * Synthetic front-end config. Geometry, frame rate, and transport are independent measurement
+ * axes. Nothing here is detected -- there is no hardware to ask -- so unlike the other two
+ * panels these are the source of truth, not an override.
  */
 // Resolutions offered for the synthetic source, chosen to span the range that matters: a 4K-Bayer
 // equivalent at the top (the HSB puts 16.6 MB on the wire), 1080p as the default, and small ones
@@ -515,6 +523,17 @@ function openSimCfg(hostId) {
           `<option value="${w}x${hh}"${w === d.sim_width && hh === d.sim_height ? " selected" : ""}>` +
           `${w}×${hh} — ${(w * hh * 4 / 1048576).toFixed(1)} MB</option>`).join("") +
         `</select></div>` +
+      `<div class="srcrow"><i class="tip" data-tip="` +
+        `Generated frame rate in frames per second.&#10;` +
+        `This sets both how often the synthetic source produces a frame and the latency deadline ` +
+        `(1000 ÷ FPS ms). For example, 60 FPS gives a 16.67 ms budget and 30 FPS gives a ` +
+        `33.33 ms budget.&#10;` +
+        `A SETTING, not cabling: Save makes it this host's default, while registering an ` +
+        `experiment captures the exact staged value.">FPS</i>` +
+        `<input class="runtime-num wide" type="number" min="1" max="1000" step="any" ` +
+        `value="${d.sim_fps ?? sim.fps ?? 60}" ` +
+        `onchange="setSimFps(${hostId},this)" ` +
+        `aria-label="Simulated source frames per second"></div>` +
       // THIRD axis, and only meaningful on the socket transports -- so it is shown only there
       // rather than greyed out on memory/pcie, where it would invite the question "what does a
       // datagram size mean with no datagrams".
@@ -548,7 +567,7 @@ function openSimCfg(hostId) {
         `<button class="pagebtn go tip" onclick="simSave(${hostId})" id="cfg-save" ` +
           `data-tip="Makes these this device's DEFAULTS, so it starts here next time.&#10;` +
           `The dials themselves already apply on the next Run — Save is about what this host ` +
-          `reverts to, not about whether your change takes effect.">Save as default</button>` +
+          `reverts to, not about whether your change takes effect.">Save</button>` +
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
@@ -557,18 +576,19 @@ function openSimCfg(hostId) {
 // Sim has no cabling to store, so Save means "these are this host's defaults". The staged settings
 // drive the next Run either way; this is what the host comes back to.
 async function simSave(hostId) {
-  const d = (ui[hostId] || {}).desired || {};
-  const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
-                              sim_width: d.sim_width, sim_height: d.sim_height,
-                              sim_bytes: 0, sim_fps: d.sim_fps || 60,
-                              sim_chunk: d.sim_chunk});
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  srcCfgCommit();
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  refresh(hostId);
+  return runUiAction("Simulated-source settings were not saved", async () => {
+    const d = (ui[hostId] || {}).desired || {};
+    const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
+                                sim_width: d.sim_width, sim_height: d.sim_height,
+                                sim_bytes: 0, sim_fps: d.sim_fps ?? 60,
+                                sim_chunk: d.sim_chunk});
+    const btn = document.getElementById("cfg-save");
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    srcCfgCommit();
+    if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
 }
 
 
@@ -601,6 +621,16 @@ function setIngest(hostId, which, value) {
   refresh(hostId);
 }
 
+// Keep the browser control aligned with the request/registry contract. `step="any"` deliberately
+// permits camera-style rates such as 29.97 and 59.94 rather than rounding them to tenths.
+function setSimFps(hostId, input) {
+  let fps = Number(input.value);
+  if (!Number.isFinite(fps)) fps = ui[hostId].desired.sim_fps ?? 60;
+  fps = Math.min(1000, Math.max(1, fps));
+  input.value = String(fps);
+  setIngest(hostId, "sim_fps", fps);
+}
+
 /*
  * THE PANEL IS A FORM: Save applies, Close discards.
  *
@@ -621,7 +651,7 @@ function setIngest(hostId, which, value) {
 const SRCCFG_KEYS = {
   hsb: ["transport", "hsb_digital_gain"],
   usb: ["video_format", "video_width", "video_height", "video_fps"],
-  sim: ["sim_transport", "sim_width", "sim_height", "sim_chunk"],
+  sim: ["sim_transport", "sim_width", "sim_height", "sim_fps", "sim_chunk"],
 };
 
 let srcCfgUndo = null;   // {hostId, values} while a panel is open and uncommitted
@@ -665,24 +695,25 @@ function srcDirty() {
 }
 
 async function srcSave(hostId) {
-  const ip = document.getElementById("cfg-ip");
-  const exp = document.getElementById("cfg-exp");
-  const body = {op: "update", host_id: hostId};
-  if (ip) body.hsb_ip = ip.value.trim();
-  if (exp) body.expander = +exp.value;
-  // The bridge's transport, saved as this host's default. Until it had a registry field there was
-  // nowhere to put it, so the selector reset to `auto` on every page load.
-  body.hsb_transport = ((ui[hostId] || {}).desired || {}).transport || "auto";
-  const dg = ((ui[hostId] || {}).desired || {}).hsb_digital_gain;
-  if (dg !== undefined) body.hsb_digital_gain = dg;
-  const res = await hostsApi(body);
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  srcCfgCommit();
-  // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
-  // again, and a button that re-arms itself after a moment invites a second pointless write.
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  refresh(hostId);
+  return runUiAction("Sensor settings were not saved", async () => {
+    const ip = document.getElementById("cfg-ip");
+    const exp = document.getElementById("cfg-exp");
+    const body = {op: "update", host_id: hostId};
+    if (ip) body.hsb_ip = ip.value.trim();
+    if (exp) body.expander = +exp.value;
+    // The bridge's transport, saved as this host's default. Until it had a registry field there was
+    // nowhere to put it, so the selector reset to `auto` on every page load.
+    body.hsb_transport = ((ui[hostId] || {}).desired || {}).transport || "auto";
+    const dg = ((ui[hostId] || {}).desired || {}).hsb_digital_gain;
+    if (dg !== undefined) body.hsb_digital_gain = dg;
+    const res = await hostsApi(body);
+    const btn = document.getElementById("cfg-save");
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    srcCfgCommit();
+    // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
+    // again, and a button that re-arms itself after a moment invites a second pointless write.
+    if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
 }

@@ -39,6 +39,11 @@ from labctl.request_schema import (  # noqa: E402
     resolve_application_id,
     validate_run_request as validate_shared_run_request,
 )
+from labctl.scheduling import (  # noqa: E402
+    launcher_environment,
+    requires_preempt_rt,
+    scheduling_from_request,
+)
 from labctl.v4l2 import (  # noqa: E402
     MAX_V4L2_ENUMERATION_BYTES,
     MAX_V4L2_MODES,
@@ -705,12 +710,17 @@ def launch(host_id, action, body, hosts, state, lock):
     # string is interpolated into the ssh command, so never forward raw client input).
     knobs = ",".join(k for k in str(body.get("knobs", "")).split(",")
                      if k in ("k1", "k2", "k3"))
-    if "k1" in knobs.split(","):
+    scheduling_roles = APPLICATION_SUPPORT[adapter.application_id]["scheduling_roles"]
+    scheduling = scheduling_from_request(body, allowed_roles=scheduling_roles)
+    if "k1" in knobs.split(",") or requires_preempt_rt(scheduling):
         with lock:
             rt_kernel = state[host_id].get("rt_kernel")
         if rt_kernel is not True:
             return {"ok": False, "action": action, "host_id": host_id,
-                    "error": "K1 requires a probed PREEMPT_RT kernel"}
+                    "error": "FIFO, RR, and Deadline controls require a probed PREEMPT_RT kernel"}
+    scheduling_env = launcher_environment(scheduling) if "scheduling" in body else {}
+    scheduling_env_text = " ".join(
+        f"{key}={value}" for key, value in sorted(scheduling_env.items()))
     # Critical kernel selection + its tuning dial.
     kernel = str(body.get("kernel", "roi"))
     if kernel not in ("off", "roi", "nbody"):
@@ -940,6 +950,7 @@ def launch(host_id, action, body, hosts, state, lock):
            f"APPLICATION_ID={adapter.application_id} GPU={gpu} "
            f"SKIP_RESET={skip_reset} KNOBS={knobs} KERNEL={kernel} BODIES={bodies} "
            f"AI_SIZE={ai_size} AI_MODEL={ai_model} "
+           f"{scheduling_env_text} "
            f"DISTRIBUTED={distributed} MPS={mps} "
            f"RUN_LOG_TOKEN={run_log_token} APP_LOG={rdir}/logs/run-{run_log_token}.log "
            f"GRAPHICAL_DESKTOP={1 if graphical_desktop else 0}") + clock_env + hsb_env + engine_env \

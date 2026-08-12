@@ -542,6 +542,23 @@ class ManifestAndDeadlineTest(unittest.TestCase):
             ("verified", ""),
         )
 
+    def test_sidecar_accepts_released_and_current_scheduler_identities_only(self):
+        for scheduler in ("busypoll", "simple", "event_based", "greedy"):
+            with self.subTest(scheduler=scheduler):
+                cfg = self.manifest()
+                cfg["scheduler"] = scheduler
+                self.assertEqual(
+                    collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[:2],
+                    ("verified", ""),
+                )
+
+        cfg = self.manifest()
+        cfg["scheduler"] = "unreviewed-scheduler"
+        status, error, _ = collector.validate_sidecar(
+            cfg, 1, "/tmp/run_123_host1.bin")
+        self.assertEqual(status, "invalid")
+        self.assertEqual(error, "effective scheduler is unknown")
+
     def test_ai_model_identity_is_exact_and_missing_field_is_legacy(self):
         cfg = self.manifest()
         cfg.pop("ai_model")
@@ -583,6 +600,50 @@ class ManifestAndDeadlineTest(unittest.TestCase):
             {"source": "sim", "sim_transport": "udp", "sim_fps": 60,
              "application_id": "critical-path", "load": False}, state)
         self.assertTrue(any("FPS" in error for error in errors), errors)
+
+    def test_structured_scheduling_requires_matching_live_attestation(self):
+        from labctl.scheduling import default_scheduling
+
+        scheduling = default_scheduling()
+        request = {
+            "application_id": "critical-path", "source": "sim", "load": False,
+            "scheduling": scheduling,
+        }
+        manifest = self.manifest()
+        manifest.update(scheduling_requested=scheduling,
+                        scheduling_effective=scheduling,
+                        runtime_attestation_status="verified")
+        state = {"manifest_status": "verified", "effective_config": manifest}
+        self.assertEqual(bench.effective_mismatches(request, state), [])
+
+        for changes, label in (
+            ({"runtime_attestation_status": "mismatch"}, "runtime scheduling attestation"),
+            ({"scheduling_effective": None}, "runtime scheduling effective state"),
+        ):
+            changed = dict(manifest, **changes)
+            errors = bench.effective_mismatches(
+                request, {"manifest_status": "verified", "effective_config": changed})
+            self.assertTrue(any(label in error for error in errors), errors)
+
+        diagnostic = default_scheduling()
+        diagnostic["branch_flow"]["ai"] = {"mode": "keep_latest", "capacity": 1}
+        diagnostic_request = dict(request, scheduling=diagnostic)
+        diagnostic_manifest = dict(
+            manifest,
+            scheduling_requested=diagnostic,
+            scheduling_effective=None,
+            runtime_attestation_status="diagnostic",
+            runtime_attestation_differences=[
+                "ai branch-flow runtime counters are not yet observable"],
+        )
+        self.assertEqual(bench.effective_mismatches(
+            diagnostic_request,
+            {"manifest_status": "verified", "effective_config": diagnostic_manifest}), [])
+        diagnostic_manifest["runtime_attestation_differences"] = [
+            "critical role policy/priority/affinity was not observed"]
+        self.assertTrue(bench.effective_mismatches(
+            diagnostic_request,
+            {"manifest_status": "verified", "effective_config": diagnostic_manifest}))
 
     def test_run_request_schema_rejects_unknown_types_alias_conflicts_and_native_gain_holes(self):
         for request, wanted in (
@@ -1982,6 +2043,38 @@ class InputAndCatalogTest(unittest.TestCase):
                         self.assertIn("benchmark", payload["error"])
         finally:
             server.TEST_MODE = old_test_mode
+
+    def test_existing_host_updates_pause_local_probe_workers_before_device_lease(self):
+        events = []
+
+        @contextlib.contextmanager
+        def maintenance(host_id):
+            events.append(("quiet", host_id))
+            yield
+
+        class Fake:
+            path = "/hosts"
+
+            def _json(self, payload, code=200):
+                return code, payload
+
+            def _hosts(self, body, lease_owner=None):
+                events.append(("hosts", body["host_id"], lease_owner))
+                return self._json({"ok": True})
+
+        profile = mock.Mock(device_uuid="device-1")
+        with mock.patch.object(server, "BENCH", mock.Mock(run=None)), \
+                mock.patch.object(server.platform_profile, "profiles", return_value={1: profile}), \
+                mock.patch.object(server, "_host_maintenance", side_effect=maintenance), \
+                mock.patch.object(server.collector, "_dashboard_lease_owner",
+                                  return_value="dashboard-owner"):
+            code, payload = server.Handler._dispatch_post(
+                Fake(), {"op": "update", "host_id": 1, "source": "sim"})
+
+        self.assertEqual((code, payload), (200, {"ok": True}))
+        self.assertEqual(events, [
+            ("quiet", 1), ("hosts", 1, "dashboard-owner"),
+        ])
 
     def test_active_benchmark_rejects_destructive_queue_and_result_mutations(self):
         class Fake:

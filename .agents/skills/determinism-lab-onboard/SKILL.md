@@ -152,6 +152,11 @@ valid contiguous accepted-AI records; its cumulative admission-drop counter must
 each decoded evidence payload is capped at 1 MiB. The runtime validator rejects anything outside
 those numeric bounds.
 
+Onboarding proves the safe default EventBased scheduling path in both standard topologies. It does
+not claim that every fine-grained scheduler, Linux policy, CPU affinity, PM QoS, or branch-flow
+choice is valid on that platform. Each requested live or registered run performs its own bounded
+runtime attestation; a mismatch remains diagnostic and must never inherit onboarding readiness.
+
 V4L2 selection is fail-closed: onboarding accepts only a complete bounded mode enumeration with
 the exact saved format, geometry, and discrete frame rate. It never infers 30 fps from a 60-fps
 entry or silently chooses among multiple capture-capable nodes. If onboarding reports an

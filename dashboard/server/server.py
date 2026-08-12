@@ -506,6 +506,25 @@ class Handler(BaseHTTPRequestHandler):
                         "error": ("host operations are locked while a benchmark is active; "
                                   "stop the benchmark first"),
                     }, 409)
+                # Existing-device source/config operations share the physical target with the
+                # dashboard's background probes. Pause and drain those probes before taking the
+                # cross-process lease, exactly as /control does. Without this, a harmless GPU poll
+                # could own the lease for a fraction of a second and randomly reject a button
+                # press from this same dashboard.
+                host_op = body.get("op", "")
+                if host_op in {"update", "remove", "probe_camera", "probe_bridge"}:
+                    try:
+                        host_id = _body_host_id(body)
+                    except ValueError:
+                        # Let _hosts return its operation-specific validation response.
+                        return self._hosts(body)
+                    if host_id in platform_profile.profiles():
+                        try:
+                            with _host_maintenance(host_id):
+                                return self._hosts(
+                                    body, lease_owner=collector._dashboard_lease_owner())
+                        except ValidationError as exc:
+                            return self._json({"ok": False, "error": str(exc)}, 409)
                 return self._hosts(body)
         action = body.get("action", "")
         global_benchmark = (self.path == "/benchmark"
@@ -637,7 +656,7 @@ class Handler(BaseHTTPRequestHandler):
         code = 200 if not isinstance(result, dict) or result.get("ok", True) else 502
         return self._json(result if isinstance(result, dict) else {"ok": True}, code)
 
-    def _hosts(self, body):
+    def _hosts(self, body, lease_owner=None):
         """Onboard / rename / remove a machine. The write side of the runtime registry.
 
         Only IDENTITY is settable here -- name, address, what is cabled to it. Platform character
@@ -856,7 +875,8 @@ class Handler(BaseHTTPRequestHandler):
                 keys = ["device-uuid:" + expected_uuid]
                 if expected.target_fingerprint_sha256:
                     keys.append("target-fingerprint:" + expected.target_fingerprint_sha256)
-                with DeviceOperationLease(platform_profile.REGISTRY_PATH, keys):
+                with DeviceOperationLease(
+                        platform_profile.REGISTRY_PATH, keys, owner_token=lease_owner):
                     platform_profile.mutate_registry(update_entry)
             except LookupError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 404)
@@ -935,7 +955,8 @@ class Handler(BaseHTTPRequestHandler):
                 keys = ["device-uuid:" + expected_uuid]
                 if expected.target_fingerprint_sha256:
                     keys.append("target-fingerprint:" + expected.target_fingerprint_sha256)
-                with DeviceOperationLease(platform_profile.REGISTRY_PATH, keys):
+                with DeviceOperationLease(
+                        platform_profile.REGISTRY_PATH, keys, owner_token=lease_owner):
                     platform_profile.mutate_registry(remove_entry)
             except LookupError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 404)

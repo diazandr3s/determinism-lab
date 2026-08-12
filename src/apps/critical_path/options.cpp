@@ -149,8 +149,22 @@ namespace {
             << std::endl
             << "  --knobs=k1,k2,k3            determinism knobs to apply (default none; k4 is not implemented)"
             << std::endl
-            << "  --scheduler=busypoll|simple EBS mode (default busypoll)" << std::endl
-            << "  --workers=N                 EBS worker threads (default 3)" << std::endl
+            << "  --scheduler=greedy|event_based  Holoscan scheduler (legacy busypoll|simple accepted)" << std::endl
+            << "  --workers=N                 legacy EBS worker count (default 3)" << std::endl
+            << "  --greedy-recession-ms=F     Greedy condition recheck interval" << std::endl
+            << "  --ebs-workers=N             EBS worker threads (1..256)" << std::endl
+            << "  --ebs-queue-stealing=0|1    EBS queue stealing" << std::endl
+            << "  --ebs-postcheck-fastpath=0|1 EBS worker post-check fast path" << std::endl
+            << "  --ebs-log-perf-stats=0|1    EBS performance logging" << std::endl
+            << "  --dispatcher-policy=other|fifo|rr --dispatcher-priority=N --dispatcher-cpu=N" << std::endl
+            << "  --critical-pool=shared|dedicated --critical-policy=other|fifo|rr|deadline" << std::endl
+            << "  --critical-priority=N --critical-cpus=LIST --critical-runtime-us=N" << std::endl
+            << "  --critical-deadline-us=N --critical-period-us=N" << std::endl
+            << "  --ai-pool=shared|dedicated --ai-policy=other|fifo|rr|deadline" << std::endl
+            << "  --ai-priority=N --ai-cpus=LIST --ai-runtime-us=N --ai-deadline-us=N --ai-period-us=N" << std::endl
+            << "  --pm-qos-latency-us=N       process PM-QoS target; omit to disable" << std::endl
+            << "  --critical-flow=backpressure|drop_new|keep_latest --critical-flow-capacity=N" << std::endl
+            << "  --ai-flow=backpressure|drop_new|keep_latest --ai-flow-capacity=N" << std::endl
             << "  --ptp-monitor               sample the FPGA PTP offset 1 Hz to a CSV" << std::endl
             << "  --latency-probe             step sensor gain for a physical correlation probe"
             << std::endl
@@ -287,10 +301,54 @@ namespace {
                       << " (expected memory|pcie|udp|tcp)" << std::endl;
             return ParseOutcome::Failure;
         }
-        if (o.frame_limit < 0 || o.scheduler_workers <= 0
-            || (o.scheduler_mode != "busypoll" && o.scheduler_mode != "simple")) {
+        if (o.frame_limit < 0 || o.scheduler_workers <= 0 || o.scheduler_workers > 256
+            || (o.scheduler_mode != "busypoll" && o.scheduler_mode != "simple"
+                && o.scheduler_mode != "greedy" && o.scheduler_mode != "event_based")) {
             std::cerr << "Invalid frame/scheduler configuration: --frame-limit must be >= 0, "
-                         "--workers > 0, and --scheduler busypoll|simple"
+                         "--workers 1..256, and a supported --scheduler"
+                      << std::endl;
+            return ParseOutcome::Failure;
+        }
+        const auto valid_pool = [](const std::string& value) {
+            return value == "shared" || value == "dedicated";
+        };
+        const auto valid_policy = [](const std::string& value) {
+            return value == "other" || value == "fifo" || value == "rr" || value == "deadline";
+        };
+        const auto valid_flow = [](const std::string& value) {
+            return value == "backpressure" || value == "drop_new" || value == "keep_latest";
+        };
+        if (!valid_pool(o.critical_pool) || !valid_pool(o.ai_pool)
+            || !valid_policy(o.critical_policy) || !valid_policy(o.ai_policy)
+            || (o.dispatcher_policy != "other" && o.dispatcher_policy != "fifo"
+                && o.dispatcher_policy != "rr")
+            || !valid_flow(o.critical_flow) || !valid_flow(o.ai_flow)
+            || o.critical_flow_capacity < 1 || o.critical_flow_capacity > 64
+            || o.ai_flow_capacity < 1 || o.ai_flow_capacity > 64
+            || (o.critical_flow == "keep_latest" && o.critical_flow_capacity != 1)
+            || (o.ai_flow == "keep_latest" && o.ai_flow_capacity != 1)
+            || o.pm_qos_latency_us < -1 || o.pm_qos_latency_us > 1000000) {
+            std::cerr << "Invalid structured scheduling or branch-flow configuration" << std::endl;
+            return ParseOutcome::Failure;
+        }
+        const auto valid_role_priority = [](const std::string& policy, int priority) {
+            return (policy == "fifo" || policy == "rr")
+                ? priority >= 1 && priority <= 98 : priority == 0;
+        };
+        const bool dispatcher_rt = o.dispatcher_policy == "fifo" || o.dispatcher_policy == "rr";
+        if ((dispatcher_rt && (o.dispatcher_priority < 2 || o.dispatcher_priority > 99))
+            || (!dispatcher_rt && o.dispatcher_priority != 0)
+            || !valid_role_priority(o.critical_policy, o.critical_priority)
+            || !valid_role_priority(o.ai_policy, o.ai_priority)
+            || (o.dispatcher_cpu < -1)
+            || (!std::isfinite(o.greedy_check_recession_ms)
+                || o.greedy_check_recession_ms < 0 || o.greedy_check_recession_ms > 60000)) {
+            std::cerr << "Invalid scheduler policy, priority, CPU, or recession interval"
+                      << std::endl;
+            return ParseOutcome::Failure;
+        }
+        if (o.runtime_controls_explicit && (o.knob_k1 || o.knob_k2)) {
+            std::cerr << "legacy k1/k2 cannot be combined with fine-grained runtime controls"
                       << std::endl;
             return ParseOutcome::Failure;
         }
@@ -383,6 +441,33 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
         { "latency-probe", no_argument, nullptr, 0 },
         { "scheduler", required_argument, nullptr, 0 },
         { "workers", required_argument, nullptr, 0 },
+        { "greedy-recession-ms", required_argument, nullptr, 0 },
+        { "ebs-workers", required_argument, nullptr, 0 },
+        { "ebs-queue-stealing", required_argument, nullptr, 0 },
+        { "ebs-postcheck-fastpath", required_argument, nullptr, 0 },
+        { "ebs-log-perf-stats", required_argument, nullptr, 0 },
+        { "dispatcher-policy", required_argument, nullptr, 0 },
+        { "dispatcher-priority", required_argument, nullptr, 0 },
+        { "dispatcher-cpu", required_argument, nullptr, 0 },
+        { "critical-pool", required_argument, nullptr, 0 },
+        { "critical-policy", required_argument, nullptr, 0 },
+        { "critical-priority", required_argument, nullptr, 0 },
+        { "critical-cpus", required_argument, nullptr, 0 },
+        { "critical-runtime-us", required_argument, nullptr, 0 },
+        { "critical-deadline-us", required_argument, nullptr, 0 },
+        { "critical-period-us", required_argument, nullptr, 0 },
+        { "ai-pool", required_argument, nullptr, 0 },
+        { "ai-policy", required_argument, nullptr, 0 },
+        { "ai-priority", required_argument, nullptr, 0 },
+        { "ai-cpus", required_argument, nullptr, 0 },
+        { "ai-runtime-us", required_argument, nullptr, 0 },
+        { "ai-deadline-us", required_argument, nullptr, 0 },
+        { "ai-period-us", required_argument, nullptr, 0 },
+        { "pm-qos-latency-us", required_argument, nullptr, 0 },
+        { "critical-flow", required_argument, nullptr, 0 },
+        { "critical-flow-capacity", required_argument, nullptr, 0 },
+        { "ai-flow", required_argument, nullptr, 0 },
+        { "ai-flow-capacity", required_argument, nullptr, 0 },
         { "critical-kernel", required_argument, nullptr, 0 },
         { "bodies", required_argument, nullptr, 0 },
         { "ai-input-size", required_argument, nullptr, 0 },
@@ -535,8 +620,71 @@ ParseOutcome parse_options(int argc, char** argv, Options& o)
                 o.latency_probe = true;
             } else if (name == "scheduler") {
                 o.scheduler_mode = argument;
+                if (argument == "greedy" || argument == "event_based") {
+                    o.runtime_controls_explicit = true;
+                }
             } else if (name == "workers") {
                 o.scheduler_workers = parse_int_exact(argument);
+            } else if (name == "greedy-recession-ms") {
+                o.greedy_check_recession_ms = parse_double_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "ebs-workers") {
+                o.scheduler_workers = parse_int_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "ebs-queue-stealing"
+                || name == "ebs-postcheck-fastpath" || name == "ebs-log-perf-stats") {
+                if (argument != "0" && argument != "1") {
+                    throw std::invalid_argument("expected 0 or 1");
+                }
+                const bool enabled = argument == "1";
+                if (name == "ebs-queue-stealing") o.ebs_queue_stealing = enabled;
+                if (name == "ebs-postcheck-fastpath") o.ebs_worker_postcheck_fastpath = enabled;
+                if (name == "ebs-log-perf-stats") o.ebs_log_perf_stats = enabled;
+                o.runtime_controls_explicit = true;
+            } else if (name == "dispatcher-policy") {
+                o.dispatcher_policy = argument;
+                o.runtime_controls_explicit = true;
+            } else if (name == "dispatcher-priority") {
+                o.dispatcher_priority = parse_int_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "dispatcher-cpu") {
+                o.dispatcher_cpu = parse_int_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-pool" || name == "ai-pool") {
+                (name == "critical-pool" ? o.critical_pool : o.ai_pool) = argument;
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-policy" || name == "ai-policy") {
+                (name == "critical-policy" ? o.critical_policy : o.ai_policy) = argument;
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-priority" || name == "ai-priority") {
+                (name == "critical-priority" ? o.critical_priority : o.ai_priority)
+                    = parse_int_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-cpus" || name == "ai-cpus") {
+                (name == "critical-cpus" ? o.critical_cpus : o.ai_cpus) = argument;
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-runtime-us" || name == "ai-runtime-us") {
+                (name == "critical-runtime-us" ? o.critical_runtime_us : o.ai_runtime_us)
+                    = parse_uint64_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-deadline-us" || name == "ai-deadline-us") {
+                (name == "critical-deadline-us" ? o.critical_deadline_us : o.ai_deadline_us)
+                    = parse_uint64_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-period-us" || name == "ai-period-us") {
+                (name == "critical-period-us" ? o.critical_period_us : o.ai_period_us)
+                    = parse_uint64_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "pm-qos-latency-us") {
+                o.pm_qos_latency_us = parse_int_exact(argument);
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-flow" || name == "ai-flow") {
+                (name == "critical-flow" ? o.critical_flow : o.ai_flow) = argument;
+                o.runtime_controls_explicit = true;
+            } else if (name == "critical-flow-capacity" || name == "ai-flow-capacity") {
+                (name == "critical-flow-capacity"
+                        ? o.critical_flow_capacity : o.ai_flow_capacity) = parse_int_exact(argument);
+                o.runtime_controls_explicit = true;
             } else if (name == "critical-kernel") {
                 if ((argument != "off") && (argument != "roi") && (argument != "nbody")) {
                     std::cerr << "Invalid --critical-kernel " << argument

@@ -15,6 +15,28 @@
   "show_camera": false,
   "show_depth": false,
   "knobs": "",
+  "scheduling": {
+    "schema": "determinism-lab/scheduling/v1",
+    "scheduler": {
+      "type": "event_based",
+      "event_based": {
+        "worker_threads": 3,
+        "queue_stealing": true,
+        "worker_postcheck_fastpath": true,
+        "log_perf_stats": false
+      }
+    },
+    "dispatcher": {"policy": "other", "cpu": null},
+    "roles": {
+      "critical": {"pool": "shared", "policy": "other", "cpu_set": []},
+      "ai": {"pool": "shared", "policy": "other", "cpu_set": []}
+    },
+    "branch_flow": {
+      "critical": {"mode": "backpressure", "capacity": 1},
+      "ai": {"mode": "backpressure", "capacity": 1}
+    },
+    "pm_qos_latency_us": null
+  },
   "mps": false,
   "graphical_desktop": true
 }

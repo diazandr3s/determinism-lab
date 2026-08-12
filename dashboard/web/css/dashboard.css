@@ -48,17 +48,19 @@
   @keyframes pendpulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
   .page[hidden] { display: none; }
   /* Settings drawer */
-  #settings-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 40; }
-  #settings-scrim[hidden], #settings[hidden] { display: none; }
-  #settings { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 92vw); z-index: 41;
+  #settings-scrim, #runtime-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 40; }
+  #settings-scrim[hidden], #settings[hidden], #runtime-scrim[hidden], #runtime-drawer[hidden] { display: none; }
+  #settings, #runtime-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 41;
               background: var(--panel); border-left: 1px solid var(--edge); overflow-y: auto;
               padding: 0 18px 24px; }
+  #settings { width: min(560px, 92vw); }
+  #runtime-drawer { width: min(640px, 94vw); }
   #settings h4 { margin: 22px 0 6px; font-size: 13px; letter-spacing: .04em; text-transform: uppercase;
                  color: var(--muted); }
   .sethead { display: flex; align-items: center; justify-content: space-between;
              position: sticky; top: 0; background: var(--panel); padding: 14px 0 10px;
              border-bottom: 1px solid var(--edge); }
-  #settings input, #settings select { background: #12171e; color: var(--text);
+  #settings input, #settings select, #runtime-drawer input, #runtime-drawer select { background: #12171e; color: var(--text);
              border: 1px solid var(--edge); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
   #settings input { min-width: 0; }
   .addrow { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
@@ -200,7 +202,7 @@
   .stat.p99 .v { color: var(--p99); }
   .stat .k { font-size: 10px; color: var(--muted); letter-spacing: .04em; }
   .stat .k .unit { color: #6e7681; }
-  /* Two columns side by side: pipeline configuration on the left, determinism knobs on the
+  /* Two columns side by side: input/workload on the left, runtime settings on the
      right, split by a vertical rule (this also fills the empty right-hand space). */
   .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start;
               margin: 4px 0 10px; }
@@ -219,9 +221,12 @@
   .ctlsec > summary:hover { color: var(--text); }
   .ctlsec.knobs > summary { color: var(--ok); }
   .ctlrows { display: flex; flex-direction: column; gap: 5px; padding-top: 5px; }
-  .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 34px; }
   .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
-              color: var(--muted); min-width: 118px; }
+              color: var(--muted); flex: 0 0 145px; min-width: 145px; }
+  .rowcontrols { display: flex; align-items: center; flex: 1 1 260px; flex-wrap: wrap;
+                 gap: 8px; min-width: 0; }
+  .cfgrow > .summary-text, .rowcontrols > .summary-text { color: var(--muted); font-size: 11px; }
   /* Run controls sit inline with the status in the pane header. */
   .actions { display: flex; align-items: center; gap: 8px; }
   .observeonly { color: var(--muted); font-size: 12px; max-width: 62ch; }
@@ -357,10 +362,6 @@
   .slider { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted);
             padding: 0 4px; }
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
-  .slider .sms-exact { width: 58px; box-sizing: border-box; }
-  .slider .sms-set { padding: 2px 7px; border: 1px solid var(--edge); border-radius: 4px;
-                    background: #21262d; color: var(--text); cursor: pointer; font-size: 10px; }
-  .slider .sms-set:hover { border-color: var(--crit); }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
   .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
   .btn.sm { font-size: 11px; padding: 4px 9px; }
@@ -418,7 +419,7 @@
   .srcstate.busy { color: var(--muted); }
   /* Big enough to aim at. At 12px this was smaller than the text beside it, which is the wrong
      way round for the only control on the row that opens something. */
-  .gearbtn { font-size: 16px; line-height: 1; padding: 5px 9px; border-radius: 6px; cursor: pointer;
+  .gearbtn { font-size: 16px; line-height: 1; min-width: 32px; padding: 4px 8px; border-radius: 6px; cursor: pointer;
              border: 1px solid var(--edge); background: #21262d; color: var(--muted); }
   .gearbtn:hover { color: var(--text); border-color: #58a6ff; }
   /* The override panel. Modal because it is a detour: you came here to measure, not to configure
@@ -632,6 +633,45 @@
              font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
              color: var(--ok); }
   .knobsep::after { content: ""; height: 1px; background: var(--edge); flex: 1; }
+  .knobgroup { border-top: 1px solid var(--edge); padding: 9px 0 5px; }
+  .knobgroup:first-child { border-top: 0; padding-top: 2px; }
+  .knobgroup-title { color: var(--muted); font-size: 10px; font-weight: 700;
+    letter-spacing: .09em; margin-bottom: 6px; text-transform: uppercase; }
+  .runtime-row { align-items: center; display: grid; font-size: 11px;
+    gap: 8px; grid-template-columns: minmax(92px, .8fr) minmax(0, 1.2fr); margin: 4px 0; }
+  .runtime-row > span { color: var(--muted); }
+  .runtime-row > div { align-items: center; display: flex; flex-wrap: wrap; gap: 5px; }
+  .runtime-role { background: color-mix(in srgb, var(--panel) 86%, var(--edge));
+    border: 1px solid var(--edge); border-radius: 6px; margin: 6px 0; padding: 6px 8px; }
+  .runtime-role > strong { display: block; font-size: 11px; margin-bottom: 4px; }
+  .runtime-note { color: var(--muted); font-size: 10px; line-height: 1.35; margin: 5px 0; }
+  .runtime-num { background: var(--bg); border: 1px solid var(--edge); border-radius: 4px;
+    color: var(--text); padding: 4px 5px; width: 64px; }
+  .runtime-num.wide { width: 82px; }
+  .runtime-cpus { background: var(--bg); border: 1px solid var(--edge); border-radius: 4px;
+    color: var(--text); min-width: 0; padding: 4px 5px; width: 120px; }
+  .runtime-bool { min-width: 72px; }
+  #runtime-body { padding: 14px 0 84px; }
+  #runtime-body h3 { font-size: 12px; letter-spacing: .06em; margin: 16px 0 7px;
+                     text-transform: uppercase; color: var(--muted); }
+  .advanced-section { border-top: 1px solid var(--edge); padding: 8px 0; }
+  .advanced-section:first-child { border-top: 0; }
+  .advanced-row { display: grid; grid-template-columns: 145px minmax(0, 1fr); gap: 10px;
+                  align-items: center; min-height: 34px; }
+  .advanced-row > label, .advanced-row > span:first-child { color: var(--muted); font-size: 11px; }
+  .advanced-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .advanced-controls .sel { max-width: 210px; }
+  .advanced-error { color: #ff7b72; border: 1px solid #6e2424; background: #2a1111;
+                    border-radius: 6px; font-size: 11px; margin: 8px 0; padding: 8px 10px; }
+  .runtime-invalid { border-color: #ff7b72 !important; outline: 1px solid #ff7b72; }
+  .runtime-actions { position: sticky; bottom: -24px; display: grid;
+                     grid-template-columns: auto 1fr auto auto; gap: 8px; padding: 12px 0 14px;
+                     background: var(--panel); border-top: 1px solid var(--edge); }
+  .runtime-actions .go { color: #3fb950; border-color: #23482c; background: #101b13; }
+  @media (max-width: 620px) {
+    .advanced-row { grid-template-columns: 1fr; gap: 4px; padding: 5px 0; }
+    .rowlabel { flex-basis: 100%; }
+  }
   .btn.restart { background: #9e6a00; border-color: #d29922; color: #fff; }  /* pending changes */
   .btn.restart.pending { animation: pulse 1.3s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
@@ -714,7 +754,7 @@
      Closed by default and visually quiet: this is a debugging aid at the bottom of a page whose
      subject is four charts, and it should not compete with them for attention. */
   /* Carries .ctlsec too, so the triangle, its spacing, the type and the hover all come from the
-     one place App Configuration and Knobs already use -- a second copy of that styling is how the
+     one place Input & Workload and Runtime Settings already use -- a second copy of that styling is how the
      two drift apart. Only the layout differs: this sits full width at the foot of the pane rather
      than in the flex row those two share, so the border and flex behaviour are overridden. */
   .logsec { flex: none; border-left: none; border-top: 1px solid var(--edge);

@@ -1973,16 +1973,31 @@ class Bench:
                 self.run.update(kw)
 
     def _launch_checked(self, host_id, action, config):
-        """Return an error string when the remote launcher rejected an action."""
+        """Return ``(error, failure_state)`` for one exact launcher attempt.
+
+        A request rejected by controller-side preflight has no remote command and therefore no
+        log of its own.  Clear unchanged command/log identity from its failure snapshot rather
+        than attributing the preceding successful run's evidence to this point.
+        """
+        before = dict(self._host_state(host_id) or {})
         try:
             outcome = self._launch(host_id, action, config)
         except Exception as exc:  # the driver records a point failure instead of dying
-            return f"launcher error: {type(exc).__name__}: {exc}"
-        if isinstance(outcome, dict) and not outcome.get("ok", True):
-            return str(outcome.get("error") or "remote launcher rejected the action")
-        if outcome is False:
-            return "remote launcher rejected the action"
-        return ""
+            error = f"launcher error: {type(exc).__name__}: {exc}"
+        else:
+            error = ""
+            if isinstance(outcome, dict) and not outcome.get("ok", True):
+                error = str(outcome.get("error") or "remote launcher rejected the action")
+            elif outcome is False:
+                error = "remote launcher rejected the action"
+        if not error:
+            return "", None
+        failure_state = dict(self._host_state(host_id) or {})
+        if (failure_state.get("last_launch_log_token")
+                == before.get("last_launch_log_token")):
+            failure_state["last_launch_log_token"] = None
+            failure_state["last_launch_command"] = None
+        return error, failure_state
 
     def _drive(self, points):
         # Which machines this run actually started. Owned here rather than inside _drive_inner so
@@ -2007,7 +2022,7 @@ class Bench:
             # to prevent, defeated by where it was written.
             stop_errors = []
             for host_id in sorted(primed):
-                stop_error = self._launch_checked(host_id, "stop", {})
+                stop_error, _ = self._launch_checked(host_id, "stop", {})
                 if stop_error:
                     stop_errors.append(f"host {host_id}: {stop_error}")
             if stop_errors:
@@ -2187,11 +2202,13 @@ class Bench:
                 if not self._running(host_id):
                     self._set(phase="priming",
                               message="cold start (discarded) so every point is warm")
-                    launch_error = self._launch_checked(host_id, "start", exp["config"])
+                    launch_error, failure_state = self._launch_checked(
+                        host_id, "start", exp["config"])
                     if launch_error:
                         dead.add(host_id)
                         self._record_failure(host_id, exp, repeat,
-                                             f"priming launch failed: {launch_error}")
+                                             f"priming launch failed: {launch_error}",
+                                             state_at_failure=failure_state)
                         continue
                     if not self._wait_live(host_id, None, LAUNCH_TIMEOUT_COLD):
                         # _wait_live also returns False when Stop interrupts it. On the final (or
@@ -2215,10 +2232,12 @@ class Bench:
                         continue
                     self._set(phase="launching", message="")
             prev_run = (self._host_state(host_id) or {}).get("run_id")
-            launch_error = self._launch_checked(host_id, "restart", exp["config"])
+            launch_error, failure_state = self._launch_checked(
+                host_id, "restart", exp["config"])
             if launch_error:
                 self._record_failure(host_id, exp, repeat,
-                                     f"restart launch failed: {launch_error}")
+                                     f"restart launch failed: {launch_error}",
+                                     state_at_failure=failure_state)
                 continue
             if not self._wait_live(host_id, prev_run, LAUNCH_TIMEOUT_WARM):
                 if self._stop.is_set():

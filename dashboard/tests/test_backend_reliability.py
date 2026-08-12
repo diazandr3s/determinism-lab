@@ -287,6 +287,21 @@ class ManifestAndDeadlineTest(unittest.TestCase):
     def tearDown(self):
         profile.REGISTRY_PATH = self.old_registry
 
+    def test_pending_runtime_attestation_is_not_announced_as_live(self):
+        pending = {
+            "scheduling_requested": {"schema": "determinism-lab/scheduling/v1"},
+            "runtime_attestation_status": "pending",
+        }
+        self.assertFalse(collector.sidecar_ready_for_announce(pending))
+        for status in ("verified", "diagnostic", "mismatch"):
+            terminal = dict(pending, runtime_attestation_status=status)
+            self.assertTrue(collector.sidecar_ready_for_announce(terminal), status)
+        # Old applications and runs with no scheduling request do not have a two-phase sidecar.
+        self.assertTrue(collector.sidecar_ready_for_announce({}))
+        self.assertTrue(collector.sidecar_ready_for_announce({
+            "runtime_attestation_status": "pending",
+        }))
+
     @staticmethod
     def _clock_probe_output(*, marker_uuid=None, marker_index=1, applied=1_700_000_000,
                             backend="nvidia-smi", profile_id="rtx-pro-6000-v1",

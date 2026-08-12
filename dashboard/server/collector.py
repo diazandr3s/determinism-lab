@@ -768,6 +768,26 @@ def latest_run(alias, rdir, host_id, target_fingerprint_sha256=""):
     return out, cfg
 
 
+def sidecar_ready_for_announce(cfg):
+    """Return false while target-side runtime attestation is still being finalized.
+
+    The application publishes its immutable run identity before the launcher inspects live
+    scheduler threads.  The attestation helper then atomically replaces that same JSON path with
+    ``verified``, ``diagnostic`` or ``mismatch`` evidence.  Announcing the temporary ``pending``
+    document is a race: the run poller keys generations by metrics filename, so it would otherwise
+    remember the path and never announce the finalized bytes written under that same name.
+
+    Delaying the announcement also makes the dashboard's definition of "live" honest: a requested
+    scheduling configuration is not ready for display or measurement until its target-side
+    observation has reached a terminal state.
+    """
+    return not (
+        isinstance(cfg, dict)
+        and isinstance(cfg.get("scheduling_requested"), dict)
+        and cfg.get("runtime_attestation_status") == "pending"
+    )
+
+
 def read_host_span_artifact(
     alias, path, *, max_records=host_span_ingest.MAX_DASHBOARD_RECORDS,
     target_fingerprint_sha256="",
@@ -1930,7 +1950,7 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
             newest, cfg = None, {}
         finally:
             _release_remote_activity(host_id)
-        if newest and newest != cur:
+        if newest and newest != cur and sidecar_ready_for_announce(cfg):
             cur = newest
             switch.announce(newest, cfg)  # picked up by the reader
         # HOST_PROBE IS THE EXPENSIVE HALF of this loop -- an ssh carrying nvidia-smi and a

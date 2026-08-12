@@ -35,6 +35,8 @@ Symptom routing:
 | Controller doctor fails | Python 3.11–3.14, Git, OpenSSH, initialized submodules, vendored UI assets |
 | SSH fails | `ssh -G <alias>` and a manual BatchMode connection; key, port, ProxyJump |
 | Build cannot find UCXX/Hololink | complete deployment manifest and target checksum verification |
+| Start says managed runtime repair is required | preserve the reported component status, then route the registered device to `determinism-lab-setup`; do not treat the absent runtime log as another failure |
+| Docker says `No such image` for the registered SHA | controller/device code predates launch preflight or readiness is stale; route to `determinism-lab-setup` and use `labctl repair`, not an image-only rebuild |
 | HSB produces no frames | announced IP, expander/sensor index, interface route, PTP services |
 | USB produces no frames | `v4l2-ctl` present and a `/dev/videoN` that enumerates capture formats; a node alone is not detection |
 | Distributed alone fails | `dist-critical` first; then UCXX port and `dist-ai` lifecycle |

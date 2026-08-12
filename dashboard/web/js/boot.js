@@ -546,12 +546,31 @@ async function apply(hostId) {
     if (isDeviceReservationError(err)) {
       u.runFailure = null;
       reportUiActionError("Run failed", err);
+    } else if (err.payload && err.payload.repair_required) {
+      u.runFailure = reason;
+      u.repairPrompt = err.payload.repair_prompt || "";
+      toast("Repair required", reason,
+            u.repairPrompt ? {label: "Copy agent prompt", run: () => copyRepairPrompt(hostId)}
+                           : null);
     } else {
       u.runFailure = `${reason} Check Logs for details.`;
       toast("Run failed", u.runFailure);
     }
   }
   refresh(hostId);
+}
+
+async function copyRepairPrompt(hostId) {
+  const prof = profileOf(hostId) || {};
+  const prompt = (ui[hostId] || {}).repairPrompt ||
+                 ((prof.readiness || {}).repair_prompt || "");
+  if (!prompt) return;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    toast("Agent prompt copied", prompt);
+  } catch (_) {
+    toast("Repair prompt", prompt);
+  }
 }
 
 async function stop(hostId) {

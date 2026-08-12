@@ -111,6 +111,11 @@ function readinessView(profile) {
     return {operational: false, label: "setting up", cls: "warnpill",
             detail: "Onboarding is in progress; component state updates as each postcondition passes."};
   }
+  if (status === "repair_required") {
+    return {operational: false, label: "repair required", cls: "warnpill",
+            detail: readiness.stale_reason ||
+              "Managed runtime files changed or are missing. Repair and requalify this device."};
+  }
   return {operational: false, label: "needs setup", cls: "warnpill",
           detail: "Run the repository onboarding skill or `python -m labctl onboard`."};
 }

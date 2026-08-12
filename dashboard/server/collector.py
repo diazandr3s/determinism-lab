@@ -3018,7 +3018,10 @@ def launch(host_id, action, body):
     The wrapper stays because bench.py and /control both call `launch(host_id, action, body)`
     and neither should have to know about the singletons.
     """
-    return control.launch(host_id, action, body, HOSTS, state, _lock)
+    result = control.launch(host_id, action, body, HOSTS, state, _lock)
+    if isinstance(result, dict) and result.get("repair_required") is True:
+        platform_profile.mark_runtime_repair_required(host_id, result)
+    return result
 
 
 def install_tail_reaping():

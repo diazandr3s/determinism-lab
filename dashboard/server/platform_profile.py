@@ -1052,6 +1052,36 @@ def update_readiness(host_id: int, **checks) -> bool:
     return changed
 
 
+def mark_runtime_repair_required(host_id: int, result: dict) -> bool:
+    """Persist one failed idle runtime-integrity check without deleting historical evidence."""
+    changed = False
+
+    def update(entries):
+        nonlocal changed
+        for entry in entries:
+            if entry.host_id != host_id:
+                continue
+            readiness = dict(entry.readiness or {})
+            before = dict(readiness)
+            readiness.update({
+                "status": "repair_required",
+                "runtime_integrity": dict(result.get("runtime_integrity") or {}),
+                "repair_prompt": str(result.get("repair_prompt") or "")[:2000],
+                "stale_reason": str(result.get("error") or "")[:1000],
+            })
+            invalidate_physical_validation(
+                readiness,
+                "managed runtime integrity failed; repair and requalify the physical source",
+            )
+            entry.readiness = readiness
+            entry.setup_complete = False
+            changed = readiness != before
+            return
+
+    mutate_registry(update)
+    return changed
+
+
 def record_physical_source_validation(host_id: int, expected_device_uuid: str,
                                       evidence: dict) -> dict:
     """Persist immutable evidence, then atomically install its bounded readiness reference."""

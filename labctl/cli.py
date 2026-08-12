@@ -33,13 +33,14 @@ from .ssh import OpenSSH, SSHOptions
 from .teardown import teardown_target
 from .source_validation import (
     clear_lifecycle_physical_invalidation,
+    current_validated_sources,
     derive_qualification_scope,
     invalidate_physical_validation,
     restore_lifecycle_physical_validation,
 )
 from .util import print_payload
 from .v4l2 import DEFAULT_V4L2_MODE, recorded_capture_device
-from .workflow import LabWorkflow
+from .workflow import LabWorkflow, REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS
 
 
 def _repo_default() -> pathlib.Path:
@@ -212,6 +213,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_clock_file_takeover(onboard)
     _add_target_root_takeover(onboard)
     _add_apply(onboard)
+
+    repair = sub.add_parser(
+        "repair", help="inspect and restore stale runtime dependencies on a registered target")
+    repair.add_argument("host")
+    repair.add_argument("--allow-network", action="store_true")
+    repair.add_argument("--approve-image-replace", action="store_true")
+    _add_unmarked_takeover(repair)
+    _add_target_root_takeover(repair)
+    _add_apply(repair)
 
     teardown = sub.add_parser("teardown", help="preview or remove lab-owned target resources")
     teardown.add_argument("host")
@@ -843,6 +853,115 @@ def main(argv: list[str] | None = None) -> int:
                         "last_action": (
                             (updated.get("readiness") or {}).get("lifecycle") or {}
                         ).get("last_action"),
+                    }
+            print_payload(result, as_json=args.json)
+            return 0
+
+        if args.command == "repair":
+            host = registry.resolve(args.host)
+            with DeviceOperationLease(
+                    registry.path, device_operation_keys(host),
+                    timeout=REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS):
+                result = workflow.repair(
+                    host, apply=args.apply, allow_network=args.allow_network,
+                    approve_image_replace=args.approve_image_replace,
+                    approve_unmarked_takeover=args.approve_unmarked_takeover,
+                    approve_target_root_takeover=args.approve_target_root_takeover,
+                )
+                if args.apply:
+                    steps = result["steps"]
+                    device_uuid = str(host["device_uuid"])
+                    now = datetime.now(timezone.utc).isoformat()
+
+                    def repaired(readiness):
+                        decisions = dict(result.get("decisions") or {})
+                        runtime_changed = any(
+                            decisions.get(component) != "reuse"
+                            for component in ("deployment", "image", "applications", "engines")
+                        )
+                        deployment = steps.get("deploy")
+                        if deployment:
+                            readiness["deployment"] = "ready"
+                            readiness["deployment_identity"] = {
+                                key: deployment.get(key) for key in (
+                                    "manifest_sha256", "content_manifest_sha256",
+                                    "git_revision", "git_dirty")
+                            }
+                        readiness["image"] = "ready"
+                        readiness["image_identity"] = dict(
+                            (steps.get("image") or {}).get("identity") or {})
+                        build_profile = dict(result.get("build_profile") or {})
+                        readiness["image_mode"] = build_profile.get("gpu_mode")
+                        readiness["engine_target"] = build_profile.get("engine_target")
+                        readiness["have_hololink"] = build_profile.get("hololink")
+                        readiness["cuda_arch"] = build_profile.get("cuda_arch")
+                        readiness["applications"] = {
+                            "single_process": "ready", "distributed": "ready"}
+                        readiness["application_identities"] = dict(
+                            (steps.get("applications") or {}).get("identities") or {})
+                        readiness["distributed_built"] = True
+                        readiness["engines"] = {
+                            "DA3-SMALL": "ready", "DA3-BASE": "ready"}
+                        readiness["engine_identities"] = dict(
+                            (steps.get("engines") or {}).get("identities") or {})
+                        readiness["engine_paths"] = {
+                            model: str((readiness["engine_identities"].get(model) or {}).get(
+                                "path") or "")
+                            for model in ("DA3-SMALL", "DA3-BASE")
+                        }
+                        evidence = {
+                            str(item.get("topology")): dict(item.get("evidence") or {})
+                            for item in (steps.get("smoke") or {}).get("topologies", [])
+                            if isinstance(item, dict)
+                        }
+                        readiness["smoke"] = {
+                            "single_process": "ready", "distributed": "ready", "load": True}
+                        readiness["smoke_evidence"] = evidence
+                        source_evidence = dict(readiness.get("source_evidence") or {})
+                        source_evidence["synthetic"] = {"smoke_status": "ready"}
+                        readiness["source_evidence"] = source_evidence
+                        readiness["source_clean"] = (
+                            "ready" if evidence and all(
+                                item.get("git_dirty") is False for item in evidence.values())
+                            else "dirty_experimental")
+                        if runtime_changed:
+                            invalidate_physical_validation(
+                                readiness,
+                                "runtime artifacts were restored; rerun physical-source "
+                                "qualification before comparison",
+                            )
+                        else:
+                            restore_lifecycle_physical_validation(
+                                readiness,
+                                result.get("pending_validation_restore") or {},
+                            )
+                        clear_lifecycle_physical_invalidation(
+                            readiness,
+                            result.get("pending_validation_restore") or {},
+                        )
+                        readiness["qualification_scope"] = derive_qualification_scope(readiness)
+                        readiness["validated_sources"] = current_validated_sources(readiness)
+                        readiness["status"] = (
+                            "ready" if readiness.get("platform_qualification") == "qualified"
+                            and readiness.get("clock_lock") == "ready"
+                            and readiness["source_clean"] == "ready" else "experimental")
+                        lifecycle = dict(readiness.get("lifecycle") or {})
+                        lifecycle.update({"last_action": "repair", "updated_at": now})
+                        lifecycle.pop("pending_action", None)
+                        lifecycle.pop("pending_started_at", None)
+                        lifecycle.pop("pending_validation_restore", None)
+                        readiness["lifecycle"] = lifecycle
+                        readiness.pop("runtime_integrity", None)
+                        readiness.pop("repair_prompt", None)
+                        readiness.pop("stale_reason", None)
+                        readiness.pop("error", None)
+                        return True
+
+                    updated = registry.mutate_readiness(device_uuid, repaired)
+                    result["registered_readiness"] = {
+                        "device_uuid": device_uuid,
+                        "status": (updated.get("readiness") or {}).get("status"),
+                        "last_action": "repair",
                     }
             print_payload(result, as_json=args.json)
             return 0

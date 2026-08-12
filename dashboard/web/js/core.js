@@ -48,7 +48,10 @@ async function apiJson(path, payload, options = {}) {
   try { result = await response.json(); }
   catch (_) { throw new Error(`controller returned ${response.status} without JSON`); }
   if (!response.ok || (result && result.ok === false)) {
-    throw new Error((result && result.error) || `controller request failed (${response.status})`);
+    const error = new Error((result && result.error) ||
+                            `controller request failed (${response.status})`);
+    if (result && typeof result === "object") error.payload = result;
+    throw error;
   }
   return result;
 }
@@ -643,9 +646,12 @@ function mkPane(hostId) {
     <!-- A device that is registered but not yet brought up. Every control below would fail on it
          -- there is no build to start and no engine to load -- so it gets this instead. -->
     <div class="notsetup" id="notsetup-${hostId}" hidden>
-      <b>New host device. Please set up using agents.</b>
+      <b id="notsetup-title-${hostId}">New host device. Please set up using agents.</b>
       <span id="notsetup-detail-${hostId}">Registered, but nothing has been built or run on it yet.</span><br>
-      This pane fills in on its own once the device produces its first measurements.
+      <span id="notsetup-next-${hostId}">This pane fills in after setup completes.</span>
+      <button class="pagebtn" id="copy-repair-${hostId}" onclick="copyRepairPrompt(${hostId})" hidden>
+        Copy agent prompt
+      </button>
     </div>
     <!-- Wrapped, not omitted: the ids below are written to from a dozen places, and a pane
          missing them would turn "not set up yet" into a page full of null dereferences. -->

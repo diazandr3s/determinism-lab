@@ -97,14 +97,17 @@ Benchmark V4L2 on my T7000 with graphics disabled. Compare the single-process
 and distributed applications with three 2,000-frame runs, then export and verify the results.
 ```
 
-### Redeploy after changing the code
+### Repair or refresh an existing device
 
-When you customize the application or run scripts, refresh the existing device deployment:
+If Start reports that the managed runtime needs repair, or after changing the application or run
+scripts, ask the agent to inspect and restore the existing device:
 
 ```text
-Refresh my existing T7000 deployment from the current code, rebuild the reference applications,
-and run the load smoke tests.
+Repair and requalify my existing T7000 Determinism Lab setup. Preserve all benchmark results.
 ```
+
+The agent previews the required work first, reuses current artifacts where possible, and asks
+before downloads or replacement operations.
 
 ### Bringing another Holoscan application
 

@@ -12,7 +12,7 @@ discovery adapters and must contain no independent procedure.
 - New controller or dashboard: `determinism-lab-start-here`.
 - New or changed measured device: `determinism-lab-onboard`.
 - Unrecognized NVIDIA platform: `determinism-lab-platform-profile`, then return to onboarding.
-- Redeployment or rebuild: `determinism-lab-setup`.
+- Repair, redeployment, or rebuild: `determinism-lab-setup`.
 - DA3 engine work: `determinism-lab-build-engines`.
 - Synthetic verification: `determinism-lab-smoke-test`.
 - Benchmark, physical-source validation, or export: `determinism-lab-benchmark`.

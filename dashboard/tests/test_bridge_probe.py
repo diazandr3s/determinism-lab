@@ -366,6 +366,8 @@ class _SubprocessCapturingPopen:
 
 
 control.subprocess = _SubprocessCapturingPopen()
+control.inspect_runtime_integrity = lambda *_args, **_kwargs: {
+    "ok": True, "components": {}, "issues": []}
 hosts({"op": "update", "host_id": 1, "video_format": "MJPG", "video_width": 1280,
        "video_height": 720, "video_fps": 30})
 

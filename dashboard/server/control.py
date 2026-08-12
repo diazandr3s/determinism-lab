@@ -31,7 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from labctl import catalog as descriptor_catalog  # noqa: E402
-from labctl.service import DeviceService  # noqa: E402
+from labctl.service import (  # noqa: E402
+    DeviceService, parse_runtime_integrity, runtime_integrity_command,
+)
 from labctl.request_schema import (  # noqa: E402
     RUN_REQUEST_FIELDS,
     application_contract,
@@ -248,6 +250,36 @@ def ssh_probe(alias):
     if not result.get("ok"):
         fields["error"] = str(result.get("error") or "SSH identity probe failed")
     return (0 if result.get("ok") else 1), fields
+
+
+def inspect_runtime_integrity(alias, readiness, target_fingerprint_sha256):
+    """Run the shared read-only launch guard and return structured evidence."""
+    try:
+        command = (
+            target_fingerprint_guard(target_fingerprint_sha256)
+            + runtime_integrity_command(readiness)
+        )
+    except ValueError as exc:
+        return {
+            "schema": "determinism-lab/runtime-integrity/v1", "ok": False,
+            "components": {},
+            "issues": [{"component": "readiness", "status": "incomplete"}],
+            "error": str(exc),
+        }
+    try:
+        proc = subprocess.run(
+            _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [command],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        return {"ok": False, "transport_error": str(exc)}
+    if proc.returncode:
+        detail = (proc.stderr or proc.stdout or "runtime integrity check failed").strip()
+        return {"ok": False, "transport_error": detail[-2000:]}
+    try:
+        return parse_runtime_integrity(proc.stdout)
+    except ValueError as exc:
+        return {"ok": False, "transport_error": str(exc)}
 
 
 # What the bridge probe runs ON the device. Read-only, bounded, and it answers the two questions
@@ -690,6 +722,36 @@ def launch(host_id, action, body, hosts, state, lock):
             ),
         }
     readiness = dict(profile.readiness or {})
+    # Start/restart is the last safe point to detect external drift such as `docker image rm`.
+    # This read-only check runs only after the dashboard has paused its workers and acquired the
+    # idle device lease; it is never periodic and never runs inside fixed-sample capture.
+    integrity = inspect_runtime_integrity(
+        alias, readiness, profile.target_fingerprint_sha256)
+    if integrity.get("transport_error"):
+        return {"ok": False, "action": action, "host_id": host_id,
+                "error": "Could not verify the managed runtime before launch: "
+                + str(integrity["transport_error"])}
+    if not integrity["ok"]:
+        components = ", ".join(
+            f"{item['component']} {item['status']}" for item in integrity["issues"])
+        source_name = {"roce": "HSB", "v4l2": "USB camera", "sim": "simulated input"}.get(
+            profile.source, profile.source)
+        prompt = (
+            f'Repair and requalify my existing {profile.name} Determinism Lab setup. '
+            f'Preserve all benchmark results and use the saved {source_name} configuration. '
+            "Inspect and preview first, then ask for any network-download approval you need."
+        )
+        return {
+            "ok": False, "action": action, "host_id": host_id,
+            "error": (
+                f"Managed runtime repair required: {components}. The application was not "
+                "launched. Repair and requalify this device before running measurements."
+            ),
+            "repair_required": True,
+            "runtime_integrity": integrity,
+            "repair_prompt": prompt,
+            "manual_command": f"python3 -m labctl --json repair {host_id}",
+        }
     image_id = str((readiness.get("image_identity") or {}).get("image_id") or "")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         return {"ok": False, "action": action, "host_id": host_id,

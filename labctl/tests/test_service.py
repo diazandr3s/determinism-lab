@@ -4,10 +4,53 @@ import subprocess
 import unittest
 from unittest import mock
 
-from labctl.service import DeviceService
+from labctl.errors import ValidationError
+from labctl.service import (
+    DeviceService, parse_runtime_integrity, runtime_integrity_command,
+)
 
 
 class DeviceServiceTest(unittest.TestCase):
+    @staticmethod
+    def _readiness():
+        return {
+            "deployment_identity": {"content_manifest_sha256": "a" * 64},
+            "image_identity": {"image_id": "sha256:" + "b" * 64},
+            "application_identities": {
+                "single_process": "c" * 64, "distributed": "d" * 64,
+            },
+            "engine_identities": {
+                model: {
+                    "path": f"/work/models/da3_{model}_gb10.engine",
+                    "engine_sha256": digest * 64,
+                }
+                for model, digest in (("DA3-SMALL", "e"), ("DA3-BASE", "f"))
+            },
+        }
+
+    def test_runtime_integrity_contract_checks_all_pinned_artifacts(self):
+        command = runtime_integrity_command(self._readiness())
+        self.assertIn("docker image inspect", command)
+        self.assertIn("critical_path_distributed", command)
+        self.assertIn("da3_DA3-BASE_gb10.engine", command)
+        output = "\n".join(
+            f"labctl_runtime_{component}=ready" for component in (
+                "deployment", "image", "application_single", "application_distributed",
+                "engine_small", "engine_base",
+            )
+        )
+        self.assertTrue(parse_runtime_integrity(output)["ok"])
+        broken = output.replace("labctl_runtime_image=ready", "labctl_runtime_image=missing")
+        parsed = parse_runtime_integrity(broken)
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["issues"], [{"component": "image", "status": "missing"}])
+
+    def test_runtime_integrity_rejects_incomplete_readiness_or_evidence(self):
+        with self.assertRaises(ValidationError):
+            runtime_integrity_command({})
+        with self.assertRaises(ValidationError):
+            parse_runtime_integrity("labctl_runtime_image=ready\n")
+
     def test_probe_returns_bounded_facts_and_identity(self):
         fingerprint = "a" * 64
         completed = subprocess.CompletedProcess(

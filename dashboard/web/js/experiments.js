@@ -982,6 +982,16 @@ function refresh(hostId) {
   if (setupDetail && setupDetail.textContent !== setupMessage) {
     setupDetail.textContent = setupMessage;
   }
+  const repairRequired = ((prof.readiness || {}).status === "repair_required");
+  const setupTitle = document.getElementById(`notsetup-title-${hostId}`);
+  const setupNext = document.getElementById(`notsetup-next-${hostId}`);
+  const copyRepair = document.getElementById(`copy-repair-${hostId}`);
+  if (setupTitle) setupTitle.textContent = repairRequired
+    ? "Device repair required" : "New host device. Please set up using agents.";
+  if (setupNext) setupNext.textContent = repairRequired
+    ? "The application was not launched. Repair preserves existing benchmark results."
+    : "This pane fills in after setup completes.";
+  if (copyRepair) copyRepair.hidden = !repairRequired;
 
   const famKey = `${prof.device_family}|${prof.known_family}`;
   if (p.lastFamKey !== famKey) {

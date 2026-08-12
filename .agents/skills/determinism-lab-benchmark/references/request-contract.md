@@ -142,6 +142,10 @@ relationships, and invalid Deadline tuples are rejected rather than clamped.
   FIFO/RR/Deadline request.
 - Each application-declared role (currently `critical` and `ai` for the standard apps) selects a
   `shared` or `dedicated` pool, policy `other`, `fifo`, `rr`, or `deadline`, and `cpu_set`.
+  The critical role contains source/receiver, frame-preparation, selected critical-workload, and
+  recorder operators; the AI role contains the non-graphics preprocessing, inference, and timing
+  operators. A dedicated pool with an empty `cpu_set` has separate workers but no CPU affinity.
+  CPU affinity and non-normal policies require a dedicated pool.
   FIFO/RR role priorities are 1–98 and must be lower than the dispatcher priority. Deadline needs
   a dedicated nonempty CPU set and integer microseconds satisfying
   `runtime_us <= deadline_us <= period_us`. CPU numbers are validated against the target at run

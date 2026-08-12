@@ -193,6 +193,9 @@ def normalize_scheduling(
             "cpu_set": _cpu_set(role.get("cpu_set", []),
                                 f"scheduling.roles.{name}.cpu_set"),
         }
+        if pool != "dedicated" and (policy != "other" or item["cpu_set"]):
+            raise ValueError(
+                f"scheduling.roles.{name} policy and CPU affinity require a dedicated pool")
         if policy in {"fifo", "rr"}:
             item["priority"] = _integer(
                 role.get("priority"), f"scheduling.roles.{name}.priority", 1, 98)
@@ -321,7 +324,8 @@ def scheduling_summary(value: Mapping[str, Any]) -> str:
             label += f"@CPU{dispatcher['cpu']}"
         bits.append(f"dispatcher {label}")
     for name, role in cfg["roles"].items():
-        label = "normal" if role["policy"] == "other" else role["policy"].upper()
+        label = "dedicated " if role["pool"] == "dedicated" else ""
+        label += "normal" if role["policy"] == "other" else role["policy"].upper()
         if "priority" in role:
             label += f" {role['priority']}"
         if role["cpu_set"]:

@@ -434,7 +434,8 @@ function describeScheduling(cfg) {
   for (const [name, label] of [["critical", "Critical"], ["ai", "AI"]]) {
     const role = (cfg.roles || {})[name] || {};
     const flow = (cfg.branch_flow || {})[name] || {};
-    let text = role.policy === "other" ? "normal" : (role.policy || "?").toUpperCase();
+    let text = role.pool === "dedicated" ? "dedicated " : "";
+    text += role.policy === "other" ? "normal" : (role.policy || "?").toUpperCase();
     if (role.priority != null) text += ` ${role.priority}`;
     if ((role.cpu_set || []).length) text += `@CPU${role.cpu_set.join(",")}`;
     text += `/${(flow.mode || "backpressure").replace("_", " ")}`;

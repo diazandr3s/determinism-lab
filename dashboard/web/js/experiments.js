@@ -25,10 +25,12 @@ function runtimeControlsHtml(hostId, d, cap) {
     option("fifo", "SCHED_FIFO", selected, !cap.rt) +
     option("rr", "SCHED_RR", selected, !cap.rt) +
     (deadline ? option("deadline", "SCHED_DEADLINE", selected, !cap.rt) : "");
-  const group = (title, body) =>
-    `<div class="knobgroup"><div class="knobgroup-title">${title}</div>${body}</div>`;
-  const mini = (label, content) =>
-    `<div class="runtime-row"><span>${label}</span><div>${content}</div></div>`;
+  const group = (title, body, tip = "") =>
+    `<div class="knobgroup"><div class="knobgroup-title${tip ? " tip" : ""}"` +
+    `${tip ? ` data-tip="${tip}"` : ""}>${title}</div>${body}</div>`;
+  const mini = (label, content, tip = "") =>
+    `<div class="runtime-row"><span class="${tip ? "tip" : ""}"` +
+    `${tip ? ` data-tip="${tip}"` : ""}>${label}</span><div>${content}</div></div>`;
   const rtNote = cap.rt ? "" :
     `<div class="runtime-note">RT policies are unavailable: no verified PREEMPT_RT kernel.</div>`;
 
@@ -74,22 +76,29 @@ function runtimeControlsHtml(hostId, d, cap) {
 
   const roleHtml = (name, label) => {
     const role = cfg.roles[name], deadline = role.deadline || {};
-    return `<div class="runtime-role"><strong>${label}</strong>` +
-      mini("Pool", `<select class="sel" ${greedy ? "disabled" : ""} ` +
+    const groupTip = name === "critical"
+      ? "Source/receiver, Frame Prep, ROI or N-Body, and measurement recorder. Viewers are excluded."
+      : "AI preprocessing, inference, and AI timing. Viewers are excluded.";
+    return `<div class="runtime-role"><strong class="tip" data-tip="${groupTip}">${label}</strong>` +
+      mini("Worker Pool", `<select class="sel" ${greedy ? "disabled" : ""} ` +
         `onchange="setRoleSetting(${hostId},'${name}','pool',this.value)">` +
         option("shared", "Shared", role.pool) +
-        option("dedicated", "Dedicated", role.pool) + `</select>`) +
+        option("dedicated", "Dedicated", role.pool) + `</select>`,
+        "Shared uses the general EBS workers. Dedicated gives this group its own workers; it does not pin CPUs.") +
       mini("Policy", `<select class="sel" ${greedy ? "disabled" : ""} ` +
         `onchange="setRoleSetting(${hostId},'${name}','policy',this.value)">` +
         policyOptions(role.policy, true) + `</select>`) +
       ((role.policy === "fifo" || role.policy === "rr")
         ? mini("Priority", `<input class="runtime-num" type="number" min="1" max="98" ` +
           `value="${role.priority}" ` +
-          `onchange="setRoleSetting(${hostId},'${name}','priority',this.value)">`) : "") +
-      mini("CPU set", `<input class="runtime-cpus" type="text" placeholder="any" ` +
-        `${greedy ? "disabled" : ""} ` +
+          `onchange="setRoleSetting(${hostId},'${name}','priority',this.value)">`,
+          "FIFO/RR priority. Keep it below the EBS dispatcher priority.") : "") +
+      mini("Pin to CPU(s)", `<input class="runtime-cpus" type="text" ` +
+        `placeholder="Unrestricted" ` +
+        `${greedy || role.pool !== "dedicated" ? "disabled" : ""} ` +
         `value="${(role.cpu_set || []).join(",")}" ` +
-        `onchange="setRoleSetting(${hostId},'${name}','cpu_set',this.value)">`) +
+        `onchange="setRoleSetting(${hostId},'${name}','cpu_set',this.value)">`,
+        "Optional affinity for a Dedicated pool. Empty means unrestricted. Example: 7 or 7,8.") +
       (role.policy === "deadline" ? mini("Runtime / deadline / period µs",
         `<input class="runtime-num wide" type="number" min="1" value="${deadline.runtime_us}" ` +
         `onchange="setRoleSetting(${hostId},'${name}','runtime_us',this.value)"> / ` +
@@ -114,7 +123,9 @@ function runtimeControlsHtml(hostId, d, cap) {
 
   return group("OS / Kernel", os) + group("Holoscan Scheduler", schedulerHtml) +
     group("EBS Dispatcher", dispatcherHtml) +
-    group("Operator Roles", roleHtml("critical", "Critical") + roleHtml("ai", "AI") + rtNote) +
+    group("Operator Execution Groups", roleHtml("critical", "Critical") +
+      roleHtml("ai", "AI") + rtNote,
+      "Groups related operators for CPU scheduling. Changes apply on the next run.") +
     group("Branch Flow", flowHtml("critical", "Critical") + flowHtml("ai", "AI") +
       `<div class="runtime-note">Input stays MessageAvailable; each mode defines bounded output and queue semantics.</div>`);
 }

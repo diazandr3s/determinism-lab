@@ -534,6 +534,38 @@ assert(/Desktop GPU Isolation: N\/A/.test(activeGdm) &&
        /inventory alone does not prove/.test(activeGdm),
        "multi-GPU inventory must not claim desktop isolation");
 
+assert(/Operator Execution Groups/.test(activeGdm) && /Worker Pool/.test(activeGdm) &&
+       /Pin to CPU\(s\)/.test(activeGdm),
+       "operator scheduling controls must use clear execution and affinity labels");
+assert(/Groups related operators for CPU scheduling\. Changes apply on the next run\./.test(activeGdm) &&
+       /Dedicated gives this group its own workers; it does not pin CPUs\./.test(activeGdm) &&
+       /Optional affinity for a Dedicated pool\. Empty means unrestricted\./.test(activeGdm),
+       "short tooltips must explain groups, dedicated pools, and optional pinning");
+assert(/placeholder="Unrestricted" disabled value=""/.test(activeGdm),
+       "shared execution groups must show CPU affinity as unrestricted and unavailable");
+
+ctx.setRoleSetting(90, "critical", "pool", "dedicated");
+assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx),
+                   "dedicated");
+assert.deepStrictEqual(
+  Array.from(vm.runInContext(`ui[90].desired.scheduling.roles.critical.cpu_set`, ctx)), [],
+  "a dedicated pool must remain unpinned until CPUs are entered");
+let executionControls = els["controls-90"].innerHTML;
+assert(/placeholder="Unrestricted"\s+value=""/.test(executionControls),
+       "a dedicated pool must enable the unrestricted CPU field");
+ctx.setRoleSetting(90, "critical", "cpu_set", "7,8");
+assert.deepStrictEqual(
+  Array.from(vm.runInContext(`ui[90].desired.scheduling.roles.critical.cpu_set`, ctx)), [7, 8],
+  "Pin to CPU(s) must stage the entered affinity for the execution group");
+assert(/Critical dedicated normal@CPU7,8/.test(ctx.describeScheduling(
+         vm.runInContext(`ui[90].desired.scheduling`, ctx))),
+       "experiment descriptions must distinguish a dedicated pool and its CPU affinity");
+ctx.setRoleSetting(90, "critical", "pool", "shared");
+assert.deepStrictEqual(
+  Array.from(vm.runInContext(`ui[90].desired.scheduling.roles.critical.cpu_set`, ctx)), [],
+  "returning to the shared pool must clear stale CPU affinity");
+console.log("ok  execution groups distinguish dedicated workers from CPU pinning");
+
 const inactiveGdm = controlsForGdm(false, false);
 assert(/gdmstate inactive">Device now: inactive</.test(inactiveGdm) &&
        /aria-label="Graphical Desktop ON"/.test(inactiveGdm),

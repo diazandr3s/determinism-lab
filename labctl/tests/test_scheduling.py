@@ -39,7 +39,8 @@ class SchedulingContractTests(unittest.TestCase):
         self.assertEqual(
             scheduling_summary(normalized),
             "EBS 3 workers · dispatcher FIFO 99@CPU5 · "
-            "Critical FIFO 80@CPU7/backpressure · AI normal@CPU9/keep latest · PM-QoS off")
+            "Critical dedicated FIFO 80@CPU7/backpressure · "
+            "AI dedicated normal@CPU9/keep latest · PM-QoS off")
 
     def test_dispatcher_must_outrank_fifo_role(self):
         cfg = default_scheduling()
@@ -67,6 +68,17 @@ class SchedulingContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dedicated pool"):
             normalize_scheduling(cfg)
 
+    def test_dedicated_pool_may_remain_unpinned_but_shared_pool_cannot_claim_affinity(self):
+        cfg = default_scheduling()
+        cfg["roles"]["critical"]["pool"] = "dedicated"
+        normalized = normalize_scheduling(cfg)
+        self.assertEqual(normalized["roles"]["critical"]["cpu_set"], [])
+
+        cfg["roles"]["critical"] = {
+            "pool": "shared", "policy": "other", "cpu_set": [7]}
+        with self.assertRaisesRegex(ValueError, "CPU affinity require a dedicated pool"):
+            normalize_scheduling(cfg)
+
     def test_keep_latest_capacity_is_exactly_one(self):
         cfg = default_scheduling()
         cfg["branch_flow"]["ai"] = {"mode": "keep_latest", "capacity": 2}
@@ -76,6 +88,7 @@ class SchedulingContractTests(unittest.TestCase):
     def test_greedy_rejects_thread_policy_controls(self):
         cfg = default_scheduling()
         cfg["scheduler"] = {"type": "greedy", "greedy": {"check_recession_period_ms": 1}}
+        cfg["roles"]["critical"]["pool"] = "dedicated"
         cfg["roles"]["critical"]["cpu_set"] = [7]
         with self.assertRaisesRegex(ValueError, "unavailable with greedy"):
             normalize_scheduling(cfg)

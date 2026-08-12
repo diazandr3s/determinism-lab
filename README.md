@@ -97,10 +97,19 @@ Benchmark V4L2 on my T7000 with graphics disabled. Compare the single-process
 and distributed applications with three 2,000-frame runs, then export and verify the results.
 ```
 
-### Repair or refresh an existing device
+### Redeploy in case of change
 
-If Start reports that the managed runtime needs repair, or after changing the application or run
-scripts, ask the agent to inspect and restore the existing device:
+When you customize the application code or run scripts, refresh the deployment on the device:
+
+```text
+Refresh my existing T7000 deployment from the current code, rebuild the reference applications,
+and run the load smoke tests.
+```
+
+### Repair a deployment
+
+Repair may be needed after changing Docker images on the device. It does not require modifying a
+running dashboard.
 
 ```text
 Repair and requalify my existing T7000 Determinism Lab setup. Preserve all benchmark results.

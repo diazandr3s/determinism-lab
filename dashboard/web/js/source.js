@@ -533,7 +533,9 @@ function openSimCfg(hostId) {
             `reproduces a similar NUMBER of sends per frame and nothing about fragmentation. A ` +
             `middle point, not a realistic one.">Chunk</i>` +
           `<select class="sel" onchange="setIngest(${hostId},'sim_chunk',+this.value)">` +
-          [[0, "whole frame — one send"], [1472, "1472 B — one Ethernet MTU"],
+          [[0, d.sim_transport === "udp" ? "whole frame request — UDP splits"
+                                          : "whole frame — one write"],
+           [1472, "1472 B — one Ethernet MTU"],
            [8192, "8 KB — middle point"], [16384, "16 KB"], [65467, "64 KB — max datagram"]]
             .map(([v, t]) =>
               `<option value="${v}"${v === (d.sim_chunk ?? 8192) ? " selected" : ""}>${t}` +

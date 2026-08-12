@@ -1175,6 +1175,12 @@ assert(/Frames are simulated on this device without a sensor/.test(rowHtml) &&
        /no cross-clock drift/.test(rowHtml) &&
        /Configure more input options/.test(rowHtml),
        "state the concise synthetic clock contract and configuration action");
+mkEl("srccfg");
+vm.runInContext(`ui[1].desired.sim_transport = "udp"; ui[1].desired.sim_chunk = 0`, ctx);
+ctx.openSimCfg(1);
+assert(/whole frame request — UDP splits/.test(els["srccfg"].innerHTML) &&
+       /65467/.test(els["srccfg"].innerHTML),
+       "UDP chunk choices must state that whole frames are split at the safe payload ceiling");
 console.log("ok  the synthetic front-end shows what it generates, with no detection");
 
 // The mode check is the one that hides a 6x frame-rate cliff, so it must be a WARNING, not a tick.

@@ -96,6 +96,12 @@ DESKTOP_RESTORE_PROPS=()
 if [ "$GRAPHICAL_DESKTOP" = 0 ]; then
   DESKTOP_RESTORE_PROPS+=(--property=ExecStopPost=/usr/bin/systemctl\ start\ gdm)
 fi
+# HSB cold starts intentionally reset the FPGA and wait for PTP convergence before the app can
+# publish its sidecar.  Scheduler attestation is synchronous so the controller never measures a
+# merely requested policy; give that physical initialization a bounded allowance while keeping
+# synthetic and V4L2 launch failures fast.
+RUNTIME_SIDECAR_TIMEOUT=10
+[ "$SOURCE" = roce ] && RUNTIME_SIDECAR_TIMEOUT=120
 # Finite smoke tests need the transient unit result to remain inspectable after the container
 # exits. Normal interactive/dashboard launches keep --collect so completed units do not linger.
 SMOKE_RETAIN_UNITS="${SMOKE_RETAIN_UNITS:-0}"
@@ -1860,7 +1866,8 @@ case "$ACTION" in
         ATTEST_CONTAINERS=(--container "$UNIT_CRIT")
         [ -z "${WANT_LOAD:-}" ] || ATTEST_CONTAINERS+=(--container "$UNIT_AI")
         python3 "$HOME_DIR/scripts/attest_runtime.py" "${ATTEST_CONTAINERS[@]}" \
-          --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+          --results "$HOME_DIR/results" --host-id "$HOST_ID" \
+          --sidecar-timeout "$RUNTIME_SIDECAR_TIMEOUT" || {
             echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
             exit 1
           }
@@ -1888,7 +1895,8 @@ case "$ACTION" in
     verify_unit_started "$UNIT"
     if [ -n "$SCHEDULER_TYPE" ]; then
       python3 "$HOME_DIR/scripts/attest_runtime.py" --container "$UNIT" \
-        --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+        --results "$HOME_DIR/results" --host-id "$HOST_ID" \
+        --sidecar-timeout "$RUNTIME_SIDECAR_TIMEOUT" || {
           echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
           exit 1
         }

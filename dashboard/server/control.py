@@ -570,7 +570,11 @@ def launch(host_id, action, body, hosts, state, lock):
                 _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8") + [command],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if hasattr(proc, "communicate"):
-                stdout, stderr = proc.communicate(timeout=45)
+                # A cold HSB start resets the FPGA and waits for PTP before scheduler attestation
+                # can prove the launched runtime.  Keep this above the launcher's bounded 120 s
+                # physical-sidecar allowance; the benchmark driver separately owns its 300 s
+                # cold-live deadline.
+                stdout, stderr = proc.communicate(timeout=150)
                 rc = int(getattr(proc, "returncode", 0) or 0)
                 if rc:
                     result = failed(stderr or stdout or "remote launcher failed")
@@ -590,7 +594,7 @@ def launch(host_id, action, body, hosts, state, lock):
                 proc.communicate()
             except Exception:
                 pass
-            return failed("remote launcher did not return within 45 seconds")
+            return failed("remote launcher did not return within 150 seconds")
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             return failed(f"{type(exc).__name__}: {exc}")
 

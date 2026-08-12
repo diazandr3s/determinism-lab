@@ -51,6 +51,7 @@ def observer_catalog():
         "topology": "single-process", "runner_adapter": "host-span-artifact",
         "runtime_kind": "native",
         "binary": "instrumentation_fixture", "roles": ["measurement"],
+        "scheduling_roles": [],
         "source_ids": ["synthetic"], "workload_ids": ["off"],
         "metric_ids": ["source-to-sink-host"],
         "required_capabilities": ["nvidia-gpu", "holoscan-sdk"],
@@ -150,6 +151,7 @@ class HostSpanIngestTests(unittest.TestCase):
         wrong_adapter["applications"][-1]["roles"] = [
             "critical", "ai", "camera-viewer", "depth-viewer",
         ]
+        wrong_adapter["applications"][-1]["scheduling_roles"] = ["critical", "ai"]
         wrong_adapter["applications"][-1]["smoke_scenarios"] = ["synthetic-baseline"]
         cases.append((wrong_adapter, "observe-only"))
 

@@ -1110,7 +1110,8 @@ console.log("ok  result descriptions use verified effective axes");
 // that visibly did nothing for that control. The obvious reading ("nothing counts until I press
 // Save") was wrong, and nothing on screen said so.
 vm.runInContext(`
-  ui[1] = {desired: {transport: "auto", sim_transport: "memory", sim_width: 1920},
+  ui[1] = {desired: {transport: "auto", sim_transport: "memory", sim_width: 1920,
+                     sim_height: 1080, sim_fps: 60, sim_chunk: 8192},
            applied: {}, sections: {}};
   panes[1] = panes[1] || {};
   last[1] = last[1] || {profile: {name: "T7000", source: "roce"}};
@@ -1138,11 +1139,40 @@ assert.strictEqual(desired1().transport, "sockets", "a second Close must be a no
 // bridge's transport, which the user may have set deliberately beforehand.
 ctx.srcCfgBegin(1, "sim");
 desired1().sim_transport = "udp";
+desired1().sim_fps = 30;
 desired1().transport = "coe";
 ctx.closeSourceCfg();
 assert.strictEqual(desired1().sim_transport, "memory", "the sim panel reverts its own keys");
+assert.strictEqual(desired1().sim_fps, 60,
+  "closing without Save must restore the simulated FPS");
 assert.strictEqual(desired1().transport, "coe",
   "...and leaves keys it does not own alone: " + JSON.stringify(desired1()));
+
+// Synthetic FPS is a first-class setting, displayed as a bounded numeric input and persisted by
+// the same Save gesture as transport and geometry. The button label must not change terminology
+// after the first edit.
+ctx.openSimCfg(1);
+assert(/aria-label="Simulated source frames per second"/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "the simulated source panel must expose an FPS input");
+assert(/min="1" max="1000" step="any"/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "the simulated FPS input must show the backend's bounds");
+assert(/>Save<\/button>/.test(ctx.document.getElementById("srccfg").innerHTML)
+       && !/Save as default/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "the simulated source action must always be labelled Save");
+const simFpsInput = {value: "30"};
+ctx.setSimFps(1, simFpsInput);
+assert.strictEqual(desired1().sim_fps, 30,
+  "typing 30 FPS must stage the exact value for the next run and experiment");
+assert.strictEqual(ctx.document.getElementById("cfg-save").textContent, "Save",
+  "editing FPS must retain the same Save label");
+ctx.srcCfgCommit();
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().sim_fps, 30, "saved simulated FPS must survive Close");
+simFpsInput.value = "2000";
+ctx.setSimFps(1, simFpsInput);
+assert.strictEqual(desired1().sim_fps, 1000,
+  "the simulated FPS control must clamp to the backend's maximum");
+assert.strictEqual(simFpsInput.value, "1000", "the visible FPS must show the clamped value");
 console.log("ok  a source panel discards on Close and applies on Save");
 
 // --- 10. re-running adds rows, and the table SAYS which attempt each one is -------------------

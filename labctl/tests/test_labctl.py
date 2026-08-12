@@ -3209,6 +3209,27 @@ class DashboardClientTests(unittest.TestCase):
                 BrokenClient("http://127.0.0.1:8000").export_bundle(destination)
             self.assertEqual(destination.read_bytes(), b"keep")
 
+    def test_primary_bundle_export_uses_export_specific_timeout(self):
+        class RecordingClient(DashboardClient):
+            def __init__(self, body):
+                super().__init__("http://127.0.0.1:8000", token="secret", timeout=15)
+                self.body = body
+                self.calls = []
+
+            def request(self, method, path, payload=None, **kwargs):
+                self.calls.append((method, path, payload, kwargs))
+                return self.body, "application/zip"
+
+        root = "determinism-lab-result-bundle-20260812T120000Z"
+        client = RecordingClient(self.valid_bundle(
+            "determinism-lab/result-bundle/v2", root
+        ))
+        with tempfile.TemporaryDirectory() as raw:
+            destination = pathlib.Path(raw) / "bundle.zip"
+            self.assertEqual(client.export_bundle(destination), destination)
+        self.assertEqual(client.calls[0][3]["timeout"], 120)
+        self.assertEqual(client.calls[0][3]["max_bytes"], 300 * 1024 * 1024)
+
 
 class CliTests(unittest.TestCase):
     @staticmethod

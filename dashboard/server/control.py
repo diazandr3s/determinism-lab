@@ -15,6 +15,7 @@ import math
 import ipaddress
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -277,9 +278,25 @@ echo "iface=$iface"
 echo "ptp4l=$(systemctl is-active hsb-ptp4l 2>/dev/null || true)"
 echo "phc2sys=$(systemctl is-active hsb-phc2sys 2>/dev/null || true)"
 
-# Listen for the bridge's own announcement. Only the port THIS host is cabled to can answer, so
-# what comes back is by construction the bridge on the other end of this cable.
-docker run --rm --pull=never --net host "$IMAGE" python3 -c "
+# Hardware presence and benchmark readiness are different questions. Resolve the fixed current
+# tag to an immutable ID for this read-only discovery only, falling back to the registry-pinned
+# image when the tag is absent or malformed. Launch and qualification continue to require the
+# recorded image/application identities, so this cannot promote stale readiness.
+discovery_image=$(docker image inspect --format '{{.Id}}' hololink-demo:2.7.0 2>/dev/null || true)
+discovery_labels=$(docker image inspect --format \
+  '{{with .Config.Labels}}{{index . "io.determinism-lab.image-schema"}}|{{index . "io.determinism-lab.source-revision"}}|{{index . "io.determinism-lab.gpu-mode"}}|{{index . "io.determinism-lab.cuda-arch"}}|{{index . "io.determinism-lab.hololink-tree-sha256"}}{{end}}' \
+  hololink-demo:2.7.0 2>/dev/null || true)
+if ! printf '%s\n' "$discovery_image" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+    || [ -z "$EXPECTED_IMAGE_LABELS" ] \
+    || [ "$discovery_labels" != "$EXPECTED_IMAGE_LABELS" ]; then
+  discovery_image="$IMAGE"
+fi
+echo "discovery_image_id=$discovery_image"
+
+# Listen for the bridge's own announcement across the host, matching the authoritative labctl
+# probe. The PTP interface above remains useful clock evidence, but a stale or transient daemon
+# binding must not hide a bridge which is otherwise reachable.
+docker run --rm --pull=never --net host "$discovery_image" python3 -c "
 import hololink as hl, json
 seen = []
 def cb(md):
@@ -288,11 +305,19 @@ def cb(md):
                  (\"peer_ip\", \"mac_id\", \"serial_number\", \"board_description\",
                   \"sensor_number\")})
     return False
-try:
-    hl.Enumerator(\"$iface\").enumerated(cb, hl.Timeout(6))
-except Exception:
-    pass
-print(\"enum=\" + json.dumps(seen[0] if seen else {}))
+# Announcements are periodic and can be missed while the container/network namespace starts.
+# Make two bounded listens before reporting absence; the outer dashboard loop applies a slower
+# backoff after this cycle if neither attempt hears the bridge.
+for _ in range(2):
+    try:
+        hl.Enumerator(\"\").enumerated(cb, hl.Timeout(8))
+    except Exception:
+        pass
+    if seen:
+        break
+# Hololink metadata may contain extension-backed scalar objects. Convert those to text in the
+# container, then retain the controller's strict IP/MAC/range/printability validation below.
+print(\"enum=\" + json.dumps(seen[0] if seen else {}, default=str))
 " 2>/dev/null | grep '^enum=' || echo "enum={}"
 
 # Is the bridge slaving to US, right now? rx_Delay_Req only advances while something is asking
@@ -310,7 +335,8 @@ echo "phc=$(sudo -n journalctl -u hsb-phc2sys -n 1 --no-pager -o cat 2>/dev/null
 """
 
 
-def ssh_probe_bridge(alias, stored_ip="", image_id="", target_fingerprint_sha256=""):
+def ssh_probe_bridge(alias, stored_ip="", image_id="", target_fingerprint_sha256="",
+                     image_identity=None):
     """What sensor bridge is cabled to this host, and does it take its clock from here?
 
     Read-only and never raises: a box that is off, has no linuxptp, or has no bridge returns what
@@ -335,11 +361,21 @@ def ssh_probe_bridge(alias, stored_ip="", image_id="", target_fingerprint_sha256
     import json
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(image_id or "")):
         return 2, {"error": "bridge probe requires a verified immutable image identity"}
+    identity = image_identity if isinstance(image_identity, dict) else {}
+    label_values = [str(identity.get(key) or "") for key in (
+        "schema", "source_revision", "gpu_mode", "cuda_arch", "hololink_tree_sha256",
+    )]
+    expected_labels = "|".join(label_values) if all(label_values) else ""
+    if expected_labels and not re.fullmatch(
+            r"v1\|[0-9a-f]{40}\|(igpu|dgpu)\|[0-9]{2,3}\|[0-9a-f]{64}",
+            expected_labels):
+        return 2, {"error": "bridge probe image provenance is invalid"}
     try:
         guard = target_fingerprint_guard(target_fingerprint_sha256)
         p = subprocess.run(
             _ssh(alias, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6")
-            + [guard + f"IMAGE={image_id} " + _BRIDGE_PROBE],
+            + [guard + f"IMAGE={image_id} EXPECTED_IMAGE_LABELS={shlex.quote(expected_labels)} "
+               + _BRIDGE_PROBE],
             capture_output=True, text=True, timeout=60)
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         return 1, {"error": f"{type(e).__name__}: {e}"}
@@ -485,8 +521,13 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
 
     modes_by_node = _parse_v4l2_modes_by_node(p.stdout)
     capture_devices = sorted(device for device, modes in modes_by_node.items() if modes)
-    capture = "" if failed_nodes or not have_tool else _choose_v4l2_capture_device(
-        modes_by_node, want_device or None)
+    capture = ""
+    if not failed_nodes and have_tool:
+        capture = _choose_v4l2_capture_device(modes_by_node, want_device or None)
+        # Dashboard discovery chooses a useful deterministic default. Benchmark qualification is
+        # still fail-closed in labctl and the USB settings gear can save any other capable node.
+        if not capture and capture_devices:
+            capture = capture_devices[0]
 
     modes = modes_by_node.get(capture, [])
     if len(modes) > MAX_V4L2_MODES:
@@ -502,7 +543,7 @@ def ssh_probe_camera(alias, want_device="", want_w=0, want_h=0, want_fmt="", wan
         "capture_devices": capture_devices,
         "failed_nodes": sorted(set(failed_nodes)),
         "incomplete": bool(failed_nodes),
-        "ambiguous": bool(not failed_nodes and not capture and len(capture_devices) > 1),
+        "ambiguous": False,
         # Sorted by pixels then rate, so the head of the list is the most capable mode -- what an
         # operator wants to see when the configured one is not available.
         "modes": _v4l2_mode_dicts(modes)[:12],

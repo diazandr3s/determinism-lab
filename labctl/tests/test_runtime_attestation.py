@@ -14,6 +14,21 @@ SPEC.loader.exec_module(attest_runtime)
 
 
 class RuntimeAttestationTests(unittest.TestCase):
+    def test_main_returns_nonzero_for_a_durable_mismatch(self):
+        request = default_scheduling()
+        sidecar = {"scheduling_requested": request}
+        with mock.patch.object(attest_runtime, "container_pid", return_value=123), \
+                mock.patch.object(attest_runtime, "newest_pending",
+                                  return_value=(pathlib.Path("/tmp/run.json"), sidecar)), \
+                mock.patch.object(attest_runtime, "thread_rows", return_value=[]), \
+                mock.patch.object(attest_runtime, "os_evidence", return_value={}), \
+                mock.patch.object(attest_runtime, "atomic_json") as write, \
+                mock.patch("sys.argv", ["attest_runtime.py", "--container", "app",
+                                        "--results", "/tmp", "--host-id", "1"]), \
+                mock.patch.object(attest_runtime.time, "sleep"):
+            self.assertEqual(attest_runtime.main(), 1)
+        self.assertEqual(write.call_args.args[1]["runtime_attestation_status"], "mismatch")
+
     def test_default_request_is_verified(self):
         request = default_scheduling()
         rows = [

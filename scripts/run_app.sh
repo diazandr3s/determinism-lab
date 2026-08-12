@@ -1860,7 +1860,10 @@ case "$ACTION" in
         ATTEST_CONTAINERS=(--container "$UNIT_CRIT")
         [ -z "${WANT_LOAD:-}" ] || ATTEST_CONTAINERS+=(--container "$UNIT_AI")
         python3 "$HOME_DIR/scripts/attest_runtime.py" "${ATTEST_CONTAINERS[@]}" \
-          --results "$HOME_DIR/results" --host-id "$HOST_ID"
+          --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+            echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
+            exit 1
+          }
       fi
       trap - ERR EXIT
       echo "started distributed (host_id=$HOST_ID gpu=$GPU_DESC frames=$FRAMES flags=$* load=${WANT_LOAD:-0} cam=${WANT_CAM:-0} depth=${WANT_DEPTH:-0})"
@@ -1885,7 +1888,10 @@ case "$ACTION" in
     verify_unit_started "$UNIT"
     if [ -n "$SCHEDULER_TYPE" ]; then
       python3 "$HOME_DIR/scripts/attest_runtime.py" --container "$UNIT" \
-        --results "$HOME_DIR/results" --host-id "$HOST_ID"
+        --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+          echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
+          exit 1
+        }
     fi
     trap - ERR EXIT
     echo "started (host_id=$HOST_ID gpu=$GPU frames=$FRAMES flags=$*)"

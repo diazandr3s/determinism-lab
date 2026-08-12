@@ -140,7 +140,9 @@ observe-only host-span descriptor declares `scheduling_roles: []` and rejects th
 scheduling object. A future launchable customer-app adapter may expose semantic role names only
 after its owner reviews the thread/operator mapping and the adapter implements the same requested,
 effective, live-thread-attested scheduling contract; never copy standard-app thread names or
-assume an operator equals one Linux thread.
+assume an operator equals one Linux thread. That adapter must fail startup and clean up its owned
+processes when requested scheduling is not observed; preserving a diagnostic sidecar must never
+turn a runtime mismatch into an accepted measurement.
 
 Preview the complete diff, affected files, hot-path work, and build/smoke commands before any
 target mutation. Build in the application's pinned Holoscan environment. The owner must separately

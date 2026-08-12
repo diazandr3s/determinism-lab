@@ -845,6 +845,11 @@ def test_static_fail_closed_contracts() -> None:
     )
     require('K4 is not implemented' in single_options and 'K4 is not implemented' in distributed,
             "K4 is not rejected in both topologies")
+    require(
+        launcher.count(
+            'run_app.sh: requested runtime scheduling was not effective; check Logs.') == 2,
+        "both reference topologies must fail the launch when runtime attestation mismatches",
+    )
     require('validate_knob_config(knobs)' in (ROOT / "src/apps/critical_path/main.cpp").read_text(),
             "single app does not preflight knobs")
     require('validate_knob_config(cfg.knob_cfg)' in distributed,

@@ -167,8 +167,10 @@ The following runtime configurations can be adjusted in a host tab:
 The UI keeps these fine-grained controls in the right-side **Knobs** panel. FIFO, RR, and Deadline
 choices are available only after the device has reported a PREEMPT_RT kernel. Every run records
 the requested settings and inspects the live dispatcher and worker threads before measurement.
-If a request cannot be verified, the run is retained as diagnostic evidence and clearly excluded
-from comparison-grade results.
+If a request cannot be verified, startup fails, the managed processes are stopped, and the
+sidecar and full log retain the diagnostic evidence. Kernel admission still has final authority:
+for example, a device may report PREEMPT_RT yet reject SCHED_DEADLINE with `EPERM` because of its
+runtime or cgroup policy.
 
 Benchmarks can be run in two modes:
 

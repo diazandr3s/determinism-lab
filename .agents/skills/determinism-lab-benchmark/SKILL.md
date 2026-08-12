@@ -166,7 +166,10 @@ evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fp
 Each new row and CSV export also carries requested/effective scheduling, runtime-attestation
 status and mismatch reasons, stable OS scheduling evidence, and any available branch-flow
 counters. Require a verified attestation and an exact requested/effective match before comparing
-a scheduling point. Non-default branch-flow modes remain diagnostic-only until all flow counters
+a scheduling point. A scheduling mismatch is a launch failure: the launcher stops its managed
+processes while preserving the sidecar and full log for diagnosis. Do not infer Deadline support
+from PREEMPT_RT alone; kernel/cgroup admission can still return `EPERM`. Non-default branch-flow
+modes remain diagnostic-only until all flow counters
 are present and verified; do not present their latency as comparison-grade evidence.
 Policy-v6+ rows are invalid unless their GDM attestation is verified. The tail tool re-verifies the
 bundle and recomputes exact deadline misses, p99, eligible observed p99.9, maxima, severe misses,

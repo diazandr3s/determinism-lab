@@ -291,7 +291,11 @@ def main() -> int:
     sidecar["os_scheduling_evidence"] = os_evidence(pids)
     atomic_json(path, sidecar)
     print(sidecar["runtime_attestation_status"])
-    return 0
+    # A requested runtime policy that was not observed is a launch failure, not a degraded
+    # success. The complete mismatch evidence is already durable in the sidecar and application
+    # log; a nonzero exit lets live runs surface the error immediately and lets registered runs
+    # become Failed instead of measuring a silently different policy.
+    return 1 if differences else 0
 
 
 if __name__ == "__main__":

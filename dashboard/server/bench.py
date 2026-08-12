@@ -335,6 +335,10 @@ def effective_mismatches(request, state):
         else:
             compare("scheduling request publication", requested_scheduling,
                     m.get("scheduling_requested"))
+            compare("runtime scheduling attestation", "verified",
+                    m.get("runtime_attestation_status"))
+            compare("runtime scheduling effective state", requested_scheduling,
+                    m.get("scheduling_effective"))
     return mismatches
 
 

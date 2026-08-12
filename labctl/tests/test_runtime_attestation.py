@@ -16,9 +16,38 @@ SPEC.loader.exec_module(attest_runtime)
 class RuntimeAttestationTests(unittest.TestCase):
     def test_default_request_is_verified(self):
         request = default_scheduling()
-        differences, effective = attest_runtime.attest(request, [], [123])
+        rows = [
+            {"container": "critical-path", "pid": 123, "tid": 1,
+             "name": "dispatcher", "policy": "other", "priority": 0,
+             "cpu_set": [0, 1]},
+            *[
+                {"container": "critical-path", "pid": 123, "tid": index + 2,
+                 "name": f"WorkerThread-{index}", "policy": "other", "priority": 0,
+                 "cpu_set": [0, 1]}
+                for index in range(3)
+            ],
+        ]
+        differences, effective = attest_runtime.attest(request, rows, [123])
         self.assertEqual(differences, [])
         self.assertEqual(effective, request)
+
+    def test_default_request_requires_positive_ebs_evidence(self):
+        request = default_scheduling()
+        differences, effective = attest_runtime.attest(request, [], [123])
+        self.assertTrue(any("dispatcher" in item for item in differences))
+        self.assertTrue(any("workers" in item for item in differences))
+        self.assertIsNone(effective)
+
+    def test_greedy_rejects_ebs_dispatcher(self):
+        request = default_scheduling()
+        request["scheduler"] = {"type": "greedy"}
+        request["dispatcher"] = {"policy": "other", "cpu": None}
+        rows = [{"container": "critical-path", "pid": 123, "tid": 1,
+                 "name": "dispatcher", "policy": "other", "priority": 0,
+                 "cpu_set": [0, 1]}]
+        differences, effective = attest_runtime.attest(request, rows, [123])
+        self.assertEqual(differences, ["unexpected EBS dispatcher was observed in Greedy PID 123"])
+        self.assertIsNone(effective)
 
     def test_observed_dispatcher_and_role_match(self):
         request = default_scheduling()
@@ -29,9 +58,12 @@ class RuntimeAttestationTests(unittest.TestCase):
         rows = [
             {"container": "critical-path", "pid": 123, "tid": 1,
              "name": "dispatcher", "policy": "fifo", "priority": 90, "cpu_set": [5]},
-            {"container": "critical-path", "pid": 123, "tid": 2,
-             "name": "WorkerThread-1", "policy": "fifo", "priority": 80,
-             "cpu_set": [7]},
+            *[
+                {"container": "critical-path", "pid": 123, "tid": index + 2,
+                 "name": f"WorkerThread-{index}", "policy": "fifo", "priority": 80,
+                 "cpu_set": [7]}
+                for index in range(3)
+            ],
         ]
         with mock.patch.object(attest_runtime, "has_pm_qos", return_value=True):
             differences, effective = attest_runtime.attest(request, rows, [123])
@@ -53,6 +85,13 @@ class RuntimeAttestationTests(unittest.TestCase):
              "name": "dispatcher", "policy": "fifo", "priority": 90, "cpu_set": [5]},
             {"container": "dist-ai", "pid": 200, "tid": 2,
              "name": "dispatcher", "policy": "other", "priority": 0, "cpu_set": [5]},
+            *[
+                {"container": container, "pid": pid, "tid": pid + index,
+                 "name": f"WorkerThread-{index}", "policy": "other", "priority": 0,
+                 "cpu_set": [0, 1]}
+                for container, pid in (("dist-critical", 100), ("dist-ai", 200))
+                for index in range(3)
+            ],
         ]
         differences, effective = attest_runtime.attest(request, rows, [100, 200])
         self.assertEqual(
@@ -63,7 +102,17 @@ class RuntimeAttestationTests(unittest.TestCase):
     def test_lossy_flow_stays_experimental_without_counters(self):
         request = default_scheduling()
         request["branch_flow"]["ai"] = {"mode": "keep_latest", "capacity": 1}
-        differences, effective = attest_runtime.attest(request, [], [123])
+        rows = [
+            {"container": "critical-path", "pid": 123, "tid": 1,
+             "name": "dispatcher", "policy": "other", "priority": 0, "cpu_set": [0]},
+            *[
+                {"container": "critical-path", "pid": 123, "tid": index + 2,
+                 "name": f"WorkerThread-{index}", "policy": "other", "priority": 0,
+                 "cpu_set": [0]}
+                for index in range(3)
+            ],
+        ]
+        differences, effective = attest_runtime.attest(request, rows, [123])
         self.assertEqual(
             differences, ["ai branch-flow runtime counters are not yet observable"])
         self.assertIsNone(effective)

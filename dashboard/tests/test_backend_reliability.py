@@ -584,6 +584,30 @@ class ManifestAndDeadlineTest(unittest.TestCase):
              "application_id": "critical-path", "load": False}, state)
         self.assertTrue(any("FPS" in error for error in errors), errors)
 
+    def test_structured_scheduling_requires_matching_live_attestation(self):
+        from labctl.scheduling import default_scheduling
+
+        scheduling = default_scheduling()
+        request = {
+            "application_id": "critical-path", "source": "sim", "load": False,
+            "scheduling": scheduling,
+        }
+        manifest = self.manifest()
+        manifest.update(scheduling_requested=scheduling,
+                        scheduling_effective=scheduling,
+                        runtime_attestation_status="verified")
+        state = {"manifest_status": "verified", "effective_config": manifest}
+        self.assertEqual(bench.effective_mismatches(request, state), [])
+
+        for changes, label in (
+            ({"runtime_attestation_status": "mismatch"}, "runtime scheduling attestation"),
+            ({"scheduling_effective": None}, "runtime scheduling effective state"),
+        ):
+            changed = dict(manifest, **changes)
+            errors = bench.effective_mismatches(
+                request, {"manifest_status": "verified", "effective_config": changed})
+            self.assertTrue(any(label in error for error in errors), errors)
+
     def test_run_request_schema_rejects_unknown_types_alias_conflicts_and_native_gain_holes(self):
         for request, wanted in (
             ({"application_id": "critical-path", "source": "sim", "sim_fsp": 17},

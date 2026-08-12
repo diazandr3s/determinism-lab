@@ -172,23 +172,33 @@ def attest(requested: dict, rows: list[dict], pids: list[int]) -> tuple[list[str
     scheduler = requested["scheduler"]
     if scheduler["type"] == "event_based":
         dispatcher = requested["dispatcher"]
-        if dispatcher["policy"] != "other" or dispatcher.get("cpu") is not None:
-            # Distributed roles are separate Holoscan applications and therefore have separate
-            # EBS dispatchers. Every launched process must realize the requested dispatcher;
-            # seeing one matching thread must never bless a mismatching sibling process.
-            for pid in pids:
-                matches = [row for row in rows if row["pid"] == pid
-                           and "dispatch" in row["name"].lower()]
-                if dispatcher["policy"] != "other":
-                    matches = [row for row in matches
-                               if row["policy"] == dispatcher["policy"]
-                               and row.get("priority") == dispatcher["priority"]]
-                if dispatcher.get("cpu") is not None:
-                    matches = [row for row in matches
-                               if set(row["cpu_set"]) == {dispatcher["cpu"]}]
-                if not matches:
-                    differences.append(
-                        f"EBS dispatcher policy/priority/affinity was not observed in PID {pid}")
+        workers = scheduler["event_based"]["worker_threads"]
+        # Distributed roles are separate Holoscan applications and therefore have separate EBS
+        # schedulers. Prove the scheduler type even for its default policy: every process must
+        # expose one dispatcher plus at least the requested number of EBS workers. Seeing one
+        # matching process must never bless a missing or mismatching sibling process.
+        for pid in pids:
+            pid_rows = [row for row in rows if row["pid"] == pid]
+            matches = [row for row in pid_rows if "dispatch" in row["name"].lower()]
+            if dispatcher["policy"] != "other":
+                matches = [row for row in matches
+                           if row["policy"] == dispatcher["policy"]
+                           and row.get("priority") == dispatcher["priority"]]
+            else:
+                matches = [row for row in matches if row["policy"] == "other"]
+            if dispatcher.get("cpu") is not None:
+                matches = [row for row in matches
+                           if set(row["cpu_set"]) == {dispatcher["cpu"]}]
+            if not matches:
+                differences.append(
+                    f"EBS dispatcher policy/priority/affinity was not observed in PID {pid}")
+            observed_workers = {
+                row["tid"] for row in pid_rows if "workerthread" in row["name"].lower()
+            }
+            if len(observed_workers) < workers:
+                differences.append(
+                    f"EBS requested at least {workers} workers in PID {pid}; "
+                    f"observed {len(observed_workers)}")
         used = set()
         for name, role in requested["roles"].items():
             if role["pool"] == "shared" and role["policy"] == "other" and not role["cpu_set"]:
@@ -202,6 +212,15 @@ def attest(requested: dict, rows: list[dict], pids: list[int]) -> tuple[list[str
                 differences.append(f"{name} role policy/priority/affinity was not observed")
             else:
                 used.add(selected[0]["tid"])
+    else:
+        # The Greedy scheduler is single-threaded: an EBS dispatcher would directly contradict
+        # the requested scheduler. Require a live main process row as positive runtime evidence.
+        for pid in pids:
+            pid_rows = [row for row in rows if row["pid"] == pid]
+            if not pid_rows:
+                differences.append(f"Greedy scheduler process PID {pid} was not observable")
+            if any("dispatch" in row["name"].lower() for row in pid_rows):
+                differences.append(f"unexpected EBS dispatcher was observed in Greedy PID {pid}")
     qos = requested.get("pm_qos_latency_us")
     if qos is not None:
         for pid in pids:
@@ -242,7 +261,6 @@ def main() -> int:
     parser.add_argument("--host-id", required=True, type=int)
     args = parser.parse_args()
     pids = [container_pid(name) for name in args.container]
-    rows = [row for name, pid in zip(args.container, pids) for row in thread_rows(name, pid)]
     last_error = None
     for _ in range(50):
         try:
@@ -253,7 +271,19 @@ def main() -> int:
             time.sleep(0.1)
     else:
         raise last_error or RuntimeError("runtime sidecar did not appear")
-    differences, effective = attest(sidecar["scheduling_requested"], rows, pids)
+    # Thread creation follows container startup by a short interval. Retry the read-only
+    # observation so a slow startup cannot produce a false mismatch. Non-default branch-flow
+    # modes intentionally remain diagnostic until their counters are observable, so do not wait
+    # out the full retry window for that known limitation.
+    for _ in range(50):
+        rows = [row for name, pid in zip(args.container, pids)
+                for row in thread_rows(name, pid)]
+        differences, effective = attest(sidecar["scheduling_requested"], rows, pids)
+        only_flow_counter_gap = differences and all(
+            "branch-flow runtime counters" in item for item in differences)
+        if not differences or only_flow_counter_gap:
+            break
+        time.sleep(0.1)
     sidecar["scheduling_effective"] = effective
     sidecar["runtime_attestation_status"] = "mismatch" if differences else "verified"
     sidecar["runtime_attestation_differences"] = differences

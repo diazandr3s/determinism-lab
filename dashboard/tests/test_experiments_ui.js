@@ -534,56 +534,79 @@ assert(/Input &amp; Workload/.test(activeGdm) && /Runtime Settings/.test(activeG
        "the two host sections must use the simplified names");
 assert(activeGdm.indexOf("Graphical Desktop") > activeGdm.indexOf("Runtime Settings"),
        "Graphical Desktop must live in Runtime Settings, not Input & Workload");
-assert(!/Desktop GPU Isolation|>MPS</.test(activeGdm),
-       "unavailable MPS and desktop-GPU controls must stay hidden");
-assert((activeGdm.match(/class="pagebtn gearbtn/g) || []).length === 3 &&
-       /CPU Scheduling/.test(activeGdm) && /Scheduler & Flow/.test(activeGdm) &&
-       /GPU Isolation/.test(activeGdm),
-       "Runtime Settings must expose exactly three advanced groups: " + activeGdm.slice(-2200));
-assert((activeGdm.match(/>Recommended<\/span>/g) || []).length === 3 &&
-       /Normal policy · shared workers/.test(activeGdm) && /EBS · 3 workers/.test(activeGdm),
-       "the compact view must show the recommended baseline and a short summary");
+assert(activeGdm.indexOf("Graphical Desktop") < activeGdm.indexOf("Topology & Process"),
+       "Graphical Desktop must be the first Runtime Settings row");
+assert(/Topology & Process/.test(activeGdm) && /MPS: N\/A/.test(activeGdm) &&
+       /MPS systematically turns on distributed topology\. Check app graph for distributed topology\./
+         .test(activeGdm),
+       "Topology & Process must retain the disabled MPS placeholder and requested tooltip");
+assert(activeGdm.indexOf("Topology & Process") < activeGdm.indexOf("OS Process") &&
+       activeGdm.indexOf("OS Process") < activeGdm.indexOf("Operators") &&
+       activeGdm.indexOf("Operators") < activeGdm.indexOf("Scheduler") &&
+       activeGdm.indexOf("Scheduler") < activeGdm.indexOf("GPU Isolation"),
+       "Runtime Settings rows must keep the requested conceptual order");
+assert(/OS Process[\s\S]*PM-QoS: Off/.test(activeGdm) &&
+       /\.rowlabel[^}]*flex:\s*0 0 145px[^}]*min-width:\s*145px/s.test(css),
+       "PM-QoS must be inline and every runtime row must share one fixed label column");
+assert(/Graphics on iGPU: N\/A/.test(activeGdm),
+       "GPU Isolation must retain the disabled Graphics on iGPU placeholder");
+assert((activeGdm.match(/class="pagebtn gearbtn/g) || []).length === 2 &&
+       /Operators/.test(activeGdm) && /Scheduler/.test(activeGdm) && /GPU Isolation/.test(activeGdm),
+       "Runtime Settings must expose Operators and Scheduler advanced groups");
+assert(!/>Recommended<\/span>|CPU Scheduling|Scheduler & Flow/.test(activeGdm) &&
+       /EBS · 3 workers · normal dispatcher/.test(activeGdm),
+       "the compact view must omit status pills and show a concise scheduler summary");
 assert(!/Worker Pool|Pin to CPU\(s\)|Queue stealing/.test(activeGdm),
        "fine-grained controls must not crowd the compact host view");
+const operatorRow = activeGdm.slice(activeGdm.indexOf("Operators"), activeGdm.indexOf("Scheduler"));
+assert(operatorRow.indexOf("SCHED_FIFO, Pin Core &amp; Worker") < operatorRow.indexOf("⚙") &&
+       operatorRow.indexOf("⚙") < operatorRow.indexOf("Critical shared/other"),
+       "Operators must show preset, gear, then concise current configuration");
+const schedulerRow = activeGdm.slice(activeGdm.indexOf("Scheduler"), activeGdm.indexOf("GPU Isolation"));
+assert(schedulerRow.indexOf("EventBasedScheduler (default)") < schedulerRow.indexOf("⚙") &&
+       schedulerRow.indexOf("⚙") < schedulerRow.indexOf("EBS · 3 workers"),
+       "Scheduler must show default selector, gear, then concise current configuration");
 assert(/@media \(max-width: 620px\)/.test(css) && /aria-modal="true"/.test(html) &&
        /aria-label="Close advanced settings"/.test(html),
        "the advanced drawer must remain responsive and keyboard/screen-reader labelled");
 
-ctx.openRuntimeAdvanced(90, "cpu");
+ctx.openRuntimeAdvanced(90, "operators");
 let executionControls = els["runtime-body"].innerHTML;
-assert(/Critical execution group/.test(executionControls) && /Worker pool/.test(executionControls) &&
-       /CPU set/.test(executionControls) && /placeholder="Unrestricted" disabled/.test(executionControls),
-       "CPU advanced settings must explain execution groups and optional affinity");
+assert(/Critical path operators group/.test(executionControls) &&
+       /AI path operators group/.test(executionControls) && /Worker pool/.test(executionControls) &&
+       /Fan-out receiver ports/.test(executionControls) && /Critical path/.test(executionControls) &&
+       /AI path/.test(executionControls) && /placeholder="Unrestricted" disabled/.test(executionControls),
+       "Operators advanced settings must contain operator groups and fan-out receiver ports");
 assert(/SCHED_FIFO[^>]* disabled|value="fifo"[^>]* disabled/.test(executionControls),
        "unsupported real-time policies must be disabled in the advanced drawer");
-ctx.runtimeCpuSet("critical", "pool", "dedicated");
-ctx.runtimeCpuSet("critical", "cpu_set", "7,8");
+ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_set", "7,8");
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared",
                    "advanced edits must remain drawer-local before Apply");
 ctx.closeRuntimeAdvanced();
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared",
-                   "Cancel/close must discard a CPU Scheduling draft");
-ctx.openRuntimeAdvanced(90, "cpu");
-ctx.runtimeCpuSet("critical", "pool", "dedicated");
-ctx.runtimeCpuSet("critical", "cpu_set", "7,8");
-assert(ctx.applyRuntimeAdvanced(), "a valid CPU Scheduling draft should apply");
+                   "Cancel/close must discard an Operators draft");
+ctx.openRuntimeAdvanced(90, "operators");
+ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_set", "7,8");
+assert(ctx.applyRuntimeAdvanced(), "a valid Operators draft should apply");
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "dedicated");
 assert.deepStrictEqual(
   Array.from(vm.runInContext(`ui[90].desired.scheduling.roles.critical.cpu_set`, ctx)), [7, 8],
   "Apply must stage dedicated workers and their CPU affinity");
-assert(/Custom/.test(els["controls-90"].innerHTML),
-       "applying a non-baseline group must mark it Custom");
-ctx.openRuntimeAdvanced(90, "cpu");
+assert(!/knob-on[^>]*>SCHED_FIFO, Pin Core/.test(els["controls-90"].innerHTML),
+       "a custom Operators configuration must leave the preset button off");
+ctx.openRuntimeAdvanced(90, "operators");
 ctx.resetRuntimeAdvanced();
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "dedicated",
-                   "Reset to recommended must remain a draft until Apply");
+                   "Reset to defaults must remain a draft until Apply");
 ctx.applyRuntimeAdvanced();
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared");
-ctx.openRuntimeAdvanced(90, "cpu");
-ctx.runtimeCpuSet("critical", "pool", "dedicated");
-ctx.runtimeCpuSet("critical", "cpu_set", "7");
-ctx.runtimeCpuSet("ai", "pool", "dedicated");
-ctx.runtimeCpuSet("ai", "cpu_set", "7");
+ctx.openRuntimeAdvanced(90, "operators");
+ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_set", "7");
+ctx.runtimeOperatorSet("ai", "pool", "dedicated");
+ctx.runtimeOperatorSet("ai", "cpu_set", "7");
 assert(!ctx.applyRuntimeAdvanced() && /overlaps/.test(els["runtime-error"].textContent),
        "overlapping CPU assignments must block Apply with a concise error");
 ctx.closeRuntimeAdvanced();
@@ -593,26 +616,57 @@ assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.event_based.worker_t
        "scheduler edits must remain drawer-local before Apply");
 ctx.applyRuntimeAdvanced();
 assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.event_based.worker_threads`, ctx) === 5 &&
-       /Scheduler & Flow[\s\S]*Custom/.test(els["controls-90"].innerHTML),
-       "Scheduler & Flow Apply must stage the draft and mark the compact row Custom");
+       /EBS · 5 workers/.test(els["controls-90"].innerHTML),
+       "Scheduler Apply must stage the draft and update the compact summary");
 ctx.openRuntimeAdvanced(90, "scheduler");
 ctx.resetRuntimeAdvanced(); ctx.applyRuntimeAdvanced();
 assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.event_based.worker_threads`, ctx) === 3,
-       "Scheduler & Flow Reset must restore the universal baseline after Apply");
-ctx.openRuntimeAdvanced(90, "cpu");
+       "Scheduler Reset must restore the universal baseline after Apply");
+ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeDrawerBenchmarkLock(true);
 assert(els["runtime-drawer"].hidden && els["runtime-scrim"].hidden,
        "a benchmark start must discard and close an open advanced drawer");
-ctx.openRuntimeAdvanced(90, "cpu");
+ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeDrawerKeydown({key: "Escape"});
 assert(els["runtime-drawer"].hidden, "Escape must discard and close an advanced drawer");
-ctx.openRuntimeAdvanced(90, "cpu");
+ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeDrawerClick({target: {id: "runtime-scrim"}});
 assert(els["runtime-drawer"].hidden, "clicking the scrim must discard and close an advanced drawer");
-ctx.openRuntimeAdvanced(90, "cpu");
+ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeDrawerClick({target: {id: "runtime-cancel"}});
 assert(els["runtime-drawer"].hidden, "Cancel must discard and close an advanced drawer");
-console.log("ok  layered CPU settings are compact, transactional, and resettable");
+console.log("ok  layered operator settings are compact, transactional, and resettable");
+
+vm.runInContext(`last[90].profile.capabilities.rt_kernel = true`, ctx);
+ctx.refresh(90);
+ctx.setOperatorPreset(90);
+assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.type`, ctx) === "event_based" &&
+       vm.runInContext(`ui[90].desired.scheduling.dispatcher.policy`, ctx) === "fifo" &&
+       vm.runInContext(`ui[90].desired.scheduling.dispatcher.priority`, ctx) === 99 &&
+       vm.runInContext(`ui[90].desired.scheduling.dispatcher.cpu`, ctx) === 5 &&
+       vm.runInContext(`ui[90].desired.scheduling.roles.critical.policy`, ctx) === "fifo" &&
+       vm.runInContext(`ui[90].desired.scheduling.roles.critical.priority`, ctx) === 80 &&
+       vm.runInContext(`ui[90].desired.scheduling.roles.critical.cpu_set[0]`, ctx) === 7 &&
+       vm.runInContext(`ui[90].desired.scheduling.roles.ai.pool`, ctx) === "shared" &&
+       /knob-on[^>]*[\s\S]*SCHED_FIFO, Pin Core &amp; Worker/.test(els["controls-90"].innerHTML),
+       "the Operators preset must stage the complete valid FIFO/pinning configuration");
+ctx.openRuntimeAdvanced(90, "operators");
+ctx.runtimeOperatorSet("flow-ai", "mode", "keep_latest");
+ctx.applyRuntimeAdvanced();
+assert(/btn toggle tip (?!knob-on)[^>]*[\s\S]*?SCHED_FIFO, Pin Core &amp; Worker/.test(
+         els["controls-90"].innerHTML),
+       "applying an Operators override must turn the preset button off");
+ctx.setSchedulerPreset(90, "greedy");
+assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.type`, ctx) === "greedy" &&
+       vm.runInContext(`ui[90].desired.scheduling.scheduler.greedy.check_recession_period_ms`, ctx) === 0 &&
+       vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx) === "shared",
+       "the GreedyScheduler default choice must stage its standard valid configuration");
+ctx.openRuntimeAdvanced(90, "scheduler");
+assert(/EBS dispatcher[\s\S]*Unavailable with GreedyScheduler/.test(els["runtime-body"].innerHTML),
+       "the Scheduler drawer must gray out EBS dispatcher controls for GreedyScheduler");
+ctx.closeRuntimeAdvanced();
+ctx.setSchedulerPreset(90, "event_based");
+console.log("ok  operator and scheduler presets stage complete valid defaults");
 
 const inactiveGdm = controlsForGdm(false, false);
 assert(/gdmstate inactive">Device now: inactive</.test(inactiveGdm) &&
@@ -650,44 +704,25 @@ vm.runInContext(`
 `, ctx);
 ctx.refresh(90);
 const sparkSplits = els["controls-90"].innerHTML;
-assert(!/type="range"|Exact critical SM count|>Set<\/button>/.test(sparkSplits) &&
-       /16 critical \/ 32 rest/.test(sparkSplits),
-       "the compact GPU row must show only the applied allocation summary");
-ctx.openRuntimeAdvanced(90, "gpu");
-const gpuDrawer = els["runtime-body"].innerHTML;
-assert(/type="range"/.test(gpuDrawer) && /min="4"/.test(gpuDrawer) &&
-       /max="44"/.test(gpuDrawer) && /step="4"/.test(gpuDrawer) &&
-       /type="number"/.test(gpuDrawer) && /min="1"/.test(gpuDrawer) &&
-       /max="47"/.test(gpuDrawer) && /step="1"/.test(gpuDrawer) &&
-       !/>Set<\/button>/.test(gpuDrawer),
-       "GPU advanced settings must contain slider and exact input with Apply as the only commit");
-ctx.runtimeGpuExact(7);
-assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === 16,
-       "GPU drawer input must not change the staged request before Apply");
-assert(+els["rt-gpu-slider"].value === 8 && +els["rt-gpu-critical"].textContent === 7 &&
-       +els["rt-gpu-rest"].textContent === 41,
-       "exact input must synchronize the nearest slider position and remainder inside the draft");
-ctx.closeRuntimeAdvanced();
-assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === 16,
-       "closing the GPU drawer must discard its draft");
+assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
+       /max="44"/.test(sparkSplits) && /step="4"/.test(sparkSplits) &&
+       /type="number"/.test(sparkSplits) && /min="1"/.test(sparkSplits) &&
+       /max="47"/.test(sparkSplits) && /step="1"/.test(sparkSplits) &&
+       />16<\/b> critical \/ [\s\S]*>32<\/b> rest/.test(sparkSplits),
+       "GPU Isolation must show the inline Green Context slider and exact input: " +
+       sparkSplits.slice(-1800));
+ctx.setSmsExactInline(90, 7);
+assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === 7,
+       "the inline exact input must stage the whole-SM request");
 for (const critical of [1, 7, 47]) {
-  ctx.openRuntimeAdvanced(90, "gpu");
-  ctx.runtimeGpuExact(critical);
-  ctx.applyRuntimeAdvanced();
+  ctx.setSmsExactInline(90, critical);
   assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === critical,
        `the exact Spark input must preserve ${critical}/${48 - critical}`);
 }
-ctx.openRuntimeAdvanced(90, "gpu");
-ctx.runtimeGpuExact(999);
-assert(+els["rt-gpu-exact"].value === 47,
-       "the exact GPU draft must visibly clamp to total-minus-one");
-ctx.closeRuntimeAdvanced();
-ctx.openRuntimeAdvanced(90, "gpu");
-ctx.runtimeGpuExact("");
-assert(!ctx.applyRuntimeAdvanced() && /whole number/.test(els["runtime-error"].textContent),
-       "an empty exact allocation must block Apply instead of reusing a stale value");
-ctx.closeRuntimeAdvanced();
-console.log("ok  Green Context is bounded and applies only through the advanced drawer");
+ctx.setSmsExactInline(90, 999);
+assert(vm.runInContext(`ui[90].desired.critical_sms`, ctx) === 47,
+       "the inline exact input must clamp to total-minus-one");
+console.log("ok  Green Context inline slider and exact input remain bounded");
 
 vm.runInContext(`ui[90].pendingStart = true; ui[90].pendingSince = 1;
   last[90].last_launch_error = "green context activation failed";
@@ -1506,3 +1541,22 @@ vm.runInContext(`drawHist = _metricAuditOriginalDrawHist`, ctx);
 console.log("ok  custom/reference live metrics are app-aware, rendered and safely synchronized");
 
 console.log("\nall renderExperiments checks passed");
+
+// A lease refusal is coordination, not broken JavaScript. Inline onclick handlers do not await
+// promises, so the wrapper itself must resolve after presenting an actionable toast.
+(async () => {
+  const result = await ctx.runUiAction("Source update failed", () =>
+    Promise.reject(new Error(
+      "device is reserved by another dashboard or labctl operation; wait for the command")));
+  const toasts = els.toasts.children;
+  assert.strictEqual(result, null, "a handled UI action must terminate its rejected promise");
+  assert(toasts.length && /Device temporarily unavailable/.test(toasts[toasts.length - 1].innerHTML) &&
+         /Wait a moment, then try again/.test(toasts[toasts.length - 1].innerHTML),
+         "a lease refusal needs an actionable toast instead of the global JS-error banner");
+  assert(ctx.isDeviceReservationError(new Error("host controls are locked while a benchmark is active")),
+         "benchmark lock refusals must use the same normal coordination path");
+  console.log("ok  device lease conflicts resolve into one actionable toast");
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

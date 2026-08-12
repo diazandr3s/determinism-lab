@@ -163,9 +163,9 @@ The following runtime configurations can be adjusted in a host tab:
 | Topology | Single-process or distributed UCXX topology |
 | CUDA | CUDA Green Context with a coarse exploration slider and exact critical-SM input |
 
-The UI keeps the common choices visible in **Runtime Settings**. Use the three advanced gears for
-CPU scheduling, Holoscan scheduler and flow, or GPU isolation details. **Input & Workload** holds
-the source, viewers, and workloads. FIFO, RR, and Deadline
+The UI keeps the common choices visible in **Runtime Settings**. Use the advanced gears for
+operator and scheduler details. **Input & Workload** holds the source, viewers, and workloads.
+FIFO, RR, and Deadline
 choices are available only after the device has reported a PREEMPT_RT kernel. Every run records
 the requested settings and inspects the live dispatcher and worker threads before measurement.
 If a request cannot be verified, startup fails, the managed processes are stopped, and the

@@ -221,9 +221,12 @@
   .ctlsec > summary:hover { color: var(--text); }
   .ctlsec.knobs > summary { color: var(--ok); }
   .ctlrows { display: flex; flex-direction: column; gap: 5px; padding-top: 5px; }
-  .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .cfgrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 34px; }
   .rowlabel { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
-              color: var(--muted); min-width: 118px; }
+              color: var(--muted); flex: 0 0 145px; min-width: 145px; }
+  .rowcontrols { display: flex; align-items: center; flex: 1 1 260px; flex-wrap: wrap;
+                 gap: 8px; min-width: 0; }
+  .cfgrow > .summary-text, .rowcontrols > .summary-text { color: var(--muted); font-size: 11px; }
   /* Run controls sit inline with the status in the pane header. */
   .actions { display: flex; align-items: center; gap: 8px; }
   .observeonly { color: var(--muted); font-size: 12px; max-width: 62ch; }
@@ -648,14 +651,6 @@
   .runtime-cpus { background: var(--bg); border: 1px solid var(--edge); border-radius: 4px;
     color: var(--text); min-width: 0; padding: 4px 5px; width: 120px; }
   .runtime-bool { min-width: 72px; }
-  .runtime-summary { display: grid; grid-template-columns: minmax(118px, .55fr) minmax(0, 1fr) auto;
-                     align-items: center; gap: 8px; width: 100%; }
-  .runtime-summary .summary-text { color: var(--muted); font-size: 11px; overflow: hidden;
-                                   text-overflow: ellipsis; white-space: nowrap; }
-  .runtime-state { border: 1px solid var(--edge); border-radius: 999px; color: var(--muted);
-                   font-size: 9px; font-weight: 700; letter-spacing: .05em; padding: 2px 7px;
-                   text-transform: uppercase; }
-  .runtime-state.recommended { border-color: #23482c; color: var(--ok); }
   #runtime-body { padding: 14px 0 84px; }
   #runtime-body h3 { font-size: 12px; letter-spacing: .06em; margin: 16px 0 7px;
                      text-transform: uppercase; color: var(--muted); }
@@ -673,12 +668,9 @@
                      grid-template-columns: auto 1fr auto auto; gap: 8px; padding: 12px 0 14px;
                      background: var(--panel); border-top: 1px solid var(--edge); }
   .runtime-actions .go { color: #3fb950; border-color: #23482c; background: #101b13; }
-  .gpu-draft { width: 100%; }
-  .gpu-draft input[type="range"] { width: min(280px, 100%); }
   @media (max-width: 620px) {
-    .runtime-summary { grid-template-columns: 1fr auto; }
-    .runtime-summary .summary-text { grid-column: 1 / -1; grid-row: 2; white-space: normal; }
     .advanced-row { grid-template-columns: 1fr; gap: 4px; padding: 5px 0; }
+    .rowlabel { flex-basis: 100%; }
   }
   .btn.restart { background: #9e6a00; border-color: #d29922; color: #fff; }  /* pending changes */
   .btn.restart.pending { animation: pulse 1.3s ease-in-out infinite; }

@@ -366,42 +366,6 @@ function setSection(hostId, key, open) {
   if (u) (u.sections || (u.sections = {}))[key] = open;
 }
 
-function setSchedulerType(hostId, value) {
-  const cfg = ui[hostId].desired.scheduling;
-  if (value === "greedy") {
-    cfg.scheduler = {type: "greedy", greedy: {check_recession_period_ms: 0}};
-    cfg.dispatcher = {policy: "other", cpu: null};
-    cfg.roles.critical = {pool: "shared", policy: "other", cpu_set: []};
-    cfg.roles.ai = {pool: "shared", policy: "other", cpu_set: []};
-  } else {
-    cfg.scheduler = {type: "event_based", event_based: {worker_threads: 3,
-      queue_stealing: true, worker_postcheck_fastpath: true, log_perf_stats: false}};
-  }
-  refresh(hostId);
-}
-
-function setEbsSetting(hostId, key, value, kind = "bool") {
-  const ebs = ui[hostId].desired.scheduling.scheduler.event_based;
-  ebs[key] = kind === "number" ? +value : value === true || value === "1";
-  refresh(hostId);
-}
-
-function setGreedyRecession(hostId, value) {
-  ui[hostId].desired.scheduling.scheduler.greedy.check_recession_period_ms = +value;
-  refresh(hostId);
-}
-
-function setDispatcherSetting(hostId, key, value) {
-  const d = ui[hostId].desired.scheduling.dispatcher;
-  if (key === "policy") {
-    d.policy = value;
-    if (value === "other") delete d.priority;
-    else if (!Number.isInteger(d.priority)) d.priority = 99;
-  } else if (key === "cpu") d.cpu = value === "" ? null : +value;
-  else d[key] = +value;
-  refresh(hostId);
-}
-
 function parseCpuSetInput(value) {
   const cpus = [];
   for (const item of String(value).split(",").map(x => x.trim()).filter(Boolean)) {
@@ -417,50 +381,48 @@ function parseCpuSetInput(value) {
   return cpus.sort((a, b) => a - b);
 }
 
-function setRoleSetting(hostId, roleName, key, value) {
-  const role = ui[hostId].desired.scheduling.roles[roleName];
-  if (key === "pool") {
-    role.pool = value;
-    if (value === "shared") {
-      role.policy = "other"; role.cpu_set = [];
-      delete role.priority; delete role.deadline;
-    }
-  } else if (key === "policy") {
-    role.policy = value;
-    if (value !== "other") role.pool = "dedicated";
-    if (value === "fifo" || value === "rr") {
-      role.priority = Number.isInteger(role.priority) ? role.priority : 80;
-      delete role.deadline;
-    } else if (value === "deadline") {
-      delete role.priority;
-      role.deadline = role.deadline || {runtime_us: 1000, deadline_us: 10000, period_us: 10000};
-    } else {
-      delete role.priority; delete role.deadline;
-    }
-  } else if (key === "cpu_set") {
-    const parsed = parseCpuSetInput(value);
-    if (parsed === null) {
-      toast("Invalid CPU set", "Use CPU numbers or ranges, for example 7 or 4-7,10.");
-      return;
-    }
-    role.cpu_set = parsed;
-  } else if (["runtime_us", "deadline_us", "period_us"].includes(key)) {
-    (role.deadline || (role.deadline = {}))[key] = +value;
-  } else role[key] = +value;
-  refresh(hostId);
-}
-
-function setFlowSetting(hostId, roleName, key, value) {
-  const flow = ui[hostId].desired.scheduling.branch_flow[roleName];
-  if (key === "mode") {
-    flow.mode = value;
-    if (value === "keep_latest") flow.capacity = 1;
-  } else flow.capacity = +value;
-  refresh(hostId);
-}
-
 function setPmQos(hostId, value) {
   ui[hostId].desired.scheduling.pm_qos_latency_us = value === "" ? null : +value;
+  refresh(hostId);
+}
+
+function setPmQosMode(hostId, value) {
+  const scheduling = ui[hostId].desired.scheduling;
+  scheduling.pm_qos_latency_us = value === "off" ? null : 0;
+  refresh(hostId);
+}
+
+function setSchedulerPreset(hostId, value) {
+  const scheduling = ui[hostId].desired.scheduling;
+  const base = defaultScheduling();
+  scheduling.scheduler = value === "greedy"
+    ? {type: "greedy", greedy: {check_recession_period_ms: 0}}
+    : cloneConfig(base.scheduler);
+  scheduling.dispatcher = cloneConfig(base.dispatcher);
+  // Greedy cannot express dispatcher or operator-pool controls. Returning to either standard
+  // scheduler preset clears those axes so the staged request always remains valid.
+  scheduling.roles = cloneConfig(base.roles);
+  refresh(hostId);
+}
+
+function setOperatorPreset(hostId) {
+  const desired = ui[hostId].desired;
+  if (!caps(hostId).rt) {
+    toast("Operator preset unavailable", "This device has no verified PREEMPT_RT kernel.");
+    return;
+  }
+  const preset = operatorPresetConfig();
+  if (operatorPresetActive(desired.scheduling)) {
+    const base = defaultScheduling();
+    desired.scheduling.dispatcher = cloneConfig(base.dispatcher);
+    desired.scheduling.roles = cloneConfig(base.roles);
+    desired.scheduling.branch_flow = cloneConfig(base.branch_flow);
+  } else {
+    desired.scheduling.scheduler = cloneConfig(defaultScheduling().scheduler);
+    desired.scheduling.dispatcher = cloneConfig(preset.dispatcher);
+    desired.scheduling.roles = cloneConfig(preset.roles);
+    desired.scheduling.branch_flow = cloneConfig(preset.branch_flow);
+  }
   refresh(hostId);
 }
 
@@ -539,6 +501,34 @@ function clampSms(hostId, v) {
   return Math.min(Math.max(n, geom.min), geom.total - geom.step);
 }
 
+function updateInlineSms(hostId, exact) {
+  const geom = geomOf(hostId);
+  const slider = document.getElementById(`sms-slider-${hostId}`);
+  const input = document.getElementById(`sms-input-${hostId}`);
+  const critical = document.getElementById(`sms-lbl-${hostId}`);
+  const rest = document.getElementById(`sms-rest-${hostId}`);
+  if (slider) slider.value = clampSms(hostId, exact);
+  if (input) input.value = exact;
+  if (critical) critical.textContent = exact;
+  if (rest && geom) rest.textContent = geom.total - exact;
+}
+
+function setSmsInline(hostId, value, commit) {
+  const exact = clampSms(hostId, value);
+  ui[hostId].smsTouched = true;
+  ui[hostId].desired.critical_sms = exact;
+  updateInlineSms(hostId, exact);
+  if (commit) refresh(hostId);
+}
+
+function setSmsExactInline(hostId, value) {
+  const exact = clampExactSms(hostId, value);
+  ui[hostId].smsTouched = true;
+  ui[hostId].desired.critical_sms = exact;
+  updateInlineSms(hostId, exact);
+  refresh(hostId);
+}
+
 function setKernel(hostId, value) {
   const u = ui[hostId];
   u.desired.kernel = value;
@@ -614,8 +604,13 @@ async function apply(hostId) {
   } catch (err) {
     u.pendingStart = false;
     const reason = err.message || String(err);
-    u.runFailure = `${reason} Check Logs for details.`;
-    toast("Run failed", u.runFailure);
+    if (isDeviceReservationError(err)) {
+      u.runFailure = null;
+      reportUiActionError("Run failed", err);
+    } else {
+      u.runFailure = `${reason} Check Logs for details.`;
+      toast("Run failed", u.runFailure);
+    }
   }
   refresh(hostId);
 }
@@ -635,7 +630,7 @@ async function stop(hostId) {
   try { await ctl(hostId, "stop", u.desired); }
   catch (err) {
     u.pendingStop = false;
-    toast("Stop failed", err.message || String(err));
+    reportUiActionError("Stop failed", err);
     refresh(hostId);
   }
 }

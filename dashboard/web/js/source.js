@@ -437,36 +437,44 @@ function openCamCfg(hostId) {
 }
 
 async function camSave(hostId) {
-  const dev = document.getElementById("cfg-dev").value;
-  const d = (ui[hostId] || {}).desired || {};
-  // The capture MODE is saved here too, not just the device node. It has always had a home in the
-  // registry -- nothing in the UI ever wrote to it, so picking MJPG 1080p30 held until the next
-  // reload and then quietly reverted to whatever was stored. On the C615 that is the difference
-  // between 30 fps and 5, i.e. the webcam silently becoming the slowest stage measured.
-  const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
-                              video_format: d.video_format, video_width: d.video_width,
-                              video_height: d.video_height, video_fps: d.video_fps});
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  srcCfgCommit();
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  refresh(hostId);
+  return runUiAction("Camera settings were not saved", async () => {
+    const dev = document.getElementById("cfg-dev").value;
+    const d = (ui[hostId] || {}).desired || {};
+    // The capture MODE is saved here too, not just the device node. It has always had a home in the
+    // registry -- nothing in the UI ever wrote to it, so picking MJPG 1080p30 held until the next
+    // reload and then quietly reverted to whatever was stored. On the C615 that is the difference
+    // between 30 fps and 5, i.e. the webcam silently becoming the slowest stage measured.
+    const res = await hostsApi({op: "update", host_id: hostId, video_device: dev,
+                                video_format: d.video_format, video_width: d.video_width,
+                                video_height: d.video_height, video_fps: d.video_fps});
+    const btn = document.getElementById("cfg-save");
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    srcCfgCommit();
+    if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
 }
 
 async function camDetect(hostId) {
   const btn = document.getElementById("cfg-camdetect");
   if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
-  const res = await hostsApi({op: "probe_camera", host_id: hostId});
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  openCamCfg(hostId);          // redraw the panel with the modes it just learned
-  // AFTER the redraw: that rebuilt the button, so arming it before would be undone. Detection
-  // filled the form and wrote nothing; Save is what commits.
-  if (res && res.camera && res.camera.device) srcDirty();
-  refresh(hostId);
+  return runUiAction("Camera detection failed", async () => {
+    try {
+      const res = await hostsApi({op: "probe_camera", host_id: hostId});
+      if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+      if (res && res.camera && last[hostId]) last[hostId].camera = res.camera;
+      if (panes[hostId]) panes[hostId].lastCtlKey = null;
+      openCamCfg(hostId);          // redraw the panel with the modes it just learned
+      // AFTER the redraw: that rebuilt the button, so arming it before would be undone. Detection
+      // filled the form and wrote nothing; Save is what commits.
+      if (res && res.camera && res.camera.device) srcDirty();
+      refresh(hostId);
+    } finally {
+      const current = document.getElementById("cfg-camdetect");
+      if (current) { current.disabled = false; current.textContent = "Detect"; }
+    }
+  });
 }
 
 /*
@@ -568,18 +576,19 @@ function openSimCfg(hostId) {
 // Sim has no cabling to store, so Save means "these are this host's defaults". The staged settings
 // drive the next Run either way; this is what the host comes back to.
 async function simSave(hostId) {
-  const d = (ui[hostId] || {}).desired || {};
-  const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
-                              sim_width: d.sim_width, sim_height: d.sim_height,
-                              sim_bytes: 0, sim_fps: d.sim_fps ?? 60,
-                              sim_chunk: d.sim_chunk});
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  srcCfgCommit();
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  refresh(hostId);
+  return runUiAction("Simulated-source settings were not saved", async () => {
+    const d = (ui[hostId] || {}).desired || {};
+    const res = await hostsApi({op: "update", host_id: hostId, sim_transport: d.sim_transport,
+                                sim_width: d.sim_width, sim_height: d.sim_height,
+                                sim_bytes: 0, sim_fps: d.sim_fps ?? 60,
+                                sim_chunk: d.sim_chunk});
+    const btn = document.getElementById("cfg-save");
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    srcCfgCommit();
+    if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
 }
 
 
@@ -686,24 +695,25 @@ function srcDirty() {
 }
 
 async function srcSave(hostId) {
-  const ip = document.getElementById("cfg-ip");
-  const exp = document.getElementById("cfg-exp");
-  const body = {op: "update", host_id: hostId};
-  if (ip) body.hsb_ip = ip.value.trim();
-  if (exp) body.expander = +exp.value;
-  // The bridge's transport, saved as this host's default. Until it had a registry field there was
-  // nowhere to put it, so the selector reset to `auto` on every page load.
-  body.hsb_transport = ((ui[hostId] || {}).desired || {}).transport || "auto";
-  const dg = ((ui[hostId] || {}).desired || {}).hsb_digital_gain;
-  if (dg !== undefined) body.hsb_digital_gain = dg;
-  const res = await hostsApi(body);
-  const btn = document.getElementById("cfg-save");
-  if (res && res.ok === false) { alert(res.error || "could not save"); return; }
-  if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
-  srcCfgCommit();
-  // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
-  // again, and a button that re-arms itself after a moment invites a second pointless write.
-  if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
-  if (panes[hostId]) panes[hostId].lastCtlKey = null;
-  refresh(hostId);
+  return runUiAction("Sensor settings were not saved", async () => {
+    const ip = document.getElementById("cfg-ip");
+    const exp = document.getElementById("cfg-exp");
+    const body = {op: "update", host_id: hostId};
+    if (ip) body.hsb_ip = ip.value.trim();
+    if (exp) body.expander = +exp.value;
+    // The bridge's transport, saved as this host's default. Until it had a registry field there was
+    // nowhere to put it, so the selector reset to `auto` on every page load.
+    body.hsb_transport = ((ui[hostId] || {}).desired || {}).transport || "auto";
+    const dg = ((ui[hostId] || {}).desired || {}).hsb_digital_gain;
+    if (dg !== undefined) body.hsb_digital_gain = dg;
+    const res = await hostsApi(body);
+    const btn = document.getElementById("cfg-save");
+    if (res && res.profile && last[hostId]) last[hostId].profile = res.profile;
+    srcCfgCommit();
+    // Stays "Saved" and disabled: there is genuinely nothing left to commit until something changes
+    // again, and a button that re-arms itself after a moment invites a second pointless write.
+    if (btn) { btn.textContent = "Saved"; btn.disabled = true; }
+    if (panes[hostId]) panes[hostId].lastCtlKey = null;
+    refresh(hostId);
+  });
 }

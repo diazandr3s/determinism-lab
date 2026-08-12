@@ -2027,6 +2027,38 @@ class InputAndCatalogTest(unittest.TestCase):
         finally:
             server.TEST_MODE = old_test_mode
 
+    def test_existing_host_updates_pause_local_probe_workers_before_device_lease(self):
+        events = []
+
+        @contextlib.contextmanager
+        def maintenance(host_id):
+            events.append(("quiet", host_id))
+            yield
+
+        class Fake:
+            path = "/hosts"
+
+            def _json(self, payload, code=200):
+                return code, payload
+
+            def _hosts(self, body, lease_owner=None):
+                events.append(("hosts", body["host_id"], lease_owner))
+                return self._json({"ok": True})
+
+        profile = mock.Mock(device_uuid="device-1")
+        with mock.patch.object(server, "BENCH", mock.Mock(run=None)), \
+                mock.patch.object(server.platform_profile, "profiles", return_value={1: profile}), \
+                mock.patch.object(server, "_host_maintenance", side_effect=maintenance), \
+                mock.patch.object(server.collector, "_dashboard_lease_owner",
+                                  return_value="dashboard-owner"):
+            code, payload = server.Handler._dispatch_post(
+                Fake(), {"op": "update", "host_id": 1, "source": "sim"})
+
+        self.assertEqual((code, payload), (200, {"ok": True}))
+        self.assertEqual(events, [
+            ("quiet", 1), ("hosts", 1, "dashboard-owner"),
+        ])
+
     def test_active_benchmark_rejects_destructive_queue_and_result_mutations(self):
         class Fake:
             def _json(self, payload, code=200):

@@ -586,78 +586,39 @@ function drawFlow(hostId, h, u) {
       `sample-quality gates.`;
   const titleH = document.getElementById(`rowtitle-h-${hostId}`);
   if (titleH) {
-    titleH.dataset.tip =
-      `What's measured: t2 − t1, from the post-receiver host observation through preparation, ` +
-      `${pipe}.\n` +
-      `Both endpoints use the paired host monotonic clock. ${hostQualification}\n` +
-      `When qualified, use this whole path for device and knob comparisons. The two tf hand-off components ` +
-      `below are useful diagnostics, but their asynchronous boundary does not split GPU work.`;
+    titleH.dataset.tip = `Measures t2 − t1 from the receiver observation through ${pipe}. ` +
+      `${hostQualification}`;
   }
 
   // tf->t2 is an asynchronous hand-off diagnostic, not kernel-only execution time.
   const titleC = document.getElementById(`rowtitle-c-${hostId}`);
   if (titleC) {
-    titleC.dataset.tip =
-      `What's observed: t2 − tf, from the asynchronous preparation enqueue stamp to the ` +
-      `${resultEndpoint}.\n` +
-      `${pipe}.\n` +
-      `Preparation is asynchronous, so pending unpack/demosaic or format-conversion work can ` +
-      `finish inside this interval. It is therefore NOT kernel-only time.\n` +
-      `EXPERIMENTAL DIAGNOSTIC: use Critical Path only when its row is qualified.`;
+    titleC.dataset.tip = `Measures t2 − tf from preparation enqueue to the ${resultEndpoint}. ` +
+      `It can include unfinished asynchronous preparation, so it is diagnostic—not kernel-only time.`;
   }
 
   // t1->tf ends at asynchronous enqueue and does not prove that preparation completed.
   const titleP = document.getElementById(`rowtitle-p-${hostId}`);
   if (titleP) {
-    titleP.dataset.tip =
-      `What's observed: tf − t1, from the post-receiver host stamp until preparation has been ` +
-      `enqueued for downstream use.\n` +
-      (isUsb ? `Format conversion is queued for RGBA.\n`
-             : `CSI/Bayer unpack, optical-black correction and demosaic are queued.\n`) +
-      `tf is a hand-off stamp, not a CUDA completion event, so this does NOT mean the frame is ` +
-      `ready on the GPU. Pending work can appear in Prep Enqueue → Result.\n` +
-      `EXPERIMENTAL DIAGNOSTIC: use Critical Path only when its row is qualified.`;
+    titleP.dataset.tip = `Measures tf − t1 from receiver observation to preparation enqueue. ` +
+      `This is a host hand-off diagnostic, not GPU completion.`;
   }
 
   // AI timing covers accepted work inside the local role; the distributed entry point differs.
   const titleA = document.getElementById(`rowtitle-a-${hostId}`);
   if (titleA) {
-    titleA.dataset.tip =
-      `What's measured: topology-local accepted AI work to the synchronized Depth Anything ` +
-      `result; admission drops are counted separately.\n` +
-      (dist
-        ? `DISTRIBUTED IS EXPERIMENTAL: timing begins after UCXX receive and cannot observe ` +
-          `upstream sender or in-flight network drops. Do not compare it with the single-process ` +
-          `pre-workload boundary as end-to-end branch latency.\n`
-        : `In single-process mode the entry boundary is before the local AI workload.\n`) +
-      `Deliberately SOFT real-time: it is frame-paced at 60 fps, so it should keep up, but a ` +
-      `miss degrades only its own output. Critical Path is the HARD real-time metric.\n` +
-      `The 16.7 ms line is one frame period. Raise the input resolution until this row crosses ` +
-      `it while Critical Path holds — that contrast is the demo.`;
+    titleA.dataset.tip = `Measures accepted AI work to its synchronized result; dropped inputs ` +
+      `are counted separately. ${dist ? "Distributed timing starts after UCXX receive and is not end-to-end comparable with single-process timing." : "The entry boundary is before the local AI workload."}`;
   }
 
   // Source timestamp -> post-receiver observation. Qualification depends on the source contract.
   const titleT = document.getElementById(`rowtitle-t-${hostId}`);
   if (titleT) {
     titleT.dataset.tip = isUsb
-      ? `What's measured: source timestamp to memory — NOT available on the USB path.\n` +
-        `The webcam provides no source-side timestamp, so there is no t0 observation to compare ` +
-        `with the post-receiver host stamp.\n` +
-        `USB webcam → V4L2 capture.`
+      ? `Unavailable for USB because V4L2 provides no source timestamp.`
       : isSim
-      ? `What's measured: from the SCHEDULED frame instant to the frame resident in GPU memory, ` +
-        `over ${sl.how}.\n` +
-        `The generator projects its monotonic schedule onto the same host realtime anchor used by ` +
-        `t1, so this is a same-anchor elapsed observation with no cross-clock drift term.\n` +
-        `t0 is the instant the frame was DUE, not the moment the generator woke up, so scheduling ` +
-        `delay lands in this span rather than disappearing into it.\n` +
-        `This is not sensor latency. There is no lens, no exposure and no readout — it is what ` +
-        `this machine costs to move ${simMb || "a frame"} into GPU memory over ${sl.how}.`
-      : `What's observed: HSB FPGA frame timestamp t0 to host post-receiver observation t1.\n` +
-        `HSB camera → ${sl.rx}: this crosses FPGA PTP and host realtime clock domains.\n` +
-        `Always EXPERIMENTAL: PTP lock/offset evidence can bound clock alignment, but it does not ` +
-        `establish the exact receiver event represented by t1. Do not interpret this absolute ` +
-        `value as qualified source-to-memory latency.`;
+      ? `Measures scheduled frame time to GPU memory over ${sl.how}. It is transport cost, not sensor latency.`
+      : `Observes FPGA frame timestamp to host receiver observation over ${sl.rx}. It crosses clocks and remains experimental even with PTP.`;
   }
 
   const titleR = document.getElementById(`rowtitle-r-${hostId}`);
@@ -666,9 +627,7 @@ function drawFlow(hostId, h, u) {
       ? `Sensor Readout is unavailable: V4L2 provides neither FPGA t0 nor tm.`
       : isSim
       ? `Sensor Readout is unavailable: synthetic producer completion is not physical sensor readout.`
-      : `What's measured: HSB tm − t0, from FPGA frame timestamp to FPGA payload timestamp.\n` +
-        `Both stamps use the same FPGA clock, so this physical Sensor Readout duration does not ` +
-        `depend on host PTP offset. An incoherent tm<t0 record invalidates this metric.`;
+      : `Measures FPGA payload timestamp minus frame timestamp on the same FPGA clock. This is the physical sensor readout duration.`;
   }
 
   // Row subtitles are source-specific too (the USB path has no HSB in it at all, and the HSB

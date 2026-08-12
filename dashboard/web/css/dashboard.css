@@ -81,6 +81,7 @@
              margin-top: 8px; }
   .addgrid label { font-size: 12px; color: var(--muted); }
   .pagebtn[disabled] { opacity: .4; cursor: default; }
+  .pagebtn.tip[disabled] { opacity: 1; color: #7d8590; border-color: var(--edge); }
   .pagebtn[disabled]:hover { background: transparent; color: var(--muted); }
   /* A device that is registered but not yet brought up. Its pane carries this instead of a full
      set of controls that would every one of them fail. */
@@ -536,7 +537,7 @@
   .regtable td { vertical-align: middle; }
   /* A measured point is frozen -- see the note where the rows are built. Dimming the inputs says
      so before you click into one and find it inert. */
-  .regtable tr.reglocked .regedit { opacity: .55; }
+  .regtable tr.reglocked .regedit { color: #7d8590; }
   .regtable .okpill { margin-right: 8px; font-size: 10px; text-transform: uppercase;
                       letter-spacing: .04em; }
   /* The host tab's one-line experiment row. */
@@ -590,7 +591,7 @@
              color: var(--text); border: 1px solid var(--edge); background: #1c2128;
              border-radius: 999px; padding: 5px 12px; white-space: nowrap; flex: none; }
   .gpuload .lbl { color: var(--muted); font-weight: 600; }
-  .gpuload.dimgpu { opacity: .55; }
+  .gpuload.dimgpu { color: #7d8590; background: #161b22; border-color: #30363d; }
   /* Clock lock. Unlocked is the state worth noticing -- it silently invalidates comparisons --
      so that is the one that gets the warning colour, and locked stays quiet. */
   .gpuload.clkbad { border-color: var(--tran); color: var(--tran); background: #241d0f; }
@@ -628,7 +629,7 @@
   .tip:hover::after { opacity: 1; visibility: visible; }
   /* A pseudo-element is composited with its originating element. Never dim a disabled tooltip
      trigger with opacity, because that also dims the tooltip over whatever sits behind it. */
-  .tip:disabled { opacity: 1; }
+  .tip:disabled, .rtab.tip:disabled { opacity: 1; }
   /* Controls near the right edge flip the panel so it cannot run off the pane. */
   .tip.tip-left::after { left: auto; right: 0; }
   /* A .tip inside a .tip -- the clock-drift pill sits inside the row title, which has its own

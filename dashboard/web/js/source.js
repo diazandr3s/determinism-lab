@@ -232,29 +232,15 @@ function bridgeIcon(hostId, b) {
       `bridge is powered down, or this machine is not cabled to one at all.\n` +
       `This host cannot capture from a sensor bridge until that is fixed.`);
   }
-  const who = `${b.board || "bridge"} at ${b.ip || "?"}\n` +
-    `MAC ${b.mac || "?"}\nserial ${b.serial || "?"}\n` +
-    `camera ${b.sensor_number ?? "?"}\n`;
   if (b.serving === true) {
-    return wrap("ok", "✓", who +
-      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests).\n` +
-      `This is supporting clock evidence only: HSB Source to Memory remains an ` +
-      `EXPERIMENTAL cross-clock observation because t1 receiver semantics are unresolved.`);
+    return wrap("ok", "✓",
+      `PTP: FPGA clock synced to host before each cold start; residual drift is typically tens ` +
+      `to hundreds of ppm.`);
   }
   if (b.serving === false) {
-    return wrap("warn", "!", who +
-      `PTP: the bridge is NOT taking its clock from this host — zero delay requests.\n` +
-      `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
-      `clock; everyone else measures their own arrival times against it. If no host is on that ` +
-      `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
-      `Critical Path and its two hand-off diagnostics remain same-host-clock observations; ` +
-      `Sensor Readout remains same-FPGA-clock. AI accepted-work timing is topology-local. ` +
-      `Source to Memory remains experimental in either PTP state. ` +
-      `Fix the cabling to improve clock evidence, not to promote it to qualified latency.`);
+    return wrap("warn", "!", `PTP: FPGA clock is not synchronized to this host.`);
   }
-  return wrap("ok", "✓", who +
-    `PTP: could not tell — pmc did not answer (ptp4l ${b.ptp4l || "?"}, or no passwordless ` +
-    `sudo). That says nothing about the bridge.`);
+  return wrap("ok", "✓", `PTP state unavailable because the host query did not answer.`);
 }
 
 /*

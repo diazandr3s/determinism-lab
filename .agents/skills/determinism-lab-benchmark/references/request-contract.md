@@ -156,6 +156,9 @@ relationships, and invalid Deadline tuples are rejected rather than clamped.
   recorder operators; the AI role contains the non-graphics preprocessing, inference, and timing
   operators. A dedicated pool with an empty `cpu_set` has separate workers but no CPU affinity.
   CPU affinity and non-normal policies require a dedicated pool.
+  In the dashboard, turning on explicit CPU pinning starts with editable CPU 5 for the EBS
+  dispatcher, CPU 7 for the critical role, and CPU 9 for the AI role. Turning pinning off emits
+  `null`/an empty set; the launcher never treats an omitted CPU as permission to choose one.
   FIFO and RR use only a priority (1–98) plus the optional dedicated-pool CPU set; RR does not use
   a runtime/deadline/period tuple. Both priorities must be lower than the dispatcher priority.
   Deadline has no priority and instead needs

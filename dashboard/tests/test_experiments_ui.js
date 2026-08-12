@@ -562,8 +562,15 @@ assert(vm.runInContext(`ui[90].desired.distributed`, ctx) === true &&
 ctx.setTopology(90, false);
 ctx.setPmQosMode(90, "target");
 assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 0 &&
-       /knob-on[^>]*[\s\S]*?>PM-QoS<\//.test(els["controls-90"].innerHTML),
-       "PM-QoS must stage the documented zero-microsecond process request when enabled");
+       /knob-on[^>]*[\s\S]*?>PM-QoS<\//.test(els["controls-90"].innerHTML) &&
+       /aria-label="PM-QoS target in microseconds"/.test(els["controls-90"].innerHTML),
+       "PM-QoS must stage zero by default and expose its microsecond target when enabled");
+ctx.setPmQos(90, "250");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 250,
+       "the visible PM-QoS input must stage a bounded microsecond target");
+ctx.setPmQos(90, "2000000");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 1000000,
+       "the PM-QoS UI must enforce the request contract's upper bound");
 ctx.setPmQosMode(90, "off");
 assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === null,
        "PM-QoS off must remove the process latency request");
@@ -588,7 +595,7 @@ const schedulerRow = activeGdm.slice(activeGdm.indexOf("Scheduler"), activeGdm.i
 assert(schedulerRow.indexOf("EventBasedScheduler (default)") < schedulerRow.indexOf("⚙") &&
        schedulerRow.indexOf("⚙") < schedulerRow.indexOf("EBS · 3 workers"),
        "Scheduler must show default selector, gear, then concise current configuration");
-assert(/Selects how Holoscan dispatches ready operators and configures the EventBasedScheduler dispatcher\./
+assert(/GreedyScheduler checks work on one thread; EventBasedScheduler dispatches ready work across workers\./
          .test(activeGdm),
        "Scheduler row must have a concise title tooltip");
 assert(/\.btn\.ph\s*\{[^}]*opacity:\s*1[^}]*border-style:\s*dashed/s.test(css) &&
@@ -603,14 +610,16 @@ let executionControls = els["runtime-body"].innerHTML;
 assert(/Critical path operators group/.test(executionControls) &&
        /AI path operators group/.test(executionControls) && /Worker pool/.test(executionControls) &&
        /Fan-out receiver ports/.test(executionControls) && /Critical path/.test(executionControls) &&
-       /AI path/.test(executionControls) && /placeholder="Unrestricted" disabled/.test(executionControls),
+       /AI path/.test(executionControls) && /Pin to CPU/.test(executionControls) &&
+       !/id="rt-critical-cpus"/.test(executionControls),
        "Operators advanced settings must contain operator groups and fan-out receiver ports");
-assert(/FIFO and RR use priority\. Deadline uses runtime, deadline, and period\./
+assert(/Normal \(SCHED_OTHER\) has no real-time priority\. FIFO and RR use priority; Deadline uses a timing budget\./
          .test(executionControls),
        "operator policy tooltip must distinguish RR priority from Deadline timing fields");
 assert(/SCHED_FIFO[^>]* disabled|value="fifo"[^>]* disabled/.test(executionControls),
        "unsupported real-time policies must be disabled in the advanced drawer");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
 ctx.runtimeOperatorSet("critical", "cpu_set", "7,8");
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared",
                    "advanced edits must remain drawer-local before Apply");
@@ -619,6 +628,17 @@ assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.poo
                    "Cancel/close must discard an Operators draft");
 ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
+assert(/id="rt-critical-cpus"[^>]*value="7"/.test(els["runtime-body"].innerHTML),
+       "enabling critical-operator pinning must show the editable CPU 7 starting value");
+ctx.runtimeOperatorSet("ai", "pool", "dedicated");
+ctx.runtimeOperatorSet("ai", "cpu_pin", true);
+assert(/id="rt-ai-cpus"[^>]*value="9"/.test(els["runtime-body"].innerHTML),
+       "enabling AI-operator pinning must show the editable CPU 9 starting value");
+ctx.closeRuntimeAdvanced();
+ctx.openRuntimeAdvanced(90, "operators");
+ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
 ctx.runtimeOperatorSet("critical", "cpu_set", "7,8");
 assert(ctx.applyRuntimeAdvanced(), "a valid Operators draft should apply");
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "dedicated");
@@ -635,8 +655,10 @@ ctx.applyRuntimeAdvanced();
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared");
 ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
 ctx.runtimeOperatorSet("critical", "cpu_set", "7");
 ctx.runtimeOperatorSet("ai", "pool", "dedicated");
+ctx.runtimeOperatorSet("ai", "cpu_pin", true);
 ctx.runtimeOperatorSet("ai", "cpu_set", "7");
 assert(!ctx.applyRuntimeAdvanced() && /overlaps/.test(els["runtime-error"].textContent),
        "overlapping CPU assignments must block Apply with a concise error");
@@ -698,9 +720,12 @@ assert(/EBS dispatcher[\s\S]*Unavailable with GreedyScheduler/.test(els["runtime
 ctx.closeRuntimeAdvanced();
 ctx.setSchedulerPreset(90, "event_based");
 ctx.openRuntimeAdvanced(90, "scheduler");
-assert(/Normal has no priority\. FIFO and RR expose priority; Deadline is operator-only\./
+assert(/Normal has no real-time priority; FIFO and RR use priority\. Deadline is not suitable here\./
          .test(els["runtime-body"].innerHTML),
        "dispatcher policy tooltip must state the RR and Deadline field contract");
+ctx.runtimeSchedulerSet("dispatcher", "cpu_pin", true);
+assert(/id="rt-dispatcher-cpu"[^>]*value="5"/.test(els["runtime-body"].innerHTML),
+       "enabling dispatcher pinning must show the editable CPU 5 starting value");
 ctx.closeRuntimeAdvanced();
 console.log("ok  operator and scheduler presets stage complete valid defaults");
 
@@ -725,8 +750,8 @@ assert(vm.runInContext(`ui[90].desired.graphical_desktop`, ctx) === false,
 const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
   {index: 0, name: "Thor iGPU", util: 1}, {index: 1, name: "RTX dGPU", util: 2}
 ]});
-assert(/GPU inventory and utilization do not prove/.test(inventoryTip) &&
-       /not evidence that desktop rendering is isolated/.test(inventoryTip),
+assert(/sampled every 5 seconds; this does not prove desktop isolation/.test(inventoryTip) &&
+       !/Live duty cycle[\s\S]*AI workload/.test(inventoryTip),
        "GPU status chips must describe inventory without asserting isolation");
 console.log("ok  graphical desktop staging is distinct from observed GDM evidence");
 
@@ -965,26 +990,23 @@ assert(/mgbe0_0/.test(icon), "name the interface it listened on");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", mac: "00:00:5e:00:53:01", board: "hololink-lite",
               serial: "abc", sensor_number: 0, serving: true, rate: 2.0});
-assert(/srcstate ok/.test(icon) && /203\.0\.113\.2/.test(icon), "serving state: " + icon);
-assert(/taking its clock from THIS host/.test(icon), "say what serving means");
-assert(/remains an EXPERIMENTAL cross-clock observation/.test(icon),
-       "PTP serving must not claim qualified latency");
+assert(/srcstate ok/.test(icon), "serving state: " + icon);
+assert(/FPGA clock synced to host before each cold start/.test(icon) &&
+       /tens to hundreds of ppm/.test(icon), "summarize the PTP evidence and residual drift");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: false});
 assert(/warn/.test(icon), "found but not the clock source is a WARNING, not a plain success");
-assert(/improve clock evidence/.test(icon), "and its fix must be framed as clock evidence");
-assert(/remains experimental in either PTP state/.test(icon),
-       "PTP failure must not imply PTP success would qualify latency");
+assert(/not synchronized to this host/.test(icon), "state the failed PTP relationship concisely");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: null, ptp4l: "inactive"});
 assert(/srcstate ok/.test(icon), "a failed pmc is not a failed detection");
-assert(/says nothing about the bridge/.test(icon), "our probe failing must not implicate the bridge");
+assert(/PTP state unavailable/.test(icon), "our probe failing must not implicate the bridge");
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: `0\" onmouseover=\"steal()`,
               board: `<img src=x onerror=steal()>`, serving: true, rate: 1});
 assert(!/onmouseover="steal/.test(icon) && !/<img/.test(icon),
        "bridge metadata must not escape the tooltip attribute: " + icon);
-assert(/&quot;/.test(icon) && /&lt;img/.test(icon),
-       "hostile bridge metadata should be rendered as escaped text");
+assert(!/steal|onerror/.test(icon),
+       "short PTP tooltips must omit unneeded and potentially hostile bridge metadata");
 console.log("ok  the detection glyph separates busy / found / found-but-not-clock / none");
 
 // The row itself carries no text input and no Detect button -- that is the whole design.

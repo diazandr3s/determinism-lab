@@ -14,6 +14,8 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 import warnings
@@ -28,7 +30,12 @@ from labctl.cli import _record_lifecycle_readiness, build_parser, main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
 from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
-from labctl.registry import HostRegistry, RegistryFileLock
+from labctl.registry import (
+    DeviceOperationLease,
+    HostRegistry,
+    RegistryFileLock,
+    device_operation_keys,
+)
 from labctl.ssh import CompletedRemote, OpenSSH, SSHOptions
 from labctl.source_validation import synthetic_smoke_ready
 from labctl.util import validate_ssh_target
@@ -1128,6 +1135,34 @@ class WorkflowTests(unittest.TestCase):
             fake,
             HostRegistry(pathlib.Path(registry_dir.name) / "registry.json"),
         )
+
+    def test_registered_operation_waits_through_one_dashboard_poll(self):
+        workflow = self.workflow(FakeSSH())
+        host = workflow.registry.add(alias="device", name="Device")
+        acquired = threading.Event()
+
+        class WaitingWorkflow(LabWorkflow):
+            @_leased_target_operation
+            def bounded_read(self, target):
+                return target
+
+        waiting = WaitingWorkflow(workflow.repo, workflow.ssh, workflow.registry)
+
+        def hold_like_dashboard_poll():
+            with DeviceOperationLease(
+                    workflow.registry.path, device_operation_keys(host), timeout=0.25):
+                acquired.set()
+                time.sleep(0.4)
+
+        holder = threading.Thread(target=hold_like_dashboard_poll)
+        holder.start()
+        self.assertTrue(acquired.wait(1.0))
+        started = time.monotonic()
+        self.assertEqual(waiting.bounded_read("device"), "device")
+        elapsed = time.monotonic() - started
+        holder.join(1.0)
+        self.assertFalse(holder.is_alive())
+        self.assertGreaterEqual(elapsed, 0.25)
 
     def test_controller_doctor_owns_the_git_lfs_prerequisite(self):
         with tempfile.TemporaryDirectory() as raw:

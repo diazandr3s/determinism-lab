@@ -194,6 +194,9 @@ def _parse_key_values(text: str) -> dict[str, str]:
     return result
 
 
+REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS = 10.0
+
+
 def _leased_target_operation(function):
     """Serialize one complete registered target workflow with dashboard benchmark runs."""
     @functools.wraps(function)
@@ -208,7 +211,13 @@ def _leased_target_operation(function):
             # stable alias-scoped lease so two standalone labctl processes do not collide.
             keys = ["unregistered-target:" + validated.casefold()]
             expected_uuid = None
-        with DeviceOperationLease(self.registry.path, keys, timeout=0.25):
+        # A running dashboard holds this same lease around short SSH polls. Those reads commonly
+        # exceed the old 250 ms timeout, which made an otherwise idle device look permanently
+        # reserved whenever `labctl probe` raced the live monitor. Wait through one bounded poll
+        # window; an active benchmark still holds the lease for the whole queue and fails closed.
+        with DeviceOperationLease(
+                self.registry.path, keys,
+                timeout=REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS):
             if expected_uuid is not None:
                 try:
                     current = self.registry.resolve(validated)
@@ -258,7 +267,8 @@ def _leased_onboarding(function):
     def wrapped(self, host, *args, **kwargs):
         expected_uuid = str(host.get("device_uuid") or "")
         with DeviceOperationLease(
-                self.registry.path, device_operation_keys(host), timeout=0.25):
+                self.registry.path, device_operation_keys(host),
+                timeout=REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS):
             try:
                 current = self.registry.resolve(expected_uuid)
             except HostNotFound as exc:

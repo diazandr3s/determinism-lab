@@ -147,7 +147,7 @@ function refreshBench(hostId) {
         `data-tip="Register an experiment under current setting. Registered experiments can be ` +
         `found in Experiments page.">Register Experiment</button>` +
       `<span class="expcount tip" id="regcount-${hostId}" data-tip="` +
-        `How many points are registered for THIS device. They are listed, editable and runnable ` +
+        `How many experiments are registered for this device. They are listed, editable and runnable ` +
         `on the Experiments page.">${n} registered</span>` +
       `<input class="txt benchlabel" id="blabel-${hostId}" placeholder="label (optional)" ` +
         `value="${esc(f.label)}" oninput="setBench(${hostId},'label',this.value)" ` +

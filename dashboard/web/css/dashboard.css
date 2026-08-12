@@ -480,6 +480,18 @@
      right-aligned headers over left-aligned boxes read as belonging to the column beside them.
      Said for th and td separately because the :first-child rule already overrides one of them. */
   table.regtable th, table.regtable td { text-align: left; }
+  /* Keep Configuration compact enough that normal screens retain the action and count columns.
+     Expanding changes only row height: the column width remains fixed and the full text wraps. */
+  .expcard table.regtable th.cfgcol, .expcard table.regtable td.cfgcol {
+    width: 260px; min-width: 260px; max-width: 260px;
+  }
+  .regcfgtext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .regcfg.expanded .regcfgtext { overflow: visible; text-overflow: clip; white-space: normal;
+                                 overflow-wrap: anywhere; line-height: 1.45; }
+  .regcfgexpand { display: block; margin-top: 3px; padding: 0; border: 0; background: transparent;
+                  color: #58a6ff; cursor: pointer; font: inherit; font-size: 10px;
+                  line-height: 1.3; text-align: left; }
+  .regcfgexpand:hover { color: #79c0ff; text-decoration: underline; }
 
   /* ---- selection ----------------------------------------------------------------------------
      A dot rather than a checkbox: a native checkbox drags in the browser's own colours and sizing

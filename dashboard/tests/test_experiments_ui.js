@@ -135,6 +135,21 @@ assert(/queueclear"[^>]*onclick="clearAllExperiments\(\)"/.test(h),
        "Clear All must sit in the registered header and clear the complete queue");
 assert(/\.selall[^}]*width:\s*76px/s.test(css),
        "Select All and Unselect All need one fixed button width");
+assert(/class="lbl qmeta cfgcol regcfg"/.test(h) &&
+       /aria-expanded="false"[^>]*[\s\S]*click to expand/.test(h),
+       "registered configurations must start collapsed with an explicit expansion control");
+assert(/\.expcard table\.regtable th\.cfgcol,[^}]*width:\s*260px;[^}]*min-width:\s*260px;[^}]*max-width:\s*260px/s
+         .test(css) &&
+       /\.regcfg\.expanded \.regcfgtext[^}]*white-space:\s*normal/s.test(css) &&
+       /\.regtable td\s*\{[^}]*vertical-align:\s*middle/s.test(css),
+       "Configuration must keep a fixed width, wrap only when expanded, and stay mid-height aligned");
+ctx.toggleRegisteredConfig(1, 11);
+R(snap2);
+assert(/class="lbl qmeta cfgcol regcfg expanded"/.test(body.innerHTML) &&
+       /aria-expanded="true"[^>]*[\s\S]*collapse/.test(body.innerHTML),
+       "expanding one registered configuration must reveal its wrapped row-local state");
+ctx.toggleRegisteredConfig(1, 11);
+R(snap2);
 // Start All comes FIRST: it is the common case, and the selected variant is the
 // qualified one you reach for after ticking something.
 assert(h.indexOf(">Start All<") < h.indexOf(">Start Selected<"),
@@ -532,6 +547,9 @@ assert(/Run experiment live under current setting/.test(els["actions-90"].innerH
        /Register an experiment under current setting\. Registered experiments can be found in Experiments page\./
          .test(els["bench-90"].innerHTML),
        "Run and Register Experiment must retain their concise requested tooltips");
+assert(/How many experiments are registered for this device\./.test(els["bench-90"].innerHTML) &&
+       !/How many points/.test(els["bench-90"].innerHTML),
+       "the registered-count tooltip must say experiments, never points");
 assert(/Enable Holoviz for camera view\. Requires graphical desktop to be enabled\. Graphics activity can impact compute\./
          .test(activeGdm) &&
        /Enable Holoviz for depth map view\. Requires graphical desktop to be enabled\. Graphics activity can impact compute\./

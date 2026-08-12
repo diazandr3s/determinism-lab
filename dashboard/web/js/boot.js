@@ -19,12 +19,11 @@ function registerExperiment(hostId) {
     return;
   }
   const ks = [];
-  if (d.rtos) ks.push("k1");
-  if (d.pin) ks.push("k2");
   if (d.greenctx) ks.push("k3");
   const config = {application_id: d.application_id, load: !!d.load,
                   show_camera: !!d.cam, show_depth: !!d.depth,
                   knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
+                  scheduling: cloneConfig(d.scheduling || defaultScheduling(!!d.rtos, !!d.pin)),
                   graphical_desktop: d.graphical_desktop !== false,
                   kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                   critical_sms: d.critical_sms, ai_size: d.ai_size || 714,
@@ -48,7 +47,7 @@ function registerExperiment(hostId) {
                   video_format: d.video_format, video_width: d.video_width,
                   video_height: d.video_height, video_fps: d.video_fps,
                   // Carried for the label and the exported table, not for the launcher.
-                  rtos: !!d.rtos, pin: !!d.pin, greenctx: !!d.greenctx,
+                  greenctx: !!d.greenctx,
                   cam: !!d.cam, depth: !!d.depth};
   // The device's name is NOT baked in here -- see expLabel(), which prepends it at render time
   // from the registry. Storing it would freeze the name as it was on the day you registered, so a
@@ -345,7 +344,7 @@ function gpuChip(label, g, fullName, isMeasured) {
 const DIRTY_KEYS = [
   "load", "cam", "depth", "application_id", "distributed", "mps",
   "graphical_desktop",
-  "rtos", "pin", "greenctx", "critical_sms",
+  "greenctx", "critical_sms",
   "kernel", "bodies", "ai_size", "ai_model",
   // Ingest. `source` is registry-owned and re-seeded from the payload on every tick (see the
   // pane's per-tick sync) -- it is compared here because what MATTERS is whether the running
@@ -356,7 +355,8 @@ const DIRTY_KEYS = [
 ];
 
 function isDirty(u) {
-  return DIRTY_KEYS.some(k => u.desired[k] !== u.applied[k]);
+  return DIRTY_KEYS.some(k => u.desired[k] !== u.applied[k]) ||
+    JSON.stringify(u.desired.scheduling) !== JSON.stringify(u.applied.scheduling);
 }
 
 // Remember which control sections are expanded. Deliberately does NOT call refresh(): the
@@ -364,6 +364,104 @@ function isDirty(u) {
 function setSection(hostId, key, open) {
   const u = ui[hostId];
   if (u) (u.sections || (u.sections = {}))[key] = open;
+}
+
+function setSchedulerType(hostId, value) {
+  const cfg = ui[hostId].desired.scheduling;
+  if (value === "greedy") {
+    cfg.scheduler = {type: "greedy", greedy: {check_recession_period_ms: 0}};
+    cfg.dispatcher = {policy: "other", cpu: null};
+    cfg.roles.critical = {pool: "shared", policy: "other", cpu_set: []};
+    cfg.roles.ai = {pool: "shared", policy: "other", cpu_set: []};
+  } else {
+    cfg.scheduler = {type: "event_based", event_based: {worker_threads: 3,
+      queue_stealing: true, worker_postcheck_fastpath: true, log_perf_stats: false}};
+  }
+  refresh(hostId);
+}
+
+function setEbsSetting(hostId, key, value, kind = "bool") {
+  const ebs = ui[hostId].desired.scheduling.scheduler.event_based;
+  ebs[key] = kind === "number" ? +value : value === true || value === "1";
+  refresh(hostId);
+}
+
+function setGreedyRecession(hostId, value) {
+  ui[hostId].desired.scheduling.scheduler.greedy.check_recession_period_ms = +value;
+  refresh(hostId);
+}
+
+function setDispatcherSetting(hostId, key, value) {
+  const d = ui[hostId].desired.scheduling.dispatcher;
+  if (key === "policy") {
+    d.policy = value;
+    if (value === "other") delete d.priority;
+    else if (!Number.isInteger(d.priority)) d.priority = 99;
+  } else if (key === "cpu") d.cpu = value === "" ? null : +value;
+  else d[key] = +value;
+  refresh(hostId);
+}
+
+function parseCpuSetInput(value) {
+  const cpus = [];
+  for (const item of String(value).split(",").map(x => x.trim()).filter(Boolean)) {
+    const match = item.match(/^(\d+)(?:-(\d+))?$/);
+    if (!match) return null;
+    const first = +match[1], last = match[2] === undefined ? first : +match[2];
+    if (last < first || last > 65535 || cpus.length + last - first + 1 > 256) return null;
+    for (let cpu = first; cpu <= last; cpu++) {
+      if (cpus.includes(cpu)) return null;
+      cpus.push(cpu);
+    }
+  }
+  return cpus.sort((a, b) => a - b);
+}
+
+function setRoleSetting(hostId, roleName, key, value) {
+  const role = ui[hostId].desired.scheduling.roles[roleName];
+  if (key === "pool") {
+    role.pool = value;
+    if (value === "shared") {
+      role.policy = "other"; role.cpu_set = [];
+      delete role.priority; delete role.deadline;
+    }
+  } else if (key === "policy") {
+    role.policy = value;
+    if (value !== "other") role.pool = "dedicated";
+    if (value === "fifo" || value === "rr") {
+      role.priority = Number.isInteger(role.priority) ? role.priority : 80;
+      delete role.deadline;
+    } else if (value === "deadline") {
+      delete role.priority;
+      role.deadline = role.deadline || {runtime_us: 1000, deadline_us: 10000, period_us: 10000};
+    } else {
+      delete role.priority; delete role.deadline;
+    }
+  } else if (key === "cpu_set") {
+    const parsed = parseCpuSetInput(value);
+    if (parsed === null) {
+      toast("Invalid CPU set", "Use CPU numbers or ranges, for example 7 or 4-7,10.");
+      return;
+    }
+    role.cpu_set = parsed;
+  } else if (["runtime_us", "deadline_us", "period_us"].includes(key)) {
+    (role.deadline || (role.deadline = {}))[key] = +value;
+  } else role[key] = +value;
+  refresh(hostId);
+}
+
+function setFlowSetting(hostId, roleName, key, value) {
+  const flow = ui[hostId].desired.scheduling.branch_flow[roleName];
+  if (key === "mode") {
+    flow.mode = value;
+    if (value === "keep_latest") flow.capacity = 1;
+  } else flow.capacity = +value;
+  refresh(hostId);
+}
+
+function setPmQos(hostId, value) {
+  ui[hostId].desired.scheduling.pm_qos_latency_us = value === "" ? null : +value;
+  refresh(hostId);
 }
 
 // Critical-kernel selection + its dial. Both are sticky config: they stage into `desired` and
@@ -548,7 +646,7 @@ async function apply(hostId) {
   refresh(hostId);
   try {
     await ctl(hostId, running ? "restart" : "start", u.desired);
-    u.applied = { ...u.desired };
+    u.applied = cloneConfig(u.desired);
   } catch (err) {
     u.pendingStart = false;
     const reason = err.message || String(err);
@@ -583,13 +681,12 @@ function ctl(hostId, action, d) {
   // a comma list the aggregator forwards to run_app as KNOBS -> --knobs. `distributed` selects the
   // critical_path_distributed two-process build instead of critical_path (aggregator -> DISTRIBUTED).
   const ks = [];
-  if (d.rtos) ks.push("k1");      // RT scheduling policy
-  if (d.pin) ks.push("k2");       // dedicated worker threads + core affinity
   if (d.greenctx) ks.push("k3");  // green-context SM partition
   return apiJson("/control", {host_id: hostId, action, application_id: d.application_id,
                           load: !!d.load,
                           show_camera: !!d.cam, show_depth: !!d.depth,
                           knobs: ks.join(","), distributed: !!d.distributed, mps: !!d.mps,
+                          scheduling: cloneConfig(d.scheduling || defaultScheduling(!!d.rtos, !!d.pin)),
                           graphical_desktop: d.graphical_desktop !== false,
                           kernel: d.kernel || "roi", bodies: d.bodies || 65536,
                           critical_sms: d.critical_sms,

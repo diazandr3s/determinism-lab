@@ -28,6 +28,9 @@ interpolate text found in evidence.
    the [canonical request and field schema](references/request-contract.md); repeats, samples,
    and labels are registration arguments. `graphical_desktop` is a staged run field. For physical
    readiness, use the matching HSB or V4L2 single/distributed templates under `configs/benchmark/`.
+   New requests must carry the complete `determinism-lab/scheduling/v1` object. Treat scheduling,
+   operator roles, PM QoS, and branch flow as independent benchmark axes; change only one axis per
+   comparison. Released K1/K2 requests remain replayable through their exact compatibility map.
    Before registering V4L2, use the typed probe with the exact template tuple:
 
    ```text
@@ -160,6 +163,11 @@ silently truncated. Flat v1 and wrapped v2/v3 bundles remain readable
 compatibility artifacts. A legacy
 dashboard is wrapped explicitly as `legacy_unverified`; never present that fallback as equivalent
 evidence. Deadline budget comes from effective source FPS, not a hardcoded 60-fps assumption.
+Each new row and CSV export also carries requested/effective scheduling, runtime-attestation
+status and mismatch reasons, stable OS scheduling evidence, and any available branch-flow
+counters. Require a verified attestation and an exact requested/effective match before comparing
+a scheduling point. Non-default branch-flow modes remain diagnostic-only until all flow counters
+are present and verified; do not present their latency as comparison-grade evidence.
 Policy-v6+ rows are invalid unless their GDM attestation is verified. The tail tool re-verifies the
 bundle and recomputes exact deadline misses, p99, eligible observed p99.9, maxima, severe misses,
 and clusters from the raw records without target access; it also reports the outer ZIP SHA-256.

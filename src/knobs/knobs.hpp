@@ -19,12 +19,30 @@
 #define DETERMINISM_LAB_APPS_CRITICAL_UNDER_LOAD_KNOBS_HPP
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <holoscan/holoscan.hpp>
 #include <holoscan/core/resources/gxf/cuda_stream_pool.hpp>
 
 namespace determinism_lab {
+
+enum class RuntimeScheduler { kGreedy, kEventBased };
+enum class ThreadSchedulingPolicy { kOther, kFifo, kRoundRobin, kDeadline };
+
+struct DeadlineConfig {
+    uint64_t runtime_us = 0;
+    uint64_t deadline_us = 0;
+    uint64_t period_us = 0;
+};
+
+struct RoleThreadConfig {
+    bool dedicated_pool = false;
+    ThreadSchedulingPolicy policy = ThreadSchedulingPolicy::kOther;
+    uint32_t priority = 0;
+    std::vector<uint32_t> cpus;
+    DeadlineConfig deadline;
+};
 
 // Runtime configuration of the determinism knobs. Cores/SM-splits default to the risk-spike
 // values for the T7000 dGPU (RTX PRO 6000, 188 SMs); run_app.sh overrides per host.
@@ -59,7 +77,28 @@ struct KnobConfig {
 
     bool have_rt_kernel = true; // false on non-RT hosts -> a K1 request is rejected
 
-    bool any_pinning() const { return (k1_rt && have_rt_kernel) || k2_threads; }
+    // Fine-grained v1 runtime controls. The legacy K1/K2 fields above are translated into these
+    // values by the option layer so released commands retain their exact meaning.
+    RuntimeScheduler scheduler = RuntimeScheduler::kEventBased;
+    double greedy_check_recession_ms = 0.0;
+    int scheduler_workers = 3;
+    bool ebs_queue_stealing = true;
+    bool ebs_worker_postcheck_fastpath = true;
+    bool ebs_log_perf_stats = false;
+    ThreadSchedulingPolicy dispatcher_policy = ThreadSchedulingPolicy::kOther;
+    uint32_t dispatcher_priority = 0;
+    int configured_dispatcher_core = -1;
+    RoleThreadConfig critical_role;
+    RoleThreadConfig load_role;
+    int pm_qos_latency_us = -1; // -1 disables the process-scoped request
+    std::string critical_flow = "backpressure";
+    std::string load_flow = "backpressure";
+    int critical_flow_capacity = 1;
+    int load_flow_capacity = 1;
+
+    bool any_pinning() const {
+        return critical_role.dedicated_pool || load_role.dedicated_pool;
+    }
 };
 
 // K3 result: green-context-bound stream pools for the two branches. Both fields are null only when
@@ -71,7 +110,8 @@ struct GreenContextStreamPools {
 };
 
 // Validate every requested knob against the live kernel/GPU/CPU affinity. Every active CPU role
-// must name an online CPU available to this process, and active roles must be pairwise distinct.
+// must name an online CPU available to this process. A role may own a CPU set; CPU sets belonging
+// to different roles (including the EBS dispatcher) must be disjoint.
 // Throws with an actionable diagnostic when a knob cannot activate. Call before writing the run
 // sidecar.
 void validate_knob_config(const KnobConfig& cfg);
@@ -101,6 +141,11 @@ void apply_dispatcher_env(const KnobConfig& cfg);
 // unless validated K1. The fd is intentionally leaked (closing it releases the PM-QoS request).
 void apply_pm_qos(const KnobConfig& cfg);
 
+// Publish the validated branch-flow request into this process before compose_graph(). The two
+// measured ingress operators use it to configure their receiver capacity/policy; values never
+// escape the application process or alter the host environment.
+void apply_branch_flow_environment(const KnobConfig& cfg);
+
 // The scheduler EVERY app in the lab runs under. Shared, not copied, because the scheduler is
 // part of the measurement apparatus: two builds running different schedulers do not produce
 // comparable numbers, however carefully each one is instrumented.
@@ -117,8 +162,12 @@ void apply_pm_qos(const KnobConfig& cfg);
 // mode "busypoll" (default): keep an idle multi-worker graph responsive without a busy op to
 // pump it, or it lags ~2 frame periods. "simple": stock EBS, so the busy-poll cost can be A/B'd
 // on identical hardware without a rebuild.
-void configure_scheduler(holoscan::Application& app, const std::string& mode = "busypoll",
-    int workers = 3);
+void configure_scheduler(holoscan::Application& app, const KnobConfig& cfg);
+
+ThreadSchedulingPolicy parse_thread_policy(const std::string& value);
+const char* thread_policy_name(ThreadSchedulingPolicy value);
+std::vector<uint32_t> parse_cpu_set(const std::string& value);
+std::string scheduling_json(const KnobConfig& cfg);
 
 }  // namespace determinism_lab
 

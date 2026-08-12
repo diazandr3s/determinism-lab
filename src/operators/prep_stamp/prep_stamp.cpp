@@ -3,13 +3,14 @@
 #include <stdexcept>
 
 #include "common/timestamp_contract.hpp"
+#include "operators/branch_flow/branch_flow.hpp"
 
 namespace determinism_lab {
 
 void PrepStampOp::setup(holoscan::OperatorSpec& spec)
 {
     // Pass the frame through untouched; we only annotate metadata.
-    spec.input<holoscan::gxf::Entity>("input");
+    branch_flow_input(spec, "input", "CRITICAL");
     spec.output<holoscan::gxf::Entity>("output");
     spec.param(timing_, "timing", "Frame preparation timing",
         "Shared CUDA-event timing pool");

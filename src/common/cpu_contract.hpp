@@ -22,9 +22,9 @@ inline void validate_cpu_roles_against_online_ids(
                 + " is not online and available to this process");
         }
         for (size_t j = 0; j < i; ++j) {
-            if (roles[j].second == core) {
-                throw std::runtime_error("K1/K2: " + name + " and " + roles[j].first
-                    + " roles must use distinct CPU cores");
+            if (roles[j].second == core && roles[j].first != name) {
+                throw std::runtime_error("runtime scheduling: " + name + " and "
+                    + roles[j].first + " roles must use disjoint CPU sets");
             }
         }
     }

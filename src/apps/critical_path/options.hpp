@@ -165,8 +165,25 @@ struct Options {
     bool latency_probe = false;
 
     // ---- scheduler ---------------------------------------------------------------------------
-    std::string scheduler_mode = "busypoll"; // busypoll (default) | simple -- for A/B testing
+    std::string scheduler_mode = "busypoll"; // legacy busypoll|simple, or greedy|event_based
     int scheduler_workers = 3; // EBS worker_thread_number; 1 = single-thread chain
+    bool runtime_controls_explicit = false;
+    double greedy_check_recession_ms = 0.0;
+    bool ebs_queue_stealing = true;
+    bool ebs_worker_postcheck_fastpath = true;
+    bool ebs_log_perf_stats = false;
+    std::string dispatcher_policy = "other";
+    int dispatcher_priority = 0;
+    int dispatcher_cpu = -1;
+    std::string critical_pool = "shared", critical_policy = "other", critical_cpus;
+    int critical_priority = 0;
+    uint64_t critical_runtime_us = 0, critical_deadline_us = 0, critical_period_us = 0;
+    std::string ai_pool = "shared", ai_policy = "other", ai_cpus;
+    int ai_priority = 0;
+    uint64_t ai_runtime_us = 0, ai_deadline_us = 0, ai_period_us = 0;
+    int pm_qos_latency_us = -1;
+    std::string critical_flow = "backpressure", ai_flow = "backpressure";
+    int critical_flow_capacity = 1, ai_flow_capacity = 1;
 
     // ---- determinism knobs (Stage E), each independently toggleable at runtime ----------------
     // k1 = RT priority, k2 = scheduler thread pinning,

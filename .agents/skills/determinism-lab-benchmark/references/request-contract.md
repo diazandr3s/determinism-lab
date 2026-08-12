@@ -43,6 +43,28 @@ with a host's saved ingest defaults while leaving AI and platform-specific sched
   "show_camera": false,
   "show_depth": false,
   "knobs": "",
+  "scheduling": {
+    "schema": "determinism-lab/scheduling/v1",
+    "scheduler": {
+      "type": "event_based",
+      "event_based": {
+        "worker_threads": 3,
+        "queue_stealing": true,
+        "worker_postcheck_fastpath": true,
+        "log_perf_stats": false
+      }
+    },
+    "dispatcher": {"policy": "other", "cpu": null},
+    "roles": {
+      "critical": {"pool": "shared", "policy": "other", "cpu_set": []},
+      "ai": {"pool": "shared", "policy": "other", "cpu_set": []}
+    },
+    "branch_flow": {
+      "critical": {"mode": "backpressure", "capacity": 1},
+      "ai": {"mode": "backpressure", "capacity": 1}
+    },
+    "pm_qos_latency_us": null
+  },
   "mps": false,
   "graphical_desktop": true
 }
@@ -94,7 +116,8 @@ the CoE critical host path is experimental for cross-transport comparison. A run
 | `ai_size` | integer | AI input size from 294 through 1,400, divisible by 14; default is 714. Meaningful when AI is enabled. |
 | `show_camera` | boolean | Enables the camera viewer; default is `false`. Viewer activation is not durable evidence, so such a row is invalid until a native ready signal exists. |
 | `show_depth` | boolean | Enables the depth viewer and therefore also enables AI; default is `false`. |
-| `knobs` | string | Empty string or a unique comma-list of `k1`, `k2`, and `k3`. `k1` needs a verified PREEMPT_RT kernel; `k3` needs reviewed Green Context slider geometry in the platform profile. |
+| `knobs` | string | New requests use this only for independent CUDA Green Context `k3`. Released requests containing `k1`/`k2` retain their exact legacy scheduling translation. Do not combine legacy `k1`/`k2` with the structured `scheduling` object. |
+| `scheduling` | object | Complete versioned OS, Holoscan scheduler, operator-role, branch-flow, and PM QoS request described below. New comparison requests should state it explicitly. |
 | `critical_sms` | integer | Requested critical-side Green Context SM count. On a reviewed platform it must be 1 through total-minus-1; omit it to use the reviewed default. The slider uses the profile's convenient grid, while the adjacent numeric field can request any exact whole-SM value in that range. Never round an exact request. The device runtime may reject either kind of request, which remains a failed run and is never silently replaced. Unknown platforms expose no K3 control until their total is reviewed. |
 | `mps` | boolean | Requests the repository-owned CUDA MPS lifecycle; default is `false`. It is restart-gated and must be supported by the target. |
 | `graphical_desktop` | boolean | Requested GDM state during this run. Defaults to `true`; `false` is temporary and is restored to ON after every terminal path. Viewers require `true`. |
@@ -103,6 +126,43 @@ The browser also stores display aliases such as `rtos`, `pin`, `greenctx`, `cam`
 its queue rows. They are not launcher controls and, when present, validation requires them to agree
 with `knobs`, `show_camera`, and `show_depth`. In a hand-written request, omit the aliases and use
 only the canonical fields.
+
+## Runtime scheduling and branch flow
+
+`scheduling.schema` is `determinism-lab/scheduling/v1`. The object is complete and fail-closed:
+unknown fields, undeclared application roles, duplicate or out-of-range CPUs, infeasible priority
+relationships, and invalid Deadline tuples are rejected rather than clamped.
+
+- `scheduler.type` is `event_based` or `greedy`. EventBased accepts `worker_threads` (1–256),
+  `queue_stealing`, `worker_postcheck_fastpath`, and `log_perf_stats`. Greedy accepts only
+  `check_recession_period_ms` (0–60,000). Operator pools and dispatcher controls are unavailable
+  with Greedy because its execution model does not expose those worker-role controls.
+- `dispatcher.policy` is `other`, `fifo`, or `rr`; FIFO/RR require priority 2–99. Optional `cpu`
+  binds the dispatcher thread. Product policy requires a verified PREEMPT_RT kernel for every
+  FIFO/RR/Deadline request.
+- Each application-declared role (currently `critical` and `ai` for the standard apps) selects a
+  `shared` or `dedicated` pool, policy `other`, `fifo`, `rr`, or `deadline`, and `cpu_set`.
+  FIFO/RR role priorities are 1–98 and must be lower than the dispatcher priority. Deadline needs
+  a dedicated nonempty CPU set and integer microseconds satisfying
+  `runtime_us <= deadline_us <= period_us`. CPU numbers are validated against the target at run
+  time; different dedicated roles cannot own the same CPU.
+- `pm_qos_latency_us` is null (disabled) or 0–1,000,000. It is independent of scheduling policy
+  and opens `/dev/cpu_dma_latency` for the lifetime of the application.
+- Per-role `branch_flow.mode` is `backpressure`, `drop_new`, or `keep_latest`; capacity is 1–64,
+  and `keep_latest` requires capacity 1. Backpressure is the comparison-ready default. Non-default
+  flow modes currently execute as requested but remain diagnostic-only until offered, accepted,
+  dropped-new, dropped-old, maximum-depth, and last-frame counters are exported and verified.
+
+The launch sidecar records requested configuration, effective configuration, exact live-thread
+scheduler/affinity observations, OS evidence, PM QoS evidence, and mismatch reasons. A requested
+runtime configuration is comparison-grade only when `runtime_attestation.status` is `verified`
+and requested scheduling equals effective scheduling. A mismatch or unavailable observation is
+retained as diagnostic evidence; the launcher never substitutes a different policy silently.
+
+Released requests without `scheduling` remain replayable. `k1` maps to the released FIFO-80
+dispatcher/critical-worker plus PM-QoS-zero behavior, `k2` maps to the released CPU 5/7/9
+affinities, and `scheduler`/`workers` retain the released EventBased settings. New requests must
+not use those compatibility fields as a substitute for the versioned contract.
 
 ## Source-specific fields
 
@@ -203,6 +263,7 @@ or V4L2 unavailable source metrics.
   missing/invalid effective manifest, short fixed-sample set, missing requested AI evidence, or
   unlocked clock prevents comparison-grade use.
 - Effective evidence includes resolved source/transport/geometry/FPS/FourCC and sensor controls,
+  complete requested/effective scheduling plus runtime attestation and OS evidence,
   CUDA MPS requested/active state, and the realized critical/load Green Context SM allocation.
   `transport: "auto"` remains a requested rule; measured rows show whether it resolved to RoCE or
   sockets.

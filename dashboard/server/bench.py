@@ -44,6 +44,7 @@ from labctl.request_schema import (  # noqa: E402
     canonicalize_run_request,
     validate_benchmark_label,
 )
+from labctl.scheduling import scheduling_from_request  # noqa: E402
 from labctl.source_validation import (  # noqa: E402
     PHYSICAL_SOURCE_EVIDENCE_SCHEMA,
     PHYSICAL_SOURCE_POLICY,
@@ -323,6 +324,17 @@ def effective_mismatches(request, state):
         compare("critical Green Context SMs", requested_critical_sms, m.get("critical_sms"))
         if _integer(m.get("load_sms")) is not None and _integer(m.get("load_sms")) <= 0:
             mismatches.append("load Green Context SMs: effective allocation is not positive")
+    if "scheduling" in request:
+        try:
+            application_id = m.get("application_id") or request.get("application_id")
+            application = descriptor_catalog.application_descriptor(application_id)
+            requested_scheduling = scheduling_from_request(
+                request, allowed_roles=application.get("scheduling_roles") or ())
+        except ValueError as exc:
+            mismatches.append(f"scheduling request: {exc}")
+        else:
+            compare("scheduling request publication", requested_scheduling,
+                    m.get("scheduling_requested"))
     return mismatches
 
 
@@ -548,6 +560,15 @@ def _environment_reasons(row):
         )
     if effective.get("git_dirty") is not False:
         experimental.append("deployment Git state was dirty or unavailable")
+    if "scheduling" in requested:
+        attestation_status = effective.get("runtime_attestation_status")
+        differences = effective.get("runtime_attestation_differences")
+        if attestation_status != "verified":
+            experimental.append("Experimental — runtime request not fully effective")
+            if isinstance(differences, list):
+                experimental.extend(str(item) for item in differences if item)
+            elif differences:
+                experimental.append(str(differences))
     return list(dict.fromkeys(invalid)), list(dict.fromkeys(experimental))
 
 
@@ -2964,7 +2985,10 @@ class Bench:
                 "graphics_enabled", "graphics_attestation_status",
                 "graphics_before", "graphics_before_observed_at", "graphics_before_source",
                 "graphics_capture_started_at", "graphics_capture_ended_at",
-                "graphics_after", "graphics_after_observed_at", "graphics_after_source"]
+                "graphics_after", "graphics_after_observed_at", "graphics_after_source",
+                "runtime_attestation_status", "runtime_attestation_differences",
+                "scheduling_requested", "scheduling_effective", "branch_flow_counters",
+                "os_scheduling_evidence"]
         cfg_keys = sorted({k for r in rows for k in (r.get("config") or {})})
         cols += [f"cfg_{k}" for k in cfg_keys]
         metric_stats = {
@@ -3004,9 +3028,18 @@ class Bench:
             flat["graphics_after_observed_at"] = graphics_attestation.get(
                 "after_observed_at")
             flat["graphics_after_source"] = graphics_attestation.get("after_source")
+            effective = r.get("effective_config") or {}
+            flat["runtime_attestation_status"] = effective.get("runtime_attestation_status")
+            for field in ("runtime_attestation_differences", "scheduling_requested",
+                          "scheduling_effective", "branch_flow_counters",
+                          "os_scheduling_evidence"):
+                flat[field] = json.dumps(effective.get(field), sort_keys=True,
+                                         separators=(",", ":"))
             flat["qualification_reasons"] = "; ".join(r.get("qualification_reasons") or [])
             for k in cfg_keys:
-                flat[f"cfg_{k}"] = (r.get("config") or {}).get(k)
+                value = (r.get("config") or {}).get(k)
+                flat[f"cfg_{k}"] = (json.dumps(value, sort_keys=True, separators=(",", ":"))
+                                     if isinstance(value, (dict, list)) else value)
             for s in SPANS:
                 st = (r.get("spans") or {}).get(s) or {}
                 for k in metric_stats[s]:
@@ -3062,6 +3095,7 @@ class Bench:
         files["summary.csv"] = self.csv(rows=rows).encode()
         files["metric_schema.json"] = (json.dumps({
             "wire_version": metrics_wire.VERSION,
+            "runtime_scheduling_contract": "determinism-lab/scheduling/v1",
             "qualification_policy_version": QUALIFICATION_POLICY_VERSION,
             "record_size": metrics_wire.RECORD_SIZE,
             "record_fields": ["frame_idx", "t0_ns", "t1_ns", "tf_ns", "t2_ns",

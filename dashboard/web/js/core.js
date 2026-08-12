@@ -432,6 +432,36 @@ const AI_SIZES = (AI_SPEC.input_sizes || [294, 504, 714, 1008, 1400])
   .map((size, i) => [size, `${size}² · ${AI_SIZE_TIERS[i] || "custom"}`]);
 // Core assignment used by the Pin Cores & Threads knob (mirrors the app defaults).
 const CORES = {critical: 7, load: 9, dispatcher: 5};
+const SCHEDULING_SCHEMA = "determinism-lab/scheduling/v1";
+function defaultScheduling(rtos = false, pin = false) {
+  const cfg = {
+    schema: SCHEDULING_SCHEMA,
+    scheduler: {type: "event_based", event_based: {worker_threads: 3,
+      queue_stealing: true, worker_postcheck_fastpath: true, log_perf_stats: false}},
+    dispatcher: {policy: "other", cpu: null},
+    roles: {
+      critical: {pool: "shared", policy: "other", cpu_set: []},
+      ai: {pool: "shared", policy: "other", cpu_set: []},
+    },
+    branch_flow: {
+      critical: {mode: "backpressure", capacity: 1},
+      ai: {mode: "backpressure", capacity: 1},
+    },
+    pm_qos_latency_us: null,
+  };
+  if (rtos) {
+    cfg.dispatcher = {policy: "fifo", priority: 80, cpu: CORES.dispatcher};
+    cfg.roles.critical = {pool: "dedicated", policy: "fifo", priority: 80, cpu_set: []};
+    cfg.pm_qos_latency_us = 0;
+  }
+  if (pin) {
+    cfg.roles.critical.pool = "dedicated";
+    cfg.roles.critical.cpu_set = [CORES.critical];
+    cfg.roles.ai = {pool: "dedicated", policy: "other", cpu_set: [CORES.load]};
+  }
+  return cfg;
+}
+function cloneConfig(value) { return JSON.parse(JSON.stringify(value)); }
 // nvidia-smi index is a probed/profile fact, not a host-id convention. NOTE this is not the CUDA
 // ordinal; on multi-GPU systems those indices can differ.
 const measuredGpuIndex = hostId => {

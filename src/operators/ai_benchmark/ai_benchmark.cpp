@@ -1,5 +1,7 @@
 #include "ai_benchmark.hpp"
 
+#include "operators/branch_flow/branch_flow.hpp"
+
 #include "common/statistics.hpp"
 
 #include <algorithm>
@@ -56,7 +58,7 @@ bool AiLatencyChannel::pop_entry(AiFrameStamp& out)
 
 void AiStampOp::setup(holoscan::OperatorSpec& spec)
 {
-    spec.input<holoscan::gxf::Entity>("input");
+    branch_flow_input(spec, "input", "AI");
     spec.output<holoscan::gxf::Entity>("output");
     spec.param(channel_, "channel", "Channel", "Shared AI latency channel");
 }

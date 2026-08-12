@@ -8,6 +8,117 @@
  *
  * That means: DO NOT REORDER THE TAGS in index.html.
  */
+function runtimeControlsHtml(hostId, d, cap) {
+  const cfg = d.scheduling || (d.scheduling = defaultScheduling());
+  const scheduler = cfg.scheduler || {};
+  const ebs = scheduler.event_based || {};
+  const greedy = scheduler.type === "greedy";
+  const option = (value, label, selected, disabled = false) =>
+    `<option value="${value}"${selected === value ? " selected" : ""}` +
+    `${disabled ? " disabled" : ""}>${label}</option>`;
+  const boolSelect = (value, handler) =>
+    `<select class="sel runtime-bool" onchange="${handler}">` +
+    option("1", "On", value ? "1" : "0") + option("0", "Off", value ? "1" : "0") +
+    `</select>`;
+  const policyOptions = (selected, deadline = false) =>
+    option("other", "Normal (SCHED_OTHER)", selected) +
+    option("fifo", "SCHED_FIFO", selected, !cap.rt) +
+    option("rr", "SCHED_RR", selected, !cap.rt) +
+    (deadline ? option("deadline", "SCHED_DEADLINE", selected, !cap.rt) : "");
+  const group = (title, body) =>
+    `<div class="knobgroup"><div class="knobgroup-title">${title}</div>${body}</div>`;
+  const mini = (label, content) =>
+    `<div class="runtime-row"><span>${label}</span><div>${content}</div></div>`;
+  const rtNote = cap.rt ? "" :
+    `<div class="runtime-note">RT policies are unavailable: no verified PREEMPT_RT kernel.</div>`;
+
+  const qos = cfg.pm_qos_latency_us;
+  const os = mini("PM-QoS", `<select class="sel" ` +
+      `onchange="setPmQos(${hostId},this.value==='off'?'':0)">` +
+      option("off", "Off", qos === null ? "off" : "target") +
+      option("target", "Target", qos === null ? "off" : "target") + `</select>` +
+      (qos === null ? "" : `<input class="runtime-num" type="number" min="0" max="1000000" ` +
+        `value="${qos}" onchange="setPmQos(${hostId},this.value)" ` +
+        `aria-label="PM-QoS latency microseconds"> µs`)) +
+    `<div class="runtime-note">Process-scoped; no governor, sysctl, or boot mutation.</div>`;
+
+  const schedulerHtml = mini("Scheduler", `<select class="sel" ` +
+      `onchange="setSchedulerType(${hostId},this.value)">` +
+      option("event_based", "EventBasedScheduler", scheduler.type) +
+      option("greedy", "GreedyScheduler", scheduler.type) + `</select>`) +
+    (greedy
+      ? mini("Recheck", `<input class="runtime-num wide" type="number" min="0" max="60000" ` +
+          `step="0.1" value="${scheduler.greedy.check_recession_period_ms}" ` +
+          `onchange="setGreedyRecession(${hostId},this.value)"> ms`)
+      : mini("Workers", `<input class="runtime-num" type="number" min="1" max="256" ` +
+          `value="${ebs.worker_threads}" ` +
+          `onchange="setEbsSetting(${hostId},'worker_threads',this.value,'number')">`) +
+        mini("Queue stealing", boolSelect(ebs.queue_stealing,
+          `setEbsSetting(${hostId},'queue_stealing',this.value)`)) +
+        mini("Post-check fast path", boolSelect(ebs.worker_postcheck_fastpath,
+          `setEbsSetting(${hostId},'worker_postcheck_fastpath',this.value)`)) +
+        mini("Performance log", boolSelect(ebs.log_perf_stats,
+          `setEbsSetting(${hostId},'log_perf_stats',this.value)`)));
+
+  const dispatcher = cfg.dispatcher || {policy: "other", cpu: null};
+  const dispatcherHtml = greedy ? `<div class="runtime-note">Available with EventBasedScheduler.</div>` :
+    mini("Policy", `<select class="sel" ` +
+      `onchange="setDispatcherSetting(${hostId},'policy',this.value)">` +
+      policyOptions(dispatcher.policy) + `</select>`) +
+    (dispatcher.policy === "other" ? "" : mini("Priority", `<input class="runtime-num" ` +
+      `type="number" min="2" max="99" value="${dispatcher.priority}" ` +
+      `onchange="setDispatcherSetting(${hostId},'priority',this.value)">`)) +
+    mini("CPU", `<input class="runtime-num" type="number" min="0" max="65535" ` +
+      `placeholder="any" value="${dispatcher.cpu ?? ""}" ` +
+      `onchange="setDispatcherSetting(${hostId},'cpu',this.value)">`) + rtNote;
+
+  const roleHtml = (name, label) => {
+    const role = cfg.roles[name], deadline = role.deadline || {};
+    return `<div class="runtime-role"><strong>${label}</strong>` +
+      mini("Pool", `<select class="sel" ${greedy ? "disabled" : ""} ` +
+        `onchange="setRoleSetting(${hostId},'${name}','pool',this.value)">` +
+        option("shared", "Shared", role.pool) +
+        option("dedicated", "Dedicated", role.pool) + `</select>`) +
+      mini("Policy", `<select class="sel" ${greedy ? "disabled" : ""} ` +
+        `onchange="setRoleSetting(${hostId},'${name}','policy',this.value)">` +
+        policyOptions(role.policy, true) + `</select>`) +
+      ((role.policy === "fifo" || role.policy === "rr")
+        ? mini("Priority", `<input class="runtime-num" type="number" min="1" max="98" ` +
+          `value="${role.priority}" ` +
+          `onchange="setRoleSetting(${hostId},'${name}','priority',this.value)">`) : "") +
+      mini("CPU set", `<input class="runtime-cpus" type="text" placeholder="any" ` +
+        `${greedy ? "disabled" : ""} ` +
+        `value="${(role.cpu_set || []).join(",")}" ` +
+        `onchange="setRoleSetting(${hostId},'${name}','cpu_set',this.value)">`) +
+      (role.policy === "deadline" ? mini("Runtime / deadline / period µs",
+        `<input class="runtime-num wide" type="number" min="1" value="${deadline.runtime_us}" ` +
+        `onchange="setRoleSetting(${hostId},'${name}','runtime_us',this.value)"> / ` +
+        `<input class="runtime-num wide" type="number" min="1" value="${deadline.deadline_us}" ` +
+        `onchange="setRoleSetting(${hostId},'${name}','deadline_us',this.value)"> / ` +
+        `<input class="runtime-num wide" type="number" min="1" value="${deadline.period_us}" ` +
+        `onchange="setRoleSetting(${hostId},'${name}','period_us',this.value)">`) : "") + `</div>`;
+  };
+
+  const flowHtml = (name, label) => {
+    const flow = cfg.branch_flow[name];
+    return `<div class="runtime-role"><strong>${label}</strong>` +
+      mini("Mode", `<select class="sel" ` +
+        `onchange="setFlowSetting(${hostId},'${name}','mode',this.value)">` +
+        option("backpressure", "Backpressure", flow.mode) +
+        option("drop_new", "Drop New", flow.mode) +
+        option("keep_latest", "Keep Latest", flow.mode) + `</select>`) +
+      mini("Capacity", `<input class="runtime-num" type="number" min="1" max="64" ` +
+        `${flow.mode === "keep_latest" ? "disabled" : ""} value="${flow.capacity}" ` +
+        `onchange="setFlowSetting(${hostId},'${name}','capacity',this.value)">`) + `</div>`;
+  };
+
+  return group("OS / Kernel", os) + group("Holoscan Scheduler", schedulerHtml) +
+    group("EBS Dispatcher", dispatcherHtml) +
+    group("Operator Roles", roleHtml("critical", "Critical") + roleHtml("ai", "AI") + rtNote) +
+    group("Branch Flow", flowHtml("critical", "Critical") + flowHtml("ai", "AI") +
+      `<div class="runtime-note">Input stays MessageAvailable; each mode defines bounded output and queue semantics.</div>`);
+}
+
 async function srcDetect(hostId) {
   const btn = document.getElementById("cfg-detect");
   if (btn) { btn.disabled = true; btn.textContent = "Detecting…"; }
@@ -206,7 +317,6 @@ function refresh(hostId) {
   }
   const cap = caps(hostId);
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this machine -> never enable/send k3
-  if (!cap.rt) d.rtos = false;            // no PREEMPT_RT kernel -> never enable/send k1
   // Probe wins; the static table only covers the gap before the first probe lands.
   const distOk = (h.distributed_built === null || h.distributed_built === undefined)
     ? cap.distributed : h.distributed_built;
@@ -260,8 +370,9 @@ function refresh(hostId) {
     sample_start: (h.effective_config || {}).sample_start,
     record_count: (h.effective_config || {}).record_count,
   }) : "";
-  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.rtos}|${d.pin}|${d.greenctx}`
+  const ctlKey = `${d.load}|${d.cam}|${d.depth}|${d.application_id}|${d.distributed}|${d.mps}|${d.greenctx}`
                + `|${d.kernel}|${d.critical_sms}|${d.ai_size}|${d.ai_model}|${d.igpu}|${ds}|${dirty}|${gdmState}`
+               + `|${JSON.stringify(d.scheduling)}`
                + `|${d.graphical_desktop}|${hasDisplay}`
                + `|${cabling.source}|${cabling.hsb_ip}|${cabling.expander}`
                + `|${JSON.stringify(cabling.video || null)}`
@@ -435,28 +546,7 @@ function refresh(hostId) {
           "Host-level, like the desktop graphics service: the daemon must be running BEFORE an app " +
           "creates its CUDA context, so this applies on Restart rather than instantly."})) +
 
-      row("CPU",
-        tog("rtos", "RT Scheduler", d.rtos, "knob-on", cap.rt ? {tip:
-          "Real-time scheduling policy (PREEMPT_RT kernel required):&#10;" +
-          "• critical operators run SCHED_FIFO at priority 80&#10;" +
-          "• the Holoscan EBS dispatcher runs SCHED_FIFO prio 80 on core " +
-          "(GXF_EBS_DISPATCHER_SCHED_POLICY / _PRIORITY / _CPU_CORE)&#10;" +
-          "• PM-QoS /dev/cpu_dma_latency = 0 — inhibits deep C-states (cc7 exit latency is ~10 ms " +
-          "on these cores)&#10;" +
-          "Priority only — it sets no CPU affinity. Use with Pin Cores & Threads: on its own, the " +
-          "AI branch stays on the shared workers and can still collide (measured: a 40 ms outlier)."}
-          : {disabled: true, tip:
-          "This machine runs a stock DGX-OS kernel, not PREEMPT_RT, so SCHED_FIFO priority and " +
-          "the PM-QoS C-state inhibit have nothing to act on.&#10;" +
-          "This is the point of the Spark as a counter-example: the same hardware story without " +
-          "the real-time OS. Pin Cores & Threads still works here."}),
-        tog("pin", "Pin Cores & Threads", d.pin, "knob-on", {tip:
-          "Dedicated Holoscan worker threads with CPU affinity:&#10;" +
-          "• critical branch → its own thread pool, pinned to core " + CORES.critical + "&#10;" +
-          "• AI branch → a separate thread pool, pinned to core " + CORES.load + "&#10;" +
-          "• EBS dispatcher → core " + CORES.dispatcher + "&#10;" +
-          "Keeps the AI branch's operators off the critical branch's worker thread, so they " +
-          "cannot delay it at the dispatch level. Default priority — no RT policy of its own."})) +
+      runtimeControlsHtml(hostId, d, cap) +
 
       row("GPU",
         tog("igpu", "Desktop GPU Isolation", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:

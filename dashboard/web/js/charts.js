@@ -391,12 +391,17 @@ function describeCfg(c) {
     ? new Set(c.knobs.split(",").filter(Boolean)) : null;
   const knobOn = (token, legacy) => canonicalKnobs ? canonicalKnobs.has(token) : !!legacy;
   const knobs = [];
-  if (knobOn("k1", c.rtos)) knobs.push("RT Scheduler");
-  if (knobOn("k2", c.pin)) knobs.push("Pinned Cores");
+  // Fine-grained requests supersede the released K1/K2 labels. K3 remains an independent GPU
+  // partition control and therefore stays in the compact knob list.
+  if (!c.scheduling && knobOn("k1", c.rtos)) knobs.push("RT Scheduler");
+  if (!c.scheduling && knobOn("k2", c.pin)) knobs.push("Pinned Cores");
   if (knobOn("k3", c.greenctx)) {
     knobs.push(c.critical_sms ? `Green Context ${c.critical_sms} SM` : "Green Context");
   }
   bits.push(knobs.length ? knobs.join(" + ") : "no knobs");
+  if (c.scheduling && typeof c.scheduling === "object") {
+    bits.push(describeScheduling(c.scheduling));
+  }
 
   // Topology and the two viewers. Named only when ON: these are genuinely off in almost every
   // row, and a column that ends "· single process · no MPS · no viewers" every time buries the
@@ -411,6 +416,34 @@ function describeCfg(c) {
   else if (camera) bits.push("camera view");
   else if (depth) bits.push("depth view");
   return bits.join(" · ");
+}
+
+function describeScheduling(cfg) {
+  const scheduler = cfg.scheduler || {};
+  const parts = [];
+  if (scheduler.type === "greedy") {
+    parts.push(`Greedy ${scheduler.greedy?.check_recession_period_ms ?? 0} ms`);
+  } else {
+    parts.push(`EBS ${scheduler.event_based?.worker_threads ?? "?"} workers`);
+    const dispatcher = cfg.dispatcher || {};
+    parts.push(dispatcher.policy === "other"
+      ? `dispatcher normal${dispatcher.cpu == null ? "" : `@CPU${dispatcher.cpu}`}`
+      : `dispatcher ${(dispatcher.policy || "?").toUpperCase()} ${dispatcher.priority}` +
+        `${dispatcher.cpu == null ? "" : `@CPU${dispatcher.cpu}`}`);
+  }
+  for (const [name, label] of [["critical", "Critical"], ["ai", "AI"]]) {
+    const role = (cfg.roles || {})[name] || {};
+    const flow = (cfg.branch_flow || {})[name] || {};
+    let text = role.policy === "other" ? "normal" : (role.policy || "?").toUpperCase();
+    if (role.priority != null) text += ` ${role.priority}`;
+    if ((role.cpu_set || []).length) text += `@CPU${role.cpu_set.join(",")}`;
+    text += `/${(flow.mode || "backpressure").replace("_", " ")}`;
+    if ((flow.capacity || 1) !== 1) text += `×${flow.capacity}`;
+    parts.push(`${label} ${text}`);
+  }
+  parts.push(cfg.pm_qos_latency_us == null ? "PM-QoS off" :
+    `PM-QoS ${cfg.pm_qos_latency_us}µs`);
+  return parts.join(" · ");
 }
 
 // Result tooltips describe what the verified sidecar says actually ran. Queue rows have no
@@ -439,6 +472,7 @@ function resultDescriptionConfig(result) {
       ? [["k1", 2], ["k2", 4], ["k3", 8]].filter(([, bit]) => e.knobs_effective & bit)
           .map(([name]) => name).join(",")
       : requested.knobs,
+    scheduling: e.scheduling_effective || requested.scheduling,
   });
   if (source === "roce") {
     Object.assign(requested, {transport: e.transport, hsb_digital_gain: e.digital_gain,

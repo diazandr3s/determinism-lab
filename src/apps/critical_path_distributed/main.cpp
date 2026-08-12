@@ -124,6 +124,7 @@
 #include "common/synthetic_contract.hpp"
 #include "knobs/knobs.hpp"
 #include "operators/ai_benchmark/ai_benchmark.hpp"
+#include "operators/branch_flow/branch_flow.hpp"
 #include "operators/arrival_stamp/arrival_stamp.hpp"
 #include "operators/prep_stamp/prep_stamp.hpp"
 #include "operators/depth_colorize/depth_colorize.hpp"
@@ -262,6 +263,23 @@ struct Config {
     bool result_sync = true;
     std::string scheduler_mode = "busypoll";
     int scheduler_workers = 3;
+    bool runtime_controls_explicit = false;
+    double greedy_check_recession_ms = 0.0;
+    bool ebs_queue_stealing = true;
+    bool ebs_worker_postcheck_fastpath = true;
+    bool ebs_log_perf_stats = false;
+    std::string dispatcher_policy = "other";
+    int dispatcher_priority = 0;
+    int dispatcher_cpu = -1;
+    std::string critical_pool = "shared", critical_policy = "other", critical_cpus;
+    int critical_priority = 0;
+    uint64_t critical_runtime_us = 0, critical_deadline_us = 0, critical_period_us = 0;
+    std::string ai_pool = "shared", ai_policy = "other", ai_cpus;
+    int ai_priority = 0;
+    uint64_t ai_runtime_us = 0, ai_deadline_us = 0, ai_period_us = 0;
+    int pm_qos_latency_us = -1;
+    std::string critical_flow = "backpressure", ai_flow = "backpressure";
+    int critical_flow_capacity = 1, ai_flow_capacity = 1;
     bool ptp_monitor = false;
     bool latency_probe = false;
     holoscan::LogLevel log_level = holoscan::LogLevel::INFO;
@@ -427,7 +445,18 @@ public:
             Arg("metrics_file", cfg_.metrics_file), Arg("result_sync", cfg_.result_sync),
             Arg("timing", frame_prep_timing));
 
-        add_flow(graph.prepared, prep_stamp, { { graph.prepared_port, "input" } });
+        std::shared_ptr<Operator> critical_ingress = graph.prepared;
+        std::string critical_ingress_port = graph.prepared_port;
+        std::shared_ptr<determinism_lab::BranchFlowGateOp> critical_flow_gate;
+        if (cfg_.knob_cfg.critical_flow != "backpressure") {
+            critical_flow_gate = make_operator<determinism_lab::BranchFlowGateOp>(
+                "critical_flow_gate");
+            add_flow(critical_ingress, critical_flow_gate,
+                { { critical_ingress_port, "input" } });
+            critical_ingress = critical_flow_gate;
+            critical_ingress_port = "output";
+        }
+        add_flow(critical_ingress, prep_stamp, { { critical_ingress_port, "input" } });
         if (critical_op) {
             add_flow(prep_stamp, critical_op, { { "output", "input" } });
             add_flow(critical_op, instrumentation, { { "output", "input" } });
@@ -490,6 +519,9 @@ public:
         std::vector<std::shared_ptr<Operator>> critical_ops = graph.operators;
         critical_ops.push_back(std::static_pointer_cast<Operator>(prep_stamp));
         critical_ops.push_back(std::static_pointer_cast<Operator>(instrumentation));
+        if (critical_flow_gate) {
+            critical_ops.push_back(std::static_pointer_cast<Operator>(critical_flow_gate));
+        }
         if (critical_op) {
             critical_ops.push_back(critical_op);
         }
@@ -638,7 +670,18 @@ public:
             }
         }
 
-        add_flow(ucxx_receiver, ai_stamp, { { "out", "input" } });
+        std::shared_ptr<Operator> ai_ingress = ucxx_receiver;
+        std::string ai_ingress_port = "out";
+        std::shared_ptr<determinism_lab::BranchFlowGateOp> ai_flow_gate;
+        if (cfg_.knob_cfg.load_flow != "backpressure") {
+            ai_flow_gate = make_operator<determinism_lab::BranchFlowGateOp>("ai_flow_gate");
+            ai_flow_gate->enable_metadata(false);
+            add_flow(ai_ingress, ai_flow_gate, { { ai_ingress_port, "input" } });
+            ai_ingress = ai_flow_gate;
+            ai_ingress_port = "output";
+            all_ops.push_back(std::static_pointer_cast<Operator>(ai_flow_gate));
+        }
+        add_flow(ai_ingress, ai_stamp, { { ai_ingress_port, "input" } });
         add_flow(ai_stamp, wl.entry, { { "output", wl.entry_port } });
         add_flow(inference, ai_bench, { { wl.result_port, "input" } });
         if (depth_sender) {
@@ -830,6 +873,33 @@ int main(int argc, char** argv)
         { "no-result-sync", no_argument, nullptr, 0 },
         { "scheduler", required_argument, nullptr, 0 },
         { "workers", required_argument, nullptr, 0 },
+        { "greedy-recession-ms", required_argument, nullptr, 0 },
+        { "ebs-workers", required_argument, nullptr, 0 },
+        { "ebs-queue-stealing", required_argument, nullptr, 0 },
+        { "ebs-postcheck-fastpath", required_argument, nullptr, 0 },
+        { "ebs-log-perf-stats", required_argument, nullptr, 0 },
+        { "dispatcher-policy", required_argument, nullptr, 0 },
+        { "dispatcher-priority", required_argument, nullptr, 0 },
+        { "dispatcher-cpu", required_argument, nullptr, 0 },
+        { "critical-pool", required_argument, nullptr, 0 },
+        { "critical-policy", required_argument, nullptr, 0 },
+        { "critical-priority", required_argument, nullptr, 0 },
+        { "critical-cpus", required_argument, nullptr, 0 },
+        { "critical-runtime-us", required_argument, nullptr, 0 },
+        { "critical-deadline-us", required_argument, nullptr, 0 },
+        { "critical-period-us", required_argument, nullptr, 0 },
+        { "ai-pool", required_argument, nullptr, 0 },
+        { "ai-policy", required_argument, nullptr, 0 },
+        { "ai-priority", required_argument, nullptr, 0 },
+        { "ai-cpus", required_argument, nullptr, 0 },
+        { "ai-runtime-us", required_argument, nullptr, 0 },
+        { "ai-deadline-us", required_argument, nullptr, 0 },
+        { "ai-period-us", required_argument, nullptr, 0 },
+        { "pm-qos-latency-us", required_argument, nullptr, 0 },
+        { "critical-flow", required_argument, nullptr, 0 },
+        { "critical-flow-capacity", required_argument, nullptr, 0 },
+        { "ai-flow", required_argument, nullptr, 0 },
+        { "ai-flow-capacity", required_argument, nullptr, 0 },
         { "ptp-monitor", no_argument, nullptr, 0 },
         { "latency-probe", no_argument, nullptr, 0 },
         { "log-level", required_argument, nullptr, 0 },
@@ -1047,8 +1117,68 @@ int main(int argc, char** argv)
             cfg.result_sync = false;
         } else if (name == "scheduler") {
             cfg.scheduler_mode = arg;
+            if (arg == "greedy" || arg == "event_based") cfg.runtime_controls_explicit = true;
         } else if (name == "workers") {
             cfg.scheduler_workers = determinism_lab::parse_int_exact(arg);
+        } else if (name == "greedy-recession-ms") {
+            cfg.greedy_check_recession_ms = determinism_lab::parse_double_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "ebs-workers") {
+            cfg.scheduler_workers = determinism_lab::parse_int_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "ebs-queue-stealing" || name == "ebs-postcheck-fastpath"
+            || name == "ebs-log-perf-stats") {
+            if (arg != "0" && arg != "1") throw std::invalid_argument("expected 0 or 1");
+            const bool enabled = arg == "1";
+            if (name == "ebs-queue-stealing") cfg.ebs_queue_stealing = enabled;
+            if (name == "ebs-postcheck-fastpath") cfg.ebs_worker_postcheck_fastpath = enabled;
+            if (name == "ebs-log-perf-stats") cfg.ebs_log_perf_stats = enabled;
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "dispatcher-policy") {
+            cfg.dispatcher_policy = arg;
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "dispatcher-priority") {
+            cfg.dispatcher_priority = determinism_lab::parse_int_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "dispatcher-cpu") {
+            cfg.dispatcher_cpu = determinism_lab::parse_int_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-pool" || name == "ai-pool") {
+            (name == "critical-pool" ? cfg.critical_pool : cfg.ai_pool) = arg;
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-policy" || name == "ai-policy") {
+            (name == "critical-policy" ? cfg.critical_policy : cfg.ai_policy) = arg;
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-priority" || name == "ai-priority") {
+            (name == "critical-priority" ? cfg.critical_priority : cfg.ai_priority)
+                = determinism_lab::parse_int_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-cpus" || name == "ai-cpus") {
+            (name == "critical-cpus" ? cfg.critical_cpus : cfg.ai_cpus) = arg;
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-runtime-us" || name == "ai-runtime-us") {
+            (name == "critical-runtime-us" ? cfg.critical_runtime_us : cfg.ai_runtime_us)
+                = determinism_lab::parse_uint64_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-deadline-us" || name == "ai-deadline-us") {
+            (name == "critical-deadline-us" ? cfg.critical_deadline_us : cfg.ai_deadline_us)
+                = determinism_lab::parse_uint64_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-period-us" || name == "ai-period-us") {
+            (name == "critical-period-us" ? cfg.critical_period_us : cfg.ai_period_us)
+                = determinism_lab::parse_uint64_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "pm-qos-latency-us") {
+            cfg.pm_qos_latency_us = determinism_lab::parse_int_exact(arg);
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-flow" || name == "ai-flow") {
+            (name == "critical-flow" ? cfg.critical_flow : cfg.ai_flow) = arg;
+            cfg.runtime_controls_explicit = true;
+        } else if (name == "critical-flow-capacity" || name == "ai-flow-capacity") {
+            (name == "critical-flow-capacity"
+                    ? cfg.critical_flow_capacity : cfg.ai_flow_capacity)
+                = determinism_lab::parse_int_exact(arg);
+            cfg.runtime_controls_explicit = true;
         } else if (name == "ptp-monitor") {
             cfg.ptp_monitor = true;
         } else if (name == "latency-probe") {
@@ -1180,9 +1310,35 @@ int main(int argc, char** argv)
         || cfg.sim_fps <= 0.0 || cfg.sim_chunk < 0 || cfg.sim_port < 1
         || cfg.sim_port > 65535 || cfg.ucxx_port < 1 || cfg.ucxx_port > 65532
         || cfg.frame_bytes <= 0 || cfg.camera_mode_index < 0 || cfg.camera_mode_index > 2
-        || cfg.scheduler_workers <= 0 || cfg.host_id <= 0 || cfg.host_id > 255
-        || (cfg.scheduler_mode != "busypoll" && cfg.scheduler_mode != "simple")) {
+        || cfg.scheduler_workers <= 0 || cfg.scheduler_workers > 256
+        || cfg.host_id <= 0 || cfg.host_id > 255
+        || (cfg.scheduler_mode != "busypoll" && cfg.scheduler_mode != "simple"
+            && cfg.scheduler_mode != "greedy" && cfg.scheduler_mode != "event_based")) {
         std::cerr << "Invalid capture/workload/scheduler configuration" << std::endl;
+        return EXIT_FAILURE;
+    }
+    const auto valid_pool = [](const std::string& value) {
+        return value == "shared" || value == "dedicated";
+    };
+    const auto valid_policy = [](const std::string& value) {
+        return value == "other" || value == "fifo" || value == "rr" || value == "deadline";
+    };
+    const auto valid_flow = [](const std::string& value) {
+        return value == "backpressure" || value == "drop_new" || value == "keep_latest";
+    };
+    if (!valid_pool(cfg.critical_pool) || !valid_pool(cfg.ai_pool)
+        || !valid_policy(cfg.critical_policy) || !valid_policy(cfg.ai_policy)
+        || (cfg.dispatcher_policy != "other" && cfg.dispatcher_policy != "fifo"
+            && cfg.dispatcher_policy != "rr")
+        || !valid_flow(cfg.critical_flow) || !valid_flow(cfg.ai_flow)
+        || cfg.critical_flow_capacity < 1 || cfg.critical_flow_capacity > 64
+        || cfg.ai_flow_capacity < 1 || cfg.ai_flow_capacity > 64
+        || (cfg.critical_flow == "keep_latest" && cfg.critical_flow_capacity != 1)
+        || (cfg.ai_flow == "keep_latest" && cfg.ai_flow_capacity != 1)
+        || cfg.pm_qos_latency_us < -1 || cfg.pm_qos_latency_us > 1000000
+        || cfg.dispatcher_cpu < -1 || !std::isfinite(cfg.greedy_check_recession_ms)
+        || cfg.greedy_check_recession_ms < 0 || cfg.greedy_check_recession_ms > 60000) {
+        std::cerr << "Invalid structured scheduling or branch-flow configuration" << std::endl;
         return EXIT_FAILURE;
     }
     if (cfg.source == "roce"
@@ -1294,13 +1450,75 @@ int main(int argc, char** argv)
         struct utsname un {};
         cfg.knob_cfg.have_rt_kernel = (uname(&un) == 0)
             && (std::string(un.version).find("PREEMPT_RT") != std::string::npos);
+        // Each process validates only the operator role it actually owns. The critical process
+        // still validates a requested remote AI CPU to fail before publishing the run sidecar;
+        // the AI process validates that same CPU again against its own container cpuset.
         cfg.knob_cfg.use_critical_core = cfg.role == "critical";
         // The critical role publishes the run manifest, so it must validate the remote load-core
         // claim before publication when --load is requested. The AI process validates the same
         // core again against its own container/cpuset before building its worker pool.
         cfg.knob_cfg.use_load_core = cfg.role == "ai"
             || (cfg.role == "critical" && cfg.enable_load);
-        cfg.knob_cfg.use_dispatcher_core = cfg.role == "critical";
+        cfg.knob_cfg.use_dispatcher_core = cfg.role == "critical" || cfg.role == "ai";
+        cfg.knob_cfg.scheduler_workers = cfg.scheduler_workers;
+        cfg.knob_cfg.greedy_check_recession_ms = cfg.greedy_check_recession_ms;
+        cfg.knob_cfg.scheduler = cfg.scheduler_mode == "greedy"
+            ? determinism_lab::RuntimeScheduler::kGreedy
+            : determinism_lab::RuntimeScheduler::kEventBased;
+        cfg.knob_cfg.ebs_queue_stealing
+            = cfg.scheduler_mode == "simple" ? false : cfg.ebs_queue_stealing;
+        cfg.knob_cfg.ebs_worker_postcheck_fastpath
+            = cfg.scheduler_mode == "simple" ? false : cfg.ebs_worker_postcheck_fastpath;
+        cfg.knob_cfg.ebs_log_perf_stats = cfg.ebs_log_perf_stats;
+        if (cfg.runtime_controls_explicit) {
+            if (cfg.knob_cfg.k1_rt || cfg.knob_cfg.k2_threads) {
+                std::cerr << "legacy k1/k2 cannot be combined with fine-grained runtime controls"
+                          << std::endl;
+                return EXIT_FAILURE;
+            }
+            cfg.knob_cfg.dispatcher_policy
+                = determinism_lab::parse_thread_policy(cfg.dispatcher_policy);
+            cfg.knob_cfg.dispatcher_priority = static_cast<uint32_t>(cfg.dispatcher_priority);
+            cfg.knob_cfg.configured_dispatcher_core = cfg.dispatcher_cpu;
+            cfg.knob_cfg.critical_role.dedicated_pool = cfg.critical_pool == "dedicated";
+            cfg.knob_cfg.critical_role.policy
+                = determinism_lab::parse_thread_policy(cfg.critical_policy);
+            cfg.knob_cfg.critical_role.priority = static_cast<uint32_t>(cfg.critical_priority);
+            cfg.knob_cfg.critical_role.cpus = determinism_lab::parse_cpu_set(cfg.critical_cpus);
+            cfg.knob_cfg.critical_role.deadline = { cfg.critical_runtime_us,
+                cfg.critical_deadline_us, cfg.critical_period_us };
+            cfg.knob_cfg.load_role.dedicated_pool = cfg.ai_pool == "dedicated";
+            cfg.knob_cfg.load_role.policy = determinism_lab::parse_thread_policy(cfg.ai_policy);
+            cfg.knob_cfg.load_role.priority = static_cast<uint32_t>(cfg.ai_priority);
+            cfg.knob_cfg.load_role.cpus = determinism_lab::parse_cpu_set(cfg.ai_cpus);
+            cfg.knob_cfg.load_role.deadline
+                = { cfg.ai_runtime_us, cfg.ai_deadline_us, cfg.ai_period_us };
+            cfg.knob_cfg.pm_qos_latency_us = cfg.pm_qos_latency_us;
+            cfg.knob_cfg.critical_flow = cfg.critical_flow;
+            cfg.knob_cfg.critical_flow_capacity = cfg.critical_flow_capacity;
+            cfg.knob_cfg.load_flow = cfg.ai_flow;
+            cfg.knob_cfg.load_flow_capacity = cfg.ai_flow_capacity;
+        } else {
+            if (cfg.knob_cfg.k1_rt) {
+                cfg.knob_cfg.dispatcher_policy
+                    = determinism_lab::ThreadSchedulingPolicy::kFifo;
+                cfg.knob_cfg.dispatcher_priority = 80;
+                cfg.knob_cfg.configured_dispatcher_core = cfg.knob_cfg.dispatcher_core;
+                cfg.knob_cfg.critical_role.dedicated_pool = true;
+                cfg.knob_cfg.critical_role.policy
+                    = determinism_lab::ThreadSchedulingPolicy::kFifo;
+                cfg.knob_cfg.critical_role.priority = 80;
+                cfg.knob_cfg.pm_qos_latency_us = 0;
+            }
+            if (cfg.knob_cfg.k2_threads) {
+                cfg.knob_cfg.critical_role.dedicated_pool = true;
+                cfg.knob_cfg.critical_role.cpus
+                    = { static_cast<uint32_t>(cfg.knob_cfg.critical_core) };
+                cfg.knob_cfg.load_role.dedicated_pool = true;
+                cfg.knob_cfg.load_role.cpus
+                    = { static_cast<uint32_t>(cfg.knob_cfg.load_core) };
+            }
+        }
         try {
             determinism_lab::validate_knob_config(cfg.knob_cfg);
         } catch (const std::exception& e) {
@@ -1358,21 +1576,22 @@ int main(int argc, char** argv)
         return EXIT_SUCCESS;
     }
     try {
-    if (cfg.role == "critical") {
+    if (cfg.role == "critical" || cfg.role == "ai") {
         determinism_lab::apply_dispatcher_env(cfg.knob_cfg);
         determinism_lab::apply_pm_qos(cfg.knob_cfg);
+        determinism_lab::apply_branch_flow_environment(cfg.knob_cfg);
     }
     if (cfg.role == "ai") {
         auto app = holoscan::make_application<AiApp>(cfg);
-        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
+        determinism_lab::configure_scheduler(*app, cfg.knob_cfg);
         app->run();
     } else if (cfg.role == "camviz") {
         auto app = holoscan::make_application<CamVizApp>(cfg);
-        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
+        determinism_lab::configure_scheduler(*app, cfg.knob_cfg);
         app->run();
     } else if (cfg.role == "depthviz") {
         auto app = holoscan::make_application<DepthVizApp>(cfg);
-        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
+        determinism_lab::configure_scheduler(*app, cfg.knob_cfg);
         app->run();
     } else if (cfg.role == "critical") {
         // Everything the capture layer needs. The sensor-bridge fields stay null on the webcam
@@ -1531,6 +1750,11 @@ int main(int argc, char** argv)
             run.result_sync = cfg.result_sync;
             run.scheduler = cfg.scheduler_mode;
             run.workers = cfg.scheduler_workers;
+            if (cfg.runtime_controls_explicit) {
+                run.scheduling_requested_json = determinism_lab::scheduling_json(cfg.knob_cfg);
+                run.scheduling_effective_json = run.scheduling_requested_json;
+                run.runtime_attestation_status = "pending";
+            }
             run.knobs_requested = cfg.knobs == "none" ? "" : cfg.knobs;
             run.knobs_effective = effective_knobs;
             run.critical_sms
@@ -1563,7 +1787,7 @@ int main(int argc, char** argv)
         // The measured role, so this matters most: without it this build ran the default greedy
         // scheduler while critical_path ran the busy-poll EventBasedScheduler, and the two
         // topologies' numbers were being compared as though the apparatus were identical.
-        determinism_lab::configure_scheduler(*app, cfg.scheduler_mode, cfg.scheduler_workers);
+        determinism_lab::configure_scheduler(*app, cfg.knob_cfg);
         // K1/K2 resources are created during composition. Only publish a manifest claiming those
         // knobs after every requested thread-pool attachment has been constructed successfully.
         app->compose_graph();

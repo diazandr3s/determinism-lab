@@ -81,6 +81,7 @@
              margin-top: 8px; }
   .addgrid label { font-size: 12px; color: var(--muted); }
   .pagebtn[disabled] { opacity: .4; cursor: default; }
+  .pagebtn.tip[disabled] { opacity: 1; color: #7d8590; border-color: var(--edge); }
   .pagebtn[disabled]:hover { background: transparent; color: var(--muted); }
   /* A device that is registered but not yet brought up. Its pane carries this instead of a full
      set of controls that would every one of them fail. */
@@ -363,7 +364,11 @@
             padding: 0 4px; }
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
-  .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
+  /* Keep disabled/placeholder controls visually quiet without applying opacity to the element.
+     Opacity composites its tooltip too, making the otherwise solid panel translucent over nearby
+     controls. Muted colours and a dashed border preserve the unavailable state while every
+     tooltip remains fully opaque and readable. */
+  .btn.ph { opacity: 1; border-style: dashed; background: #161b22; color: #7d8590; }
   .btn.sm { font-size: 11px; padding: 4px 9px; }
   .txt { font-size: 12px; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--edge);
          background: #0d1117; color: var(--text); }
@@ -475,6 +480,18 @@
      right-aligned headers over left-aligned boxes read as belonging to the column beside them.
      Said for th and td separately because the :first-child rule already overrides one of them. */
   table.regtable th, table.regtable td { text-align: left; }
+  /* Keep Configuration compact enough that normal screens retain the action and count columns.
+     Expanding changes only row height: the column width remains fixed and the full text wraps. */
+  .expcard table.regtable th.cfgcol, .expcard table.regtable td.cfgcol {
+    width: 260px; min-width: 260px; max-width: 260px;
+  }
+  .regcfgtext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .regcfg.expanded .regcfgtext { overflow: visible; text-overflow: clip; white-space: normal;
+                                 overflow-wrap: anywhere; line-height: 1.45; }
+  .regcfgexpand { display: block; margin-top: 3px; padding: 0; border: 0; background: transparent;
+                  color: #58a6ff; cursor: pointer; font: inherit; font-size: 10px;
+                  line-height: 1.3; text-align: left; }
+  .regcfgexpand:hover { color: #79c0ff; text-decoration: underline; }
 
   /* ---- selection ----------------------------------------------------------------------------
      A dot rather than a checkbox: a native checkbox drags in the browser's own colours and sizing
@@ -532,7 +549,7 @@
   .regtable td { vertical-align: middle; }
   /* A measured point is frozen -- see the note where the rows are built. Dimming the inputs says
      so before you click into one and find it inert. */
-  .regtable tr.reglocked .regedit { opacity: .55; }
+  .regtable tr.reglocked .regedit { color: #7d8590; }
   .regtable .okpill { margin-right: 8px; font-size: 10px; text-transform: uppercase;
                       letter-spacing: .04em; }
   /* The host tab's one-line experiment row. */
@@ -586,7 +603,7 @@
              color: var(--text); border: 1px solid var(--edge); background: #1c2128;
              border-radius: 999px; padding: 5px 12px; white-space: nowrap; flex: none; }
   .gpuload .lbl { color: var(--muted); font-weight: 600; }
-  .gpuload.dimgpu { opacity: .55; }
+  .gpuload.dimgpu { color: #7d8590; background: #161b22; border-color: #30363d; }
   /* Clock lock. Unlocked is the state worth noticing -- it silently invalidates comparisons --
      so that is the one that gets the warning colour, and locked stays quiet. */
   .gpuload.clkbad { border-color: var(--tran); color: var(--tran); background: #241d0f; }
@@ -610,7 +627,9 @@
   .gdmstate.unknown { color: var(--tran); }
   /* Instant tooltips: native title= waits ~1s, which is too slow when the point of the tooltip
      is to tell you exactly what a knob sets. These appear immediately on hover. */
-  .tip { position: relative; }
+  /* Tooltip triggers must never be composited translucent. Component-specific disabled or
+     secondary states use muted colours instead; the panel below remains solid over every row. */
+  .tip { position: relative; opacity: 1 !important; }
   .tip::after {
     content: attr(data-tip); position: absolute; left: 0; top: calc(100% + 6px); z-index: 60;
     width: 360px; padding: 9px 11px; background: #05080c; border: 1px solid #444c56;
@@ -622,6 +641,9 @@
      tooltip (they are siblings created after it), which hid the Camera/Depth/Distributed tips. */
   .tip:hover { z-index: 70; }
   .tip:hover::after { opacity: 1; visibility: visible; }
+  /* A pseudo-element is composited with its originating element. Never dim a disabled tooltip
+     trigger with opacity, because that also dims the tooltip over whatever sits behind it. */
+  .tip:disabled, .rtab.tip:disabled { opacity: 1; }
   /* Controls near the right edge flip the panel so it cannot run off the pane. */
   .tip.tip-left::after { left: auto; right: 0; }
   /* A .tip inside a .tip -- the clock-drift pill sits inside the row title, which has its own

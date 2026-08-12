@@ -114,6 +114,36 @@ check(b["board"] == "hololink-lite" and b["serial"] == "fixture-serial-0001",
       f"the bridge's own description should be carried through: {b}")
 print("ok  a bridge slaving to this host reads as serving, with a rate")
 
+# Discovery may use the current fixed tag only when every Determinism Lab provenance label agrees
+# with the registry-pinned image. This lets a removed old immutable ID recover without allowing an
+# unrelated image to execute merely because it owns the public tag.
+captured_argv = []
+identity = dict(pp.PROFILES[1].readiness["image_identity"])
+identity.update({
+    "schema": "v1", "source_revision": "a" * 40, "gpu_mode": "dgpu",
+    "cuda_arch": "120", "hololink_tree_sha256": "d" * 64,
+})
+original_run = control.subprocess.run
+
+
+def capture_run(argv, **kwargs):
+    captured_argv.append(argv)
+    return original_run(argv, **kwargs)
+
+
+control.subprocess.run = capture_run
+control.ssh_probe_bridge(
+    "fixture-a", "203.0.113.9", "sha256:" + "c" * 64, "9" * 64, identity,
+)
+control.subprocess.run = original_run
+remote_command = captured_argv[-1][-1]
+expected_labels = "v1|" + "a" * 40 + "|dgpu|120|" + "d" * 64
+check(expected_labels in remote_command and "EXPECTED_IMAGE_LABELS=" in remote_command,
+      "bridge discovery must bind the current tag to complete expected provenance labels")
+check("discovery_labels" in remote_command and 'discovery_image="$IMAGE"' in remote_command,
+      "a mismatched or missing current tag must fall back to the pinned immutable image")
+print("ok  current-tag bridge discovery is constrained by complete image provenance")
+
 # --- 2. the bridge is NOT slaving to us ---------------------------------------------------------
 # The counter is NON-ZERO but static: this is the case a total would call healthy, and it is
 # exactly what a stale counter from before a re-cable looks like.
@@ -192,6 +222,31 @@ collector.maybe_detect_bridge(1, "fixture-a", reachable=False)
 check(collector.state[1].get("bridge") is None, "a host going away must re-arm detection")
 print("ok  a host going away re-arms detection for when it returns")
 
+# A transient HSB miss is retried after a bounded delay without a dashboard restart.
+collector.state[1]["bridge"] = {"status": "failed", "at": 1.0}
+collector.HSB_DISCOVERY_RETRY_BASE_S = 0.0
+collector.HSB_DISCOVERY_RETRY_MAX_S = 0.0
+started = []
+original_thread = collector.threading.Thread
+
+
+class ImmediateThread:
+    def __init__(self, target, daemon=False):
+        self.target = target
+
+    def start(self):
+        started.append(True)
+        self.target()
+
+
+collector.threading.Thread = ImmediateThread
+stub_ssh(PROBE.format(ip="203.0.113.2", sn=0, a="10", b="16"))
+collector.maybe_detect_source(1, "fixture-a", reachable=True)
+collector.threading.Thread = original_thread
+check(started and collector.state[1]["bridge"]["status"] == "ok",
+      f"a failed HSB detection should recover on a later poll: {collector.state[1]['bridge']}")
+print("ok  transient HSB discovery failures recover without a dashboard restart")
+
 # --- 6. the UI gets what it needs to draw the row -----------------------------------------------
 d = pp.PROFILES[1].ui_dict()
 check("hsb_ip" in d and "expander" in d and "source" in d,
@@ -238,13 +293,21 @@ stored_device = pp.PROFILES[1].video_device
 stub_ssh(CAM_MULTI)
 collector.detect_camera(1, "fixture-a")
 c = dict(collector.state[1].get("camera") or {})
-check(c["status"] == "ambiguous" and c["device"] == "",
-      f"an unverified default must not choose between two capture nodes: {c}")
+check(c["status"] == "ok" and c["device"] == "/dev/video0",
+      f"complete discovery should select the first capture-capable node: {c}")
 check(c["capture_devices"] == ["/dev/video0", "/dev/video1"],
-      f"both ambiguous capture nodes must be reported: {c}")
+      f"both capture nodes must remain available to the settings gear: {c}")
 check(pp.PROFILES[1].video_device == stored_device,
-      "ambiguous dashboard detection must not persist an arbitrary first node")
-print("ok  an unverified default cannot hide multiple capture-capable nodes")
+      "the deterministic first node should remain the saved dashboard default")
+print("ok  complete discovery selects the first camera and preserves all manual choices")
+
+hosts({"op": "update", "host_id": 1, "video_device": "/dev/video1"})
+stub_ssh(CAM_MULTI)
+collector.detect_camera(1, "fixture-a")
+c = dict(collector.state[1].get("camera") or {})
+check(c["status"] == "ok" and c["device"] == "/dev/video1",
+      f"a saved camera choice must override the first-node default: {c}")
+print("ok  the USB settings gear overrides the automatically selected first camera")
 
 stub_ssh(CAM.replace("FMTS /dev/video1\nENDFMTS\n", "FMTFAIL /dev/video1\n"))
 collector.detect_camera(1, "fixture-a")
@@ -303,6 +366,8 @@ class _SubprocessCapturingPopen:
 
 
 control.subprocess = _SubprocessCapturingPopen()
+control.inspect_runtime_integrity = lambda *_args, **_kwargs: {
+    "ok": True, "components": {}, "issues": []}
 hosts({"op": "update", "host_id": 1, "video_format": "MJPG", "video_width": 1280,
        "video_height": 720, "video_fps": 30})
 

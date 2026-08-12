@@ -42,6 +42,7 @@ from .source_validation import (
     clear_lifecycle_physical_invalidation,
     current_validated_sources,
 )
+from .service import parse_runtime_integrity, runtime_integrity_command
 from .util import atomic_write_json, load_json, validate_slug, validate_ssh_target
 from .v4l2 import (
     DEFAULT_V4L2_MODE,
@@ -194,10 +195,16 @@ def _parse_key_values(text: str) -> dict[str, str]:
     return result
 
 
+REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS = 10.0
+
+
 def _leased_target_operation(function):
     """Serialize one complete registered target workflow with dashboard benchmark runs."""
     @functools.wraps(function)
     def wrapped(self, target, *args, **kwargs):
+        composite_operation = kwargs.pop("_composite_operation", False)
+        if type(composite_operation) is not bool:
+            raise ValidationError("composite operation marker must be boolean")
         validated = validate_ssh_target(target)
         try:
             host = self.registry.resolve(validated)
@@ -208,7 +215,13 @@ def _leased_target_operation(function):
             # stable alias-scoped lease so two standalone labctl processes do not collide.
             keys = ["unregistered-target:" + validated.casefold()]
             expected_uuid = None
-        with DeviceOperationLease(self.registry.path, keys, timeout=0.25):
+        # A running dashboard holds this same lease around short SSH polls. Those reads commonly
+        # exceed the old 250 ms timeout, which made an otherwise idle device look permanently
+        # reserved whenever `labctl probe` raced the live monitor. Wait through one bounded poll
+        # window; an active benchmark still holds the lease for the whole queue and fails closed.
+        with DeviceOperationLease(
+                self.registry.path, keys,
+                timeout=REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS):
             if expected_uuid is not None:
                 try:
                     current = self.registry.resolve(validated)
@@ -221,8 +234,9 @@ def _leased_target_operation(function):
                         "registered target changed physical identity while waiting for its "
                         "operation lease"
                     )
-                if kwargs.get("apply") is True and function.__name__ in {
-                        "deploy", "build_image", "build_apps", "build_engines", "smoke"}:
+                if (not composite_operation and kwargs.get("apply") is True
+                        and function.__name__ in {
+                        "deploy", "build_image", "build_apps", "build_engines", "smoke"}):
                     action = function.__name__.replace("_", "-")
                     started_at = dt.datetime.now(dt.timezone.utc).isoformat()
                     pending_token = uuid.uuid4().hex
@@ -258,7 +272,8 @@ def _leased_onboarding(function):
     def wrapped(self, host, *args, **kwargs):
         expected_uuid = str(host.get("device_uuid") or "")
         with DeviceOperationLease(
-                self.registry.path, device_operation_keys(host), timeout=0.25):
+                self.registry.path, device_operation_keys(host),
+                timeout=REGISTERED_TARGET_LEASE_TIMEOUT_SECONDS):
             try:
                 current = self.registry.resolve(expected_uuid)
             except HostNotFound as exc:
@@ -1273,6 +1288,39 @@ fi
     def platform_build_profile(self, family: str) -> dict[str, Any] | None:
         return catalog_build_profile(self.repo, family)
 
+    def repair_build_profile(
+        self, family: str, readiness: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Resolve an existing device's reviewed or explicitly recorded build contract."""
+        defaults = self.platform_build_profile(family)
+        if defaults is not None:
+            return dict(defaults)
+        recorded = {
+            "gpu_mode": readiness.get("image_mode"),
+            "engine_target": readiness.get("engine_target"),
+            "hololink": readiness.get("have_hololink"),
+            "cuda_arch": readiness.get("cuda_arch"),
+        }
+        if recorded["gpu_mode"] not in {"igpu", "dgpu"}:
+            raise ValidationError(
+                "experimental platform readiness has no valid recorded image mode; "
+                "re-run onboarding with explicit platform options")
+        try:
+            validate_slug(str(recorded["engine_target"] or ""), label="GPU target")
+        except ValidationError as exc:
+            raise ValidationError(
+                "experimental platform readiness has no valid recorded engine target; "
+                "re-run onboarding with explicit platform options") from exc
+        if type(recorded["hololink"]) is not bool:
+            raise ValidationError(
+                "experimental platform readiness has no recorded Hololink build mode; "
+                "re-run onboarding with explicit platform options")
+        if not re.fullmatch(r"[0-9]{2,3}", str(recorded["cuda_arch"] or "")):
+            raise ValidationError(
+                "experimental platform readiness has no valid recorded CUDA architecture; "
+                "re-run onboarding with explicit platform options")
+        return recorded
+
     def platform_clock_profile(self, family: str) -> dict[str, Any] | None:
         return catalog_clock_profile(self.repo, family)
 
@@ -1713,6 +1761,267 @@ fi
             "gpu_mode": fields.get("image_gpu_mode", ""),
             "cuda_arch": fields.get("image_cuda_arch", ""),
             "hololink_tree_sha256": fields.get("image_hololink_tree_sha256", ""),
+        }
+
+    def inspect_runtime_integrity(
+        self,
+        target: str,
+        readiness: dict[str, Any],
+        *,
+        target_fingerprint_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify the currently registered runtime artifacts without changing the target."""
+        target = validate_ssh_target(target)
+        try:
+            command = runtime_integrity_command(readiness)
+        except ValidationError as exc:
+            return {
+                "schema": "determinism-lab/runtime-integrity/v1",
+                "target": target, "ok": False, "components": {},
+                "issues": [{"component": "readiness", "status": "incomplete"}],
+                "error": str(exc),
+            }
+        result = self.ssh.run(
+            target, _target_guard(target_fingerprint_sha256) + command,
+            timeout=120, check=False,
+        )
+        if result.returncode:
+            detail = (result.stderr or result.stdout or "runtime integrity check failed").strip()
+            raise RemoteError(
+                f"runtime integrity check on {target} exited {result.returncode}: "
+                + detail[-2000:]
+            )
+        parsed = parse_runtime_integrity(result.stdout)
+        parsed["target"] = target
+        return parsed
+
+    def repair_preflight(self, host: dict[str, Any]) -> dict[str, Any]:
+        """Create a read-only, dependency-aware repair plan for an onboarded device."""
+        target = validate_ssh_target(str(host.get("alias") or ""))
+        readiness = dict(host.get("readiness") or {})
+        fingerprint = str(host.get("target_fingerprint_sha256") or "") or None
+        controller = self.doctor_controller()
+        target_doctor = self.doctor_target(
+            target, target_fingerprint_sha256=fingerprint)
+        blockers = []
+        if controller.get("ok") is not True:
+            blockers.append("controller doctor failed")
+        if target_doctor.get("ok") is not True:
+            blockers.append("target doctor failed")
+        integrity = self.inspect_runtime_integrity(
+            target, readiness, target_fingerprint_sha256=fingerprint)
+        components = dict(integrity.get("components") or {})
+        current_inputs = self._build_inputs()
+        registered_content = str(
+            (readiness.get("deployment_identity") or {}).get("content_manifest_sha256") or "")
+        deployment_current = (
+            components.get("deployment") == "ready"
+            and registered_content == current_inputs["content_manifest_sha256"]
+        )
+        family = str(host.get("family") or "")
+        try:
+            defaults = self.repair_build_profile(family, readiness)
+        except ValidationError as exc:
+            defaults = None
+            blockers.append(str(exc))
+        image_inspection = self._inspect_image(
+            target, target_fingerprint_sha256=fingerprint)
+        image_errors = (
+            self._image_provenance_errors(
+                image_inspection, current_inputs,
+                str(defaults["gpu_mode"]) if defaults else None,
+                str(defaults["cuda_arch"]) if defaults else None,
+            )
+            if deployment_current else ["deployment differs from the current checkout"]
+        )
+        image_current = (
+            deployment_current and components.get("image") == "ready" and not image_errors
+        )
+        apps_current = all(components.get(key) == "ready" for key in (
+            "application_single", "application_distributed"))
+        engines_current = all(components.get(key) == "ready" for key in (
+            "engine_small", "engine_base"))
+        apps_current = apps_current and image_current
+        engines_current = engines_current and image_current
+        actions = []
+        if not deployment_current:
+            actions.append("deploy current managed source generation")
+        if not image_current or not deployment_current:
+            actions.append("build the managed container image")
+        if not apps_current or not image_current or not deployment_current:
+            actions.append("build both reference application topologies")
+        if not engines_current or not image_current or not deployment_current:
+            actions.append("verify or rebuild both DA3 engines")
+        actions.append("run loaded synthetic smoke in both topologies")
+        image_replace_required = bool(image_inspection.get("present") and not image_current)
+        return {
+            "schema": "determinism-lab/repair-plan/v1",
+            "target": target,
+            "device_uuid": host.get("device_uuid"),
+            "host_id": host.get("host_id"),
+            "controller_doctor": controller,
+            "target_doctor": target_doctor,
+            "runtime_integrity": integrity,
+            "current_content_manifest_sha256": current_inputs["content_manifest_sha256"],
+            "image_inspection": image_inspection,
+            "image_provenance_errors": image_errors,
+            "decisions": {
+                "deployment": "reuse" if deployment_current else "deploy",
+                "image": "reuse" if image_current else "rebuild",
+                "applications": "reuse" if apps_current else "rebuild",
+                "engines": "reuse" if engines_current else "rebuild",
+                "smoke": "run",
+            },
+            "actions": actions,
+            "preserves": ["benchmark results", "exported bundles", "runtime logs"],
+            "requires_network": not image_current or not engines_current,
+            "required_approvals": ["--apply"] + (
+                ["--allow-network"] if not image_current or not engines_current else []
+            ) + (["--approve-image-replace"] if image_replace_required else []),
+            "image_replace_required": image_replace_required,
+            "blockers": blockers,
+            "ok": not blockers,
+            "applied": False,
+        }
+
+    @_leased_onboarding
+    def repair(
+        self,
+        host: dict[str, Any],
+        *,
+        apply: bool,
+        allow_network: bool,
+        approve_image_replace: bool = False,
+        approve_unmarked_takeover: bool = False,
+        approve_target_root_takeover: bool = False,
+    ) -> dict[str, Any]:
+        """Restore an onboarded runtime from the first stale dependency, preserving results."""
+        plan = self.repair_preflight(host)
+        if not apply:
+            return plan
+        if plan["blockers"]:
+            raise ValidationError("repair preflight failed: " + "; ".join(plan["blockers"]))
+        if plan["requires_network"] and not allow_network:
+            raise ApprovalRequired(
+                "repair may download the managed image or engine inputs; repeat with --allow-network"
+            )
+        if plan.get("image_replace_required") and not approve_image_replace:
+            raise ApprovalRequired(
+                "repair must replace a stale managed image tag; repeat with "
+                "--approve-image-replace (a backup tag is made)"
+            )
+        target = str(plan["target"])
+        fingerprint = str(host.get("target_fingerprint_sha256") or "") or None
+        family = str(host.get("family") or "")
+        defaults = self.repair_build_profile(
+            family, dict(host.get("readiness") or {}))
+        gpu_mode = str(defaults["gpu_mode"])
+        gpu_target = str(defaults["engine_target"])
+        have_hololink = bool(defaults["hololink"])
+        cuda_arch = str(defaults["cuda_arch"])
+        decisions = dict(plan.get("decisions") or {})
+        steps: dict[str, Any] = {}
+
+        # Fail closed across the entire composite operation. If the controller or target dies
+        # after the first mutation, physical evidence is already stale instead of continuing to
+        # claim that it describes the repaired runtime.
+        pending_token = uuid.uuid4().hex
+        pending_reason = (
+            "runtime repair started; successful completion was not yet recorded"
+        )
+        pending_snapshot: dict[str, Any] = {}
+
+        def mark_repair_started(readiness_state):
+            nonlocal pending_snapshot
+            pending_snapshot = begin_lifecycle_physical_invalidation(
+                readiness_state, pending_reason, pending_token)
+            lifecycle = dict(readiness_state.get("lifecycle") or {})
+            lifecycle.update({
+                "pending_action": "repair",
+                "pending_started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "pending_validation_restore": pending_snapshot,
+            })
+            readiness_state["lifecycle"] = lifecycle
+            readiness_state["status"] = "repair_required"
+            readiness_state["stale_reason"] = pending_reason
+            return False
+
+        self.registry.mutate_readiness(str(host["device_uuid"]), mark_repair_started)
+
+        if decisions.get("deployment") == "deploy":
+            steps["deploy"] = self.deploy(
+                target, apply=True,
+                approve_target_root_takeover=approve_target_root_takeover,
+                target_fingerprint_sha256=fingerprint,
+                _composite_operation=True)
+
+        image_needed = decisions.get("image") == "rebuild"
+        if image_needed:
+            steps["image"] = self.build_image(
+                target, apply=True, allow_network=allow_network,
+                approve_replace=approve_image_replace, gpu_mode=gpu_mode,
+                cuda_arch=cuda_arch, force=True,
+                approve_unmarked_takeover=approve_unmarked_takeover,
+                target_fingerprint_sha256=fingerprint,
+                _composite_operation=True)
+        else:
+            steps["image"] = {"status": "already_verified", "applied": False,
+                              "identity": dict((host.get("readiness") or {}).get(
+                                  "image_identity") or {})}
+        image_identity = dict(steps["image"].get("identity") or {})
+        image_id = str(image_identity.get("image_id") or "")
+
+        apps_needed = decisions.get("applications") == "rebuild"
+        if apps_needed:
+            steps["applications"] = self.build_apps(
+                target, apply=True, have_hololink=have_hololink,
+                cuda_arch=cuda_arch,
+                approve_unmarked_takeover=approve_unmarked_takeover,
+                target_fingerprint_sha256=fingerprint,
+                _composite_operation=True)
+        else:
+            steps["applications"] = {
+                "status": "already_verified", "applied": False,
+                "identities": dict((host.get("readiness") or {}).get(
+                    "application_identities") or {}),
+            }
+
+        engines_needed = decisions.get("engines") == "rebuild"
+        steps["engines"] = self.build_engines(
+            target, apply=True, allow_network=allow_network,
+            gpu_target=gpu_target, force=engines_needed,
+            approve_unmarked_takeover=approve_unmarked_takeover,
+            target_fingerprint_sha256=fingerprint,
+            _composite_operation=True)
+        readiness = dict(host.get("readiness") or {})
+        engine_identities = dict(steps["engines"].get("identities") or {})
+        app_identities = dict(steps["applications"].get("identities") or {})
+        deployment_identity = dict(readiness.get("deployment_identity") or {})
+        if "deploy" in steps:
+            deployment_identity = {
+                key: steps["deploy"].get(key) for key in (
+                    "manifest_sha256", "content_manifest_sha256", "git_revision", "git_dirty")
+            }
+        base_engine = engine_identities.get("DA3-BASE") or {}
+        steps["smoke"] = self.smoke(
+            target, host_id=int(host["host_id"]), device_uuid=str(host["device_uuid"]),
+            apply=True, load=True, image_id=image_id,
+            deployment_manifest_sha256=str(
+                deployment_identity.get("content_manifest_sha256") or ""),
+            engine_path=str(base_engine.get("path") or ""),
+            engine_sha256=str(base_engine.get("engine_sha256") or ""),
+            binary_identities=app_identities,
+            clock_attestation=dict(readiness.get("clock_lock_attestation") or {}),
+            approve_unmarked_takeover=approve_unmarked_takeover,
+            target_fingerprint_sha256=fingerprint,
+            _composite_operation=True)
+        return {
+            **plan, "status": "repaired", "steps": steps, "applied": True,
+            "pending_validation_restore": pending_snapshot,
+            "build_profile": {
+                "gpu_mode": gpu_mode, "engine_target": gpu_target,
+                "hololink": have_hololink, "cuda_arch": cuda_arch,
+            },
         }
 
     @staticmethod

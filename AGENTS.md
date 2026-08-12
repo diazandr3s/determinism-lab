@@ -12,7 +12,7 @@ discovery adapters and must contain no independent procedure.
 - New controller or dashboard: `determinism-lab-start-here`.
 - New or changed measured device: `determinism-lab-onboard`.
 - Unrecognized NVIDIA platform: `determinism-lab-platform-profile`, then return to onboarding.
-- Redeployment or rebuild: `determinism-lab-setup`.
+- Repair, redeployment, or rebuild: `determinism-lab-setup`.
 - DA3 engine work: `determinism-lab-build-engines`.
 - Synthetic verification: `determinism-lab-smoke-test`.
 - Benchmark, physical-source validation, or export: `determinism-lab-benchmark`.
@@ -74,7 +74,9 @@ requests in the order above, preserving each preview and approval boundary.
 - Green Context uses the reviewed platform total/minimum/step as convenient slider geometry. A
   known platform also accepts an exact whole-SM critical allocation from 1 through total-minus-1;
   an unknown platform exposes neither control until its total is reviewed. The target runtime
-  remains authoritative. Never silently snap an accepted request to a different split:
+  remains authoritative. It partitions the standard app's CUDA stream pools—not CPU workers,
+  UCXX, or viewers—between critical capture/preparation/workload and AI preprocessing/inference.
+  Never silently snap an accepted request to a different split:
   an activation rejection must remain a failed live run or failed benchmark row, and the user
   must be directed to the exact command and device output in Logs.
 

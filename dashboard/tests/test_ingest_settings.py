@@ -73,6 +73,9 @@ pp.save_registry([
 
 import control  # noqa: E402
 
+control.inspect_runtime_integrity = lambda *_args, **_kwargs: {
+    "ok": True, "components": {}, "issues": []}
+
 bad = 0
 sent = []
 

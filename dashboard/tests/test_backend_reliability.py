@@ -287,6 +287,21 @@ class ManifestAndDeadlineTest(unittest.TestCase):
     def tearDown(self):
         profile.REGISTRY_PATH = self.old_registry
 
+    def test_pending_runtime_attestation_is_not_announced_as_live(self):
+        pending = {
+            "scheduling_requested": {"schema": "determinism-lab/scheduling/v1"},
+            "runtime_attestation_status": "pending",
+        }
+        self.assertFalse(collector.sidecar_ready_for_announce(pending))
+        for status in ("verified", "diagnostic", "mismatch"):
+            terminal = dict(pending, runtime_attestation_status=status)
+            self.assertTrue(collector.sidecar_ready_for_announce(terminal), status)
+        # Old applications and runs with no scheduling request do not have a two-phase sidecar.
+        self.assertTrue(collector.sidecar_ready_for_announce({}))
+        self.assertTrue(collector.sidecar_ready_for_announce({
+            "runtime_attestation_status": "pending",
+        }))
+
     @staticmethod
     def _clock_probe_output(*, marker_uuid=None, marker_index=1, applied=1_700_000_000,
                             backend="nvidia-smi", profile_id="rtx-pro-6000-v1",
@@ -1879,6 +1894,49 @@ class InputAndCatalogTest(unittest.TestCase):
                     {host_id: {"starting_requested_at": 0}}, threading.Lock())
             self.assertFalse(result["ok"])
             self.assertIn("observe-only", result["error"])
+            popen.assert_not_called()
+        finally:
+            profile.REGISTRY_PATH = old_registry
+
+    def test_launch_preflight_reports_missing_image_as_repair_not_runtime_log(self):
+        host_id = 252
+        old_registry = profile.REGISTRY_PATH
+        try:
+            profile.REGISTRY_PATH = pathlib.Path(tempfile.mkdtemp()) / "registry.json"
+            readiness = {
+                "status": "ready",
+                "deployment_identity": {"content_manifest_sha256": "a" * 64},
+                "image_identity": {"image_id": "sha256:" + "b" * 64},
+                "application_identities": {
+                    "single_process": "c" * 64, "distributed": "d" * 64},
+                "engine_identities": {
+                    model: {
+                        "path": f"/work/models/da3_{model}_gb10.engine",
+                        "engine_sha256": "e" * 64,
+                    }
+                    for model in profile.AI_MODELS
+                },
+            }
+            profile.save_registry([profile.HostEntry(
+                host_id, "Missing Image", "missing-image", "dgx-spark", "sim",
+                setup_complete=True, readiness=readiness,
+                target_fingerprint_sha256="9" * 64,
+            )])
+            state = {host_id: {}}
+            with mock.patch.object(control, "inspect_runtime_integrity", return_value={
+                    "ok": False,
+                    "components": {"image": "missing"},
+                    "issues": [{"component": "image", "status": "missing"}],
+                    }), mock.patch.object(control.subprocess, "Popen") as popen:
+                result = control.launch(
+                    host_id, "start", {},
+                    {host_id: ("missing-image", "~/determinism-lab/results")},
+                    state, threading.Lock())
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["repair_required"])
+            self.assertIn("application was not launched", result["error"])
+            self.assertNotIn("log", result["error"].lower())
+            self.assertIn("Repair and requalify", result["repair_prompt"])
             popen.assert_not_called()
         finally:
             profile.REGISTRY_PATH = old_registry

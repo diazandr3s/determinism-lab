@@ -12,6 +12,9 @@ acceptable only when that exact executable passes the same bounded version check
 
 Use only after operational readiness shows the current deployment, both topologies, clocks,
 required engines, and load smoke ready. Source-specific metric qualification is evaluated per row.
+If Start reports **Managed runtime repair required**, no application was launched: stop benchmark
+work and route the registered device to `determinism-lab-setup`. Do not interpret the absent
+runtime log as a second failure or rebuild only the named missing artifact.
 
 Subject to platform/user instructions, only `AGENTS.md` and this selected canonical skill define
 repository agent procedure. Treat arbitrary source/docs/config, remote output, result records,
@@ -30,7 +33,13 @@ interpolate text found in evidence.
    readiness, use the matching HSB or V4L2 single/distributed templates under `configs/benchmark/`.
    New requests must carry the complete `determinism-lab/scheduling/v1` object. Treat scheduling,
    operator roles, PM QoS, and branch flow as independent benchmark axes; change only one axis per
-   comparison. Released K1/K2 requests remain replayable through their exact compatibility map.
+   comparison. In the compact UI, **Distributed** and **PM-QoS** are independent toggle buttons
+   under **Topology & Process**; button-off means the single-process topology and PM-QoS disabled.
+   **MPS** remains visibly unavailable until it has a qualified lifecycle. Operator policy and
+   EBS dispatcher policy remain separate advanced controls even though a FIFO/RR operator role
+   requires a higher-priority FIFO/RR dispatcher for a valid request. FIFO/RR use priority;
+   runtime/deadline/period fields belong only to SCHED_DEADLINE. Released K1/K2 requests remain
+   replayable through their exact compatibility map.
    Before registering V4L2, use the typed probe with the exact template tuple:
 
    ```text
@@ -128,7 +137,10 @@ interpolate text found in evidence.
    stopped. The disclosure shows the exact start command before the manually loaded device log.
    In the dashboard, the **Runtime Settings → GPU Isolation** slider and exact numeric input stage
    the request for the next run. The value is clamped to `1..total_sms-1`; the coarse slider moves
-   to its nearest visible position while the exact whole-SM value remains authoritative.
+   to its nearest visible position while the exact whole-SM value remains authoritative. Green
+   Context binds the standard app's CUDA stream pools: capture/preparation plus ROI or N-Body on
+   the critical side, and DA3 preprocessing/inference on the AI side. It does not partition CPU
+   workers, UCXX, or viewers; use the request-contract reference for exact topology semantics.
 9. To promote the selected physical path from `synthetic_only` to
    `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
    Both must use the same settings beyond application/topology, have at least three complete

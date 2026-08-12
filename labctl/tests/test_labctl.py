@@ -14,6 +14,8 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 import warnings
@@ -28,7 +30,12 @@ from labctl.cli import _record_lifecycle_readiness, build_parser, main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
 from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
-from labctl.registry import HostRegistry, RegistryFileLock
+from labctl.registry import (
+    DeviceOperationLease,
+    HostRegistry,
+    RegistryFileLock,
+    device_operation_keys,
+)
 from labctl.ssh import CompletedRemote, OpenSSH, SSHOptions
 from labctl.source_validation import synthetic_smoke_ready
 from labctl.util import validate_ssh_target
@@ -1128,6 +1135,97 @@ class WorkflowTests(unittest.TestCase):
             fake,
             HostRegistry(pathlib.Path(registry_dir.name) / "registry.json"),
         )
+
+    def test_registered_operation_waits_through_one_dashboard_poll(self):
+        workflow = self.workflow(FakeSSH())
+        host = workflow.registry.add(alias="device", name="Device")
+        acquired = threading.Event()
+
+        class WaitingWorkflow(LabWorkflow):
+            @_leased_target_operation
+            def bounded_read(self, target):
+                return target
+
+        waiting = WaitingWorkflow(workflow.repo, workflow.ssh, workflow.registry)
+
+        def hold_like_dashboard_poll():
+            with DeviceOperationLease(
+                    workflow.registry.path, device_operation_keys(host), timeout=0.25):
+                acquired.set()
+                time.sleep(0.4)
+
+        holder = threading.Thread(target=hold_like_dashboard_poll)
+        holder.start()
+        self.assertTrue(acquired.wait(1.0))
+        started = time.monotonic()
+        self.assertEqual(waiting.bounded_read("device"), "device")
+        elapsed = time.monotonic() - started
+        holder.join(1.0)
+        self.assertFalse(holder.is_alive())
+        self.assertGreaterEqual(elapsed, 0.25)
+
+    def test_repair_preflight_reuses_current_runtime_and_preserves_results(self):
+        workflow = self.repository_workflow(FakeSSH())
+        host = workflow.registry.add(
+            alias="device", name="Device", family="dgx-spark", source="synthetic")
+        inputs = workflow._build_inputs()
+        readiness = {
+            "deployment_identity": {
+                "content_manifest_sha256": inputs["content_manifest_sha256"]},
+            "image_identity": {"image_id": "sha256:" + "a" * 64},
+            "application_identities": {
+                "single_process": "b" * 64, "distributed": "c" * 64},
+            "engine_identities": {
+                model: {
+                    "path": f"/work/models/da3_{model}_gb10.engine",
+                    "engine_sha256": "d" * 64,
+                }
+                for model in ("DA3-SMALL", "DA3-BASE")
+            },
+        }
+        host = workflow.registry.update(
+            str(host["device_uuid"]), readiness=readiness,
+            target_fingerprint_sha256="f" * 64)
+        integrity = {
+            "ok": True,
+            "components": {
+                component: "ready" for component in (
+                    "deployment", "image", "application_single",
+                    "application_distributed", "engine_small", "engine_base")
+            },
+            "issues": [],
+        }
+        with mock.patch.object(workflow, "doctor_controller", return_value={"ok": True}), \
+                mock.patch.object(workflow, "doctor_target", return_value={"ok": True}), \
+                mock.patch.object(workflow, "inspect_runtime_integrity", return_value=integrity), \
+                mock.patch.object(workflow, "_inspect_image", return_value={
+                    "present": True, "image_id": readiness["image_identity"]["image_id"],
+                    "schema": "v1", "source_revision": inputs["source_revision"],
+                    "gpu_mode": "igpu", "cuda_arch": "121",
+                    "hololink_tree_sha256": inputs["hololink_tree_sha256"],
+                }):
+            plan = workflow.repair_preflight(host)
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["decisions"], {
+            "deployment": "reuse", "image": "reuse", "applications": "reuse",
+            "engines": "reuse", "smoke": "run",
+        })
+        self.assertEqual(plan["preserves"], [
+            "benchmark results", "exported bundles", "runtime logs"])
+        self.assertFalse(plan["requires_network"])
+
+    def test_unknown_platform_repair_uses_recorded_explicit_build_contract(self):
+        workflow = self.repository_workflow(FakeSSH())
+        profile = workflow.repair_build_profile("unknown", {
+            "image_mode": "dgpu", "engine_target": "customer-gpu",
+            "have_hololink": False, "cuda_arch": "120",
+        })
+        self.assertEqual(profile["engine_target"], "customer-gpu")
+        with self.assertRaisesRegex(ValidationError, "recorded engine target"):
+            workflow.repair_build_profile("unknown", {
+                "image_mode": "dgpu", "engine_target": "bad target",
+                "have_hololink": False, "cuda_arch": "120",
+            })
 
     def test_controller_doctor_owns_the_git_lfs_prerequisite(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -3174,6 +3272,27 @@ class DashboardClientTests(unittest.TestCase):
                 BrokenClient("http://127.0.0.1:8000").export_bundle(destination)
             self.assertEqual(destination.read_bytes(), b"keep")
 
+    def test_primary_bundle_export_uses_export_specific_timeout(self):
+        class RecordingClient(DashboardClient):
+            def __init__(self, body):
+                super().__init__("http://127.0.0.1:8000", token="secret", timeout=15)
+                self.body = body
+                self.calls = []
+
+            def request(self, method, path, payload=None, **kwargs):
+                self.calls.append((method, path, payload, kwargs))
+                return self.body, "application/zip"
+
+        root = "determinism-lab-result-bundle-20260812T120000Z"
+        client = RecordingClient(self.valid_bundle(
+            "determinism-lab/result-bundle/v2", root
+        ))
+        with tempfile.TemporaryDirectory() as raw:
+            destination = pathlib.Path(raw) / "bundle.zip"
+            self.assertEqual(client.export_bundle(destination), destination)
+        self.assertEqual(client.calls[0][3]["timeout"], 120)
+        self.assertEqual(client.calls[0][3]["max_bytes"], 300 * 1024 * 1024)
+
 
 class CliTests(unittest.TestCase):
     @staticmethod
@@ -3205,6 +3324,61 @@ class CliTests(unittest.TestCase):
 
         registry.mutate_readiness(str(host["device_uuid"]), seed)
         return image_identity
+
+    def test_repair_cli_commits_current_identities_and_stales_physical_validation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            registry_path = pathlib.Path(raw) / "registry.json"
+            registry = HostRegistry(registry_path)
+            host = registry.add(
+                alias="device", name="Device", family="dgx-spark", source="v4l2")
+            self._seed_physical_lifecycle_readiness(registry, host)
+            image = {
+                "image_id": "sha256:" + "a" * 64,
+                "gpu_mode": "igpu", "cuda_arch": "121",
+            }
+            applications = {"single_process": "b" * 64, "distributed": "c" * 64}
+            engines = {
+                model: {
+                    "path": f"/work/models/da3_{model}_gb10.engine",
+                    "engine_sha256": "d" * 64,
+                }
+                for model in ("DA3-SMALL", "DA3-BASE")
+            }
+            result = {
+                "applied": True, "status": "repaired",
+                "decisions": {
+                    "deployment": "reuse", "image": "rebuild",
+                    "applications": "rebuild", "engines": "rebuild", "smoke": "run",
+                },
+                "build_profile": {
+                    "gpu_mode": "igpu", "engine_target": "gb10",
+                    "hololink": False, "cuda_arch": "121",
+                },
+                "pending_validation_restore": {},
+                "steps": {
+                    "image": {"identity": image},
+                    "applications": {"identities": applications},
+                    "engines": {"identities": engines},
+                    "smoke": {"topologies": [
+                        {"topology": "single_process", "evidence": {"git_dirty": False}},
+                        {"topology": "distributed", "evidence": {"git_dirty": False}},
+                    ]},
+                },
+            }
+            common = ["--json", "--repo", str(REPO), "--registry", str(registry_path)]
+            with mock.patch.object(LabWorkflow, "repair", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(common + [
+                    "repair", "device", "--allow-network", "--apply"]), 0)
+            readiness = registry.resolve(str(host["device_uuid"]))["readiness"]
+            self.assertEqual(readiness["image_identity"], image)
+            self.assertEqual(readiness["engine_paths"]["DA3-BASE"],
+                             engines["DA3-BASE"]["path"])
+            self.assertEqual(
+                readiness["source_evidence"]["hsb"]["validation"]["status"], "stale")
+            self.assertEqual(readiness["qualification_scope"], "synthetic_only")
+            self.assertEqual(readiness["lifecycle"]["last_action"], "repair")
+            self.assertNotIn("pending_action", readiness["lifecycle"])
 
     def test_applied_lifecycle_preinvalidates_before_target_work_and_survives_crash(self):
         with tempfile.TemporaryDirectory() as raw:

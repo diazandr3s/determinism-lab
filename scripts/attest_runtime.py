@@ -259,16 +259,20 @@ def main() -> int:
     parser.add_argument("--container", action="append", required=True)
     parser.add_argument("--results", required=True, type=Path)
     parser.add_argument("--host-id", required=True, type=int)
+    parser.add_argument("--sidecar-timeout", type=float, default=5.0)
     args = parser.parse_args()
+    if not 1.0 <= args.sidecar_timeout <= 180.0:
+        parser.error("--sidecar-timeout must be between 1 and 180 seconds")
     pids = [container_pid(name) for name in args.container]
     last_error = None
-    for _ in range(50):
+    deadline = time.monotonic() + args.sidecar_timeout
+    while time.monotonic() < deadline:
         try:
             path, sidecar = newest_pending(args.results, args.host_id)
             break
         except RuntimeError as exc:
             last_error = exc
-            time.sleep(0.1)
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     else:
         raise last_error or RuntimeError("runtime sidecar did not appear")
     # Thread creation follows container startup by a short interval. Retry the read-only

@@ -127,6 +127,14 @@ its queue rows. They are not launcher controls and, when present, validation req
 with `knobs`, `show_camera`, and `show_depth`. In a hand-written request, omit the aliases and use
 only the canonical fields.
 
+Green Context partitions the CUDA stream pools, not CPU operator groups. In the standard
+single-process application, the critical partition covers the source's CUDA capture/preparation
+chain plus Frame Prep and the selected ROI or N-Body workload; the AI partition covers the DA3
+preprocessing and inference chain. In distributed mode, the critical process creates and uses the
+critical partition, while the AI process independently creates the same reviewed split and uses
+the AI partition. CPU-only work, UCXX transport, and Holoviz viewers are not assigned to these
+Green Context stream pools.
+
 ## Runtime scheduling and branch flow
 
 `scheduling.schema` is `determinism-lab/scheduling/v1`. The object is complete and fail-closed:
@@ -139,14 +147,21 @@ relationships, and invalid Deadline tuples are rejected rather than clamped.
   with Greedy because its execution model does not expose those worker-role controls.
 - `dispatcher.policy` is `other`, `fifo`, or `rr`; FIFO/RR require priority 2–99. Optional `cpu`
   binds the dispatcher thread. Product policy requires a verified PREEMPT_RT kernel for every
-  FIFO/RR/Deadline request.
+  FIFO/RR/Deadline request. The dispatcher and operator workers are separate controls, but when
+  an operator role uses FIFO or RR, the EventBased dispatcher must also use FIFO or RR and must
+  have a strictly higher priority so ready work cannot be stranded behind the worker it manages.
 - Each application-declared role (currently `critical` and `ai` for the standard apps) selects a
   `shared` or `dedicated` pool, policy `other`, `fifo`, `rr`, or `deadline`, and `cpu_set`.
   The critical role contains source/receiver, frame-preparation, selected critical-workload, and
   recorder operators; the AI role contains the non-graphics preprocessing, inference, and timing
   operators. A dedicated pool with an empty `cpu_set` has separate workers but no CPU affinity.
   CPU affinity and non-normal policies require a dedicated pool.
-  FIFO/RR role priorities are 1–98 and must be lower than the dispatcher priority. Deadline needs
+  In the dashboard, turning on explicit CPU pinning starts with editable CPU 5 for the EBS
+  dispatcher, CPU 7 for the critical role, and CPU 9 for the AI role. Turning pinning off emits
+  `null`/an empty set; the launcher never treats an omitted CPU as permission to choose one.
+  FIFO and RR use only a priority (1–98) plus the optional dedicated-pool CPU set; RR does not use
+  a runtime/deadline/period tuple. Both priorities must be lower than the dispatcher priority.
+  Deadline has no priority and instead needs
   a dedicated nonempty CPU set and integer microseconds satisfying
   `runtime_us <= deadline_us <= period_us`. CPU numbers are validated against the target at run
   time; different dedicated roles cannot own the same CPU.

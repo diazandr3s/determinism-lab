@@ -384,6 +384,29 @@ assert len(b7.results) == 1 and b7.results[0].get("outcome") == "aborted", b7.re
 assert b7.results[0].get("aborted") == "stopped by user", b7.results[0]
 print("ok  a user stop stops the device and classifies the interrupted capture as Aborted")
 
+# A controller-side preflight rejection never launches a remote command. It must therefore not
+# inherit the previous successful run's token/command when the failure row is persisted.
+stale_token = log_tokens[1]
+stale_command = launch_commands[1]
+def reject_without_launch(host_id, action, config):
+    if action == "restart":
+        return {"ok": False, "error": "PREEMPT_RT unavailable"}
+    return launch(host_id, action, config)
+
+b7a = B.Bench(reject_without_launch, host_state,
+              str(pathlib.Path(tmp) / "preflight-log-identity"))
+b7a.register(1, {"kernel": "roi"}, "preflight rejection", repeats=1, samples=100)
+ok, err = b7a.start([1])
+assert ok, err
+deadline = time.time() + 10
+while b7a.run["active"] and time.time() < deadline:
+    time.sleep(0.05)
+assert not b7a.run["active"], b7a.run
+failed_log = b7a.results[-1]["runtime_log"]
+assert failed_log.get("token") is None and not failed_log.get("launch_command"), failed_log
+assert log_tokens[1] == stale_token and launch_commands[1] == stale_command
+print("ok  preflight rejection cannot inherit a preceding run's log identity")
+
 # --- quiet capture: the stream is DOWN while the numbers are being taken ----------------------
 #
 # The point of option 3. The continuous tail costs the device ~0.10 ms on compute p50 and ~0.15 ms

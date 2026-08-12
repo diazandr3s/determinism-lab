@@ -143,10 +143,8 @@ function sourceRow(hostId) {
       cameraIcon(hostId, h.camera) +
       `<span class="qmeta">${esc(v.device || "/dev/video0")} · ${esc(vf)} · ` +
         `${vw}×${vh} · ${vfps} fps</span>` +
-      `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" data-tip="` +
-        `Manual override: capture device and mode.&#10;` +
-        `Detected automatically — change these only when detection cannot see the camera, or ` +
-        `when you want a mode it did not choose.">⚙</button></div>`;
+      `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" ` +
+        `data-tip="Configure more input options.">⚙</button></div>`;
   }
   // Synthetic frames: nothing is plugged in, so there is nothing to detect -- the machine cannot
   // tell you what it is generating. What it gets instead is a readout of what it WILL generate,
@@ -161,15 +159,12 @@ function sourceRow(hostId) {
     const mb = bytes ? (bytes / (1024 * 1024)).toFixed(1) : "?";
     return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
       `<span class="srcstate ok tip" data-tip="` +
-        `Frames are manufactured on this machine -- no sensor, no camera, no cable.&#10;` +
-        `${sim.width}×${sim.height} RGBA (${mb} MB) at ${sim.fps} fps over ${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}.&#10;` +
-        `The source schedule and receiver observation share one projected host anchor, so ` +
-        `Source to Memory is a same-anchor elapsed observation with no cross-clock drift.&#10;` +
-        `NOT sensor latency: there is no lens, no exposure and no readout.">◆</span>` +
+        `Frames are simulated on this device without a sensor. Source and receiver use one ` +
+        `clock domain, so there is no cross-clock drift.">◆</span>` +
       `<span class="qmeta">${sim.width}×${sim.height} · ${mb} MB · ${sim.fps} fps · ` +
         `${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}</span>` +
-      `<button class="gearbtn tip" onclick="openSimCfg(${hostId})" data-tip="` +
-        `Payload size and transport — the two dials that decide what ingest costs here.">⚙` +
+      `<button class="gearbtn tip" onclick="openSimCfg(${hostId})" ` +
+        `data-tip="Configure more input options.">⚙` +
       `</button></div>`;
   }
   if (src !== "roce") {
@@ -197,10 +192,8 @@ function sourceRow(hostId) {
     bridgeIcon(hostId, h.bridge) +
     `<span class="qmeta">${esc(b.ip || p.hsb_ip || "address unknown")} · camera ` +
       `${esc(b.sensor_number ?? p.expander ?? "?")} · ${esc(tport)}</span>` +
-    `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" data-tip="` +
-      `Manual override: the bridge address and the camera.&#10;` +
-      `Both are detected automatically — this is for a bridge that cannot be reached, or a ` +
-      `value you know to be right when detection disagrees.">⚙</button>` +
+    `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" ` +
+      `data-tip="Configure more input options.">⚙</button>` +
     ((h.bridge && h.bridge.moved)
       ? `<span class="rflag bad" title="The bridge now answers at ${esc(h.bridge.ip)}, not ` +
         `${esc(h.bridge.previous_ip || "(unset)")} — the cable moved. The camera was updated to ` +
@@ -232,29 +225,15 @@ function bridgeIcon(hostId, b) {
       `bridge is powered down, or this machine is not cabled to one at all.\n` +
       `This host cannot capture from a sensor bridge until that is fixed.`);
   }
-  const who = `${b.board || "bridge"} at ${b.ip || "?"}\n` +
-    `MAC ${b.mac || "?"}\nserial ${b.serial || "?"}\n` +
-    `camera ${b.sensor_number ?? "?"}\n`;
   if (b.serving === true) {
-    return wrap("ok", "✓", who +
-      `PTP: this bridge is taking its clock from THIS host (${b.rate}/s delay requests).\n` +
-      `This is supporting clock evidence only: HSB Source to Memory remains an ` +
-      `EXPERIMENTAL cross-clock observation because t1 receiver semantics are unresolved.`);
+    return wrap("ok", "✓",
+      `PTP: FPGA clock synced to host before each cold start, but slight residual drift ` +
+      `(typically tens to hundreds of ppm) can still exist.`);
   }
   if (b.serving === false) {
-    return wrap("warn", "!", who +
-      `PTP: the bridge is NOT taking its clock from this host — zero delay requests.\n` +
-      `It has one PTP client bound to one port. Whichever host is cabled there owns the board's ` +
-      `clock; everyone else measures their own arrival times against it. If no host is on that ` +
-      `port, the bridge has no time at all and t0 is a counter since reset.&#10;` +
-      `Critical Path and its two hand-off diagnostics remain same-host-clock observations; ` +
-      `Sensor Readout remains same-FPGA-clock. AI accepted-work timing is topology-local. ` +
-      `Source to Memory remains experimental in either PTP state. ` +
-      `Fix the cabling to improve clock evidence, not to promote it to qualified latency.`);
+    return wrap("warn", "!", `PTP: FPGA clock is not synchronized to this host.`);
   }
-  return wrap("ok", "✓", who +
-    `PTP: could not tell — pmc did not answer (ptp4l ${b.ptp4l || "?"}, or no passwordless ` +
-    `sudo). That says nothing about the bridge.`);
+  return wrap("ok", "✓", `PTP state unavailable because the host query did not answer.`);
 }
 
 /*
@@ -362,8 +341,8 @@ function cameraIcon(hostId, c) {
       `host has none. It cannot run the USB front-end until that is fixed.`);
   }
   const nodes = (c.nodes || []).map(n => n.device).join(", ") || "?";
-  const who = `${esc(c.card || "camera")} on ${esc(c.device)}&#10;` +
-    `nodes present: ${esc(nodes)} — only one of them captures, which is why this is detected&#10;`;
+  const who = `${esc(c.card || "camera")} device on ${esc(c.device)}; ` +
+    `nodes present: ${esc(nodes)}.`;
   if (c.supported === false) {
     const best = (c.modes || [])[0];
     return wrap("warn", "!", who +
@@ -374,11 +353,9 @@ function cameraIcon(hostId, c) {
       `stage in a pipeline that exists to measure the GPU. Set a supported mode under ⚙.`);
   }
   if (c.supported === true) {
-    return wrap("ok", "✓", who + `Configured mode ${esc(want)} is supported.`);
+    return wrap("ok", "✓", who);
   }
-  return wrap("ok", "✓", who +
-    `Could not check the mode: v4l2-ctl is not installed on this host, so the format list could ` +
-    `not be read. The device itself was found.`);
+  return wrap("ok", "✓", who + ` Mode support was not checked.`);
 }
 
 function openCamCfg(hostId) {
@@ -487,8 +464,11 @@ async function camDetect(hostId) {
 // where the transport rather than the payload is what you are looking at.
 const SIM_RES = [[640, 480], [1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 
-function openSimCfg(hostId) {
-  srcCfgBegin(hostId, "sim");
+function openSimCfg(hostId, preserveUndo = false) {
+  // A transport change redraws this panel immediately so the conditional Chunk row appears or
+  // disappears. Preserve the snapshot taken when the user originally opened the form; replacing
+  // it after every redraw would make Close revert only to the most recent selection.
+  if (!preserveUndo) srcCfgBegin(hostId, "sim");
   const p = profileOf(hostId) || {};
   const d = (ui[hostId] || {}).desired || {};
   const sim = p.sim || {};
@@ -503,7 +483,7 @@ function openSimCfg(hostId) {
         `udp / tcp — loopback, so the kernel network stack is inside the measured span&#10;` +
         `These four are directly comparable with each other on one machine. They are NOT ` +
         `comparable with a sensor bridge: there is no lens, exposure or readout here.">Transport` +
-      `</i><select class="sel" onchange="setIngest(${hostId},'sim_transport',this.value)">` +
+      `</i><select class="sel" onchange="setSimTransport(${hostId},this.value)">` +
         ["memory", "pcie", "udp", "tcp"].map(v =>
           `<option value="${v}"${v === d.sim_transport ? " selected" : ""}>${v} — ` +
           `${esc(SIM_HOW[v])}</option>`).join("") +
@@ -556,8 +536,10 @@ function openSimCfg(hostId) {
             `reproduces a similar NUMBER of sends per frame and nothing about fragmentation. A ` +
             `middle point, not a realistic one.">Chunk</i>` +
           `<select class="sel" onchange="setIngest(${hostId},'sim_chunk',+this.value)">` +
-          [[0, "whole frame — one send"], [1472, "1472 B — one Ethernet MTU"],
-           [8192, "8 KB — middle point"], [16384, "16 KB"], [65507, "64 KB — max datagram"]]
+          [[0, d.sim_transport === "udp" ? "whole frame request — UDP splits"
+                                          : "whole frame — one write"],
+           [1472, "1472 B — one Ethernet MTU"],
+           [8192, "8 KB — middle point"], [16384, "16 KB"], [65467, "64 KB — max datagram"]]
             .map(([v, t]) =>
               `<option value="${v}"${v === (d.sim_chunk ?? 8192) ? " selected" : ""}>${t}` +
               `</option>`).join("") +
@@ -571,6 +553,12 @@ function openSimCfg(hostId) {
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
+}
+
+function setSimTransport(hostId, value) {
+  setIngest(hostId, "sim_transport", value);
+  openSimCfg(hostId, true);
+  srcDirty();
 }
 
 // Sim has no cabling to store, so Save means "these are this host's defaults". The staged settings

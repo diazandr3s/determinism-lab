@@ -89,6 +89,10 @@ topologies. Preview first, then obtain the normal target-mutation approval befor
 A candidate passes only when both topologies complete the exact frame count and their verified
 sidecars report K3 effective plus the exact `<critical>/<total-critical>` allocation. Record every
 failed candidate as well as every pass when selecting conservative slider geometry and a default.
+The split applies to the standard app's CUDA stream pools: capture/preparation and ROI or N-Body
+use the critical partition, while DA3 preprocessing/inference uses the AI partition. It does not
+partition CPU workers, UCXX, or viewers. Distributed qualification must prove both processes
+created the same split and selected their respective partition.
 Do not assume symmetry: a passing `16/32` does not prove `32/16`. The slider is a convenient
 exploration grid, not a list of certified points. Once the reviewed total is present, the adjacent
 numeric field may request any exact whole-SM critical allocation from 1 through total-minus-1,

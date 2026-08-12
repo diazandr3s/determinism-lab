@@ -56,7 +56,6 @@ from labctl import catalog as descriptor_catalog  # noqa: E402
 from labctl import metrics_wire  # noqa: E402
 from labctl.errors import ValidationError  # noqa: E402
 from labctl.registry import DeviceOperationLease  # noqa: E402
-from labctl.v4l2 import recorded_capture_device  # noqa: E402
 from labctl import host_span as host_span_wire  # noqa: E402
 import host_span_ingest  # noqa: E402
 
@@ -72,6 +71,10 @@ QUIET_CAPTURE = os.environ.get("DETERMINISM_LAB_QUIET_CAPTURE", "1") != "0"
 MAX_REMOTE_SIDECAR_BYTES = 256 * 1024
 MAX_REMOTE_ERROR_BYTES = 16 * 1024
 CUSTOM_ARTIFACT_READ_RETRIES = 3
+# Avoid making one missed bridge announcement durable until the dashboard restarts. This is much
+# slower than the five-second host poll, so recovery does not turn discovery into constant load.
+HSB_DISCOVERY_RETRY_BASE_S = 30.0
+HSB_DISCOVERY_RETRY_MAX_S = 300.0
 # The flat sidecar field predates the structured scheduling/v1 object. Keep its two released EBS
 # modes readable while accepting the native identities emitted by current binaries. This is a
 # closed set: an unknown value still means the controller cannot safely interpret the run.
@@ -768,6 +771,26 @@ def latest_run(alias, rdir, host_id, target_fingerprint_sha256=""):
     return out, cfg
 
 
+def sidecar_ready_for_announce(cfg):
+    """Return false while target-side runtime attestation is still being finalized.
+
+    The application publishes its immutable run identity before the launcher inspects live
+    scheduler threads.  The attestation helper then atomically replaces that same JSON path with
+    ``verified``, ``diagnostic`` or ``mismatch`` evidence.  Announcing the temporary ``pending``
+    document is a race: the run poller keys generations by metrics filename, so it would otherwise
+    remember the path and never announce the finalized bytes written under that same name.
+
+    Delaying the announcement also makes the dashboard's definition of "live" honest: a requested
+    scheduling configuration is not ready for display or measurement until its target-side
+    observation has reached a terminal state.
+    """
+    return not (
+        isinstance(cfg, dict)
+        and isinstance(cfg.get("scheduling_requested"), dict)
+        and cfg.get("runtime_attestation_status") == "pending"
+    )
+
+
 def read_host_span_artifact(
     alias, path, *, max_records=host_span_ingest.MAX_DASHBOARD_RECORDS,
     target_fingerprint_sha256="",
@@ -1365,6 +1388,9 @@ def detect_bridge(host_id, alias, persist=True):
         marker = state[host_id].get("_device_uuid")
         if marker not in (None, expected_device_uuid):
             return
+        previous_failures = int(
+            ((state[host_id].get("bridge") or {}).get("failures") or 0)
+        )
         state[host_id]["_device_uuid"] = expected_device_uuid
         state[host_id]["bridge"] = {"status": "detecting"}
     rc, f = 1, {}
@@ -1379,7 +1405,8 @@ def detect_bridge(host_id, alias, persist=True):
             image_id = str((((current.readiness or {}).get("image_identity") or {})
                             .get("image_id") or ""))
             rc, f = control.ssh_probe_bridge(
-                current.alias, stored, image_id, current.target_fingerprint_sha256)
+                current.alias, stored, image_id, current.target_fingerprint_sha256,
+                (current.readiness or {}).get("image_identity"))
             found = f.get("bridge_ip") or ""
             moved = bool(found) and bool(stored) and found != stored
 
@@ -1435,6 +1462,7 @@ def detect_bridge(host_id, alias, persist=True):
             "serving": f.get("serving"), "rate": f.get("delay_req_rate"),
             "iface": f.get("iface"), "ptp4l": f.get("ptp4l"),
             "moved": moved, "previous_ip": stored,
+            "failures": 0 if found else previous_failures + 1,
             "at": time.time(),
         }
 
@@ -1463,10 +1491,9 @@ def detect_camera(host_id, alias, persist=True):
             current = PROFILES.get(host_id)
             if current is None or current.device_uuid != expected_device_uuid:
                 return
-            # A class default or hand-edited node is not enough to choose between cameras. Only a
-            # complete typed labctl probe may turn the configured node into a disambiguator.
-            trusted_device = recorded_capture_device(
-                current.video_device, current.readiness)
+            # Prefer the saved node for dashboard presentation. The launch path separately
+            # requires complete typed probe evidence and a privacy-safe endpoint fingerprint.
+            trusted_device = current.video_device
             rc, f = control.ssh_probe_camera(
                 current.alias, trusted_device, current.video_width,
                 current.video_height, current.video_format, current.video_fps,
@@ -1541,7 +1568,17 @@ def maybe_detect_source(host_id, alias, reachable):
                 state[host_id][key] = None   # re-arm; it will be re-detected on return
             _release_remote_activity(host_id)
             return
-        if st is not None or (host_id, key) in _bridge_inflight:
+        failures = max(1, int((st or {}).get("failures") or 1)) \
+            if isinstance(st, dict) else 1
+        hsb_retry_delay = min(
+            HSB_DISCOVERY_RETRY_MAX_S,
+            HSB_DISCOVERY_RETRY_BASE_S * (2 ** min(failures - 1, 4)),
+        )
+        retry_failed_hsb = (
+            key == "bridge" and isinstance(st, dict) and st.get("status") == "failed"
+            and time.time() - float(st.get("at") or 0) >= hsb_retry_delay
+        )
+        if (st is not None and not retry_failed_hsb) or (host_id, key) in _bridge_inflight:
             _release_remote_activity(host_id)
             return
         _bridge_inflight.add((host_id, key))
@@ -1930,7 +1967,7 @@ def run_poller(host_id, alias, rdir, switch, device_uuid=None):
             newest, cfg = None, {}
         finally:
             _release_remote_activity(host_id)
-        if newest and newest != cur:
+        if newest and newest != cur and sidecar_ready_for_announce(cfg):
             cur = newest
             switch.announce(newest, cfg)  # picked up by the reader
         # HOST_PROBE IS THE EXPENSIVE HALF of this loop -- an ssh carrying nvidia-smi and a
@@ -2981,7 +3018,10 @@ def launch(host_id, action, body):
     The wrapper stays because bench.py and /control both call `launch(host_id, action, body)`
     and neither should have to know about the singletons.
     """
-    return control.launch(host_id, action, body, HOSTS, state, _lock)
+    result = control.launch(host_id, action, body, HOSTS, state, _lock)
+    if isinstance(result, dict) and result.get("repair_required") is True:
+        platform_profile.mark_runtime_repair_required(host_id, result)
+    return result
 
 
 def install_tail_reaping():

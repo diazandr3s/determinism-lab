@@ -61,6 +61,9 @@ function expLabel(hid, label, seq) {
  * unregistering something cannot leave a ghost in the count or send a stale id to the driver.
  */
 const selectedExps = new Set();
+// Row-local disclosure state for the registered Configuration column. Browser-only, like
+// selection: expanding a description changes presentation, never the experiment itself.
+const expandedConfigs = new Set();
 
 /*
  * HOVER ONE ROW, LIGHT UP ITS COUNTERPARTS IN THE OTHER TABLE.
@@ -111,6 +114,12 @@ function toggleSelectAll() {
   const every = all.length && all.every(k => selectedExps.has(k));
   selectedExps.clear();
   if (!every) all.forEach(k => selectedExps.add(k));
+  repaintExperiments();
+}
+
+function toggleRegisteredConfig(hid, expId) {
+  const key = selKey(hid, expId);
+  if (!expandedConfigs.delete(key)) expandedConfigs.add(key);
   repaintExperiments();
 }
 
@@ -212,6 +221,8 @@ function registeredTable(hosts, run) {
   // BenchStore._next_id) and strictly increasing, while the stamp has one-second resolution and
   // is absent on points registered before that column existed. The id is exact and always there.
   rows.sort((a, b) => a.e.id - b.e.id);
+  const visible = new Set(rows.map(r => selKey(r.hid, r.e.id)));
+  for (const key of expandedConfigs) if (!visible.has(key)) expandedConfigs.delete(key);
   const active = !!(run && run.active);
   const physicalPair = selectedPhysicalPair(hosts);
   const head =
@@ -292,6 +303,11 @@ function registeredTable(hosts, run) {
           + `repeats incomparable. Register another point instead.`
         : "";
       const sel = selectedExps.has(selKey(hid, e.id));
+      const configExpanded = expandedConfigs.has(selKey(hid, e.id));
+      const configText = describeCfg(e.config || {}) + ` · Graphical Desktop ${
+        e.graphics_expected === true ? "ON" :
+        e.graphics_expected === false ? "OFF" : "unattested"
+      }`;
       // data-exp links this row to its result rows for the hover highlight -- see linkHover().
       return `<tr class="explink${locked ? " reglocked" : ""}" ` +
       `data-exp="${selKey(hid, e.id)}">` +
@@ -312,12 +328,12 @@ function registeredTable(hosts, run) {
       // No tooltip. It used to carry the raw JSON, which is the same information in a form nobody
       // reads -- the cell already says it in words, and a hover that repeats the visible text as
       // machine syntax is noise. The full config is one export away.
-      `<td class="lbl qmeta cfgcol">${esc(
-        describeCfg(e.config || {}) + ` · Graphical Desktop ${
-          e.graphics_expected === true ? "ON" :
-          e.graphics_expected === false ? "OFF" : "unattested"
-        }`
-      )}</td>` +
+      `<td class="lbl qmeta cfgcol regcfg${configExpanded ? " expanded" : ""}">` +
+        `<div class="regcfgtext">${esc(configText)}</div>` +
+        `<button class="regcfgexpand" type="button" aria-expanded="${configExpanded}" ` +
+          `onclick="toggleRegisteredConfig(${hid},${e.id})">` +
+          `<span aria-hidden="true">${configExpanded ? "▾" : "▸"}</span> ` +
+          `${configExpanded ? "collapse" : "click to expand"}</button></td>` +
       `<td><input class="txt num regedit" type="number" min="1" max="20" value="${e.repeats}" ` +
         `${off} title="${esc(why)}" onchange="editExp(${hid},${e.id},'repeats',this.value)"></td>` +
       `<td><input class="txt num regedit" type="number" min="100" step="100" ` +

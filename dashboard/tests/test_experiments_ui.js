@@ -135,6 +135,21 @@ assert(/queueclear"[^>]*onclick="clearAllExperiments\(\)"/.test(h),
        "Clear All must sit in the registered header and clear the complete queue");
 assert(/\.selall[^}]*width:\s*76px/s.test(css),
        "Select All and Unselect All need one fixed button width");
+assert(/class="lbl qmeta cfgcol regcfg"/.test(h) &&
+       /aria-expanded="false"[^>]*[\s\S]*click to expand/.test(h),
+       "registered configurations must start collapsed with an explicit expansion control");
+assert(/\.expcard table\.regtable th\.cfgcol,[^}]*width:\s*260px;[^}]*min-width:\s*260px;[^}]*max-width:\s*260px/s
+         .test(css) &&
+       /\.regcfg\.expanded \.regcfgtext[^}]*white-space:\s*normal/s.test(css) &&
+       /\.regtable td\s*\{[^}]*vertical-align:\s*middle/s.test(css),
+       "Configuration must keep a fixed width, wrap only when expanded, and stay mid-height aligned");
+ctx.toggleRegisteredConfig(1, 11);
+R(snap2);
+assert(/class="lbl qmeta cfgcol regcfg expanded"/.test(body.innerHTML) &&
+       /aria-expanded="true"[^>]*[\s\S]*collapse/.test(body.innerHTML),
+       "expanding one registered configuration must reveal its wrapped row-local state");
+ctx.toggleRegisteredConfig(1, 11);
+R(snap2);
 // Start All comes FIRST: it is the common case, and the selected variant is the
 // qualified one you reach for after ticking something.
 assert(h.indexOf(">Start All<") < h.indexOf(">Start Selected<"),
@@ -484,10 +499,14 @@ console.log("ok  the status strip no longer carries the drift pill");
 // --- 6b. Graphical Desktop is staged; GDM remains observed evidence ----------------------------
 function controlsForGdm(state, multiGpu, hasDisplay = true) {
   const stateJson = JSON.stringify(state);
+  for (const metric of ["h", "c", "p", "a", "t", "r"])
+    if (!els[`rowtitle-${metric}-90`]) mkEl(`rowtitle-${metric}-90`);
+  if (!els["flow-90"]) mkEl("flow-90");
   vm.runInContext(`
     last[90] = {
       status: "offline", reachable: true, graphics_enabled: ${stateJson},
       profile: {source: "sim", setup_complete: true, has_display: ${!!hasDisplay},
+                device_family: "Test Device", known_family: true,
                 capabilities: {separate_graphics_gpu: ${!!multiGpu}}},
       capabilities: {graphics_separate_gpu: ${!!multiGpu}}, distributed_built: true,
       gpus: ${multiGpu
@@ -519,6 +538,33 @@ function controlsForGdm(state, multiGpu, hasDisplay = true) {
 }
 
 const activeGdm = controlsForGdm(true, true);
+assert(/data-tip="Device family"/.test(ctx.deviceFamilyChip(90)),
+       "the device-family tooltip must remain the requested two-word label");
+assert(/measurement GPU utilization and power, sampled every 5 seconds; this does not prove desktop isolation\./
+         .test(ctx.gpuLoadHtml(vm.runInContext(`last[90]`, ctx))),
+       "GPU status tooltips must remain one concise sentence");
+assert(/Run experiment live under current setting/.test(els["actions-90"].innerHTML) &&
+       /Register an experiment under current setting\. Registered experiments can be found in Experiments page\./
+         .test(els["bench-90"].innerHTML),
+       "Run and Register Experiment must retain their concise requested tooltips");
+assert(/How many experiments are registered for this device\./.test(els["bench-90"].innerHTML) &&
+       !/How many points/.test(els["bench-90"].innerHTML),
+       "the registered-count tooltip must say experiments, never points");
+assert(/Enable Holoviz for camera view\. Requires graphical desktop to be enabled\. Graphics activity can impact compute\./
+         .test(activeGdm) &&
+       /Enable Holoviz for depth map view\. Requires graphical desktop to be enabled\. Graphics activity can impact compute\./
+         .test(activeGdm),
+       "Camera and Depth Map must retain concise Holoviz-impact tooltips");
+ctx.drawFlow(90, vm.runInContext(`last[90]`, ctx), vm.runInContext(`ui[90].desired`, ctx));
+assert(/Measures from receiver observation through frame preparation/.test(els["rowtitle-h-90"].dataset.tip) &&
+       /Measures GPU elapsed time through completed frame preparation/.test(els["rowtitle-g-90"].dataset.tip) &&
+       /Measures tf − t1/.test(els["rowtitle-p-90"].dataset.tip) &&
+       /Measures accepted AI frames from processing start/.test(els["rowtitle-a-90"].dataset.tip) &&
+       els["rowtitle-h-90"].dataset.tip.length < 320 &&
+       els["rowtitle-g-90"].dataset.tip.length < 220 &&
+       els["rowtitle-p-90"].dataset.tip.length < 220 &&
+       els["rowtitle-a-90"].dataset.tip.length < 300,
+       "live-curve tooltips must remain concise one- or two-sentence measurement descriptions");
 assert(/Graphical Desktop/.test(activeGdm) &&
        /aria-label="Graphical Desktop ON"/.test(activeGdm) &&
        /gdmstate active">Device now: active</.test(activeGdm),
@@ -529,6 +575,19 @@ assert(/does not change the device immediately/i.test(activeGdm) && /always rest
        "the staged lifecycle contract must be explicit");
 assert(!/70\s*(?:ms|%)|3\.15\s*ms|zero spikes/i.test(activeGdm),
        "historical measurements must not be presented as a general GDM fact");
+vm.runInContext(`ui[90].desired.kernel = "nbody"; panes[90].lastCtlKey = null`, ctx);
+ctx.refresh(90);
+assert(/Adjust the number of bodies using the slider\./.test(els["controls-90"].innerHTML),
+       "N-Body slider must retain its one-sentence tooltip");
+vm.runInContext(`ui[90].desired.load = true; ui[90].desired.ai_model = "DA3-SMALL"; panes[90].lastCtlKey = null`, ctx);
+ctx.refresh(90);
+assert(/Depth Anything V3 with SMALL backbone \(80M parameters\)\./.test(els["controls-90"].innerHTML),
+       "DA3-SMALL must show its concise selected-model tooltip");
+vm.runInContext(`ui[90].desired.ai_model = "DA3-BASE"; panes[90].lastCtlKey = null`, ctx);
+ctx.refresh(90);
+assert(/Depth Anything V3 with BASE backbone \(120M parameters\)\./.test(els["controls-90"].innerHTML),
+       "DA3-BASE must show its concise selected-model tooltip");
+const activeWorkload = els["controls-90"].innerHTML;
 assert(/Input &amp; Workload/.test(activeGdm) && /Runtime Settings/.test(activeGdm) &&
        !/App Configuration|<summary>Knobs<\/summary>/.test(activeGdm),
        "the two host sections must use the simplified names");
@@ -540,14 +599,40 @@ assert(/Topology & Process/.test(activeGdm) && /MPS: N\/A/.test(activeGdm) &&
        /MPS systematically turns on distributed topology\. Check app graph for distributed topology\./
          .test(activeGdm),
        "Topology & Process must retain the disabled MPS placeholder and requested tooltip");
-assert(activeGdm.indexOf("Topology & Process") < activeGdm.indexOf("OS Process") &&
-       activeGdm.indexOf("OS Process") < activeGdm.indexOf("Operators") &&
+assert(activeGdm.indexOf("Topology & Process") < activeGdm.indexOf("Operators") &&
        activeGdm.indexOf("Operators") < activeGdm.indexOf("Scheduler") &&
        activeGdm.indexOf("Scheduler") < activeGdm.indexOf("GPU Isolation"),
        "Runtime Settings rows must keep the requested conceptual order");
-assert(/OS Process[\s\S]*PM-QoS: Off/.test(activeGdm) &&
+const topologyRow = activeGdm.slice(activeGdm.indexOf("Topology & Process"),
+                                    activeGdm.indexOf("Operators"));
+assert(!/Single Process|OS Process|PM-QoS: (?:Off|Target)/.test(topologyRow) &&
+       /Distributed/.test(topologyRow) && />PM-QoS<\//.test(topologyRow) &&
+       /MPS: N\/A/.test(topologyRow) &&
+       /Run application fragments in different processes, communication via UCXX\. See app graph for details when button is enabled\./
+         .test(topologyRow) &&
+       /Controls process topology, process wake-up latency, and process-level GPU sharing\./
+         .test(activeGdm) &&
        /\.rowlabel[^}]*flex:\s*0 0 145px[^}]*min-width:\s*145px/s.test(css),
-       "PM-QoS must be inline and every runtime row must share one fixed label column");
+       "Topology & Process must combine its three controls under one fixed label column");
+ctx.setTopology(90, true);
+assert(vm.runInContext(`ui[90].desired.distributed`, ctx) === true &&
+       /knob-on[^>]*[\s\S]*?>Distributed<\//.test(els["controls-90"].innerHTML),
+       "Distributed must be one toggle: on selects distributed, off means single process");
+ctx.setTopology(90, false);
+ctx.setPmQosMode(90, "target");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 0 &&
+       /knob-on[^>]*[\s\S]*?>PM-QoS<\//.test(els["controls-90"].innerHTML) &&
+       /aria-label="PM-QoS target in microseconds"/.test(els["controls-90"].innerHTML),
+       "PM-QoS must stage zero by default and expose its microsecond target when enabled");
+ctx.setPmQos(90, "250");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 250,
+       "the visible PM-QoS input must stage a bounded microsecond target");
+ctx.setPmQos(90, "2000000");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 1000000,
+       "the PM-QoS UI must enforce the request contract's upper bound");
+ctx.setPmQosMode(90, "off");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === null,
+       "PM-QoS off must remove the process latency request");
 assert(/Graphics on iGPU: N\/A/.test(activeGdm),
        "GPU Isolation must retain the disabled Graphics on iGPU placeholder");
 assert((activeGdm.match(/class="pagebtn gearbtn/g) || []).length === 2 &&
@@ -562,10 +647,24 @@ const operatorRow = activeGdm.slice(activeGdm.indexOf("Operators"), activeGdm.in
 assert(operatorRow.indexOf("SCHED_FIFO, Pin Core &amp; Worker") < operatorRow.indexOf("⚙") &&
        operatorRow.indexOf("⚙") < operatorRow.indexOf("Critical shared/other"),
        "Operators must show preset, gear, then concise current configuration");
+assert(/Controls worker pools, CPU affinity, scheduling policy, and fan-out queues/.test(activeGdm) &&
+       /separate EBS dispatcher to FIFO\/99 on CPU 5 so it outranks the FIFO workers/.test(operatorRow),
+       "Operators tooltips must explain the row and the preset's cross-setting dependency");
 const schedulerRow = activeGdm.slice(activeGdm.indexOf("Scheduler"), activeGdm.indexOf("GPU Isolation"));
 assert(schedulerRow.indexOf("EventBasedScheduler (default)") < schedulerRow.indexOf("⚙") &&
        schedulerRow.indexOf("⚙") < schedulerRow.indexOf("EBS · 3 workers"),
        "Scheduler must show default selector, gear, then concise current configuration");
+assert(/GreedyScheduler checks work on one thread; EventBasedScheduler dispatches ready work across workers\./
+         .test(activeGdm),
+       "Scheduler row must have a concise title tooltip");
+assert(/\.btn\.ph\s*\{[^}]*opacity:\s*1[^}]*border-style:\s*dashed/s.test(css) &&
+       !/\.btn\.ph\s*\{\s*opacity:\s*\.5/.test(css),
+       "disabled button tooltips must not inherit translucent placeholder opacity");
+assert(/\.pagebtn\.tip\[disabled\]\s*\{[^}]*opacity:\s*1/s.test(css) &&
+       /\.tip\s*\{[^}]*opacity:\s*1\s*!important/s.test(css) &&
+       /\.gpuload\.dimgpu\s*\{[^}]*background:[^}]*border-color:/s.test(css) &&
+       !/\.gpuload\.dimgpu\s*\{[^}]*opacity:/s.test(css),
+       "disabled and secondary-GPU tooltip triggers must use colors, never inherited opacity");
 assert(/@media \(max-width: 620px\)/.test(css) && /aria-modal="true"/.test(html) &&
        /aria-label="Close advanced settings"/.test(html),
        "the advanced drawer must remain responsive and keyboard/screen-reader labelled");
@@ -575,11 +674,21 @@ let executionControls = els["runtime-body"].innerHTML;
 assert(/Critical path operators group/.test(executionControls) &&
        /AI path operators group/.test(executionControls) && /Worker pool/.test(executionControls) &&
        /Fan-out receiver ports/.test(executionControls) && /Critical path/.test(executionControls) &&
-       /AI path/.test(executionControls) && /placeholder="Unrestricted" disabled/.test(executionControls),
+       /AI path/.test(executionControls) && /Pin to CPU/.test(executionControls) &&
+       !/id="rt-critical-cpus"/.test(executionControls),
        "Operators advanced settings must contain operator groups and fan-out receiver ports");
+assert(/Normal \(SCHED_OTHER\) has no real-time priority\. FIFO and RR use priority; Deadline uses a timing budget\./
+         .test(executionControls),
+       "operator policy tooltip must distinguish RR priority from Deadline timing fields");
+assert(/Shared means no dedicated worker threads\. Dedicated gives this group its own workers; CPU pinning is separate\./
+         .test(executionControls) &&
+       /Off means unpinned\. On pins dedicated workers to the shown CPUs; examples: 4 or 4-7\./
+         .test(executionControls),
+       "operator worker and CPU-pinning tooltips must make unpinned and dedicated states explicit");
 assert(/SCHED_FIFO[^>]* disabled|value="fifo"[^>]* disabled/.test(executionControls),
        "unsupported real-time policies must be disabled in the advanced drawer");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
 ctx.runtimeOperatorSet("critical", "cpu_set", "7,8");
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared",
                    "advanced edits must remain drawer-local before Apply");
@@ -588,6 +697,17 @@ assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.poo
                    "Cancel/close must discard an Operators draft");
 ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
+assert(/id="rt-critical-cpus"[^>]*value="7"/.test(els["runtime-body"].innerHTML),
+       "enabling critical-operator pinning must show the editable CPU 7 starting value");
+ctx.runtimeOperatorSet("ai", "pool", "dedicated");
+ctx.runtimeOperatorSet("ai", "cpu_pin", true);
+assert(/id="rt-ai-cpus"[^>]*value="9"/.test(els["runtime-body"].innerHTML),
+       "enabling AI-operator pinning must show the editable CPU 9 starting value");
+ctx.closeRuntimeAdvanced();
+ctx.openRuntimeAdvanced(90, "operators");
+ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
 ctx.runtimeOperatorSet("critical", "cpu_set", "7,8");
 assert(ctx.applyRuntimeAdvanced(), "a valid Operators draft should apply");
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "dedicated");
@@ -604,13 +724,20 @@ ctx.applyRuntimeAdvanced();
 assert.strictEqual(vm.runInContext(`ui[90].desired.scheduling.roles.critical.pool`, ctx), "shared");
 ctx.openRuntimeAdvanced(90, "operators");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
+ctx.runtimeOperatorSet("critical", "cpu_pin", true);
 ctx.runtimeOperatorSet("critical", "cpu_set", "7");
 ctx.runtimeOperatorSet("ai", "pool", "dedicated");
+ctx.runtimeOperatorSet("ai", "cpu_pin", true);
 ctx.runtimeOperatorSet("ai", "cpu_set", "7");
 assert(!ctx.applyRuntimeAdvanced() && /overlaps/.test(els["runtime-error"].textContent),
        "overlapping CPU assignments must block Apply with a concise error");
 ctx.closeRuntimeAdvanced();
 ctx.openRuntimeAdvanced(90, "scheduler");
+assert(/Number of EventBasedScheduler worker threads\./.test(els["runtime-body"].innerHTML) &&
+       /Lets idle workers take ready work from other worker queues\./.test(els["runtime-body"].innerHTML) &&
+       /immediately continue when its post-run check finds more ready work\./.test(els["runtime-body"].innerHTML) &&
+       /Writes scheduler performance statistics to the runtime log\./.test(els["runtime-body"].innerHTML),
+       "every EventBasedScheduler advanced row must retain one concise tooltip");
 ctx.runtimeSchedulerSet("ebs", "workers", "5");
 assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.event_based.worker_threads`, ctx) === 3,
        "scheduler edits must remain drawer-local before Apply");
@@ -666,6 +793,17 @@ assert(/EBS dispatcher[\s\S]*Unavailable with GreedyScheduler/.test(els["runtime
        "the Scheduler drawer must gray out EBS dispatcher controls for GreedyScheduler");
 ctx.closeRuntimeAdvanced();
 ctx.setSchedulerPreset(90, "event_based");
+ctx.openRuntimeAdvanced(90, "scheduler");
+assert(/Normal has no real-time priority; FIFO and RR use priority\. Deadline is not suitable here\./
+         .test(els["runtime-body"].innerHTML),
+       "dispatcher policy tooltip must state the RR and Deadline field contract");
+assert(/Off means unpinned\. On pins the EBS dispatcher to the shown CPU\./
+         .test(els["runtime-body"].innerHTML),
+       "dispatcher pinning tooltip must state both affinity states explicitly");
+ctx.runtimeSchedulerSet("dispatcher", "cpu_pin", true);
+assert(/id="rt-dispatcher-cpu"[^>]*value="5"/.test(els["runtime-body"].innerHTML),
+       "enabling dispatcher pinning must show the editable CPU 5 starting value");
+ctx.closeRuntimeAdvanced();
 console.log("ok  operator and scheduler presets stage complete valid defaults");
 
 const inactiveGdm = controlsForGdm(false, false);
@@ -689,8 +827,8 @@ assert(vm.runInContext(`ui[90].desired.graphical_desktop`, ctx) === false,
 const inventoryTip = ctx.gpuLoadHtml({__hostId: 90, gpus: [
   {index: 0, name: "Thor iGPU", util: 1}, {index: 1, name: "RTX dGPU", util: 2}
 ]});
-assert(/GPU inventory and utilization do not prove/.test(inventoryTip) &&
-       /not evidence that desktop rendering is isolated/.test(inventoryTip),
+assert(/sampled every 5 seconds; this does not prove desktop isolation/.test(inventoryTip) &&
+       !/Live duty cycle[\s\S]*AI workload/.test(inventoryTip),
        "GPU status chips must describe inventory without asserting isolation");
 console.log("ok  graphical desktop staging is distinct from observed GDM evidence");
 
@@ -704,6 +842,9 @@ vm.runInContext(`
 `, ctx);
 ctx.refresh(90);
 const sparkSplits = els["controls-90"].innerHTML;
+assert(/Split GPU SMs between critical-path CUDA work \(capture\/frame prep and ROI or N-Body\) and AI-path CUDA work \(preprocessing and inference\)\. Not all combinations are accepted at runtime\./
+         .test(sparkSplits),
+       "Green Context tooltip must be concise and name the bound CUDA work");
 assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
        /max="44"/.test(sparkSplits) && /step="4"/.test(sparkSplits) &&
        /type="number"/.test(sparkSplits) && /min="1"/.test(sparkSplits) &&
@@ -926,26 +1067,23 @@ assert(/mgbe0_0/.test(icon), "name the interface it listened on");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", mac: "00:00:5e:00:53:01", board: "hololink-lite",
               serial: "abc", sensor_number: 0, serving: true, rate: 2.0});
-assert(/srcstate ok/.test(icon) && /203\.0\.113\.2/.test(icon), "serving state: " + icon);
-assert(/taking its clock from THIS host/.test(icon), "say what serving means");
-assert(/remains an EXPERIMENTAL cross-clock observation/.test(icon),
-       "PTP serving must not claim qualified latency");
+assert(/srcstate ok/.test(icon), "serving state: " + icon);
+assert(/FPGA clock synced to host before each cold start/.test(icon) &&
+       /tens to hundreds of ppm/.test(icon), "summarize the PTP evidence and residual drift");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: false});
 assert(/warn/.test(icon), "found but not the clock source is a WARNING, not a plain success");
-assert(/improve clock evidence/.test(icon), "and its fix must be framed as clock evidence");
-assert(/remains experimental in either PTP state/.test(icon),
-       "PTP failure must not imply PTP success would qualify latency");
+assert(/not synchronized to this host/.test(icon), "state the failed PTP relationship concisely");
 
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: 0, serving: null, ptp4l: "inactive"});
 assert(/srcstate ok/.test(icon), "a failed pmc is not a failed detection");
-assert(/says nothing about the bridge/.test(icon), "our probe failing must not implicate the bridge");
+assert(/PTP state unavailable/.test(icon), "our probe failing must not implicate the bridge");
 icon = BI(1, {status: "ok", ip: "203.0.113.2", sensor_number: `0\" onmouseover=\"steal()`,
               board: `<img src=x onerror=steal()>`, serving: true, rate: 1});
 assert(!/onmouseover="steal/.test(icon) && !/<img/.test(icon),
        "bridge metadata must not escape the tooltip attribute: " + icon);
-assert(/&quot;/.test(icon) && /&lt;img/.test(icon),
-       "hostile bridge metadata should be rendered as escaped text");
+assert(!/steal|onerror/.test(icon),
+       "short PTP tooltips must omit unneeded and potentially hostile bridge metadata");
 console.log("ok  the detection glyph separates busy / found / found-but-not-clock / none");
 
 // The row itself carries no text input and no Detect button -- that is the whole design.
@@ -957,6 +1095,8 @@ let rowHtml = SR(1);
 assert(!/<input/.test(rowHtml), "no input on the row: the address is announced, not typed");
 assert(!/>Detect</.test(rowHtml), "no Detect button: detection is automatic");
 assert(/srcstate/.test(rowHtml) && /gearbtn/.test(rowHtml), "state glyph + gear: " + rowHtml);
+assert(/data-tip="Configure more input options\."/.test(rowHtml),
+       "the HSB gear tooltip must stay short");
 assert(/>HSB</.test(rowHtml), "the HSB option is labelled simply 'HSB'");
 console.log("ok  the Source row is a readout, not a form");
 
@@ -1012,6 +1152,9 @@ rowHtml = SR(1);
 assert(/USB camera/.test(rowHtml), "the row must represent a webcam host");
 assert(/srcstate/.test(rowHtml) && /openCamCfg/.test(rowHtml),
        "a webcam host gets its own glyph and gear: " + rowHtml);
+assert(/HD Webcam C615 device on \/dev\/video0; nodes present: \/dev\/video0, \/dev\/video1\./
+         .test(rowHtml) && /data-tip="Configure more input options\."/.test(rowHtml),
+       "the USB status and gear tooltips must stay concise: " + rowHtml);
 assert(!/HSB/.test(rowHtml.split("</select>")[1] || ""),
        "and nothing about a bridge after the dropdown");
 console.log("ok  a webcam host gets a camera glyph, not a bridge one");
@@ -1028,8 +1171,16 @@ assert(/1920×1093/.test(rowHtml) && /8\.0 MB/.test(rowHtml),
 assert(/UDP loopback/.test(rowHtml), "...and over which transport");
 assert(/openSimCfg/.test(rowHtml), "with its own config panel, not the bridge's");
 assert(!/Detect/.test(rowHtml), "nothing to detect: there is no hardware to ask");
-assert(/same-anchor elapsed observation/.test(rowHtml) && /no cross-clock drift/.test(rowHtml),
-       "state the synthetic timestamp contract without calling it sensor latency");
+assert(/Frames are simulated on this device without a sensor/.test(rowHtml) &&
+       /no cross-clock drift/.test(rowHtml) &&
+       /Configure more input options/.test(rowHtml),
+       "state the concise synthetic clock contract and configuration action");
+mkEl("srccfg");
+vm.runInContext(`ui[1].desired.sim_transport = "udp"; ui[1].desired.sim_chunk = 0`, ctx);
+ctx.openSimCfg(1);
+assert(/whole frame request — UDP splits/.test(els["srccfg"].innerHTML) &&
+       /65467/.test(els["srccfg"].innerHTML),
+       "UDP chunk choices must state that whole frames are split at the safe payload ceiling");
 console.log("ok  the synthetic front-end shows what it generates, with no detection");
 
 // The mode check is the one that hides a 6x frame-rate cliff, so it must be a WARNING, not a tick.
@@ -1045,7 +1196,7 @@ assert(/bad/.test(ci) && /No capture device/.test(ci), "no camera at all: " + ci
 
 ci = CI(1, {status: "ok", device: "/dev/video0", supported: null,
             nodes: [{device: "/dev/video0", name: "c"}], modes: []});
-assert(/srcstate ok/.test(ci) && /v4l2-ctl is not installed/.test(ci),
+assert(/srcstate ok/.test(ci) && /Mode support was not checked/.test(ci),
        "an unaskable question is not a failure of the camera: " + ci);
 console.log("ok  the camera glyph separates supported / unsupported-mode / none / unaskable");
 
@@ -1265,6 +1416,25 @@ assert.strictEqual(desired1().transport, "coe",
 ctx.openSimCfg(1);
 assert(/aria-label="Simulated source frames per second"/.test(ctx.document.getElementById("srccfg").innerHTML),
   "the simulated source panel must expose an FPS input");
+assert(!/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "memory transport must not show a meaningless Chunk control");
+ctx.setSimTransport(1, "udp");
+assert.strictEqual(desired1().sim_transport, "udp",
+  "changing simulated transport must stage the selected value");
+assert(/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "selecting UDP must reveal Chunk immediately without closing the panel");
+ctx.setSimTransport(1, "tcp");
+assert(/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML) &&
+       /whole frame — one write/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "selecting TCP must keep Chunk visible and redraw its transport-specific option");
+ctx.setSimTransport(1, "memory");
+assert(!/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "returning to memory must hide Chunk immediately");
+ctx.setSimTransport(1, "udp");
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().sim_transport, "memory",
+  "redrawing for a transport change must preserve the original Close rollback point");
+ctx.openSimCfg(1);
 assert(/min="1" max="1000" step="any"/.test(ctx.document.getElementById("srccfg").innerHTML),
   "the simulated FPS input must show the backend's bounds");
 assert(/>Save<\/button>/.test(ctx.document.getElementById("srccfg").innerHTML)
@@ -1366,8 +1536,9 @@ RH({1: {profile: {name: "A", setup_complete: true, device_family: "IGX Thor T700
 assert(/Set Up New Host Device/.test(HB.innerHTML),
        "a FULLY READY lab must still offer setup -- that is when you add the next machine: "
        + HB.innerHTML.slice(-300));
-assert(/is set up/.test(HB.innerHTML), "...alongside the all-ready message");
-console.log("ok  the Home page always offers Set Up New Host Device");
+assert(!/Go to <b>Hosts<\/b> to configure/.test(HB.innerHTML),
+       "the redundant all-ready instruction panel must stay removed");
+console.log("ok  Home always offers setup without a redundant all-ready panel");
 
 // --- 12. nothing optional touches a device while it is being measured -------------------------
 //

@@ -48,6 +48,7 @@ _MAX_RESULT_BUNDLE_BYTES = 300 * 1024 * 1024
 _MAX_RESULT_BUNDLE_MEMBER_BYTES = 64 * 1024 * 1024
 _MAX_RESULT_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 _MAX_LEGACY_RESULT_JSON_BYTES = 64 * 1024 * 1024
+_RESULT_BUNDLE_TIMEOUT_SECONDS = 120
 _BENCHMARK_RUN_PHASES = frozenset({
     "starting", "launching", "priming", "settling", "capturing", "reading",
     "collecting-logs", "done", "failed", "stopped",
@@ -496,6 +497,7 @@ class DashboardClient:
         *,
         accepted: tuple[int, ...] = (200,),
         max_bytes: int | None = None,
+        timeout: float | None = None,
     ) -> tuple[bytes, str]:
         if method != "GET":
             self._bootstrap()
@@ -514,7 +516,9 @@ class DashboardClient:
             self.base_url + path, data=data, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(
+                request, timeout=self.timeout if timeout is None else timeout
+            ) as response:
                 body = response.read() if max_bytes is None else response.read(max_bytes + 1)
                 if max_bytes is not None and len(body) > max_bytes:
                     raise LabctlError(
@@ -873,7 +877,9 @@ class DashboardClient:
             payload["host_id"] = host_id
         try:
             body, ctype = self.request(
-                "POST", "/benchmark/export", payload, max_bytes=_MAX_RESULT_BUNDLE_BYTES
+                "POST", "/benchmark/export", payload,
+                max_bytes=_MAX_RESULT_BUNDLE_BYTES,
+                timeout=_RESULT_BUNDLE_TIMEOUT_SECONDS,
             )
         except _DashboardHTTPError as exc:
             # Compatibility is intentionally limited to servers that do not implement the
@@ -897,7 +903,8 @@ class DashboardClient:
         ):
             try:
                 body, ctype = self.request(
-                    "GET", path, max_bytes=_MAX_RESULT_BUNDLE_BYTES
+                    "GET", path, max_bytes=_MAX_RESULT_BUNDLE_BYTES,
+                    timeout=_RESULT_BUNDLE_TIMEOUT_SECONDS,
                 )
             except LabctlError:
                 continue
@@ -908,7 +915,8 @@ class DashboardClient:
         if host_id is not None:
             json_path += f"&host_id={host_id}"
         body, _ = self.request(
-            "GET", json_path, max_bytes=_MAX_LEGACY_RESULT_JSON_BYTES
+            "GET", json_path, max_bytes=_MAX_LEGACY_RESULT_JSON_BYTES,
+            timeout=_RESULT_BUNDLE_TIMEOUT_SECONDS,
         )
         try:
             results = json.loads(body)

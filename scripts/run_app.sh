@@ -172,6 +172,13 @@ if [ "$ACTION" != "stop" ]; then
   esac
 fi
 
+# HSB cold starts intentionally reset the FPGA and wait for PTP convergence before the app can
+# publish its sidecar.  Scheduler attestation is synchronous so the controller never measures a
+# merely requested policy; give that physical initialization a bounded allowance while keeping
+# synthetic and V4L2 launch failures fast.  SOURCE is initialized and validated immediately above.
+RUNTIME_SIDECAR_TIMEOUT=10
+[ "$SOURCE" = roce ] && RUNTIME_SIDECAR_TIMEOUT=120
+
 # Bind every managed mutation to the hardware onboarding verified. This check deliberately runs
 # before HSB discovery because discovery starts Docker; an alias repoint must fail before even a
 # read-only peripheral container is launched on the wrong machine.
@@ -1860,7 +1867,8 @@ case "$ACTION" in
         ATTEST_CONTAINERS=(--container "$UNIT_CRIT")
         [ -z "${WANT_LOAD:-}" ] || ATTEST_CONTAINERS+=(--container "$UNIT_AI")
         python3 "$HOME_DIR/scripts/attest_runtime.py" "${ATTEST_CONTAINERS[@]}" \
-          --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+          --results "$HOME_DIR/results" --host-id "$HOST_ID" \
+          --sidecar-timeout "$RUNTIME_SIDECAR_TIMEOUT" || {
             echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
             exit 1
           }
@@ -1888,7 +1896,8 @@ case "$ACTION" in
     verify_unit_started "$UNIT"
     if [ -n "$SCHEDULER_TYPE" ]; then
       python3 "$HOME_DIR/scripts/attest_runtime.py" --container "$UNIT" \
-        --results "$HOME_DIR/results" --host-id "$HOST_ID" || {
+        --results "$HOME_DIR/results" --host-id "$HOST_ID" \
+        --sidecar-timeout "$RUNTIME_SIDECAR_TIMEOUT" || {
           echo "run_app.sh: requested runtime scheduling was not effective; check Logs." >&2
           exit 1
         }

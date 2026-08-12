@@ -131,8 +131,6 @@ function refreshBench(hostId) {
     return;
   }
 
-  const dflt = b.default_samples ?? 2000;
-
   // ONE row, and only the parts that are a CHOICE. Repeats and samples default to 1 and 2000 and
   // are almost never changed at registration time -- when they do need changing it is after
   // seeing the queue, which is where they are now editable. Two boxes carrying their own defaults
@@ -146,13 +144,10 @@ function refreshBench(hostId) {
       `<button class="btn tip" id="regbtn-${hostId}" ` +
         `${active ? "disabled" : ""} ` +
         `onclick="registerExperiment(${hostId})" ` +
-        `data-tip="Adds the configuration currently staged in the controls above — not what is ` +
-        `running. Dial in a configuration, register it, change one thing, register again: the ` +
-        `queue becomes your matrix.&#10;` +
-        `Runs ${dflt} samples once by default; change either on the Experiments page.&#10;` +
-        `Registering never disturbs a run in progress.">Register Experiment</button>` +
+        `data-tip="Register an experiment under current setting. Registered experiments can be ` +
+        `found in Experiments page.">Register Experiment</button>` +
       `<span class="expcount tip" id="regcount-${hostId}" data-tip="` +
-        `How many points are registered for THIS device. They are listed, editable and runnable ` +
+        `How many experiments are registered for this device. They are listed, editable and runnable ` +
         `on the Experiments page.">${n} registered</span>` +
       `<input class="txt benchlabel" id="blabel-${hostId}" placeholder="label (optional)" ` +
         `value="${esc(f.label)}" oninput="setBench(${hostId},'label',this.value)" ` +
@@ -185,15 +180,7 @@ function deviceFamilyChip(hostId) {
   // real consequences (K3 off, conservative sizing) and hiding it would leave someone wondering
   // why the green-context control is missing on a machine that plainly has a GPU.
   const unknown = p.known_family === false;
-  const tip = unknown
-    ? `This platform is not one we have measured numbers for.&#10;` +
-      `It runs with K3 (green context) OFF and conservative workload sizing, because guessing an ` +
-      `SM geometry does not fail politely -- an unrealizable split dies at graph activation.&#10;` +
-      `Set its family in Settings if you know it.`
-    : `Device family, identified from the board itself.&#10;` +
-      `This is the ARCHITECTURE, not the name you gave the machine: the SM count, the ` +
-      `green-context step size, the engine build and a realistic frame budget all follow from it.` +
-      (p.reported_product ? `&#10;The board reports itself as: ${p.reported_product}` : ``);
+  const tip = "Device family";
   return `<span class="devfamchip tip${unknown ? " unknownfam" : ""}" data-tip="${esc(tip)}">` +
     `${esc(p.device_family)}${unknown ? " ?" : ""}</span>`;
 }
@@ -223,21 +210,14 @@ function bridgeChip(h) {
   if (!h.transport_available) return "";          // V4L2 has no source-side t0
   if ((h.source || "").toLowerCase() === "sim") {
     return `<span class="gpuload tip" data-tip="` +
-      `Synthetic t0 is projected from the producer's monotonic schedule onto the host realtime ` +
-      `anchor used by t1. Source to Memory is therefore a same-anchor elapsed observation ` +
-      `with no HSB cross-clock drift term. It is not physical sensor latency.` +
+      `Synthetic source and receiver timestamps share one host clock; this is not sensor latency.` +
       `"><span class="lbl">CLOCK</span> same anchor</span>`;
   }
   const c = h.clock || {};
   if (!c.span_s) return "";
   if (!c.ready) {
     return `<span class="gpuload tip" data-tip="` +
-      `Measuring how fast this host's clock runs relative to the sensor bridge's.&#10;` +
-      `The estimate is a ratio of two endpoint timestamps, so stamp jitter j over a span T shows ` +
-      `up as a rate error of j/T. At two minutes that floor is ~0.8 ppm — larger than the effect ` +
-      `— so it waits for ${c.needs_s || 600} s, where the floor is ~0.13 ppm.&#10;` +
-      `${Math.round(c.span_s)} s so far. This evidence does not qualify absolute latency; use ` +
-      `Sensor Readout for the same-FPGA-clock duration.` +
+      `Estimating host-to-bridge clock drift; ${Math.round(c.span_s)} of ${c.needs_s || 600} seconds collected.` +
       `"><span class="lbl">CLOCK</span> measuring… ${Math.round(c.span_s)}/${c.needs_s || 600} s</span>`;
   }
   const ppm = c.ppm, perDay = c.ms_per_day;
@@ -245,20 +225,8 @@ function bridgeChip(h) {
   // measurement anyone reads off this dashboard.
   const bad = Math.abs(ppm) >= 0.05;
   const tip = bad
-    ? `HOST AND BRIDGE CLOCKS ARE RUNNING AT DIFFERENT RATES: ${ppm > 0 ? "+" : ""}${ppm} ppm.&#10;` +
-      `That contributes ${perDay > 0 ? "+" : ""}${perDay} ms/day to the cross-clock t1−t0 ` +
-      `observation — ${Math.abs(c.drift_this_run_ms)} ms during this run.&#10;` +
-      `HSB Source to Memory is experimental regardless of this value because the t1 ` +
-      `receiver event semantics are unresolved.&#10;` +
-      `Critical Path and its hand-off diagnostics are UNAFFECTED — those are host-clock ` +
-      `differences taken in a single clock domain. AI accepted-work timing is also local to its ` +
-      `topology, though distributed and single-process entry boundaries differ.&#10;` +
-      `Sensor Readout is also unaffected because t0 and tm share the FPGA clock.`
-    : `Host and bridge clocks are tracking each other (${ppm > 0 ? "+" : ""}${ppm} ppm, ` +
-      `${perDay > 0 ? "+" : ""}${perDay} ms/day).&#10;` +
-      `This is useful alignment evidence, but HSB Source to Memory remains experimental: ` +
-      `PTP/rate agreement does not establish the t1 receiver event. Measured over ` +
-      `${Math.round(c.span_s)} s.`;
+    ? `Host and bridge clocks differ by ${ppm > 0 ? "+" : ""}${ppm} ppm; HSB Source to Memory remains experimental.`
+    : `Host and bridge clock drift is ${ppm > 0 ? "+" : ""}${ppm} ppm; HSB Source to Memory remains experimental.`;
   return `<span class="gpuload tip${bad ? " clkbad" : ""}" data-tip="${tip}">` +
     `<span class="lbl">CLOCK DRIFT</span> ${ppm > 0 ? "+" : ""}${ppm} ppm` +
     (bad ? ` · ${perDay > 0 ? "+" : ""}${perDay} ms/day` : ``) + `</span>`;
@@ -273,35 +241,13 @@ function bridgeChip(h) {
 // something you remember to check.
 function clockChip(c) {
   if (!c) return "";
-  const observedSm = c.sm_mhz, observedMem = c.mem_mhz;
   const attestation = c.attestation || {};
   const targetSm = attestation.target_sm_mhz;
   const targetMem = attestation.target_mem_mhz;
-  const backend = attestation.backend || c.how || "none";
-  const profile = attestation.profile || "none";
   const evidence = c.evidence_status || "not_probed";
-  const lines = [
-    c.locked
-      ? `Clock-lock evidence is VERIFIED for the selected GPU on this boot. The reviewed profile ` +
-        `passed its backend-specific checks: devfreq requires exact min=max readback; nvidia-smi ` +
-        `attests successful commands, persistence, and GPU identity.`
-      : `Clock-lock evidence is UNVERIFIED (${evidence}). Service state alone is never accepted ` +
-        `as proof of a lock.`,
-    `Attestation backend/profile: ${backend} / ${profile}`,
-    targetSm !== null && targetSm !== undefined
-      ? `Attested target SM: ${targetSm} MHz` : `Attested target SM: unavailable`,
-    targetMem !== null && targetMem !== undefined
-      ? `Attested target memory: ${targetMem} MHz`
-      : `Memory is not separately pinned by this profile.`,
-    observedSm !== null && observedSm !== undefined
-      ? `Current observed SM: ${observedSm} MHz` : `Current observed SM: unavailable`,
-    observedMem !== null && observedMem !== undefined
-      ? `Current observed memory: ${observedMem} MHz` : null,
-    `A verified lock reduces governor variability; it does not prove the GPU avoided thermal or ` +
-      `power throttling throughout a run, and it does not pin an unavailable memory control. ` +
-      `Compare per-run telemetry and use randomized/warmed A/B ordering.`,
-  ];
-  const tip = lines.filter(Boolean).map(esc).join("&#10;");
+  const tip = c.locked
+    ? `Measurement GPU clock lock is verified for this boot; thermal or power throttling can still occur.`
+    : `Measurement GPU clock lock is unverified (${evidence}), so comparisons may include clock variation.`;
   const body = c.locked
     ? [targetSm !== null && targetSm !== undefined ? `TARGET SM ${targetSm} MHz` : "VERIFIED",
        targetMem !== null && targetMem !== undefined
@@ -313,18 +259,10 @@ function clockChip(c) {
 
 function gpuChip(label, g, fullName, isMeasured) {
   const heavy = g.util >= 60;
-  const tip =
-    (fullName ? `${fullName}&#10;` : ``) +
-    (isMeasured === false
-      ? `NOT the measurement device — shown so you can see what the other GPU is doing.&#10;`
-      : `This is the GPU the measured pipeline runs on.&#10;`) +
-    `Live duty cycle, sampled every 5 s. utilization.gpu = the fraction of time ANY kernel is ` +
-    `resident. The AI workload is fed from the camera fan-out, so it runs at frame rate: raising ` +
-    `its input resolution makes each inference fill more of the 16.7 ms budget, which is what ` +
-    `pushes this number up.&#10;` +
-    `Power is shown against the board's cap as an independent read on real work done.&#10;` +
-    `GPU inventory and utilization do not prove where GDM, X/Wayland, remote-desktop, or Holoviz ` +
-    `work runs; they are not evidence that desktop rendering is isolated from benchmark compute.`;
+  const name = fullName ? `${fullName}: ` : "";
+  const tip = isMeasured === false
+    ? `${name}secondary GPU utilization and power, sampled every 5 seconds; this does not prove desktop isolation.`
+    : `${name}measurement GPU utilization and power, sampled every 5 seconds; this does not prove desktop isolation.`;
   return `<span class="gpuload tip${heavy ? " hot" : ""}${isMeasured === false ? " dimgpu" : ""}" ` +
     `data-tip="${esc(tip)}">` +
     `<span class="lbl">${esc(label)}</span> ${Number(g.util) || 0}%` +
@@ -382,7 +320,8 @@ function parseCpuSetInput(value) {
 }
 
 function setPmQos(hostId, value) {
-  ui[hostId].desired.scheduling.pm_qos_latency_us = value === "" ? null : +value;
+  if (value === "") return;
+  ui[hostId].desired.scheduling.pm_qos_latency_us = Math.min(1000000, Math.max(0, +value || 0));
   refresh(hostId);
 }
 
@@ -607,12 +546,31 @@ async function apply(hostId) {
     if (isDeviceReservationError(err)) {
       u.runFailure = null;
       reportUiActionError("Run failed", err);
+    } else if (err.payload && err.payload.repair_required) {
+      u.runFailure = reason;
+      u.repairPrompt = err.payload.repair_prompt || "";
+      toast("Repair required", reason,
+            u.repairPrompt ? {label: "Copy agent prompt", run: () => copyRepairPrompt(hostId)}
+                           : null);
     } else {
       u.runFailure = `${reason} Check Logs for details.`;
       toast("Run failed", u.runFailure);
     }
   }
   refresh(hostId);
+}
+
+async function copyRepairPrompt(hostId) {
+  const prof = profileOf(hostId) || {};
+  const prompt = (ui[hostId] || {}).repairPrompt ||
+                 ((prof.readiness || {}).repair_prompt || "");
+  if (!prompt) return;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    toast("Agent prompt copied", prompt);
+  } catch (_) {
+    toast("Repair prompt", prompt);
+  }
 }
 
 async function stop(hostId) {

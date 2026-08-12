@@ -91,12 +91,12 @@ function displayStatus(hostId, h) {
 /*
  * SOURCE: what is cabled to this machine, and how it is configured.
  *
- * Lives in App Configuration between GDM Desktop and Critical Workload, because it describes the
+ * Lives in Input & Workload before Critical Workload, because it describes the
  * front of the same pipeline the rows below describe. The dropdown comes first and the rest of the
  * line belongs to whichever source is selected -- so adding the synthetic front-end, or USB with
  * detection, is adding an entry and its own tail rather than another row.
  *
- * Unlike the rest of App Configuration these are NOT staged: `source`, `hsb_ip` and `expander` are
+ * Unlike the rest of Input & Workload these are NOT staged: `source`, `hsb_ip` and `expander` are
  * cabling, and the launcher and the smoke test read them from the registry rather than from a run.
  * Staging them would leave the registry stale and the smoke test disagreeing with the UI, so they
  * are written the moment they change; the EFFECT still lands on the next start, like everything

@@ -8,127 +8,455 @@
  *
  * That means: DO NOT REORDER THE TAGS in index.html.
  */
-function runtimeControlsHtml(hostId, d, cap) {
-  const cfg = d.scheduling || (d.scheduling = defaultScheduling());
-  const scheduler = cfg.scheduler || {};
-  const ebs = scheduler.event_based || {};
-  const greedy = scheduler.type === "greedy";
-  const option = (value, label, selected, disabled = false) =>
-    `<option value="${value}"${selected === value ? " selected" : ""}` +
+function sameRuntimePart(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+
+function cpuSchedulingRecommended(cfg) {
+  const base = defaultScheduling();
+  return sameRuntimePart(cfg.dispatcher, base.dispatcher) &&
+    sameRuntimePart(cfg.roles, base.roles) && cfg.pm_qos_latency_us === null;
+}
+
+function schedulerFlowRecommended(cfg) {
+  const base = defaultScheduling();
+  return sameRuntimePart(cfg.scheduler, base.scheduler) &&
+    sameRuntimePart(cfg.branch_flow, base.branch_flow);
+}
+
+function cpuSchedulingSummary(cfg) {
+  if (cpuSchedulingRecommended(cfg)) return "Normal policy · shared workers · unrestricted CPUs";
+  const role = name => {
+    const r = cfg.roles[name];
+    const cpu = r.pool === "dedicated" && (r.cpu_set || []).length
+      ? ` · CPU ${(r.cpu_set || []).join(",")}` : "";
+    return `${name === "critical" ? "Critical" : "AI"} ${r.pool} · ${r.policy.toUpperCase()}${cpu}`;
+  };
+  return `${role("critical")} · ${role("ai")}`;
+}
+
+function schedulerFlowSummary(cfg) {
+  const scheduler = cfg.scheduler;
+  const name = scheduler.type === "greedy" ? "Greedy" :
+    `EBS · ${scheduler.event_based.worker_threads} workers`;
+  const critical = cfg.branch_flow.critical;
+  const ai = cfg.branch_flow.ai;
+  return `${name} · Critical ${critical.mode}/${critical.capacity} · AI ${ai.mode}/${ai.capacity}`;
+}
+
+function runtimeAdvancedRow(hostId, group, label, recommended, summary, disabled = false) {
+  const state = recommended ? "Recommended" : "Custom";
+  return `<div class="cfgrow"><span class="rowlabel">${label}</span>` +
+    `<div class="runtime-summary"><span class="runtime-state ${recommended ? "recommended" : "custom"}">` +
+    `${state}</span><span class="summary-text" title="${esc(summary)}">${esc(summary)}</span>` +
+    `<button class="pagebtn gearbtn tip${disabled ? " ph" : ""}" type="button" ` +
+    `${disabled ? "disabled" : `onclick="openRuntimeAdvanced(${hostId},'${group}')"`} ` +
+    `aria-label="Advanced ${label} settings" data-tip="${disabled ? "Unavailable on this device." :
+      `Open advanced ${label.toLowerCase()} settings. Changes are staged only after Apply.`}">⚙</button>` +
+    `</div></div>`;
+}
+
+let runtimeDraft = null;
+
+function runtimeOption(value, label, selected, disabled = false) {
+  return `<option value="${value}"${selected === value ? " selected" : ""}` +
     `${disabled ? " disabled" : ""}>${label}</option>`;
-  const boolSelect = (value, handler) =>
-    `<select class="sel runtime-bool" onchange="${handler}">` +
-    option("1", "On", value ? "1" : "0") + option("0", "Off", value ? "1" : "0") +
-    `</select>`;
-  const policyOptions = (selected, deadline = false) =>
-    option("other", "Normal (SCHED_OTHER)", selected) +
-    option("fifo", "SCHED_FIFO", selected, !cap.rt) +
-    option("rr", "SCHED_RR", selected, !cap.rt) +
-    (deadline ? option("deadline", "SCHED_DEADLINE", selected, !cap.rt) : "");
-  const group = (title, body, tip = "") =>
-    `<div class="knobgroup"><div class="knobgroup-title${tip ? " tip" : ""}"` +
-    `${tip ? ` data-tip="${tip}"` : ""}>${title}</div>${body}</div>`;
-  const mini = (label, content, tip = "") =>
-    `<div class="runtime-row"><span class="${tip ? "tip" : ""}"` +
-    `${tip ? ` data-tip="${tip}"` : ""}>${label}</span><div>${content}</div></div>`;
-  const rtNote = cap.rt ? "" :
-    `<div class="runtime-note">RT policies are unavailable: no verified PREEMPT_RT kernel.</div>`;
+}
 
+function runtimeBool(value, call) {
+  return `<select class="sel runtime-bool" onchange="${call}">` +
+    runtimeOption("1", "On", value ? "1" : "0") +
+    runtimeOption("0", "Off", value ? "1" : "0") + `</select>`;
+}
+
+function runtimePolicyOptions(selected, cap, deadline = false) {
+  return runtimeOption("other", "Normal (SCHED_OTHER)", selected) +
+    runtimeOption("fifo", "SCHED_FIFO", selected, !cap.rt) +
+    runtimeOption("rr", "SCHED_RR", selected, !cap.rt) +
+    (deadline ? runtimeOption("deadline", "SCHED_DEADLINE", selected, !cap.rt) : "");
+}
+
+function advancedRow(label, content, tip = "") {
+  return `<div class="advanced-row"><span${tip ? ` class="tip" data-tip="${tip}"` : ""}>` +
+    `${label}</span><div class="advanced-controls">${content}</div></div>`;
+}
+
+function runtimeCpuDrawerHtml(draft) {
+  const cfg = draft.scheduling, cap = draft.cap;
+  const dispatcher = cfg.dispatcher;
+  const greedy = cfg.scheduler.type === "greedy";
   const qos = cfg.pm_qos_latency_us;
-  const os = mini("PM-QoS", `<select class="sel" ` +
-      `onchange="setPmQos(${hostId},this.value==='off'?'':0)">` +
-      option("off", "Off", qos === null ? "off" : "target") +
-      option("target", "Target", qos === null ? "off" : "target") + `</select>` +
-      (qos === null ? "" : `<input class="runtime-num" type="number" min="0" max="1000000" ` +
-        `value="${qos}" onchange="setPmQos(${hostId},this.value)" ` +
-        `aria-label="PM-QoS latency microseconds"> µs`)) +
-    `<div class="runtime-note">Process-scoped; no governor, sysctl, or boot mutation.</div>`;
-
-  const schedulerHtml = mini("Scheduler", `<select class="sel" ` +
-      `onchange="setSchedulerType(${hostId},this.value)">` +
-      option("event_based", "EventBasedScheduler", scheduler.type) +
-      option("greedy", "GreedyScheduler", scheduler.type) + `</select>`) +
-    (greedy
-      ? mini("Recheck", `<input class="runtime-num wide" type="number" min="0" max="60000" ` +
-          `step="0.1" value="${scheduler.greedy.check_recession_period_ms}" ` +
-          `onchange="setGreedyRecession(${hostId},this.value)"> ms`)
-      : mini("Workers", `<input class="runtime-num" type="number" min="1" max="256" ` +
-          `value="${ebs.worker_threads}" ` +
-          `onchange="setEbsSetting(${hostId},'worker_threads',this.value,'number')">`) +
-        mini("Queue stealing", boolSelect(ebs.queue_stealing,
-          `setEbsSetting(${hostId},'queue_stealing',this.value)`)) +
-        mini("Post-check fast path", boolSelect(ebs.worker_postcheck_fastpath,
-          `setEbsSetting(${hostId},'worker_postcheck_fastpath',this.value)`)) +
-        mini("Performance log", boolSelect(ebs.log_perf_stats,
-          `setEbsSetting(${hostId},'log_perf_stats',this.value)`)));
-
-  const dispatcher = cfg.dispatcher || {policy: "other", cpu: null};
-  const dispatcherHtml = greedy ? `<div class="runtime-note">Available with EventBasedScheduler.</div>` :
-    mini("Policy", `<select class="sel" ` +
-      `onchange="setDispatcherSetting(${hostId},'policy',this.value)">` +
-      policyOptions(dispatcher.policy) + `</select>`) +
-    (dispatcher.policy === "other" ? "" : mini("Priority", `<input class="runtime-num" ` +
-      `type="number" min="2" max="99" value="${dispatcher.priority}" ` +
-      `onchange="setDispatcherSetting(${hostId},'priority',this.value)">`)) +
-    mini("CPU", `<input class="runtime-num" type="number" min="0" max="65535" ` +
-      `placeholder="any" value="${dispatcher.cpu ?? ""}" ` +
-      `onchange="setDispatcherSetting(${hostId},'cpu',this.value)">`) + rtNote;
-
   const roleHtml = (name, label) => {
     const role = cfg.roles[name], deadline = role.deadline || {};
-    const groupTip = name === "critical"
-      ? "Source/receiver, Frame Prep, ROI or N-Body, and measurement recorder. Viewers are excluded."
+    const tip = name === "critical"
+      ? "Source/receiver, Frame Prep, critical workload, and recorder. Viewers are excluded."
       : "AI preprocessing, inference, and AI timing. Viewers are excluded.";
-    return `<div class="runtime-role"><strong class="tip" data-tip="${groupTip}">${label}</strong>` +
-      mini("Worker Pool", `<select class="sel" ${greedy ? "disabled" : ""} ` +
-        `onchange="setRoleSetting(${hostId},'${name}','pool',this.value)">` +
-        option("shared", "Shared", role.pool) +
-        option("dedicated", "Dedicated", role.pool) + `</select>`,
-        "Shared uses the general EBS workers. Dedicated gives this group its own workers; it does not pin CPUs.") +
-      mini("Policy", `<select class="sel" ${greedy ? "disabled" : ""} ` +
-        `onchange="setRoleSetting(${hostId},'${name}','policy',this.value)">` +
-        policyOptions(role.policy, true) + `</select>`) +
+    const disabled = greedy ? " disabled" : "";
+    const exactDisabled = greedy || role.pool !== "dedicated" ? " disabled" : "";
+    return `<h3 class="tip" data-tip="${tip}">${label} execution group</h3>` +
+      advancedRow("Worker pool", `<select id="rt-${name}-pool" class="sel"${disabled} ` +
+        `onchange="runtimeCpuSet('${name}','pool',this.value)">` +
+        runtimeOption("shared", "Shared", role.pool) +
+        runtimeOption("dedicated", "Dedicated", role.pool) + `</select>`,
+        "Dedicated gives this group its own worker threads. It does not pin CPUs.") +
+      advancedRow("Policy", `<select id="rt-${name}-policy" class="sel"${disabled} ` +
+        `onchange="runtimeCpuSet('${name}','policy',this.value)">` +
+        runtimePolicyOptions(role.policy, cap, true) + `</select>`) +
       ((role.policy === "fifo" || role.policy === "rr")
-        ? mini("Priority", `<input class="runtime-num" type="number" min="1" max="98" ` +
-          `value="${role.priority}" ` +
-          `onchange="setRoleSetting(${hostId},'${name}','priority',this.value)">`,
-          "FIFO/RR priority. Keep it below the EBS dispatcher priority.") : "") +
-      mini("Pin to CPU(s)", `<input class="runtime-cpus" type="text" ` +
-        `placeholder="Unrestricted" ` +
-        `${greedy || role.pool !== "dedicated" ? "disabled" : ""} ` +
-        `value="${(role.cpu_set || []).join(",")}" ` +
-        `onchange="setRoleSetting(${hostId},'${name}','cpu_set',this.value)">`,
-        "Optional affinity for a Dedicated pool. Empty means unrestricted. Example: 7 or 7,8.") +
-      (role.policy === "deadline" ? mini("Runtime / deadline / period µs",
-        `<input class="runtime-num wide" type="number" min="1" value="${deadline.runtime_us}" ` +
-        `onchange="setRoleSetting(${hostId},'${name}','runtime_us',this.value)"> / ` +
-        `<input class="runtime-num wide" type="number" min="1" value="${deadline.deadline_us}" ` +
-        `onchange="setRoleSetting(${hostId},'${name}','deadline_us',this.value)"> / ` +
-        `<input class="runtime-num wide" type="number" min="1" value="${deadline.period_us}" ` +
-        `onchange="setRoleSetting(${hostId},'${name}','period_us',this.value)">`) : "") + `</div>`;
+        ? advancedRow("Priority", `<input id="rt-${name}-priority" class="runtime-num" ` +
+          `type="number" min="1" max="98" value="${role.priority ?? ""}" ` +
+          `onchange="runtimeCpuSet('${name}','priority',this.value)">`,
+          "Keep operator priority below the EBS dispatcher priority.") : "") +
+      advancedRow("CPU set", `<input id="rt-${name}-cpus" class="runtime-cpus" type="text" ` +
+        `placeholder="Unrestricted"${exactDisabled} value="${esc(draft.cpuText[name])}" ` +
+        `onchange="runtimeCpuSet('${name}','cpu_set',this.value)">`,
+        "Optional for a Dedicated pool. Empty means unrestricted. Example: 4-7,10.") +
+      (role.policy === "deadline" ? advancedRow("Runtime / deadline / period",
+        `<input id="rt-${name}-runtime" class="runtime-num wide" type="number" min="1" ` +
+        `value="${deadline.runtime_us ?? ""}" onchange="runtimeCpuSet('${name}','runtime_us',this.value)"> / ` +
+        `<input id="rt-${name}-deadline" class="runtime-num wide" type="number" min="1" ` +
+        `value="${deadline.deadline_us ?? ""}" onchange="runtimeCpuSet('${name}','deadline_us',this.value)"> / ` +
+        `<input id="rt-${name}-period" class="runtime-num wide" type="number" min="1" ` +
+        `value="${deadline.period_us ?? ""}" onchange="runtimeCpuSet('${name}','period_us',this.value)"> µs`,
+        "Requires a Dedicated pool and a non-empty CPU set; runtime ≤ deadline ≤ period.") : "");
   };
-
-  const flowHtml = (name, label) => {
-    const flow = cfg.branch_flow[name];
-    return `<div class="runtime-role"><strong>${label}</strong>` +
-      mini("Mode", `<select class="sel" ` +
-        `onchange="setFlowSetting(${hostId},'${name}','mode',this.value)">` +
-        option("backpressure", "Backpressure", flow.mode) +
-        option("drop_new", "Drop New", flow.mode) +
-        option("keep_latest", "Keep Latest", flow.mode) + `</select>`) +
-      mini("Capacity", `<input class="runtime-num" type="number" min="1" max="64" ` +
-        `${flow.mode === "keep_latest" ? "disabled" : ""} value="${flow.capacity}" ` +
-        `onchange="setFlowSetting(${hostId},'${name}','capacity',this.value)">`) + `</div>`;
-  };
-
-  return group("OS / Kernel", os) + group("Holoscan Scheduler", schedulerHtml) +
-    group("EBS Dispatcher", dispatcherHtml) +
-    group("Operator Execution Groups", roleHtml("critical", "Critical") +
-      roleHtml("ai", "AI") + rtNote,
-      "Groups related operators for CPU scheduling. Changes apply on the next run.") +
-    group("Branch Flow", flowHtml("critical", "Critical") + flowHtml("ai", "AI") +
-      `<div class="runtime-note">Input stays MessageAvailable; each mode defines bounded output and queue semantics.</div>`);
+  const rtUnavailable = cap.rt ? "" :
+    `<div class="runtime-note">Real-time policies are disabled because this device has no verified PREEMPT_RT kernel.</div>`;
+  return `<div class="advanced-section"><h3>OS process latency</h3>` +
+    advancedRow("PM-QoS", `<select class="sel" onchange="runtimeCpuSet('qos','mode',this.value)">` +
+      runtimeOption("off", "Off", qos === null ? "off" : "target") +
+      runtimeOption("target", "Target", qos === null ? "off" : "target") + `</select>` +
+      (qos === null ? "" : `<input id="rt-qos" class="runtime-num wide" type="number" min="0" ` +
+        `max="1000000" value="${qos}" onchange="runtimeCpuSet('qos','value',this.value)"> µs`),
+      "Keeps this process responsive to CPU wakeups. It does not change governors or system boot settings.") +
+    `</div><div class="advanced-section"><h3>EBS dispatcher</h3>` +
+    (greedy ? `<div class="runtime-note">Dispatcher controls are unavailable with GreedyScheduler.</div>` :
+      advancedRow("Policy", `<select id="rt-dispatcher-policy" class="sel" ` +
+        `onchange="runtimeCpuSet('dispatcher','policy',this.value)">` +
+        runtimePolicyOptions(dispatcher.policy, cap) + `</select>`) +
+      ((dispatcher.policy === "fifo" || dispatcher.policy === "rr")
+        ? advancedRow("Priority", `<input id="rt-dispatcher-priority" class="runtime-num" ` +
+          `type="number" min="2" max="99" value="${dispatcher.priority ?? ""}" ` +
+          `onchange="runtimeCpuSet('dispatcher','priority',this.value)">`) : "") +
+      advancedRow("CPU", `<input id="rt-dispatcher-cpu" class="runtime-num" type="number" ` +
+        `min="0" max="65535" placeholder="Any" value="${dispatcher.cpu ?? ""}" ` +
+        `onchange="runtimeCpuSet('dispatcher','cpu',this.value)">`,
+        "Optional CPU affinity for the EventBasedScheduler dispatcher.")) + rtUnavailable +
+    `</div><div class="advanced-section">${roleHtml("critical", "Critical")}` +
+    `${roleHtml("ai", "AI")}</div>`;
 }
+
+function runtimeSchedulerDrawerHtml(draft) {
+  const cfg = draft.scheduling, scheduler = cfg.scheduler;
+  const greedy = scheduler.type === "greedy";
+  const ebs = scheduler.event_based || {};
+  const flow = (name, label) => {
+    const f = cfg.branch_flow[name];
+    return advancedRow(`${label} branch`, `<select class="sel" ` +
+      `onchange="runtimeSchedulerSet('flow-${name}','mode',this.value)">` +
+      runtimeOption("backpressure", "Backpressure", f.mode) +
+      runtimeOption("drop_new", "Drop New", f.mode) +
+      runtimeOption("keep_latest", "Keep Latest", f.mode) + `</select>` +
+      `<input id="rt-flow-${name}-capacity" class="runtime-num" type="number" min="1" max="64" ` +
+      `${f.mode === "keep_latest" ? "disabled" : ""} value="${f.capacity}" ` +
+      `aria-label="${label} branch capacity" ` +
+      `onchange="runtimeSchedulerSet('flow-${name}','capacity',this.value)">`,
+      "Backpressure waits, Drop New rejects incoming work, Keep Latest replaces queued work. Capacity is 1–64.");
+  };
+  return `<div class="advanced-section"><h3>Holoscan scheduler</h3>` +
+    advancedRow("Scheduler", `<select class="sel" onchange="runtimeSchedulerSet('scheduler','type',this.value)">` +
+      runtimeOption("event_based", "EventBasedScheduler", scheduler.type) +
+      runtimeOption("greedy", "GreedyScheduler", scheduler.type) + `</select>`) +
+    (greedy ? advancedRow("Recheck period", `<input id="rt-greedy-period" class="runtime-num wide" ` +
+      `type="number" min="0" max="60000" step="0.1" ` +
+      `value="${scheduler.greedy.check_recession_period_ms}" ` +
+      `onchange="runtimeSchedulerSet('greedy','period',this.value)"> ms`,
+      "How long GreedyScheduler waits before checking an unavailable operator again.") :
+      advancedRow("Workers", `<input id="rt-workers" class="runtime-num" type="number" min="1" ` +
+        `max="256" value="${ebs.worker_threads}" ` +
+        `onchange="runtimeSchedulerSet('ebs','workers',this.value)">`) +
+      advancedRow("Queue stealing", runtimeBool(ebs.queue_stealing,
+        `runtimeSchedulerSet('ebs','queue_stealing',this.value)`)) +
+      advancedRow("Post-check fast path", runtimeBool(ebs.worker_postcheck_fastpath,
+        `runtimeSchedulerSet('ebs','worker_postcheck_fastpath',this.value)`)) +
+      advancedRow("Performance log", runtimeBool(ebs.log_perf_stats,
+        `runtimeSchedulerSet('ebs','log_perf_stats',this.value)`))) +
+    `</div><div class="advanced-section"><h3>Branch flow</h3>${flow("critical", "Critical")}` +
+    `${flow("ai", "AI")}</div>` +
+    (greedy && !cpuSchedulingRecommended(cfg)
+      ? `<div class="runtime-note">GreedyScheduler requires CPU Scheduling to use Recommended settings.</div>` : "");
+}
+
+function runtimeGpuDrawerHtml(draft) {
+  const geom = draft.geom;
+  if (!geom) return `<div class="runtime-note">Green Context is unavailable on this device.</div>`;
+  const exact = clampExactSms(draft.hostId, draft.criticalSms);
+  const slider = clampSms(draft.hostId, exact);
+  return `<div class="advanced-section"><h3>Green Context allocation</h3>` +
+    advancedRow("Critical SMs", `<div class="gpu-draft"><input id="rt-gpu-slider" type="range" ` +
+      `min="${geom.min}" max="${geom.total - geom.step}" step="${geom.step}" value="${slider}" ` +
+      `oninput="runtimeGpuSlider(this.value)"> ` +
+      `<input id="rt-gpu-exact" class="runtime-num" type="number" min="1" max="${geom.total - 1}" ` +
+      `step="1" value="${exact}" aria-label="Exact critical SM count" ` +
+      `oninput="runtimeGpuExact(this.value)"> ` +
+      `<span><b id="rt-gpu-critical">${exact}</b> critical / ` +
+      `<b id="rt-gpu-rest">${geom.total - exact}</b> rest</span></div>`,
+      "The slider explores the platform grid. The number accepts any whole SM count. Apply stages the exact request.") +
+    `<div class="runtime-note">The device validates this request when the next run starts. A rejected split becomes Failed; open Logs for details.</div>` +
+    `</div>`;
+}
+
+function renderRuntimeDrawer() {
+  if (!runtimeDraft) return;
+  const names = {cpu: "CPU Scheduling", scheduler: "Scheduler & Flow", gpu: "GPU Isolation"};
+  document.getElementById("runtime-title").textContent = `Advanced ${names[runtimeDraft.group]}`;
+  document.getElementById("runtime-body").innerHTML = runtimeDraft.group === "cpu"
+    ? runtimeCpuDrawerHtml(runtimeDraft)
+    : runtimeDraft.group === "scheduler" ? runtimeSchedulerDrawerHtml(runtimeDraft)
+    : runtimeGpuDrawerHtml(runtimeDraft);
+  const error = document.getElementById("runtime-error");
+  error.hidden = true; error.textContent = ""; error.className = "advanced-error";
+}
+
+function openRuntimeAdvanced(hostId, group) {
+  if (benchRunning()) {
+    toast("Device temporarily unavailable", "Registered experiments are running.");
+    return;
+  }
+  const desired = ui[hostId] && ui[hostId].desired;
+  if (!desired || !["cpu", "scheduler", "gpu"].includes(group)) return;
+  const scheduling = cloneConfig(desired.scheduling || defaultScheduling());
+  runtimeDraft = {hostId, group, scheduling, cap: caps(hostId), geom: geomOf(hostId),
+    criticalSms: desired.critical_sms,
+    cpuText: {critical: (scheduling.roles.critical.cpu_set || []).join(","),
+              ai: (scheduling.roles.ai.cpu_set || []).join(",")}};
+  document.getElementById("runtime-drawer").hidden = false;
+  document.getElementById("runtime-scrim").hidden = false;
+  renderRuntimeDrawer();
+}
+
+function closeRuntimeAdvanced() {
+  runtimeDraft = null;
+  document.getElementById("runtime-drawer").hidden = true;
+  document.getElementById("runtime-scrim").hidden = true;
+}
+
+function runtimeCpuSet(target, key, value) {
+  if (!runtimeDraft || runtimeDraft.group !== "cpu") return;
+  const cfg = runtimeDraft.scheduling;
+  if (target === "qos") cfg.pm_qos_latency_us = key === "mode"
+    ? (value === "off" ? null : 0) : +value;
+  else if (target === "dispatcher") {
+    const item = cfg.dispatcher;
+    if (key === "policy") {
+      item.policy = value;
+      if (value === "other") delete item.priority;
+      else if (!Number.isInteger(item.priority)) item.priority = 99;
+    } else if (key === "cpu") item.cpu = value === "" ? null : +value;
+    else item[key] = +value;
+  } else {
+    const role = cfg.roles[target];
+    if (key === "pool") {
+      role.pool = value;
+      if (value === "shared") {
+        role.policy = "other"; role.cpu_set = []; runtimeDraft.cpuText[target] = "";
+        delete role.priority; delete role.deadline;
+      }
+    } else if (key === "policy") {
+      role.policy = value;
+      if (value !== "other") role.pool = "dedicated";
+      if (value === "fifo" || value === "rr") {
+        role.priority = Number.isInteger(role.priority) ? role.priority : 80; delete role.deadline;
+      } else if (value === "deadline") {
+        delete role.priority;
+        role.deadline = role.deadline || {runtime_us: 1000, deadline_us: 10000, period_us: 10000};
+      } else { delete role.priority; delete role.deadline; }
+    } else if (key === "cpu_set") runtimeDraft.cpuText[target] = value;
+    else if (["runtime_us", "deadline_us", "period_us"].includes(key))
+      (role.deadline || (role.deadline = {}))[key] = +value;
+    else role[key] = +value;
+  }
+  renderRuntimeDrawer();
+}
+
+function runtimeSchedulerSet(target, key, value) {
+  if (!runtimeDraft || runtimeDraft.group !== "scheduler") return;
+  const cfg = runtimeDraft.scheduling;
+  if (target === "scheduler") {
+    cfg.scheduler = value === "greedy"
+      ? {type: "greedy", greedy: {check_recession_period_ms: 0}}
+      : cloneConfig(defaultScheduling().scheduler);
+  } else if (target === "greedy") cfg.scheduler.greedy.check_recession_period_ms = +value;
+  else if (target === "ebs") {
+    cfg.scheduler.event_based[key === "workers" ? "worker_threads" : key] =
+      key === "workers" ? +value : value === true || value === "1";
+  } else if (target.startsWith("flow-")) {
+    const flow = cfg.branch_flow[target.slice(5)];
+    if (key === "mode") { flow.mode = value; if (value === "keep_latest") flow.capacity = 1; }
+    else flow.capacity = +value;
+  }
+  renderRuntimeDrawer();
+}
+
+function runtimeGpuUpdate(value, sliderInput) {
+  if (!runtimeDraft || runtimeDraft.group !== "gpu" || !runtimeDraft.geom) return;
+  const exact = sliderInput ? clampSms(runtimeDraft.hostId, value) :
+    clampExactSms(runtimeDraft.hostId, value);
+  runtimeDraft.criticalSms = exact;
+  runtimeDraft.resetRecommended = false;
+  const input = document.getElementById("rt-gpu-exact");
+  const slider = document.getElementById("rt-gpu-slider");
+  const critical = document.getElementById("rt-gpu-critical");
+  const rest = document.getElementById("rt-gpu-rest");
+  if (input) input.value = exact;
+  if (slider) slider.value = clampSms(runtimeDraft.hostId, exact);
+  if (critical) critical.textContent = exact;
+  if (rest) rest.textContent = runtimeDraft.geom.total - exact;
+}
+function runtimeGpuSlider(value) { runtimeGpuUpdate(value, true); }
+function runtimeGpuExact(value) {
+  if (!runtimeDraft || runtimeDraft.group !== "gpu") return;
+  if (value === "") { runtimeDraft.criticalSms = ""; runtimeDraft.resetRecommended = false; return; }
+  runtimeGpuUpdate(value, false);
+}
+
+function runtimeFieldError(field, message) { return {field, message}; }
+function validateRuntimeDraft() {
+  const draft = runtimeDraft;
+  if (!draft) return runtimeFieldError("", "No advanced settings are open.");
+  const cfg = draft.scheduling;
+  if (draft.group === "gpu") {
+    const n = +draft.criticalSms;
+    if (!draft.geom || !Number.isInteger(n) || n < 1 || n >= draft.geom.total)
+      return runtimeFieldError("gpu-exact", `Critical SMs must be a whole number from 1 to ${draft.geom ? draft.geom.total - 1 : 1}.`);
+    return null;
+  }
+  if (draft.group === "scheduler") {
+    const scheduler = cfg.scheduler;
+    if (scheduler.type === "greedy") {
+      const n = +scheduler.greedy.check_recession_period_ms;
+      if (!Number.isFinite(n) || n < 0 || n > 60000)
+        return runtimeFieldError("greedy-period", "Recheck period must be between 0 and 60000 ms.");
+      if (!cpuSchedulingRecommended(cfg))
+        return runtimeFieldError("", "GreedyScheduler requires CPU Scheduling to be reset to Recommended.");
+    } else {
+      const n = +scheduler.event_based.worker_threads;
+      if (!Number.isInteger(n) || n < 1 || n > 256)
+        return runtimeFieldError("workers", "Workers must be a whole number from 1 to 256.");
+    }
+    for (const name of ["critical", "ai"]) {
+      const flow = cfg.branch_flow[name], n = +flow.capacity;
+      if (!Number.isInteger(n) || n < 1 || n > 64)
+        return runtimeFieldError(`flow-${name}-capacity`, `${name === "critical" ? "Critical" : "AI"} capacity must be 1–64.`);
+    }
+    return null;
+  }
+  const dispatcher = cfg.dispatcher;
+  if (!draft.cap.rt && (["fifo", "rr"].includes(dispatcher.policy) ||
+      Object.values(cfg.roles).some(role => role.policy !== "other")))
+    return runtimeFieldError("dispatcher-policy", "Real-time policies are unavailable on this device.");
+  if (dispatcher.cpu !== null && (!Number.isInteger(dispatcher.cpu) || dispatcher.cpu < 0 || dispatcher.cpu > 65535))
+    return runtimeFieldError("dispatcher-cpu", "Dispatcher CPU must be a whole number from 0 to 65535, or empty.");
+  if (["fifo", "rr"].includes(dispatcher.policy) &&
+      (!Number.isInteger(dispatcher.priority) || dispatcher.priority < 2 || dispatcher.priority > 99))
+    return runtimeFieldError("dispatcher-priority", "Dispatcher priority must be from 2 to 99.");
+  const used = new Map();
+  if (dispatcher.cpu !== null) used.set(dispatcher.cpu, "dispatcher");
+  let highestRole = 0;
+  for (const name of ["critical", "ai"]) {
+    const role = cfg.roles[name];
+    const cpus = parseCpuSetInput(runtimeDraft.cpuText[name]);
+    if (cpus === null) return runtimeFieldError(`${name}-cpus`, "Use CPU numbers or ranges, for example 4-7,10.");
+    role.cpu_set = role.pool === "dedicated" ? cpus : [];
+    for (const cpu of role.cpu_set) {
+      if (used.has(cpu)) return runtimeFieldError(`${name}-cpus`, `CPU ${cpu} overlaps the ${used.get(cpu)} setting.`);
+      used.set(cpu, `${name} group`);
+    }
+    if (["fifo", "rr"].includes(role.policy)) {
+      if (!Number.isInteger(role.priority) || role.priority < 1 || role.priority > 98)
+        return runtimeFieldError(`${name}-priority`, `${name === "critical" ? "Critical" : "AI"} priority must be from 1 to 98.`);
+      highestRole = Math.max(highestRole, role.priority);
+    }
+    if (role.policy === "deadline") {
+      const dl = role.deadline || {}, values = [dl.runtime_us, dl.deadline_us, dl.period_us];
+      if (!role.cpu_set.length) return runtimeFieldError(`${name}-cpus`, "Deadline policy requires a non-empty CPU set.");
+      if (!values.every(value => Number.isInteger(value) && value > 0 && value <= 3600000000) ||
+          !(values[0] <= values[1] && values[1] <= values[2]))
+        return runtimeFieldError(`${name}-runtime`, "Deadline values must be whole numbers with runtime ≤ deadline ≤ period.");
+    }
+  }
+  if (highestRole && (!["fifo", "rr"].includes(dispatcher.policy) || dispatcher.priority <= highestRole))
+    return runtimeFieldError("dispatcher-priority", "The real-time dispatcher priority must be higher than every operator priority.");
+  const qos = cfg.pm_qos_latency_us;
+  if (qos !== null && (!Number.isInteger(qos) || qos < 0 || qos > 1000000))
+    return runtimeFieldError("qos", "PM-QoS must be a whole number from 0 to 1000000 µs.");
+  return null;
+}
+
+function showRuntimeDraftError(error) {
+  const box = document.getElementById("runtime-error");
+  box.hidden = false; box.textContent = error.message; box.className = "advanced-error";
+  if (error.field) {
+    const input = document.getElementById(`rt-${error.field}`);
+    if (input) { input.classList.add("runtime-invalid"); if (input.focus) input.focus(); }
+  }
+}
+
+function applyRuntimeAdvanced() {
+  const error = validateRuntimeDraft();
+  if (error) { showRuntimeDraftError(error); return false; }
+  const draft = runtimeDraft, desired = ui[draft.hostId].desired;
+  if (draft.group === "cpu") {
+    desired.scheduling.dispatcher = cloneConfig(draft.scheduling.dispatcher);
+    desired.scheduling.roles = cloneConfig(draft.scheduling.roles);
+    desired.scheduling.pm_qos_latency_us = draft.scheduling.pm_qos_latency_us;
+  } else if (draft.group === "scheduler") {
+    desired.scheduling.scheduler = cloneConfig(draft.scheduling.scheduler);
+    desired.scheduling.branch_flow = cloneConfig(draft.scheduling.branch_flow);
+  } else {
+    desired.critical_sms = +draft.criticalSms;
+    desired.greenctx = draft.resetRecommended ? false : desired.greenctx;
+    ui[draft.hostId].smsTouched = true;
+  }
+  const hostId = draft.hostId;
+  if (panes[hostId]) panes[hostId].lastCtlKey = null;
+  closeRuntimeAdvanced(); refresh(hostId);
+  return true;
+}
+
+function resetRuntimeAdvanced() {
+  if (!runtimeDraft) return;
+  const base = defaultScheduling();
+  if (runtimeDraft.group === "cpu") {
+    runtimeDraft.scheduling.dispatcher = cloneConfig(base.dispatcher);
+    runtimeDraft.scheduling.roles = cloneConfig(base.roles);
+    runtimeDraft.scheduling.pm_qos_latency_us = null;
+    runtimeDraft.cpuText = {critical: "", ai: ""};
+  } else if (runtimeDraft.group === "scheduler") {
+    runtimeDraft.scheduling.scheduler = cloneConfig(base.scheduler);
+    runtimeDraft.scheduling.branch_flow = cloneConfig(base.branch_flow);
+  } else {
+    runtimeDraft.criticalSms = defaultSms(runtimeDraft.hostId, ui[runtimeDraft.hostId].desired.kernel);
+    runtimeDraft.resetRecommended = true;
+  }
+  renderRuntimeDrawer();
+}
+
+function runtimeDrawerBenchmarkLock(active) {
+  if (!active || !runtimeDraft) return;
+  closeRuntimeAdvanced();
+  toast("Device temporarily unavailable", "Registered experiments are running.");
+}
+
+function runtimeDrawerClick(event) {
+  if (event.target.id === "runtime-close" || event.target.id === "runtime-cancel" ||
+      event.target.id === "runtime-scrim") closeRuntimeAdvanced();
+  if (event.target.id === "runtime-reset") resetRuntimeAdvanced();
+  if (event.target.id === "runtime-apply") applyRuntimeAdvanced();
+}
+function runtimeDrawerKeydown(event) {
+  if (event.key === "Escape" && runtimeDraft) closeRuntimeAdvanced();
+}
+document.addEventListener("click", runtimeDrawerClick);
+document.addEventListener("keydown", runtimeDrawerKeydown);
 
 async function srcDetect(hostId) {
   const btn = document.getElementById("cfg-detect");
@@ -327,6 +655,8 @@ function refresh(hostId) {
     }
   }
   const cap = caps(hostId);
+  d.scheduling = d.scheduling || defaultScheduling();
+  d.mps = false;  // unavailable controls must never leave an invisible staged request enabled
   if (!cap.greenctx) d.greenctx = false;  // knob unavailable on this machine -> never enable/send k3
   // Probe wins; the static table only covers the gap before the first probe lands.
   const distOk = (h.distributed_built === null || h.distributed_built === undefined)
@@ -365,8 +695,7 @@ function refresh(hostId) {
   const sec = u.sections || (u.sections = {cfg: false, knobs: false});
   // NOTE: d.bodies is deliberately NOT in ctlKey — rebuilding the row mid-drag would destroy
   // the slider. setBodies() updates the label live and refreshes only on release. critical_sms
-  // IS included: its exact input applies through Set and must rebuild the label and coarse slider
-  // even when the panel was already dirty before Set was pressed.
+  // IS included because applying the GPU Isolation drawer must rebuild its compact summary.
   // The Source row's inputs are in here too, so a probe result or a re-cabling repaints them.
   // They are REGISTRY values rather than staged config, so they change from outside this tick --
   // without them the row would keep showing the old bridge until something else happened to move.
@@ -419,7 +748,7 @@ function refresh(hostId) {
        (h.runner_adapter === "host-span-artifact" && h.application_id === app.id)));
     const applicationRow = applicationChoices.length > 1 ? row("Application",
       `<select class="sel tip" onchange="setApplication(${hostId}, this.value)" ` +
-      `data-tip="Selects the Holoscan application. The Distributed knob selects the topology ` +
+      `data-tip="Selects the Holoscan application. The Topology control selects the topology ` +
       `of the standard Critical Path application.">` +
       applicationChoices.map(app => {
         const optionObserveOnly = app.runner_adapter === "host-span-artifact";
@@ -439,20 +768,11 @@ function refresh(hostId) {
       controls.innerHTML = artifactObserverHtml(hostId, h, d, distOk);
     } else {
       controls.innerHTML =
-      // ================= left column: pipeline configuration =================
+      // ================= left column: input and workload =================
       `<details class="ctlsec"${sec.cfg ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'cfg',this.open)">` +
-      `<summary>App Configuration</summary><div class="ctlrows">` +
+      `<summary>Input &amp; Workload</summary><div class="ctlrows">` +
       applicationRow +
-      row("Graphical Desktop",
-        `<button class="btn toggle tip ${d.graphical_desktop !== false ? "knob-on" : ""}" ` +
-        `onclick="toggle(${hostId},'graphical_desktop')" ` +
-        `data-tip="Stages the desktop state for the next Run or registered experiment. ` +
-        `OFF temporarily stops GDM before the application starts. Stop, failure, or benchmark ` +
-        `completion always restores GDM ON. This does not change the device immediately." ` +
-        `aria-label="Graphical Desktop ${d.graphical_desktop !== false ? "ON" : "OFF"}">` +
-        `${d.graphical_desktop !== false ? "ON" : "OFF"}</button>` +
-        `<span class="gdmstate ${gdmState}">Device now: ${gdmState}</span>`) +
       row("Viewers",
         tog("cam", "Camera", d.cam, "cam-on", vizTip("the live camera feed")),
         tog("depth", "Depth Map", d.depth, "depth-on",
@@ -526,50 +846,34 @@ function refresh(hostId) {
         `</select>`) +
       `</div></details>` +
 
-      // ================= right column: determinism knobs =================
+      // ================= right column: layered runtime settings =================
       `<details class="ctlsec knobs"${sec.knobs ? " open" : ""} ` +
       `ontoggle="setSection(${hostId},'knobs',this.open)">` +
-      `<summary>Knobs</summary><div class="ctlrows">` +
-      row("Process",
-        tog("distributed", "Distributed", d.distributed, "knob-on",
-          distOk ? {tip:
-            "Runs the standard critical-path application as two Holoscan processes connected " +
-            "with UCXX. Off runs the same application in one process. The Application selector " +
-            "chooses what runs; this knob chooses its topology."}
-          : {disabled: true, tip:
-            "The distributed build is not available on this device. Re-run device setup to " +
-            "build and smoke-test both standard topologies."}),
-        tog("mps", "MPS", d.mps, "knob-on", {disabled: true, tip:
-          "DISABLED: on this bench the MPS daemon reliably WEDGES DOCKER. Twice now, after a run " +
-          "left it up, every subsequent container hung in Created forever — docker start and even " +
-          "docker rm -f hanging — while dockerd reported active and nvidia-smi answered normally. " +
-          "Only SIGKILL on the daemon cleared it.&#10;" +
-          "The plumbing is complete and verified (two containerised clients do attach to one MPS " +
-          "server), so this is a one-line re-enable once the wedge is understood. Until then it is " +
-          "not worth risking the bench.&#10;" +
-          "CUDA Multi-Process Service lets kernels from DIFFERENT processes " +
-          "run concurrently on the GPU instead of being time-sliced between contexts.&#10;" +
-          "Why it pairs with Process: splitting into two processes gives each its own CUDA " +
-          "context, and without MPS the GPU context-switches between them rather than running " +
-          "them side by side. MPS is what turns that separation into genuine concurrency.&#10;" +
-          "Composes with Green Context, which partitions SMs; MPS governs whether the " +
-          "partitions can be occupied at the same time.&#10;" +
-          "Host-level, like the desktop graphics service: the daemon must be running BEFORE an app " +
-          "creates its CUDA context, so this applies on Restart rather than instantly."})) +
-
-      runtimeControlsHtml(hostId, d, cap) +
-
-      row("GPU",
-        tog("igpu", "Desktop GPU Isolation", d.igpu, "knob-on", cap.igpu ? {disabled: true, tip:
-          "Not implemented. Multiple GPUs are present in the detected inventory, but inventory " +
-          "alone does not prove that GDM, X/Wayland, a remote desktop, or Holoviz is routed away " +
-          "from benchmark compute. Explicit routing and capture-time evidence are required before " +
-          "claiming desktop GPU isolation."}
-          : {disabled: true, tip:
-          "Not implemented. The detected inventory does not currently provide a second GPU " +
-          "candidate. Even when multiple GPUs are detected, inventory alone does not prove desktop " +
-          "routing or isolation from benchmark compute."}),
-        tog("greenctx", "CUDA Green Context", d.greenctx, "knob-on",
+      `<summary>Runtime Settings</summary><div class="ctlrows">` +
+      row("Topology",
+        `<button class="btn toggle tip ${!d.distributed ? "knob-on" : ""}" type="button" ` +
+        `onclick="setTopology(${hostId},false)" data-tip="Runs the reference application in one process." ` +
+        `aria-pressed="${!d.distributed}">Single Process</button>` +
+        `<button class="btn toggle tip ${d.distributed ? "knob-on" : ""}${distOk ? "" : " ph"}" ` +
+        `type="button" ${distOk ? `onclick="setTopology(${hostId},true)"` : "disabled"} ` +
+        `data-tip="${distOk ? "Runs receiver and compute as two Holoscan processes connected with UCXX." :
+          "The distributed build is not available. Re-run device setup to build and smoke-test both topologies."}" ` +
+        `aria-pressed="${d.distributed}">Distributed${distOk ? "" : ": N/A"}</button>`) +
+      row("Graphical Desktop",
+        `<button class="btn toggle tip ${d.graphical_desktop !== false ? "knob-on" : ""}" ` +
+        `onclick="toggle(${hostId},'graphical_desktop')" ` +
+        `data-tip="Stages the desktop state for the next Run or registered experiment. ` +
+        `OFF temporarily stops GDM before the application starts. Stop, failure, or benchmark ` +
+        `completion always restores GDM ON. This does not change the device immediately." ` +
+        `aria-label="Graphical Desktop ${d.graphical_desktop !== false ? "ON" : "OFF"}">` +
+        `${d.graphical_desktop !== false ? "ON" : "OFF"}</button>` +
+        `<span class="gdmstate ${gdmState}">Device now: ${gdmState}</span>`) +
+      runtimeAdvancedRow(hostId, "cpu", "CPU Scheduling", cpuSchedulingRecommended(d.scheduling),
+        cpuSchedulingSummary(d.scheduling)) +
+      runtimeAdvancedRow(hostId, "scheduler", "Scheduler & Flow",
+        schedulerFlowRecommended(d.scheduling), schedulerFlowSummary(d.scheduling)) +
+      row("GPU Isolation",
+        tog("greenctx", "Green Context", d.greenctx, "knob-on",
           cap.greenctx ? {tip:
           "Partitions the GPU's SMs so the AI branch physically cannot occupy the critical " +
           "branch's share.&#10;" +
@@ -586,36 +890,17 @@ function refresh(hostId) {
           "By 32k its p99 is worse too.&#10;" +
           "ROI Mean does not care at all: flat at ~0.5 ms across the whole SM range."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
-        // The SM slider only appears when the knob is on, mirroring the N-Body bodies dial.
-        // Runtime activation is authoritative: a rejected split becomes a visible failed run and
-        // leaves the exact command and device output in Logs.
-        (d.greenctx && cap.greenctx && geomOf(hostId)
-          ? (() => {
-              const geom = geomOf(hostId);
-              const cur = clampExactSms(hostId, d.critical_sms);
-              const slider = clampSms(hostId, cur);
-              return `<span class="slider tip" data-tip="` +
-                `How many SMs the CRITICAL branch gets; the AI branch gets the rest.&#10;` +
-                `Use the slider for the platform's convenient exploration grid, or type an ` +
-                `exact whole-SM request.&#10;` +
-                `The device runtime decides whether the requested split can activate. If it ` +
-                `cannot, the run is marked failed; open Logs for the device error.">` +
-                `Critical SMs: <b id="sms-lbl-${hostId}">${cur}</b>` +
-                `<input class="sms-exact" id="sms-input-${hostId}" type="number" ` +
-                `min="1" max="${geom.total - 1}" step="1" value="${cur}" ` +
-                `aria-label="Exact critical SM count" ` +
-                `oninput="boundExactSms(${hostId}, this)" ` +
-                `onkeydown="if (event.key === 'Enter') applyExactSms(${hostId})">` +
-                `<button class="sms-set" type="button" ` +
-                `onclick="applyExactSms(${hostId})">Set</button>` +
-                `<input id="sms-slider-${hostId}" type="range" ` +
-                `min="${geom.min}" max="${geom.total - geom.step}" ` +
-                `step="${geom.step}" value="${slider}" ` +
-                `oninput="setSms(${hostId}, this.value, false)" ` +
-                `onchange="setSms(${hostId}, this.value, true)">` +
-                `Rest: <b id="sms-rest-${hostId}">${geom.total - cur}</b></span>`;
-            })()
-          : "")) +
+        `<span class="runtime-state ${!d.greenctx ? "recommended" : "custom"}">` +
+        `${!d.greenctx ? "Recommended" : "Custom"}</span>`,
+        `<span class="summary-text">${d.greenctx && geomOf(hostId)
+          ? `${clampExactSms(hostId, d.critical_sms)} critical / ` +
+            `${geomOf(hostId).total - clampExactSms(hostId, d.critical_sms)} rest`
+          : (cap.greenctx ? "Off · recommended" : "Unavailable")}</span>`,
+        `<button class="pagebtn gearbtn tip${cap.greenctx ? "" : " ph"}" type="button" ` +
+        `${cap.greenctx ? `onclick="openRuntimeAdvanced(${hostId},'gpu')"` : "disabled"} ` +
+        `aria-label="Advanced GPU Isolation settings" ` +
+        `data-tip="${cap.greenctx ? "Choose the critical-path SM allocation. Changes are staged only after Apply." :
+          "SM partitioning is unavailable on this GPU."}">⚙</button>`) +
       `</div></details>`;
     }
   }

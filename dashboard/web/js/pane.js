@@ -219,6 +219,7 @@ function setHostBenchmarkLock(hostId, active) {
 function render(msg) {
   const benchmarkActive = Object.values(msg.hosts).some(
     h => h && h.bench && h.bench.run && h.bench.run.active);
+  runtimeDrawerBenchmarkLock(benchmarkActive);
   renderHome(msg.hosts);
   renderExperiments(msg.hosts);
   updatePendingDot(msg.hosts);

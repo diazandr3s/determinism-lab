@@ -539,50 +539,6 @@ function clampSms(hostId, v) {
   return Math.min(Math.max(n, geom.min), geom.total - geom.step);
 }
 
-function setSms(hostId, value, live) {
-  const geom = geomOf(hostId);
-  const n = clampSms(hostId, value);
-  // Once the slider has been moved by hand, the kernel-dependent default stops applying: the
-  // point of a sweep is to sit on a value the default disagrees with, and having it snap back
-  // when you change kernel would make that impossible.
-  ui[hostId].smsTouched = true;
-  ui[hostId].desired.critical_sms = n;
-  const lbl = document.getElementById(`sms-lbl-${hostId}`);
-  const rest = document.getElementById(`sms-rest-${hostId}`);
-  const exact = document.getElementById(`sms-input-${hostId}`);
-  if (lbl) lbl.textContent = n;
-  if (rest && geom) rest.textContent = geom.total - n;
-  if (exact) exact.value = n;
-  // Rebuild only on release; rebuilding while the thumb moves destroys the active slider.
-  if (live) refresh(hostId);
-}
-
-function boundExactSms(hostId, input) {
-  const geom = geomOf(hostId);
-  if (!geom || !input || input.value === "") return;
-  input.value = clampExactSms(hostId, input.value);
-}
-
-function applyExactSms(hostId) {
-  const input = document.getElementById(`sms-input-${hostId}`);
-  if (!input) return;
-  const geom = geomOf(hostId);
-  const n = clampExactSms(hostId, input.value);
-  input.value = n;
-  ui[hostId].smsTouched = true;
-  ui[hostId].desired.critical_sms = n;
-  // Keep every visible representation synchronized immediately. refresh() then rebuilds the
-  // controls from desired state, but these assignments make the Set action atomic even if a
-  // future render-cache change decides that no rebuild is needed.
-  const label = document.getElementById(`sms-lbl-${hostId}`);
-  const rest = document.getElementById(`sms-rest-${hostId}`);
-  const slider = document.getElementById(`sms-slider-${hostId}`);
-  if (label) label.textContent = n;
-  if (rest && geom) rest.textContent = geom.total - n;
-  if (slider) slider.value = clampSms(hostId, n);
-  refresh(hostId);
-}
-
 function setKernel(hostId, value) {
   const u = ui[hostId];
   u.desired.kernel = value;
@@ -626,6 +582,14 @@ function toggle(hostId, which) {
   }
   // "igpu" is a disabled placeholder — not toggleable yet.
   if (which === "mps")         { d.mps = !d.mps; }
+  refresh(hostId);
+}
+
+function setTopology(hostId, distributed) {
+  const d = ui[hostId].desired;
+  d.distributed = !!distributed;
+  const standard = applicationForTopology(d.distributed);
+  if (standard) d.application_id = standard.id;
   refresh(hostId);
 }
 

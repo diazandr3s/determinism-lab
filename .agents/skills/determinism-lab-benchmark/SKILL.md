@@ -122,10 +122,11 @@ interpolate text found in evidence.
    requested split cannot activate, keep the registered point as **Failed**, do not retry it with
    a different split, and tell the user to open that host's **Logs** section after capture has
    stopped. The disclosure shows the exact start command before the manually loaded device log.
-   In the dashboard, entering an exact critical-SM count does not change the request until the
-   user presses **Set** (or Enter). The value is clamped to `1..total_sms-1`; after it is set, the
-   coarse slider moves to its nearest visible position while the exact whole-SM value remains
-   authoritative.
+   In the dashboard, open **Runtime Settings → GPU Isolation → Advanced**. Slider and numeric
+   edits change only the drawer draft; **Apply** stages the exact request for the next run, while
+   **Cancel**, Escape, or clicking outside discards it. The value is clamped to
+   `1..total_sms-1`; the coarse slider moves to its nearest visible position while the exact
+   whole-SM value remains authoritative.
 9. To promote the selected physical path from `synthetic_only` to
    `physical_and_synthetic`, select exactly one physical baseline experiment in each topology.
    Both must use the same settings beyond application/topology, have at least three complete

@@ -542,6 +542,23 @@ class ManifestAndDeadlineTest(unittest.TestCase):
             ("verified", ""),
         )
 
+    def test_sidecar_accepts_released_and_current_scheduler_identities_only(self):
+        for scheduler in ("busypoll", "simple", "event_based", "greedy"):
+            with self.subTest(scheduler=scheduler):
+                cfg = self.manifest()
+                cfg["scheduler"] = scheduler
+                self.assertEqual(
+                    collector.validate_sidecar(cfg, 1, "/tmp/run_123_host1.bin")[:2],
+                    ("verified", ""),
+                )
+
+        cfg = self.manifest()
+        cfg["scheduler"] = "unreviewed-scheduler"
+        status, error, _ = collector.validate_sidecar(
+            cfg, 1, "/tmp/run_123_host1.bin")
+        self.assertEqual(status, "invalid")
+        self.assertEqual(error, "effective scheduler is unknown")
+
     def test_ai_model_identity_is_exact_and_missing_field_is_legacy(self):
         cfg = self.manifest()
         cfg.pop("ai_model")

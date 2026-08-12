@@ -363,7 +363,11 @@
             padding: 0 4px; }
   .slider input[type=range] { width: 132px; accent-color: var(--crit); cursor: pointer; }
   .slider b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
-  .btn.ph { opacity: .5; }                                   /* placeholder — not yet implemented */
+  /* Keep disabled/placeholder controls visually quiet without applying opacity to the element.
+     Opacity composites its tooltip too, making the otherwise solid panel translucent over nearby
+     controls. Muted colours and a dashed border preserve the unavailable state while every
+     tooltip remains fully opaque and readable. */
+  .btn.ph { opacity: 1; border-style: dashed; background: #161b22; color: #7d8590; }
   .btn.sm { font-size: 11px; padding: 4px 9px; }
   .txt { font-size: 12px; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--edge);
          background: #0d1117; color: var(--text); }
@@ -622,6 +626,9 @@
      tooltip (they are siblings created after it), which hid the Camera/Depth/Distributed tips. */
   .tip:hover { z-index: 70; }
   .tip:hover::after { opacity: 1; visibility: visible; }
+  /* A pseudo-element is composited with its originating element. Never dim a disabled tooltip
+     trigger with opacity, because that also dims the tooltip over whatever sits behind it. */
+  .tip:disabled { opacity: 1; }
   /* Controls near the right edge flip the panel so it cannot run off the pane. */
   .tip.tip-left::after { left: auto; right: 0; }
   /* A .tip inside a .tip -- the clock-drift pill sits inside the row title, which has its own

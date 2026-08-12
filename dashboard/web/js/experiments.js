@@ -53,8 +53,13 @@ function schedulerSummary(cfg) {
   return `EBS · ${ebs.worker_threads} workers · ${dispatch}`;
 }
 
-function runtimeGearRow(hostId, group, label, summary, button = "") {
-  return `<div class="cfgrow"><span class="rowlabel">${label}</span>` +
+function runtimeRowLabel(label, tip = "") {
+  return `<span class="rowlabel${tip ? " tip" : ""}"${tip ? ` data-tip="${tip}"` : ""}>` +
+    `${label}</span>`;
+}
+
+function runtimeGearRow(hostId, group, label, summary, button = "", labelTip = "") {
+  return `<div class="cfgrow">${runtimeRowLabel(label, labelTip)}` +
     `<div class="rowcontrols">${button}` +
     `<button class="pagebtn gearbtn tip" type="button" ` +
     `onclick="openRuntimeAdvanced(${hostId},'${group}')" ` +
@@ -106,7 +111,8 @@ function runtimeOperatorsDrawerHtml(draft) {
         "Dedicated gives this group its own worker threads. It does not pin CPUs.") +
       advancedRow("Policy", `<select id="rt-${name}-policy" class="sel"${disabled} ` +
         `onchange="runtimeOperatorSet('${name}','policy',this.value)">` +
-        runtimePolicyOptions(role.policy, cap, true) + `</select>`) +
+        runtimePolicyOptions(role.policy, cap, true) + `</select>`,
+        "FIFO and RR use priority. Deadline uses runtime, deadline, and period.") +
       ((role.policy === "fifo" || role.policy === "rr")
         ? advancedRow("Priority", `<input id="rt-${name}-priority" class="runtime-num" ` +
           `type="number" min="1" max="98" value="${role.priority ?? ""}" ` +
@@ -178,7 +184,8 @@ function runtimeSchedulerDrawerHtml(draft) {
     (greedy ? `<div class="runtime-note">Unavailable with GreedyScheduler.</div>` :
       advancedRow("Policy", `<select id="rt-dispatcher-policy" class="sel" ` +
         `onchange="runtimeSchedulerSet('dispatcher','policy',this.value)">` +
-        runtimePolicyOptions(dispatcher.policy, cap) + `</select>`) +
+        runtimePolicyOptions(dispatcher.policy, cap) + `</select>`,
+        "Normal has no priority. FIFO and RR expose priority; Deadline is operator-only.") +
       ((dispatcher.policy === "fifo" || dispatcher.policy === "rr")
         ? advancedRow("Priority", `<input id="rt-dispatcher-priority" class="runtime-num" ` +
           `type="number" min="2" max="99" value="${dispatcher.priority ?? ""}" ` +
@@ -698,8 +705,10 @@ function refresh(hostId) {
               `A viewer can perturb benchmark results if it shares the measurement GPU. Detected ` +
               `GPU inventory does not establish where the viewer renders; verify placement ` +
               `separately.`};
-    const row = (label, ...items) =>
-      `<div class="cfgrow"><span class="rowlabel">${label}</span>${items.join("")}</div>`;
+    const row = (label, ...items) => {
+      const spec = typeof label === "string" ? {text: label, tip: ""} : label;
+      return `<div class="cfgrow">${runtimeRowLabel(spec.text, spec.tip)}${items.join("")}</div>`;
+    };
     const applicationChoices = APPLICATIONS.filter(app =>
       app.id !== "critical-path-distributed" &&
       (app.runner_adapter !== "host-span-artifact" ||
@@ -817,35 +826,30 @@ function refresh(hostId) {
         `aria-label="Graphical Desktop ${d.graphical_desktop !== false ? "ON" : "OFF"}">` +
         `${d.graphical_desktop !== false ? "ON" : "OFF"}</button>` +
         `<span class="gdmstate ${gdmState}">Device now: ${gdmState}</span>`) +
-      row("Topology & Process",
-        `<button class="btn toggle tip ${!d.distributed ? "knob-on" : ""}" type="button" ` +
-        `onclick="setTopology(${hostId},false)" data-tip="Runs the reference application in one process." ` +
-        `aria-pressed="${!d.distributed}">Single Process</button>` +
+      row({text: "Topology & Process", tip:
+          "Controls process topology, process wake-up latency, and process-level GPU sharing."},
         `<button class="btn toggle tip ${d.distributed ? "knob-on" : ""}${distOk ? "" : " ph"}" ` +
-        `type="button" ${distOk ? `onclick="setTopology(${hostId},true)"` : "disabled"} ` +
-        `data-tip="${distOk ? "Runs receiver and compute as two Holoscan processes connected with UCXX." :
+        `type="button" ${distOk ? `onclick="setTopology(${hostId},${!d.distributed})"` : "disabled"} ` +
+        `data-tip="${distOk ? "Run application fragments in different processes, communication via UCXX. See app graph for details when button is enabled." :
           "The distributed build is not available. Re-run device setup to build and smoke-test both topologies."}" ` +
         `aria-pressed="${d.distributed}">Distributed${distOk ? "" : ": N/A"}</button>` +
+        `<button class="btn toggle tip ${d.scheduling.pm_qos_latency_us !== null ? "knob-on" : ""}" ` +
+        `type="button" onclick="setPmQosMode(${hostId},'${d.scheduling.pm_qos_latency_us === null ? "target" : "off"}')" ` +
+        `data-tip="Request minimum CPU wake-up latency (0 µs) for the application process. This does not change CPU governors." ` +
+        `aria-pressed="${d.scheduling.pm_qos_latency_us !== null}">PM-QoS</button>` +
         `<button class="btn toggle tip ph" type="button" disabled ` +
         `data-tip="MPS systematically turns on distributed topology. Check app graph for distributed topology.">` +
         `MPS: N/A</button>`) +
-      row("OS Process",
-        `<select class="sel tip" onchange="setPmQosMode(${hostId},this.value)" ` +
-        `data-tip="Process-scoped CPU wake-up latency request. It does not change governors or boot settings.">` +
-        runtimeOption("off", "PM-QoS: Off", d.scheduling.pm_qos_latency_us === null ? "off" : "target") +
-        runtimeOption("target", "PM-QoS: Target", d.scheduling.pm_qos_latency_us === null ? "off" : "target") +
-        `</select>` +
-        (d.scheduling.pm_qos_latency_us === null ? "" :
-          `<input class="runtime-num wide" type="number" min="0" max="1000000" ` +
-          `value="${d.scheduling.pm_qos_latency_us}" ` +
-          `onchange="setPmQos(${hostId},this.value)" aria-label="PM-QoS latency microseconds"> µs`)) +
       runtimeGearRow(hostId, "operators", "Operators", operatorSummary(d.scheduling),
         `<button class="btn toggle tip ${operatorPresetActive(d.scheduling) ? "knob-on" : ""}` +
         `${cap.rt ? "" : " ph"}" type="button" ${cap.rt ? `onclick="setOperatorPreset(${hostId})"` : "disabled"} ` +
         `aria-pressed="${operatorPresetActive(d.scheduling)}" ` +
-        `data-tip="Applies dedicated FIFO/80 on CPU 7 to critical-path operators, shared normal AI operators, ` +
-        `and the required FIFO/99 EBS dispatcher on CPU 5.">SCHED_FIFO, Pin Core &amp; Worker${cap.rt ? "" : ": N/A"}</button>`) +
-      row("Scheduler",
+        `data-tip="Set critical-path operators to dedicated FIFO/80 workers on CPU 7 and AI operators to shared normal workers. ` +
+        `Also set the separate EBS dispatcher to FIFO/99 on CPU 5 so it outranks the FIFO workers.">` +
+        `SCHED_FIFO, Pin Core &amp; Worker${cap.rt ? "" : ": N/A"}</button>`,
+        "Controls worker pools, CPU affinity, scheduling policy, and fan-out queues for the critical and AI paths.") +
+      row({text: "Scheduler", tip:
+          "Selects how Holoscan dispatches ready operators and configures the EventBasedScheduler dispatcher."},
         `<div class="rowcontrols"><select class="sel" onchange="setSchedulerPreset(${hostId},this.value)">` +
         runtimeOption("event_based", "EventBasedScheduler (default)", d.scheduling.scheduler.type) +
         runtimeOption("greedy", "GreedyScheduler (default)", d.scheduling.scheduler.type) + `</select>` +
@@ -859,20 +863,8 @@ function refresh(hostId) {
           "Not implemented. GPU inventory does not prove that desktop rendering is routed away from benchmark compute."}),
         tog("greenctx", "Green Context", d.greenctx, "knob-on",
           cap.greenctx ? {tip:
-          "Partitions the GPU's SMs so the AI branch physically cannot occupy the critical " +
-          "branch's share.&#10;" +
-          "The trade: the critical kernel is capped at its partition even when the GPU is idle — " +
-          "you give up peak speed for a guaranteed floor.&#10;" +
-          "MEASURED (2000 samples/point, 16k–192k bodies): 47 SMs is FREE across the whole range " +
-          "— within 5% of unpartitioned at every body count. 16 SMs is a hard ceiling that costs " +
-          "2x even at 16k bodies and ~6x from 64k up, and it halves the workload the pipeline can " +
-          "carry: over budget from 64k instead of 128k.&#10;" +
-          "There is no body count at which 16 SMs becomes acceptable — it is not a cliff you fall " +
-          "off when the kernel gets heavy, it is a ceiling that is always there.&#10;" +
-          "One real trade, at 16k only: 16 SMs is 2x slower at p50 but tighter in the tail " +
-          "(p99 2.55 vs 3.05) — the knob converting variance into latency, exactly as advertised. " +
-          "By 32k its p99 is worse too.&#10;" +
-          "ROI Mean does not care at all: flat at ~0.5 ms across the whole SM range."}
+          "Split GPU SMs between critical-path CUDA work (capture/frame prep and ROI or N-Body) " +
+          "and AI-path CUDA work (preprocessing and inference). Not all combinations are accepted at runtime."}
           : {disabled: true, tip: "SM partitioning is unavailable on this GPU."}),
         (d.greenctx && cap.greenctx && geomOf(hostId) ? (() => {
           const geom = geomOf(hostId), exact = clampExactSms(hostId, d.critical_sms);

@@ -540,14 +540,33 @@ assert(/Topology & Process/.test(activeGdm) && /MPS: N\/A/.test(activeGdm) &&
        /MPS systematically turns on distributed topology\. Check app graph for distributed topology\./
          .test(activeGdm),
        "Topology & Process must retain the disabled MPS placeholder and requested tooltip");
-assert(activeGdm.indexOf("Topology & Process") < activeGdm.indexOf("OS Process") &&
-       activeGdm.indexOf("OS Process") < activeGdm.indexOf("Operators") &&
+assert(activeGdm.indexOf("Topology & Process") < activeGdm.indexOf("Operators") &&
        activeGdm.indexOf("Operators") < activeGdm.indexOf("Scheduler") &&
        activeGdm.indexOf("Scheduler") < activeGdm.indexOf("GPU Isolation"),
        "Runtime Settings rows must keep the requested conceptual order");
-assert(/OS Process[\s\S]*PM-QoS: Off/.test(activeGdm) &&
+const topologyRow = activeGdm.slice(activeGdm.indexOf("Topology & Process"),
+                                    activeGdm.indexOf("Operators"));
+assert(!/Single Process|OS Process|PM-QoS: (?:Off|Target)/.test(topologyRow) &&
+       /Distributed/.test(topologyRow) && />PM-QoS<\//.test(topologyRow) &&
+       /MPS: N\/A/.test(topologyRow) &&
+       /Run application fragments in different processes, communication via UCXX\. See app graph for details when button is enabled\./
+         .test(topologyRow) &&
+       /Controls process topology, process wake-up latency, and process-level GPU sharing\./
+         .test(activeGdm) &&
        /\.rowlabel[^}]*flex:\s*0 0 145px[^}]*min-width:\s*145px/s.test(css),
-       "PM-QoS must be inline and every runtime row must share one fixed label column");
+       "Topology & Process must combine its three controls under one fixed label column");
+ctx.setTopology(90, true);
+assert(vm.runInContext(`ui[90].desired.distributed`, ctx) === true &&
+       /knob-on[^>]*[\s\S]*?>Distributed<\//.test(els["controls-90"].innerHTML),
+       "Distributed must be one toggle: on selects distributed, off means single process");
+ctx.setTopology(90, false);
+ctx.setPmQosMode(90, "target");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === 0 &&
+       /knob-on[^>]*[\s\S]*?>PM-QoS<\//.test(els["controls-90"].innerHTML),
+       "PM-QoS must stage the documented zero-microsecond process request when enabled");
+ctx.setPmQosMode(90, "off");
+assert(vm.runInContext(`ui[90].desired.scheduling.pm_qos_latency_us`, ctx) === null,
+       "PM-QoS off must remove the process latency request");
 assert(/Graphics on iGPU: N\/A/.test(activeGdm),
        "GPU Isolation must retain the disabled Graphics on iGPU placeholder");
 assert((activeGdm.match(/class="pagebtn gearbtn/g) || []).length === 2 &&
@@ -562,10 +581,19 @@ const operatorRow = activeGdm.slice(activeGdm.indexOf("Operators"), activeGdm.in
 assert(operatorRow.indexOf("SCHED_FIFO, Pin Core &amp; Worker") < operatorRow.indexOf("⚙") &&
        operatorRow.indexOf("⚙") < operatorRow.indexOf("Critical shared/other"),
        "Operators must show preset, gear, then concise current configuration");
+assert(/Controls worker pools, CPU affinity, scheduling policy, and fan-out queues/.test(activeGdm) &&
+       /separate EBS dispatcher to FIFO\/99 on CPU 5 so it outranks the FIFO workers/.test(operatorRow),
+       "Operators tooltips must explain the row and the preset's cross-setting dependency");
 const schedulerRow = activeGdm.slice(activeGdm.indexOf("Scheduler"), activeGdm.indexOf("GPU Isolation"));
 assert(schedulerRow.indexOf("EventBasedScheduler (default)") < schedulerRow.indexOf("⚙") &&
        schedulerRow.indexOf("⚙") < schedulerRow.indexOf("EBS · 3 workers"),
        "Scheduler must show default selector, gear, then concise current configuration");
+assert(/Selects how Holoscan dispatches ready operators and configures the EventBasedScheduler dispatcher\./
+         .test(activeGdm),
+       "Scheduler row must have a concise title tooltip");
+assert(/\.btn\.ph\s*\{[^}]*opacity:\s*1[^}]*border-style:\s*dashed/s.test(css) &&
+       !/\.btn\.ph\s*\{\s*opacity:\s*\.5/.test(css),
+       "disabled button tooltips must not inherit translucent placeholder opacity");
 assert(/@media \(max-width: 620px\)/.test(css) && /aria-modal="true"/.test(html) &&
        /aria-label="Close advanced settings"/.test(html),
        "the advanced drawer must remain responsive and keyboard/screen-reader labelled");
@@ -577,6 +605,9 @@ assert(/Critical path operators group/.test(executionControls) &&
        /Fan-out receiver ports/.test(executionControls) && /Critical path/.test(executionControls) &&
        /AI path/.test(executionControls) && /placeholder="Unrestricted" disabled/.test(executionControls),
        "Operators advanced settings must contain operator groups and fan-out receiver ports");
+assert(/FIFO and RR use priority\. Deadline uses runtime, deadline, and period\./
+         .test(executionControls),
+       "operator policy tooltip must distinguish RR priority from Deadline timing fields");
 assert(/SCHED_FIFO[^>]* disabled|value="fifo"[^>]* disabled/.test(executionControls),
        "unsupported real-time policies must be disabled in the advanced drawer");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
@@ -666,6 +697,11 @@ assert(/EBS dispatcher[\s\S]*Unavailable with GreedyScheduler/.test(els["runtime
        "the Scheduler drawer must gray out EBS dispatcher controls for GreedyScheduler");
 ctx.closeRuntimeAdvanced();
 ctx.setSchedulerPreset(90, "event_based");
+ctx.openRuntimeAdvanced(90, "scheduler");
+assert(/Normal has no priority\. FIFO and RR expose priority; Deadline is operator-only\./
+         .test(els["runtime-body"].innerHTML),
+       "dispatcher policy tooltip must state the RR and Deadline field contract");
+ctx.closeRuntimeAdvanced();
 console.log("ok  operator and scheduler presets stage complete valid defaults");
 
 const inactiveGdm = controlsForGdm(false, false);
@@ -704,6 +740,9 @@ vm.runInContext(`
 `, ctx);
 ctx.refresh(90);
 const sparkSplits = els["controls-90"].innerHTML;
+assert(/Split GPU SMs between critical-path CUDA work \(capture\/frame prep and ROI or N-Body\) and AI-path CUDA work \(preprocessing and inference\)\. Not all combinations are accepted at runtime\./
+         .test(sparkSplits),
+       "Green Context tooltip must be concise and name the bound CUDA work");
 assert(/type="range"/.test(sparkSplits) && /min="4"/.test(sparkSplits) &&
        /max="44"/.test(sparkSplits) && /step="4"/.test(sparkSplits) &&
        /type="number"/.test(sparkSplits) && /min="1"/.test(sparkSplits) &&

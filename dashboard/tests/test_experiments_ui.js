@@ -1416,6 +1416,25 @@ assert.strictEqual(desired1().transport, "coe",
 ctx.openSimCfg(1);
 assert(/aria-label="Simulated source frames per second"/.test(ctx.document.getElementById("srccfg").innerHTML),
   "the simulated source panel must expose an FPS input");
+assert(!/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "memory transport must not show a meaningless Chunk control");
+ctx.setSimTransport(1, "udp");
+assert.strictEqual(desired1().sim_transport, "udp",
+  "changing simulated transport must stage the selected value");
+assert(/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "selecting UDP must reveal Chunk immediately without closing the panel");
+ctx.setSimTransport(1, "tcp");
+assert(/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML) &&
+       /whole frame — one write/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "selecting TCP must keep Chunk visible and redraw its transport-specific option");
+ctx.setSimTransport(1, "memory");
+assert(!/>Chunk<\/i><select/.test(ctx.document.getElementById("srccfg").innerHTML),
+  "returning to memory must hide Chunk immediately");
+ctx.setSimTransport(1, "udp");
+ctx.closeSourceCfg();
+assert.strictEqual(desired1().sim_transport, "memory",
+  "redrawing for a transport change must preserve the original Close rollback point");
+ctx.openSimCfg(1);
 assert(/min="1" max="1000" step="any"/.test(ctx.document.getElementById("srccfg").innerHTML),
   "the simulated FPS input must show the backend's bounds");
 assert(/>Save<\/button>/.test(ctx.document.getElementById("srccfg").innerHTML)

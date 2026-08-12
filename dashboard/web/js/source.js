@@ -464,8 +464,11 @@ async function camDetect(hostId) {
 // where the transport rather than the payload is what you are looking at.
 const SIM_RES = [[640, 480], [1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 
-function openSimCfg(hostId) {
-  srcCfgBegin(hostId, "sim");
+function openSimCfg(hostId, preserveUndo = false) {
+  // A transport change redraws this panel immediately so the conditional Chunk row appears or
+  // disappears. Preserve the snapshot taken when the user originally opened the form; replacing
+  // it after every redraw would make Close revert only to the most recent selection.
+  if (!preserveUndo) srcCfgBegin(hostId, "sim");
   const p = profileOf(hostId) || {};
   const d = (ui[hostId] || {}).desired || {};
   const sim = p.sim || {};
@@ -480,7 +483,7 @@ function openSimCfg(hostId) {
         `udp / tcp — loopback, so the kernel network stack is inside the measured span&#10;` +
         `These four are directly comparable with each other on one machine. They are NOT ` +
         `comparable with a sensor bridge: there is no lens, exposure or readout here.">Transport` +
-      `</i><select class="sel" onchange="setIngest(${hostId},'sim_transport',this.value)">` +
+      `</i><select class="sel" onchange="setSimTransport(${hostId},this.value)">` +
         ["memory", "pcie", "udp", "tcp"].map(v =>
           `<option value="${v}"${v === d.sim_transport ? " selected" : ""}>${v} — ` +
           `${esc(SIM_HOW[v])}</option>`).join("") +
@@ -550,6 +553,12 @@ function openSimCfg(hostId) {
         `<button class="pagebtn" onclick="closeSourceCfg()">Close</button></div>` +
     `</div>`;
   el.hidden = false;
+}
+
+function setSimTransport(hostId, value) {
+  setIngest(hostId, "sim_transport", value);
+  openSimCfg(hostId, true);
+  srcDirty();
 }
 
 // Sim has no cabling to store, so Save means "these are this host's defaults". The staged settings

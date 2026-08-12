@@ -172,6 +172,10 @@ sidecar and full log retain the diagnostic evidence. Kernel admission still has 
 for example, a device may report PREEMPT_RT yet reject SCHED_DEADLINE with `EPERM` because of its
 runtime or cgroup policy.
 
+Drop-new and keep-latest are one deliberate exception: they may run for exploration, but remain
+**Experimental** until their offered/accepted/dropped/depth counters are observable. Their results
+cannot be promoted to comparison-grade evidence.
+
 Benchmarks can be run in two modes:
 
 1. **Real-time mode**: The corresponding host tab displays real-time curves and metrics. **The live metrics stream and periodic device probes introduce some runtime overhead.** Use **Load log** for a capped on-screen preview while debugging. After you stop the run, **Download full log** retrieves the complete log from that latest dashboard-launched run (up to the 32 MiB safety limit). Full-log downloads are blocked while a live run or benchmark is active, so they cannot disturb a measurement.

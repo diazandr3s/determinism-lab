@@ -335,10 +335,22 @@ def effective_mismatches(request, state):
         else:
             compare("scheduling request publication", requested_scheduling,
                     m.get("scheduling_requested"))
-            compare("runtime scheduling attestation", "verified",
-                    m.get("runtime_attestation_status"))
-            compare("runtime scheduling effective state", requested_scheduling,
-                    m.get("scheduling_effective"))
+            expected_flow_gaps = [
+                f"{name} branch-flow runtime counters are not yet observable"
+                for name, flow in requested_scheduling["branch_flow"].items()
+                if flow != {"mode": "backpressure", "capacity": 1}
+            ]
+            diagnostic_flow_only = (
+                bool(expected_flow_gaps)
+                and m.get("runtime_attestation_status") == "diagnostic"
+                and m.get("runtime_attestation_differences") == expected_flow_gaps
+                and m.get("scheduling_effective") is None
+            )
+            if not diagnostic_flow_only:
+                compare("runtime scheduling attestation", "verified",
+                        m.get("runtime_attestation_status"))
+                compare("runtime scheduling effective state", requested_scheduling,
+                        m.get("scheduling_effective"))
     return mismatches
 
 

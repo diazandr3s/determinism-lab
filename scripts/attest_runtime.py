@@ -284,8 +284,11 @@ def main() -> int:
         if not differences or only_flow_counter_gap:
             break
         time.sleep(0.1)
+    only_flow_counter_gap = differences and all(
+        "branch-flow runtime counters" in item for item in differences)
     sidecar["scheduling_effective"] = effective
-    sidecar["runtime_attestation_status"] = "mismatch" if differences else "verified"
+    sidecar["runtime_attestation_status"] = (
+        "diagnostic" if only_flow_counter_gap else "mismatch" if differences else "verified")
     sidecar["runtime_attestation_differences"] = differences
     sidecar["runtime_threads"] = rows
     sidecar["os_scheduling_evidence"] = os_evidence(pids)
@@ -295,7 +298,7 @@ def main() -> int:
     # success. The complete mismatch evidence is already durable in the sidecar and application
     # log; a nonzero exit lets live runs surface the error immediately and lets registered runs
     # become Failed instead of measuring a silently different policy.
-    return 1 if differences else 0
+    return 1 if differences and not only_flow_counter_gap else 0
 
 
 if __name__ == "__main__":

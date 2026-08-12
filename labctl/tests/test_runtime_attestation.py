@@ -29,6 +29,30 @@ class RuntimeAttestationTests(unittest.TestCase):
             self.assertEqual(attest_runtime.main(), 1)
         self.assertEqual(write.call_args.args[1]["runtime_attestation_status"], "mismatch")
 
+    def test_main_allows_diagnostic_flow_run_but_does_not_claim_effective(self):
+        request = default_scheduling()
+        request["branch_flow"]["ai"] = {"mode": "keep_latest", "capacity": 1}
+        sidecar = {"scheduling_requested": request}
+        rows = [
+            {"container": "app", "pid": 123, "tid": 1, "name": "dispatcher",
+             "policy": "other", "priority": 0, "cpu_set": [0]},
+            *[{"container": "app", "pid": 123, "tid": index + 2,
+               "name": f"WorkerThread-{index}", "policy": "other", "priority": 0,
+               "cpu_set": [0]} for index in range(3)],
+        ]
+        with mock.patch.object(attest_runtime, "container_pid", return_value=123), \
+                mock.patch.object(attest_runtime, "newest_pending",
+                                  return_value=(pathlib.Path("/tmp/run.json"), sidecar)), \
+                mock.patch.object(attest_runtime, "thread_rows", return_value=rows), \
+                mock.patch.object(attest_runtime, "os_evidence", return_value={}), \
+                mock.patch.object(attest_runtime, "atomic_json") as write, \
+                mock.patch("sys.argv", ["attest_runtime.py", "--container", "app",
+                                        "--results", "/tmp", "--host-id", "1"]):
+            self.assertEqual(attest_runtime.main(), 0)
+        written = write.call_args.args[1]
+        self.assertEqual(written["runtime_attestation_status"], "diagnostic")
+        self.assertIsNone(written["scheduling_effective"])
+
     def test_default_request_is_verified(self):
         request = default_scheduling()
         rows = [

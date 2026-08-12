@@ -608,6 +608,26 @@ class ManifestAndDeadlineTest(unittest.TestCase):
                 request, {"manifest_status": "verified", "effective_config": changed})
             self.assertTrue(any(label in error for error in errors), errors)
 
+        diagnostic = default_scheduling()
+        diagnostic["branch_flow"]["ai"] = {"mode": "keep_latest", "capacity": 1}
+        diagnostic_request = dict(request, scheduling=diagnostic)
+        diagnostic_manifest = dict(
+            manifest,
+            scheduling_requested=diagnostic,
+            scheduling_effective=None,
+            runtime_attestation_status="diagnostic",
+            runtime_attestation_differences=[
+                "ai branch-flow runtime counters are not yet observable"],
+        )
+        self.assertEqual(bench.effective_mismatches(
+            diagnostic_request,
+            {"manifest_status": "verified", "effective_config": diagnostic_manifest}), [])
+        diagnostic_manifest["runtime_attestation_differences"] = [
+            "critical role policy/priority/affinity was not observed"]
+        self.assertTrue(bench.effective_mismatches(
+            diagnostic_request,
+            {"manifest_status": "verified", "effective_config": diagnostic_manifest}))
+
     def test_run_request_schema_rejects_unknown_types_alias_conflicts_and_native_gain_holes(self):
         for request, wanted in (
             ({"application_id": "critical-path", "source": "sim", "sim_fsp": 17},

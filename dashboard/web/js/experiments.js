@@ -109,7 +109,7 @@ function runtimeOperatorsDrawerHtml(draft) {
         `onchange="runtimeOperatorSet('${name}','pool',this.value)">` +
         runtimeOption("shared", "Shared", role.pool) +
         runtimeOption("dedicated", "Dedicated", role.pool) + `</select>`,
-        "Shared uses common scheduler workers. Dedicated gives this group its own workers; CPU pinning is separate.") +
+        "Shared means no dedicated worker threads. Dedicated gives this group its own workers; CPU pinning is separate.") +
       advancedRow("Policy", `<select id="rt-${name}-policy" class="sel"${disabled} ` +
         `onchange="runtimeOperatorSet('${name}','policy',this.value)">` +
         runtimePolicyOptions(role.policy, cap, true) + `</select>`,
@@ -126,7 +126,7 @@ function runtimeOperatorsDrawerHtml(draft) {
         (pinned && !pinDisabled ? ` <input id="rt-${name}-cpus" class="runtime-cpus" type="text" ` +
           `placeholder="Required, e.g. 4 or 4-7" value="${esc(draft.cpuText[name])}" ` +
           `onchange="runtimeOperatorSet('${name}','cpu_set',this.value)">` : ""),
-        "Off means unpinned. On requires explicit CPU numbers, such as 4 or 4-7.") +
+        "Off means unpinned. On pins dedicated workers to the shown CPUs; examples: 4 or 4-7.") +
       (role.policy === "deadline" ? advancedRow("Runtime / deadline / period",
         `<input id="rt-${name}-runtime" class="runtime-num wide" type="number" min="1" ` +
         `value="${deadline.runtime_us ?? ""}" onchange="runtimeOperatorSet('${name}','runtime_us',this.value)"> / ` +
@@ -199,14 +199,15 @@ function runtimeSchedulerDrawerHtml(draft) {
       ((dispatcher.policy === "fifo" || dispatcher.policy === "rr")
         ? advancedRow("Priority", `<input id="rt-dispatcher-priority" class="runtime-num" ` +
           `type="number" min="2" max="99" value="${dispatcher.priority ?? ""}" ` +
-          `onchange="runtimeSchedulerSet('dispatcher','priority',this.value)">`) : "") +
+          `onchange="runtimeSchedulerSet('dispatcher','priority',this.value)">`,
+          "Real-time dispatcher priority; it must be higher than operator priorities.") : "") +
       advancedRow("CPU pinning", `<button class="btn sm toggle${draft.dispatcherPin ? " knob-on" : ""}" ` +
         `type="button" aria-pressed="${draft.dispatcherPin}" ` +
         `onclick="runtimeSchedulerSet('dispatcher','cpu_pin',${!draft.dispatcherPin})">Pin to CPU</button>` +
         (draft.dispatcherPin ? ` <input id="rt-dispatcher-cpu" class="runtime-num" type="number" ` +
           `min="0" max="65535" placeholder="Required" value="${dispatcher.cpu ?? ""}" ` +
           `onchange="runtimeSchedulerSet('dispatcher','cpu',this.value)">` : ""),
-        "Off means unpinned. On requires one explicit CPU number.")) + `</div>`;
+        "Off means unpinned. On pins the EBS dispatcher to the shown CPU.")) + `</div>`;
 }
 
 function renderRuntimeDrawer() {

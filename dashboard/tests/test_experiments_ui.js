@@ -484,10 +484,14 @@ console.log("ok  the status strip no longer carries the drift pill");
 // --- 6b. Graphical Desktop is staged; GDM remains observed evidence ----------------------------
 function controlsForGdm(state, multiGpu, hasDisplay = true) {
   const stateJson = JSON.stringify(state);
+  for (const metric of ["h", "c", "p", "a", "t", "r"])
+    if (!els[`rowtitle-${metric}-90`]) mkEl(`rowtitle-${metric}-90`);
+  if (!els["flow-90"]) mkEl("flow-90");
   vm.runInContext(`
     last[90] = {
       status: "offline", reachable: true, graphics_enabled: ${stateJson},
       profile: {source: "sim", setup_complete: true, has_display: ${!!hasDisplay},
+                device_family: "Test Device", known_family: true,
                 capabilities: {separate_graphics_gpu: ${!!multiGpu}}},
       capabilities: {graphics_separate_gpu: ${!!multiGpu}}, distributed_built: true,
       gpus: ${multiGpu
@@ -519,6 +523,28 @@ function controlsForGdm(state, multiGpu, hasDisplay = true) {
 }
 
 const activeGdm = controlsForGdm(true, true);
+assert(/data-tip="Device family"/.test(ctx.deviceFamilyChip(90)),
+       "the device-family tooltip must remain the requested two-word label");
+assert(/measurement GPU utilization and power, sampled every 5 seconds; this does not prove desktop isolation\./
+         .test(ctx.gpuLoadHtml(vm.runInContext(`last[90]`, ctx))),
+       "GPU status tooltips must remain one concise sentence");
+assert(/Run experiment live under current setting/.test(els["actions-90"].innerHTML) &&
+       /Register an experiment under current setting\. Registered experiments can be found in Experiments page\./
+         .test(els["bench-90"].innerHTML),
+       "Run and Register Experiment must retain their concise requested tooltips");
+assert(/Enable Holoviz for camera view\. Requires graphical desktop to be enabled\. Graphics activity can impact compute\./
+         .test(activeGdm) &&
+       /Enable Holoviz for depth map view\. Requires graphical desktop to be enabled\. Graphics activity can impact compute\./
+         .test(activeGdm),
+       "Camera and Depth Map must retain concise Holoviz-impact tooltips");
+ctx.drawFlow(90, vm.runInContext(`last[90]`, ctx), vm.runInContext(`ui[90].desired`, ctx));
+assert(/Measures t2 − t1/.test(els["rowtitle-h-90"].dataset.tip) &&
+       /Measures tf − t1/.test(els["rowtitle-p-90"].dataset.tip) &&
+       /Measures accepted AI work/.test(els["rowtitle-a-90"].dataset.tip) &&
+       els["rowtitle-h-90"].dataset.tip.length < 320 &&
+       els["rowtitle-p-90"].dataset.tip.length < 220 &&
+       els["rowtitle-a-90"].dataset.tip.length < 300,
+       "live-curve tooltips must remain concise one- or two-sentence measurement descriptions");
 assert(/Graphical Desktop/.test(activeGdm) &&
        /aria-label="Graphical Desktop ON"/.test(activeGdm) &&
        /gdmstate active">Device now: active</.test(activeGdm),
@@ -529,6 +555,19 @@ assert(/does not change the device immediately/i.test(activeGdm) && /always rest
        "the staged lifecycle contract must be explicit");
 assert(!/70\s*(?:ms|%)|3\.15\s*ms|zero spikes/i.test(activeGdm),
        "historical measurements must not be presented as a general GDM fact");
+vm.runInContext(`ui[90].desired.kernel = "nbody"; panes[90].lastCtlKey = null`, ctx);
+ctx.refresh(90);
+assert(/Adjust the number of bodies using the slider\./.test(els["controls-90"].innerHTML),
+       "N-Body slider must retain its one-sentence tooltip");
+vm.runInContext(`ui[90].desired.load = true; ui[90].desired.ai_model = "DA3-SMALL"; panes[90].lastCtlKey = null`, ctx);
+ctx.refresh(90);
+assert(/Depth Anything V3 with SMALL backbone \(80M parameters\)\./.test(els["controls-90"].innerHTML),
+       "DA3-SMALL must show its concise selected-model tooltip");
+vm.runInContext(`ui[90].desired.ai_model = "DA3-BASE"; panes[90].lastCtlKey = null`, ctx);
+ctx.refresh(90);
+assert(/Depth Anything V3 with BASE backbone \(120M parameters\)\./.test(els["controls-90"].innerHTML),
+       "DA3-BASE must show its concise selected-model tooltip");
+const activeWorkload = els["controls-90"].innerHTML;
 assert(/Input &amp; Workload/.test(activeGdm) && /Runtime Settings/.test(activeGdm) &&
        !/App Configuration|<summary>Knobs<\/summary>/.test(activeGdm),
        "the two host sections must use the simplified names");
@@ -601,6 +640,11 @@ assert(/GreedyScheduler checks work on one thread; EventBasedScheduler dispatche
 assert(/\.btn\.ph\s*\{[^}]*opacity:\s*1[^}]*border-style:\s*dashed/s.test(css) &&
        !/\.btn\.ph\s*\{\s*opacity:\s*\.5/.test(css),
        "disabled button tooltips must not inherit translucent placeholder opacity");
+assert(/\.pagebtn\.tip\[disabled\]\s*\{[^}]*opacity:\s*1/s.test(css) &&
+       /\.tip\s*\{[^}]*opacity:\s*1\s*!important/s.test(css) &&
+       /\.gpuload\.dimgpu\s*\{[^}]*background:[^}]*border-color:/s.test(css) &&
+       !/\.gpuload\.dimgpu\s*\{[^}]*opacity:/s.test(css),
+       "disabled and secondary-GPU tooltip triggers must use colors, never inherited opacity");
 assert(/@media \(max-width: 620px\)/.test(css) && /aria-modal="true"/.test(html) &&
        /aria-label="Close advanced settings"/.test(html),
        "the advanced drawer must remain responsive and keyboard/screen-reader labelled");
@@ -616,6 +660,11 @@ assert(/Critical path operators group/.test(executionControls) &&
 assert(/Normal \(SCHED_OTHER\) has no real-time priority\. FIFO and RR use priority; Deadline uses a timing budget\./
          .test(executionControls),
        "operator policy tooltip must distinguish RR priority from Deadline timing fields");
+assert(/Shared means no dedicated worker threads\. Dedicated gives this group its own workers; CPU pinning is separate\./
+         .test(executionControls) &&
+       /Off means unpinned\. On pins dedicated workers to the shown CPUs; examples: 4 or 4-7\./
+         .test(executionControls),
+       "operator worker and CPU-pinning tooltips must make unpinned and dedicated states explicit");
 assert(/SCHED_FIFO[^>]* disabled|value="fifo"[^>]* disabled/.test(executionControls),
        "unsupported real-time policies must be disabled in the advanced drawer");
 ctx.runtimeOperatorSet("critical", "pool", "dedicated");
@@ -664,6 +713,11 @@ assert(!ctx.applyRuntimeAdvanced() && /overlaps/.test(els["runtime-error"].textC
        "overlapping CPU assignments must block Apply with a concise error");
 ctx.closeRuntimeAdvanced();
 ctx.openRuntimeAdvanced(90, "scheduler");
+assert(/Number of EventBasedScheduler worker threads\./.test(els["runtime-body"].innerHTML) &&
+       /Lets idle workers take ready work from other worker queues\./.test(els["runtime-body"].innerHTML) &&
+       /immediately continue when its post-run check finds more ready work\./.test(els["runtime-body"].innerHTML) &&
+       /Writes scheduler performance statistics to the runtime log\./.test(els["runtime-body"].innerHTML),
+       "every EventBasedScheduler advanced row must retain one concise tooltip");
 ctx.runtimeSchedulerSet("ebs", "workers", "5");
 assert(vm.runInContext(`ui[90].desired.scheduling.scheduler.event_based.worker_threads`, ctx) === 3,
        "scheduler edits must remain drawer-local before Apply");
@@ -723,6 +777,9 @@ ctx.openRuntimeAdvanced(90, "scheduler");
 assert(/Normal has no real-time priority; FIFO and RR use priority\. Deadline is not suitable here\./
          .test(els["runtime-body"].innerHTML),
        "dispatcher policy tooltip must state the RR and Deadline field contract");
+assert(/Off means unpinned\. On pins the EBS dispatcher to the shown CPU\./
+         .test(els["runtime-body"].innerHTML),
+       "dispatcher pinning tooltip must state both affinity states explicitly");
 ctx.runtimeSchedulerSet("dispatcher", "cpu_pin", true);
 assert(/id="rt-dispatcher-cpu"[^>]*value="5"/.test(els["runtime-body"].innerHTML),
        "enabling dispatcher pinning must show the editable CPU 5 starting value");

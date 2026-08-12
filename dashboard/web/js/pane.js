@@ -580,8 +580,8 @@ function drawFlow(hostId, h, u) {
     ? `INVALID FOR COMPARISON: result_sync must be explicitly true; false or missing evidence ` +
       `does not establish the synchronized endpoint and invalidates the entire row.`
     : coeBoundary
-    ? `EXPERIMENTAL FOR CoE: its t1 boundary follows fused conversion, unlike the other ` +
-      `transports. Do not compare it across transports.`
+    ? `EXPERIMENTAL FOR CoE: its t1 boundary follows fused conversion, unlike other transports; ` +
+      `do not compare it across transports.`
     : `COMPARISON CANDIDATE only when the captured row passes provenance, clock, source, and ` +
       `sample-quality gates.`;
   const titleH = document.getElementById(`rowtitle-h-${hostId}`);

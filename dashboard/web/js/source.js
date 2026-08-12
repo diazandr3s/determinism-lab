@@ -234,8 +234,8 @@ function bridgeIcon(hostId, b) {
   }
   if (b.serving === true) {
     return wrap("ok", "✓",
-      `PTP: FPGA clock synced to host before each cold start; residual drift is typically tens ` +
-      `to hundreds of ppm.`);
+      `PTP: FPGA clock synced to host before each cold start, but slight residual drift ` +
+      `(typically tens to hundreds of ppm) can still exist.`);
   }
   if (b.serving === false) {
     return wrap("warn", "!", `PTP: FPGA clock is not synchronized to this host.`);

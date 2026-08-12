@@ -131,6 +131,15 @@ def add_rows(lab, experiment, topology, readiness, *, graphics_enabled=True, sou
             "deployment_manifest_sha256": DEPLOYMENT_SHA,
             "binary_sha256": binary,
             "ptp_locked": source == "hsb", "ptp_offset_ns": repeat - 2,
+            "runtime_attestation_status": "verified",
+            "runtime_attestation_differences": [],
+            "scheduling_effective": {"schema": "determinism-lab/scheduling/v1"},
+            "runtime_threads": [{"pid": 1000 + repeat, "tid": 2000 + repeat,
+                                  "policy": "other", "cpu_set": [0, 1]}],
+            "os_scheduling_evidence": {
+                "process_allowed_cpus": {str(1000 + repeat): [0, 1]},
+                "preempt_rt": True,
+            },
         }
         if source == "hsb":
             effective.update(digital_gain=4, exposure=-1, analog_gain=-1)
@@ -231,6 +240,15 @@ class PhysicalSourceValidationTest(unittest.TestCase):
         self.assertIn("seconds", evidence["rows"][0]["capture_summary"])
         self.assertTrue(all(row["qualification"] == "experimental"
                             for row in self.lab.results))
+
+    def test_per_run_scheduler_process_ids_are_evidence_not_settings(self):
+        evidence = self.validate()
+        pids = {
+            row["effective_config"]["runtime_threads"][0]["pid"]
+            for row in self.lab.results
+        }
+        self.assertEqual(len(pids), 3)
+        self.assertEqual(len(evidence["rows"]), 6)
 
     def test_v4l2_path_promotes_while_source_timestamp_metrics_stay_unavailable(self):
         v4l2_readiness = ready("v4l2")

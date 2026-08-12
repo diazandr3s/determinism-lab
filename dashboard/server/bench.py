@@ -1434,6 +1434,12 @@ class Bench:
         excluded = {
             "application_id", "topology", "distributed", "binary_sha256",
             "run_id", "run_uuid", "start_unix_s", "start_unix_ns",
+            # Runtime thread rows and the PID-keyed affinity map are per-run observations. Their
+            # policies are already reduced into scheduling_effective and independently required
+            # by effective_mismatches; comparing raw PIDs/TIDs would make even two identical
+            # repeats unequal. Preserve the complete observations in evidence, just do not treat
+            # process identity as a user-selectable setting.
+            "runtime_threads", "os_scheduling_evidence",
             # PTP is validated and retained for every row.  Offset and cold/warm convergence are
             # observations, not settings, so they are not required to be byte-identical.
             "ptp_offset_ns", "ptp_warm_start",

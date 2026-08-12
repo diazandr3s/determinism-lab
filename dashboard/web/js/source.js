@@ -143,10 +143,8 @@ function sourceRow(hostId) {
       cameraIcon(hostId, h.camera) +
       `<span class="qmeta">${esc(v.device || "/dev/video0")} · ${esc(vf)} · ` +
         `${vw}×${vh} · ${vfps} fps</span>` +
-      `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" data-tip="` +
-        `Manual override: capture device and mode.&#10;` +
-        `Detected automatically — change these only when detection cannot see the camera, or ` +
-        `when you want a mode it did not choose.">⚙</button></div>`;
+      `<button class="gearbtn tip" onclick="openCamCfg(${hostId})" ` +
+        `data-tip="Configure more input options.">⚙</button></div>`;
   }
   // Synthetic frames: nothing is plugged in, so there is nothing to detect -- the machine cannot
   // tell you what it is generating. What it gets instead is a readout of what it WILL generate,
@@ -161,15 +159,12 @@ function sourceRow(hostId) {
     const mb = bytes ? (bytes / (1024 * 1024)).toFixed(1) : "?";
     return `<div class="cfgrow"><span class="rowlabel">Source</span>${sel}` +
       `<span class="srcstate ok tip" data-tip="` +
-        `Frames are manufactured on this machine -- no sensor, no camera, no cable.&#10;` +
-        `${sim.width}×${sim.height} RGBA (${mb} MB) at ${sim.fps} fps over ${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}.&#10;` +
-        `The source schedule and receiver observation share one projected host anchor, so ` +
-        `Source to Memory is a same-anchor elapsed observation with no cross-clock drift.&#10;` +
-        `NOT sensor latency: there is no lens, no exposure and no readout.">◆</span>` +
+        `Frames are simulated on this device without a sensor. Source and receiver use one ` +
+        `clock domain, so there is no cross-clock drift.">◆</span>` +
       `<span class="qmeta">${sim.width}×${sim.height} · ${mb} MB · ${sim.fps} fps · ` +
         `${esc(SIM_HOW[sim.transport] || sim.transport || "memory")}</span>` +
-      `<button class="gearbtn tip" onclick="openSimCfg(${hostId})" data-tip="` +
-        `Payload size and transport — the two dials that decide what ingest costs here.">⚙` +
+      `<button class="gearbtn tip" onclick="openSimCfg(${hostId})" ` +
+        `data-tip="Configure more input options.">⚙` +
       `</button></div>`;
   }
   if (src !== "roce") {
@@ -197,10 +192,8 @@ function sourceRow(hostId) {
     bridgeIcon(hostId, h.bridge) +
     `<span class="qmeta">${esc(b.ip || p.hsb_ip || "address unknown")} · camera ` +
       `${esc(b.sensor_number ?? p.expander ?? "?")} · ${esc(tport)}</span>` +
-    `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" data-tip="` +
-      `Manual override: the bridge address and the camera.&#10;` +
-      `Both are detected automatically — this is for a bridge that cannot be reached, or a ` +
-      `value you know to be right when detection disagrees.">⚙</button>` +
+    `<button class="gearbtn tip" onclick="openSourceCfg(${hostId})" ` +
+      `data-tip="Configure more input options.">⚙</button>` +
     ((h.bridge && h.bridge.moved)
       ? `<span class="rflag bad" title="The bridge now answers at ${esc(h.bridge.ip)}, not ` +
         `${esc(h.bridge.previous_ip || "(unset)")} — the cable moved. The camera was updated to ` +
@@ -348,8 +341,8 @@ function cameraIcon(hostId, c) {
       `host has none. It cannot run the USB front-end until that is fixed.`);
   }
   const nodes = (c.nodes || []).map(n => n.device).join(", ") || "?";
-  const who = `${esc(c.card || "camera")} on ${esc(c.device)}&#10;` +
-    `nodes present: ${esc(nodes)} — only one of them captures, which is why this is detected&#10;`;
+  const who = `${esc(c.card || "camera")} device on ${esc(c.device)}; ` +
+    `nodes present: ${esc(nodes)}.`;
   if (c.supported === false) {
     const best = (c.modes || [])[0];
     return wrap("warn", "!", who +
@@ -360,11 +353,9 @@ function cameraIcon(hostId, c) {
       `stage in a pipeline that exists to measure the GPU. Set a supported mode under ⚙.`);
   }
   if (c.supported === true) {
-    return wrap("ok", "✓", who + `Configured mode ${esc(want)} is supported.`);
+    return wrap("ok", "✓", who);
   }
-  return wrap("ok", "✓", who +
-    `Could not check the mode: v4l2-ctl is not installed on this host, so the format list could ` +
-    `not be read. The device itself was found.`);
+  return wrap("ok", "✓", who + ` Mode support was not checked.`);
 }
 
 function openCamCfg(hostId) {
@@ -543,7 +534,7 @@ function openSimCfg(hostId) {
             `middle point, not a realistic one.">Chunk</i>` +
           `<select class="sel" onchange="setIngest(${hostId},'sim_chunk',+this.value)">` +
           [[0, "whole frame — one send"], [1472, "1472 B — one Ethernet MTU"],
-           [8192, "8 KB — middle point"], [16384, "16 KB"], [65507, "64 KB — max datagram"]]
+           [8192, "8 KB — middle point"], [16384, "16 KB"], [65467, "64 KB — max datagram"]]
             .map(([v, t]) =>
               `<option value="${v}"${v === (d.sim_chunk ?? 8192) ? " selected" : ""}>${t}` +
               `</option>`).join("") +

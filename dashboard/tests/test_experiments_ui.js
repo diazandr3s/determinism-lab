@@ -556,10 +556,12 @@ assert(/Enable Holoviz for camera view\. Requires graphical desktop to be enable
          .test(activeGdm),
        "Camera and Depth Map must retain concise Holoviz-impact tooltips");
 ctx.drawFlow(90, vm.runInContext(`last[90]`, ctx), vm.runInContext(`ui[90].desired`, ctx));
-assert(/Measures t2 − t1/.test(els["rowtitle-h-90"].dataset.tip) &&
+assert(/Measures from receiver observation through frame preparation/.test(els["rowtitle-h-90"].dataset.tip) &&
+       /Measures GPU elapsed time through completed frame preparation/.test(els["rowtitle-g-90"].dataset.tip) &&
        /Measures tf − t1/.test(els["rowtitle-p-90"].dataset.tip) &&
-       /Measures accepted AI work/.test(els["rowtitle-a-90"].dataset.tip) &&
+       /Measures accepted AI frames from processing start/.test(els["rowtitle-a-90"].dataset.tip) &&
        els["rowtitle-h-90"].dataset.tip.length < 320 &&
+       els["rowtitle-g-90"].dataset.tip.length < 220 &&
        els["rowtitle-p-90"].dataset.tip.length < 220 &&
        els["rowtitle-a-90"].dataset.tip.length < 300,
        "live-curve tooltips must remain concise one- or two-sentence measurement descriptions");
@@ -1093,6 +1095,8 @@ let rowHtml = SR(1);
 assert(!/<input/.test(rowHtml), "no input on the row: the address is announced, not typed");
 assert(!/>Detect</.test(rowHtml), "no Detect button: detection is automatic");
 assert(/srcstate/.test(rowHtml) && /gearbtn/.test(rowHtml), "state glyph + gear: " + rowHtml);
+assert(/data-tip="Configure more input options\."/.test(rowHtml),
+       "the HSB gear tooltip must stay short");
 assert(/>HSB</.test(rowHtml), "the HSB option is labelled simply 'HSB'");
 console.log("ok  the Source row is a readout, not a form");
 
@@ -1148,6 +1152,9 @@ rowHtml = SR(1);
 assert(/USB camera/.test(rowHtml), "the row must represent a webcam host");
 assert(/srcstate/.test(rowHtml) && /openCamCfg/.test(rowHtml),
        "a webcam host gets its own glyph and gear: " + rowHtml);
+assert(/HD Webcam C615 device on \/dev\/video0; nodes present: \/dev\/video0, \/dev\/video1\./
+         .test(rowHtml) && /data-tip="Configure more input options\."/.test(rowHtml),
+       "the USB status and gear tooltips must stay concise: " + rowHtml);
 assert(!/HSB/.test(rowHtml.split("</select>")[1] || ""),
        "and nothing about a bridge after the dropdown");
 console.log("ok  a webcam host gets a camera glyph, not a bridge one");
@@ -1164,8 +1171,10 @@ assert(/1920×1093/.test(rowHtml) && /8\.0 MB/.test(rowHtml),
 assert(/UDP loopback/.test(rowHtml), "...and over which transport");
 assert(/openSimCfg/.test(rowHtml), "with its own config panel, not the bridge's");
 assert(!/Detect/.test(rowHtml), "nothing to detect: there is no hardware to ask");
-assert(/same-anchor elapsed observation/.test(rowHtml) && /no cross-clock drift/.test(rowHtml),
-       "state the synthetic timestamp contract without calling it sensor latency");
+assert(/Frames are simulated on this device without a sensor/.test(rowHtml) &&
+       /no cross-clock drift/.test(rowHtml) &&
+       /Configure more input options/.test(rowHtml),
+       "state the concise synthetic clock contract and configuration action");
 console.log("ok  the synthetic front-end shows what it generates, with no detection");
 
 // The mode check is the one that hides a 6x frame-rate cliff, so it must be a WARNING, not a tick.
@@ -1181,7 +1190,7 @@ assert(/bad/.test(ci) && /No capture device/.test(ci), "no camera at all: " + ci
 
 ci = CI(1, {status: "ok", device: "/dev/video0", supported: null,
             nodes: [{device: "/dev/video0", name: "c"}], modes: []});
-assert(/srcstate ok/.test(ci) && /v4l2-ctl is not installed/.test(ci),
+assert(/srcstate ok/.test(ci) && /Mode support was not checked/.test(ci),
        "an unaskable question is not a failure of the camera: " + ci);
 console.log("ok  the camera glyph separates supported / unsupported-mode / none / unaskable");
 
@@ -1502,8 +1511,9 @@ RH({1: {profile: {name: "A", setup_complete: true, device_family: "IGX Thor T700
 assert(/Set Up New Host Device/.test(HB.innerHTML),
        "a FULLY READY lab must still offer setup -- that is when you add the next machine: "
        + HB.innerHTML.slice(-300));
-assert(/is set up/.test(HB.innerHTML), "...alongside the all-ready message");
-console.log("ok  the Home page always offers Set Up New Host Device");
+assert(!/Go to <b>Hosts<\/b> to configure/.test(HB.innerHTML),
+       "the redundant all-ready instruction panel must stay removed");
+console.log("ok  Home always offers setup without a redundant all-ready panel");
 
 // --- 12. nothing optional touches a device while it is being measured -------------------------
 //

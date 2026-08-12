@@ -163,11 +163,7 @@ function renderHome(hosts) {
     next = `<h3>${pending} device${pending > 1 ? "s need" : " needs"} setup</h3>
       <p>Use the repository onboarding agent workflow shown below. Device controls stay disabled
          until both synthetic topology smoke tests produce effective manifests.</p>`;
-  } else {
-    next = `<h3>All ${ready} device${ready > 1 ? "s are" : " is"} set up</h3>
-      <p>Go to <b>Hosts</b> to configure a run and press Start, or <b>Experiments</b> to queue
-         A/B comparisons and let the driver work through them.</p>`;
-  }
+  } else next = "";
 
   /*
    * SET UP A NEW HOST DEVICE — always on the page, not only while something is pending.
@@ -201,7 +197,7 @@ function renderHome(hosts) {
   // FIRST when there is nothing registered at all -- then it is the only thing to do.
   el.innerHTML = ids.length
     ? `<div class="homecard"><h3>All Host Devices</h3>${list}</div>
-       <div class="homecard">${next}</div>
+       ${next ? `<div class="homecard">${next}</div>` : ""}
        ${setupCard}`
     : `<div class="homecard">${next}</div>${setupCard}`;
 }
@@ -572,22 +568,16 @@ function drawFlow(hostId, h, u) {
   const resultEndpoint = resultSync ? "synchronized critical-path result"
     : (effective.result_sync === false ? "unsynchronized critical-path endpoint"
                                       : "unverified critical-path endpoint");
-  const effectiveTransport = String(effective.transport || h.source ||
-    (cfgSrc === "roce" ? u.transport : "")).toLowerCase();
-  const coeBoundary = effectiveTransport === "coe";
-  const pipe = `${kname} → ${resultEndpoint}`;
-  const hostQualification = !resultSync
-    ? `INVALID FOR COMPARISON: result_sync must be explicitly true; false or missing evidence ` +
-      `does not establish the synchronized endpoint and invalidates the entire row.`
-    : coeBoundary
-    ? `EXPERIMENTAL FOR CoE: its t1 boundary follows fused conversion, unlike other transports; ` +
-      `do not compare it across transports.`
-    : `COMPARISON CANDIDATE only when the captured row passes provenance, clock, source, and ` +
-      `sample-quality gates.`;
   const titleH = document.getElementById(`rowtitle-h-${hostId}`);
   if (titleH) {
-    titleH.dataset.tip = `Measures t2 − t1 from the receiver observation through ${pipe}. ` +
-      `${hostQualification}`;
+    titleH.dataset.tip = `Measures from receiver observation through frame preparation and ` +
+      `${kname} completion. Use the Status shown with the measurement to decide whether a run is comparable.`;
+  }
+
+  const titleG = document.getElementById(`rowtitle-g-${hostId}`);
+  if (titleG) {
+    titleG.dataset.tip = `Measures GPU elapsed time through completed frame preparation. ` +
+      `It includes queueing and GPU contention, but excludes ${kname}.`;
   }
 
   // tf->t2 is an asynchronous hand-off diagnostic, not kernel-only execution time.
@@ -607,8 +597,9 @@ function drawFlow(hostId, h, u) {
   // AI timing covers accepted work inside the local role; the distributed entry point differs.
   const titleA = document.getElementById(`rowtitle-a-${hostId}`);
   if (titleA) {
-    titleA.dataset.tip = `Measures accepted AI work to its synchronized result; dropped inputs ` +
-      `are counted separately. ${dist ? "Distributed timing starts after UCXX receive and is not end-to-end comparable with single-process timing." : "The entry boundary is before the local AI workload."}`;
+    titleA.dataset.tip = `Measures accepted AI frames from processing start to completed result; ` +
+      `dropped frames are counted separately.` +
+      (dist ? ` In distributed mode, transfer into the AI process is excluded.` : "");
   }
 
   // Source timestamp -> post-receiver observation. Qualification depends on the source contract.

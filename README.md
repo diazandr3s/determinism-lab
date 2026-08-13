@@ -8,9 +8,9 @@ Determinism Lab is a tool to benchmark **latency** and **determinism** of system
 >
 > Please set up the Determinism Lab web UI on your laptop or a separate PC, **NOT on the device being benchmarked**, to avoid introducing unwanted processes that might affect the benchmark results.
 
-<img src="images/determinism-lab-front.png" alt="Determinism Lab Frontend" width="600">
+<img src="images/determinism-lab-front.png" alt="Determinism Lab Frontend" width="800">
 
-<img src="images/determinism-lab-table.png" alt="Determinism Lab Table" width="600">
+<img src="images/determinism-lab-exp.png" alt="Determinism Lab Experiments" width="800">
 
 Determinism Lab can do the following:
 
@@ -21,6 +21,8 @@ Determinism Lab can do the following:
 - Run benchmark experiments in bulk across different configurations and devices and generate a comparison table.
 
 The sample Holoscan application is a classic camera pipeline with configurable options. See [How to use the UI](#how-to-use-the-ui) to learn how to adjust them.
+
+<img src="images/determinism-lab-app.png" alt="Determinism Lab Ref App" width="800">
 
 Four primary spans are benchmarked for the sample application:
 

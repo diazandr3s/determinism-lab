@@ -16,8 +16,12 @@ A target must provide:
   `mv`, `rm`, `grep`, `awk`, `sed`, `sort`, `date`, `id`, `dirname`, `tee`, `mkdir`, `tr`,
   `sleep`, `cp`, `cat`, `readlink`, `chmod`, `chown`, `env`, `rmdir`, `head`, `tail`, `cut`,
   `seq`, `paste`, `wc`, `nvidia-smi`, `systemctl`, and `systemd-run`;
-- `systemd-run` support for `--expand-environment=no` (systemd 246 or newer), used so managed
-  distributed-role waiters receive their shell variables without systemd expanding them first;
+- any `systemd-run`. `--expand-environment=no` (systemd 254 or newer) is used when present so a
+  managed distributed-role waiter receives its command untouched, but it is not required: the
+  waiter's port travels through the unit environment, which both service-manager behaviours
+  resolve to the same value. `doctor target` reports the capability as the observed
+  `systemd_run_no_expand` fact. On systemd older than 254 a role command containing a literal `$`
+  is refused rather than expanded;
 - an NVIDIA runtime reported by `docker info`; later application build/smoke proves actual
   `docker run --gpus all` visibility once the pinned image exists;
 - key-based OpenSSH login with `BatchMode=yes`;

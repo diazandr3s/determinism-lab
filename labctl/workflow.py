@@ -421,7 +421,9 @@ printf 'labctl_clock_service='; systemctl is-active --quiet determinism-clocks.s
         checks["docker_access"] = facts.get("docker_access") == "yes"
         checks["nvidia_runtime"] = facts.get("nvidia_runtime") == "yes"
         checks["sudo_noninteractive"] = facts.get("sudo_noninteractive") == "yes"
-        checks["systemd_run_no_expand"] = facts.get("systemd_run_no_expand") == "yes"
+        # --expand-environment=no (systemd 254+) is preferred but not required: the launcher keeps
+        # its managed-waiter command line correct on older service managers too, so this stays an
+        # observed capability rather than a prerequisite.
         checks["target_identity"] = bool(_SHA256_RE.fullmatch(
             str(facts.get("target_fingerprint_sha256") or "")
         ))

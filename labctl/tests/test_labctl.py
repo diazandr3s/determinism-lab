@@ -1582,7 +1582,6 @@ class WorkflowTests(unittest.TestCase):
             "sudo_noninteractive",
             "tool_systemctl",
             "tool_systemd-run",
-            "systemd_run_no_expand",
         ):
             class MissingLifecycle(FakeSSH):
                 def run(self, target, command, **kwargs):
@@ -1593,6 +1592,20 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(field=field):
                 result = self.workflow(MissingLifecycle()).doctor_target("device")
                 self.assertFalse(result["ok"])
+
+    def test_target_doctor_reports_expand_environment_without_requiring_it(self):
+        # --expand-environment=no arrived in systemd 254; the launcher stays correct on older
+        # service managers, so the capability is observed rather than required.
+        class OldSystemd(FakeSSH):
+            def run(self, target, command, **kwargs):
+                result = super().run(target, command, **kwargs)
+                result.stdout = result.stdout.replace(
+                    "labctl_systemd_run_no_expand=yes", "labctl_systemd_run_no_expand=no")
+                return result
+        result = self.workflow(OldSystemd()).doctor_target("device")
+        self.assertTrue(result["ok"])
+        self.assertNotIn("systemd_run_no_expand", result["checks"])
+        self.assertEqual(result["facts"]["systemd_run_no_expand"], "no")
 
     def test_target_doctor_reports_v4l2_as_source_specific(self):
         result = self.workflow(FakeSSH(v4l2_ctl=False)).doctor_target("device")

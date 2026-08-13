@@ -436,6 +436,13 @@ SYSTEMD_OWNER_PROPS=(-p "Environment=DETERMINISM_LAB_OWNER=$OWNER_MARKER")
 DOCKER_OWNER_ARGS=(--label "$OWNER_LABEL=$OWNER_MARKER")
 SYSTEMD_LIFETIME_ARGS=()
 [ "$SMOKE_RETAIN_UNITS" = "1" ] || SYSTEMD_LIFETIME_ARGS=(--collect)
+# --expand-environment= exists from systemd 254. Older service managers (Ubuntu 22.04 ships 249)
+# always expand, so the launcher keeps its command lines correct under both behaviours instead of
+# requiring the option. See launch_after_loopback_port.
+SYSTEMD_RUN_NO_EXPAND=()
+if systemd-run --help 2>/dev/null | grep -q -- '--expand-environment=BOOL'; then
+  SYSTEMD_RUN_NO_EXPAND=(--expand-environment=no)
+fi
 
 # Rotate ONE generation, and only when starting. Rotating on `stop` would throw away the log you
 # stopped the app in order to read, which is the moment it is most wanted.
@@ -1110,26 +1117,40 @@ launch_after_loopback_port() {
   # Run the wait inside the transient service rather than an untracked background subshell. A
   # stop now kills the waiter and its eventual docker client as one cgroup, and a requested role
   # that fails immediately is visible through the unit state/log and fails this launcher call.
-  local unit="$1" port="$2" tries="$3"
+  local unit="$1" port="$2" tries="$3" arg
   shift 3
-  # systemd-run expands $name in command arguments before /bin/bash sees them unless told not
-  # to.  Without this, ${port} becomes empty and the managed waiter never launches its role.
-  sudo -n systemd-run --expand-environment=no --unit="$unit" \
+  # The waiter reads its port from the unit environment so the command line is correct under both
+  # service-manager behaviours: with --expand-environment=no bash expands ${WAITER_PORT} from that
+  # same environment, and without the option systemd substitutes the identical value before bash
+  # starts. Positional parameters are never expanded by systemd, so the role command survives
+  # either way; a literal $ in that command would not, which is refused below.
+  if [ "${#SYSTEMD_RUN_NO_EXPAND[@]}" -eq 0 ]; then
+    for arg in "$@"; do
+      case "$arg" in
+        *'$'*)
+          echo "run_app.sh: this systemd cannot pass a role argument containing '\$' without expanding it; systemd 254 or newer is required for such a command." >&2
+          return 1
+          ;;
+      esac
+    done
+  fi
+  sudo -n systemd-run "${SYSTEMD_RUN_NO_EXPAND[@]}" --unit="$unit" \
+    --setenv="WAITER_PORT=$port" \
     "${SYSTEMD_LIFETIME_ARGS[@]}" "${LOG_PROPS[@]}" \
     "${SYSTEMD_OWNER_PROPS[@]}" \
     /bin/bash -c '
 set -Eeuo pipefail
-port="$1"; tries="$2"; shift 2
-for ((attempt = 0; attempt < tries; attempt += 1)); do
-  if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+for ((attempt = 0; attempt < $1; attempt += 1)); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/${WAITER_PORT}") 2>/dev/null; then
     exec 3>&-
+    shift
     exec "$@"
   fi
   sleep 1
 done
-echo "run_app.sh: timed out waiting for a loopback producer on port ${port}" >&2
+echo "run_app.sh: timed out waiting for a loopback producer on port ${WAITER_PORT}" >&2
 exit 1
-' determinism-lab-role-waiter "$port" "$tries" "$@"
+' determinism-lab-role-waiter "$tries" "$@"
 }
 
 cleanup_failed_launch() {

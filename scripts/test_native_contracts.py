@@ -1060,11 +1060,16 @@ def test_static_fail_closed_contracts() -> None:
             "effective MPS/SM/V4L2 provenance is not shared, exact, and fail-closed")
     require("launch_after_loopback_port" in launcher
             and "determinism-lab-role-waiter" in launcher
-            and "systemd-run --expand-environment=no --unit=\"$unit\"" in launcher
+            and 'sudo -n systemd-run "${SYSTEMD_RUN_NO_EXPAND[@]}" --unit="$unit"' in launcher
             and ") >/dev/null 2>&1 &" not in launcher
             and "trap cleanup_failed_launch ERR EXIT" in launcher
             and launcher.count("trap - ERR EXIT") == 3,
             "distributed optional roles can fail invisibly or leave unmanaged waiters")
+    require("SYSTEMD_RUN_NO_EXPAND=(--expand-environment=no)" in launcher
+            and '--setenv="WAITER_PORT=$port"' in launcher
+            and '"/dev/tcp/127.0.0.1/${WAITER_PORT}"' in launcher
+            and "--expand-environment=no --unit=" not in launcher,
+            "the managed waiter's port is not correct under both systemd expansion behaviours")
     require('critical host path [' in span_report
             and 'receiver->enqueue [experimental]' in span_report
             and 'enqueue->result [experimental]' in span_report

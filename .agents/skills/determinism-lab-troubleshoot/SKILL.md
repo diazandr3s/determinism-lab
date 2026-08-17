@@ -46,6 +46,7 @@ Symptom routing:
 | Results rejected | effective manifest mismatch, schema/wire version, invalid timestamp/frame counts |
 | Frame Prep invalid/empty | rebuild wire-v4 binaries; verify the shared event pool reaches Arrival, PrepStamp, and Instrumentation and frame IDs stay correlated |
 | Smoke asks for old hashes | registered lifecycle readiness; rerun deploy/build stages, then `smoke --load` |
+| Build refuses for free space | the exact path, filesystem, and available amount the refusal names; the engine build measures the store that receives the engines, and the backup filesystem separately when the store is mounted from elsewhere, so free space on the deployment root proves nothing about either |
 | Scheduler request rejected before launch | application-declared roles, Greedy/EventBased field compatibility, priority ordering, PREEMPT_RT gate, online/allowed CPUs, and Deadline tuple |
 | Dashboard skips a run with “effective scheduler is unknown” | controller/device revision agreement; released sidecars use `busypoll`/`simple`, current sidecars use `event_based`/`greedy`, and anything else remains invalid |
 | Run says runtime scheduling was not verified | requested/effective scheduling in the sidecar, exact attestation mismatches, observed thread names/policies/affinities, and OS scheduling evidence |

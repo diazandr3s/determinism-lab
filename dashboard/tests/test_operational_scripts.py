@@ -273,7 +273,8 @@ fi
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.log.read_text(encoding="utf-8"), "")
 
-    def test_engine_state_drift_fails_before_stop_backup_or_build(self):
+    def _deployed_engine_root(self) -> tuple[pathlib.Path, pathlib.Path, str]:
+        """Create the minimal verified deployment root the engine builder accepts."""
         home = self.work / "home"
         root = home / "determinism-lab"
         (root / "scripts").mkdir(parents=True)
@@ -295,6 +296,10 @@ fi
             encoding="utf-8",
         )
         (root / "scripts/run_app.sh").chmod(0o755)
+        return home, root, content_sha
+
+    def test_engine_state_drift_fails_before_stop_backup_or_build(self):
+        home, root, content_sha = self._deployed_engine_root()
         self._script("stat", '''#!/usr/bin/env bash
 if [ "${1:-}" = -Lc ] && [ "${2:-}" = %d:%i ]; then echo 7:7; exit 0; fi
 exec "$REAL_STAT" "$@"
@@ -337,6 +342,122 @@ exit 91
         self.assertNotIn("STOP", calls)
         self.assertNotIn(" run ", f" {calls} ")
         self.assertFalse((root / ".labctl-backups").exists())
+
+    def test_engine_build_measures_the_filesystem_that_receives_the_engines(self):
+        # The models store is preserved across deployments and may be mounted from another
+        # filesystem. Reporting the deployment root's free space then describes a filesystem the
+        # engines never touch: here the root has 180 GiB free and the store has 2 GiB.
+        home, root, content_sha = self._deployed_engine_root()
+        models = root / "models"
+        self._script("stat", '''#!/usr/bin/env bash
+if [ "${1:-}" = -Lc ] && [ "${2:-}" = %d:%i ]; then echo 7:7; exit 0; fi
+exec "$REAL_STAT" "$@"
+''')
+        image_id = "sha256:" + "c" * 64
+        self._script("docker", f'''#!/usr/bin/env bash
+echo "$*" >> "$MOCK_COMMAND_LOG"
+if [ "${{1:-}} ${{2:-}} ${{3:-}}" = "image inspect --format" ]; then
+  echo "{image_id}"
+  exit 0
+fi
+exit 91
+''')
+        self._script("df", '''#!/usr/bin/env bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted-on\n'
+case "${*: -1}" in
+  "$MOCK_MODELS_DIR"*) printf 'store 209715200 207618048 2097152 99%% /mnt/models\n' ;;
+  *) printf 'rootfs 209715200 20971520 188743680 10%% /\n' ;;
+esac
+''')
+        absent_state = hashlib.sha256(b"A\nA\n").hexdigest()
+        env = dict(
+            self.env,
+            HOME=str(home),
+            REAL_STAT=shutil.which("stat") or "/usr/bin/stat",
+            MOCK_MODELS_DIR=str(models),
+            DETERMINISM_LIFECYCLE_LOCK_FD="9",
+            DETERMINISM_BUILD_IMAGE_ID=image_id,
+            EXPECTED_CONTENT_MANIFEST_SHA256=content_sha,
+            EXPECTED_SMALL_STATE_SHA256=absent_state,
+            EXPECTED_BASE_STATE_SHA256=absent_state,
+            VERIFY_ONLY="0",
+            GPU_TARGET="dgpu",
+            MODELS="DA3-SMALL",
+        )
+        command = (
+            'exec 9>"$HOME/determinism-lab/.labctl-operation.lock"; '
+            f'exec bash "{ROOT / "scripts/build_engines_transactional.sh"}"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", command], env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"needs 8.0 GiB free at {models} (filesystem /mnt/models)", result.stderr)
+        self.assertIn("2.0 GiB is available", result.stderr)
+        calls = self.log.read_text(encoding="utf-8")
+        self.assertNotIn("STOP", calls)
+        self.assertNotIn(" run ", f" {calls} ")
+
+    def test_engine_build_requires_room_for_a_cross_filesystem_backup(self):
+        # Moving the current engines into the backup root is a copy when the store is a separate
+        # filesystem, so that copy needs room even though the store itself has plenty.
+        home, root, content_sha = self._deployed_engine_root()
+        models = root / "models"
+        models.mkdir(mode=0o700)
+        engine = models / "da3_DA3-SMALL_dgpu.engine"
+        engine.write_bytes(b"e" * (3 * 1024 * 1024))
+        metadata = models / "da3_DA3-SMALL_dgpu.engine.build.json"
+        metadata.write_text("{}\n", encoding="utf-8")
+        present_state = hashlib.sha256(
+            f"F:{hashlib.sha256(engine.read_bytes()).hexdigest()}\n"
+            f"F:{hashlib.sha256(metadata.read_bytes()).hexdigest()}\n".encode()
+        ).hexdigest()
+        self._script("stat", '''#!/usr/bin/env bash
+if [ "${1:-}" = -Lc ] && [ "${2:-}" = %d:%i ]; then echo 7:7; exit 0; fi
+exec "$REAL_STAT" "$@"
+''')
+        image_id = "sha256:" + "c" * 64
+        self._script("docker", f'''#!/usr/bin/env bash
+echo "$*" >> "$MOCK_COMMAND_LOG"
+if [ "${{1:-}} ${{2:-}} ${{3:-}}" = "image inspect --format" ]; then
+  echo "{image_id}"
+  exit 0
+fi
+exit 91
+''')
+        self._script("df", '''#!/usr/bin/env bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted-on\n'
+case "${*: -1}" in
+  "$MOCK_MODELS_DIR"*) printf 'store 209715200 20971520 188743680 10%% /mnt/models\n' ;;
+  *) printf 'rootfs 209715200 209714176 1024 99%% /\n' ;;
+esac
+''')
+        env = dict(
+            self.env,
+            HOME=str(home),
+            REAL_STAT=shutil.which("stat") or "/usr/bin/stat",
+            MOCK_MODELS_DIR=str(models),
+            DETERMINISM_LIFECYCLE_LOCK_FD="9",
+            DETERMINISM_BUILD_IMAGE_ID=image_id,
+            EXPECTED_CONTENT_MANIFEST_SHA256=content_sha,
+            EXPECTED_SMALL_STATE_SHA256=present_state,
+            EXPECTED_BASE_STATE_SHA256=hashlib.sha256(b"A\nA\n").hexdigest(),
+            VERIFY_ONLY="0",
+            GPU_TARGET="dgpu",
+            MODELS="DA3-SMALL",
+        )
+        command = (
+            'exec 9>"$HOME/determinism-lab/.labctl-operation.lock"; '
+            f'exec bash "{ROOT / "scripts/build_engines_transactional.sh"}"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", command], env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("the backup of the current engines needs", result.stderr)
+        self.assertIn("(filesystem /)", result.stderr)
+        self.assertEqual(engine.stat().st_size, 3 * 1024 * 1024)
+        self.assertNotIn("STOP", self.log.read_text(encoding="utf-8"))
 
     def test_explicit_post_stop_exit_runs_launcher_cleanup(self):
         launcher = (ROOT / "scripts/run_app.sh").read_text(encoding="utf-8")

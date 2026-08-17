@@ -111,11 +111,37 @@ for directory in "$backup_parent" "$backup_root"; do
     echo "build_engines: unsafe backup directory $directory" >&2; exit 2;
   }
 done
-free_kib=$(df -Pk "$root" | awk 'END {print $4}')
-[[ "$free_kib" =~ ^[0-9]+$ ]] && [ "$free_kib" -ge 8388608 ] || {
-  echo "build_engines: at least 8 GiB free space is required for transactional engine build" >&2
-  exit 2
+# Measure the filesystem that actually receives the engines. The models store is preserved across
+# deployments and may be mounted from a different filesystem than the deployment root, so the
+# root's free space can say nothing about where these artifacts land.
+filesystem_of() { df -Pk "$1" | awk 'END {print $6}'; }
+require_free_space() {
+  local path="$1" required_kib="$2" purpose="$3" free_kib
+  free_kib=$(df -Pk "$path" | awk 'END {print $4}')
+  [[ "$free_kib" =~ ^[0-9]+$ ]] && [ "$free_kib" -ge "$required_kib" ] && return 0
+  awk -v required="$required_kib" -v free="${free_kib:-0}" -v path="$path" \
+      -v mount="$(filesystem_of "$path")" -v purpose="$purpose" 'BEGIN {
+    printf "build_engines: %s needs %.1f GiB free at %s (filesystem %s); %.1f GiB is available\n",
+      purpose, required / 1048576, path, mount, free / 1048576 > "/dev/stderr"
+  }'
+  return 1
 }
+require_free_space "$models_dir" 8388608 "the transactional engine build" || exit 2
+# The backup phase moves the current engines aside. Across filesystems that move is a copy, so the
+# backup filesystem must have room for them as well.
+if [ "$(filesystem_of "$models_dir")" != "$(filesystem_of "$backup_root")" ]; then
+  backup_kib=0
+  for model in "${requested_models[@]}"; do
+    engine_path="$models_dir/da3_${model}_${gpu_target}.engine"
+    for artifact in "$engine_path" "$engine_path.build.json"; do
+      [ -f "$artifact" ] && [ ! -L "$artifact" ] || continue
+      backup_kib=$(( backup_kib + ($(stat -Lc '%s' "$artifact") + 1023) / 1024 ))
+    done
+  done
+  [ "$backup_kib" -eq 0 ] \
+    || require_free_space "$backup_root" "$backup_kib" "the backup of the current engines" \
+    || exit 2
+fi
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 backup=$(mktemp -d "$backup_root/$stamp.XXXXXXXXXXXX")

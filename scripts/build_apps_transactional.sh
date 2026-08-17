@@ -63,7 +63,12 @@ for directory in "$backup_parent" "$backup_root"; do
 done
 free_kib=$(df -Pk "$root" | awk 'END {print $4}')
 [[ "$free_kib" =~ ^[0-9]+$ ]] && [ "$free_kib" -ge 8388608 ] || {
-  echo "build_apps: at least 8 GiB free space is required for transactional application build" >&2
+  # Name the filesystem and what it has, so this is diagnosable without reproducing the df by hand.
+  awk -v free="${free_kib:-0}" -v path="$root" \
+      -v mount="$(df -Pk "$root" | awk 'END {print $6}')" 'BEGIN {
+    printf "build_apps: the transactional application build needs 8.0 GiB free at %s "\
+           "(filesystem %s); %.1f GiB is available\n", path, mount, free / 1048576 > "/dev/stderr"
+  }'
   exit 2
 }
 candidate=$(mktemp -d "$root/.labctl-build.XXXXXXXXXXXX")

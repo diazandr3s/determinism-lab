@@ -570,8 +570,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _control(self, host_id, action, body):
         """Execute one accepted manual host mutation while the shared lease is held."""
-        # Graphics toggle: stop/start the desktop (gdm) on the measurement host. Xorg and the
-        # desktop render on the measured GPU, so the action is serialized with benchmark start.
+        # Graphics toggle: stop/start the desktop (the host's display manager) on the measurement
+        # host. Xorg and the desktop render on the measured GPU, so the action is serialized with
+        # benchmark start.
         if action == "graphics":
             if host_id not in HOSTS:
                 return self._json({"ok": False, "error": "unknown host"}, 400)
@@ -588,9 +589,21 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False,
                     "error": "device has no bound target fingerprint; re-run labctl onboard",
                 }, 409)
-            lifecycle = ("sudo -n systemctl start gdm" if want_on
-                         else "sudo -n systemctl stop gdm")
+            # Which service owns the desktop is host policy (gdm3, lightdm, sddm), so let the
+            # target resolve systemd's display-manager.service alias. Naming gdm here starts a
+            # second display manager beside the live one and takes the colleague's session down.
+            # The transition is skipped when the host already holds the requested state.
             expected_state = "active" if want_on else "inactive"
+            lifecycle = (
+                'dm=$(systemctl show display-manager.service -p Id --value 2>/dev/null'
+                ' || true); '
+                'case "$dm" in \'\'|display-manager.service) '
+                "{ echo 'no display-manager.service on this target; refusing graphics mutation'"
+                ' >&2; exit 44; } ;; esac; '
+                'if [ "$(systemctl is-active "$dm" 2>/dev/null || true)" != '
+                f'"{expected_state}" ]; then '
+                f'sudo -n systemctl {"start" if want_on else "stop"} "$dm"; fi'
+            )
             cmd = (
                 "machine_id=$({ cat /etc/machine-id 2>/dev/null || true; } "
                 "| tr -d '[:space:]'); "
@@ -601,10 +614,11 @@ class Handler(BaseHTTPRequestHandler):
                 f"[ -n \"$machine_id\" ] && [ \"$actual\" = \"{fingerprint}\" ] || "
                 "{ echo 'target fingerprint mismatch; refusing graphics mutation' >&2; exit 42; }; "
                 + lifecycle
-                + "; observed=$(systemctl is-active gdm 2>/dev/null || true); "
+                + "; observed=$(systemctl is-active \"$dm\" 2>/dev/null || true); "
                 + "printf 'graphics_state=%s\\n' \"$observed\"; "
+                + "printf 'graphics_display_manager=%s\\n' \"$dm\"; "
                 + f"[ \"$observed\" = \"{expected_state}\" ] || "
-                + "{ echo 'GDM state verification failed' >&2; exit 43; }"
+                + "{ echo 'display manager state verification failed' >&2; exit 43; }"
             )
             try:
                 alias = control.validate_ssh_target(alias)
@@ -623,7 +637,8 @@ class Handler(BaseHTTPRequestHandler):
             if not observed_match or observed_match.group(1) != expected_state:
                 return self._json({
                     "ok": False,
-                    "error": "graphics action returned no matching GDM state attestation",
+                    "error": ("graphics action returned no matching display manager state "
+                              "attestation"),
                 }, 502)
             observed_at = time.time()
             with _lock:

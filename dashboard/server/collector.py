@@ -1601,17 +1601,18 @@ maybe_detect_bridge = maybe_detect_source
 def host_probe(alias, nvsmi_index, target_fingerprint_sha256=""):
     """One ssh round-trip for the two host facts the dashboard needs:
 
-    - is the desktop (gdm -> Xorg/gnome-shell/NoMachine) running? It renders on the measurement
-      GPU and is the dominant source of latency spikes, so it is a first-class control.
+    - is the desktop (display manager -> Xorg/shell/NoMachine) running? It renders on the
+      measurement GPU and is the dominant source of latency spikes, so it is a first-class control.
     - how loaded is the measurement GPU? utilization.gpu is the fraction of time ANY kernel is
       resident, i.e. the AI branch's duty cycle -- the number that revealed the antagonist only
       reaches ~10%. Power vs its cap gives a second, independent read on how hard it is working.
 
-    Returns (graphics_on|None, gpu_dict). graphics_on is None when SSH fails or GDM reports a
-    state other than exact active/inactive; reachability travels independently in gpu_dict.
+    Returns (graphics_on|None, gpu_dict). graphics_on is None when SSH fails or the display manager
+    reports a state other than exact active/inactive; reachability travels independently in
+    gpu_dict.
     """
-    # Third line: is the MPS control daemon up? Like gdm this is host state the dashboard should
-    # reflect rather than assume, so the button can show what is actually true.
+    # Third line: is the MPS control daemon up? Like the desktop this is host state the dashboard
+    # should reflect rather than assume, so the button can show what is actually true.
     # Query EVERY GPU, not just the measurement one. The T7000 has two (Thor iGPU + RTX PRO 6000)
     # and reporting a single anonymous "GPU" hid that entirely -- which matters because the whole
     # iGPU-graphics plan turns on there being a second device to move work onto.
@@ -1619,7 +1620,12 @@ def host_probe(alias, nvsmi_index, target_fingerprint_sha256=""):
         guard = control.target_fingerprint_guard(target_fingerprint_sha256)
     except ValueError:
         return None, None
-    cmd = (guard + "systemctl is-active gdm 2>/dev/null || true; "
+    # First line: the desktop's state. Which service owns it is host policy (gdm3, lightdm, sddm),
+    # so ask systemd which unit is the display manager instead of naming gdm, which reports a live
+    # desktop as inactive on every non-GNOME host and would attest the wrong thing.
+    cmd = (guard + "dm=$(systemctl show display-manager.service -p Id --value 2>/dev/null "
+           "|| true); case \"$dm\" in ''|display-manager.service) echo inactive ;; "
+           "*) systemctl is-active \"$dm\" 2>/dev/null || true ;; esac; "
            "nvidia-smi "
            "--query-gpu=index,uuid,name,utilization.gpu,power.draw,power.max_limit,clocks.gr,clocks.mem "
            "--format=csv,noheader,nounits 2>/dev/null || true; "

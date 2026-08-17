@@ -68,8 +68,10 @@ requests in the order above, preserving each preview and approval boundary.
   post-receiver dependency through the final preparation dependency without adding a sync. The
   older `tf` host handoff split remains diagnostic only. Missing event correlation invalidates
   Frame Prep rather than being estimated from host timestamps.
-- Graphical Desktop is staged per run. The target launcher applies the requested GDM state after
-  stopping the old run and restores GDM ON on stop, failure, service exit, and benchmark cleanup.
+- Graphical Desktop is staged per run. The target launcher applies the requested desktop state after
+  stopping the old run and restores it ON on stop, failure, service exit, and benchmark cleanup. The
+  desktop is whichever unit systemd's `display-manager.service` alias resolves to on that target,
+  never an assumed `gdm`, and a target already in the requested state is left untouched.
   Registration must not require the device to already be in the requested state.
 - Green Context uses the reviewed platform total/minimum/step as convenient slider geometry. A
   known platform also accepts an exact whole-SM critical allocation from 1 through total-minus-1;

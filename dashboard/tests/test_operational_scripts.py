@@ -371,8 +371,14 @@ exit 91
     def test_run_launcher_stages_and_restores_graphical_desktop(self):
         launcher = (ROOT / "scripts/run_app.sh").read_text(encoding="utf-8")
         self.assertIn('GRAPHICAL_DESKTOP="${GRAPHICAL_DESKTOP:-1}"', launcher)
-        self.assertIn("--property=ExecStopPost=/usr/bin/systemctl\\ start\\ gdm", launcher)
+        self.assertIn(
+            '"--property=ExecStopPost=/usr/bin/systemctl start $DISPLAY_MANAGER_UNIT"', launcher)
         self.assertIn('set_graphical_desktop "$GRAPHICAL_DESKTOP"', launcher)
+        # The desktop's unit name is host policy. Naming gdm starts a second display manager beside
+        # a live lightdm/sddm session and takes the colleague's desktop down.
+        self.assertNotIn("systemctl start gdm", launcher)
+        self.assertNotIn("systemctl stop gdm", launcher)
+        self.assertNotIn("is-active gdm", launcher)
         stop_case = launcher[launcher.index("  stop)"):launcher.index("  start|restart)")]
         self.assertIn("restore_graphical_desktop", stop_case)
         cleanup = launcher[
@@ -380,6 +386,74 @@ exit 91
             launcher.index("acquire_lifecycle_lock() {")
         ]
         self.assertIn("restore_graphical_desktop", cleanup)
+
+    def _stage_desktop(self, want, unit, state):
+        """Run the launcher's own desktop staging against a stubbed display-manager host."""
+        launcher = (ROOT / "scripts/run_app.sh").read_text(encoding="utf-8")
+        resolver = launcher[
+            launcher.index("resolve_display_manager_unit() {"):
+            launcher.index('DISPLAY_MANAGER_UNIT="$(resolve_display_manager_unit)"')
+        ]
+        stage = launcher[
+            launcher.index("set_graphical_desktop() {"):
+            launcher.index("restore_graphical_desktop() {")
+        ]
+        state_file = self.work / "dm-state"
+        state_file.write_text(f"{state}\n", encoding="utf-8")
+        # systemctl echoes the requested name back for an alias that does not exist, which is how a
+        # host with no display manager at all is represented.
+        self._script("systemctl", '''#!/usr/bin/env bash
+echo "$*" >> "$MOCK_COMMAND_LOG"
+case "${1:-}" in
+  show) printf '%s\\n' "$MOCK_DM_UNIT" ;;
+  is-active) cat "$MOCK_DM_STATE_FILE" ;;
+  start) printf 'active\\n' > "$MOCK_DM_STATE_FILE" ;;
+  stop) printf 'inactive\\n' > "$MOCK_DM_STATE_FILE" ;;
+esac
+exit 0
+''')
+        harness = textwrap.dedent(f'''\
+            set -Eeuo pipefail
+            {resolver}
+            {stage}
+            DISPLAY_MANAGER_UNIT="$(resolve_display_manager_unit)"
+            set_graphical_desktop "{want}"
+        ''')
+        result = subprocess.run(
+            ["bash", "-c", harness], text=True, capture_output=True, check=False,
+            env=dict(self.env, MOCK_DM_UNIT=unit, MOCK_DM_STATE_FILE=str(state_file)),
+        )
+        return result, self.log.read_text(encoding="utf-8")
+
+    def test_desktop_staging_acts_on_the_hosts_own_display_manager(self):
+        # A default ON run on a machine whose desktop is already up must not touch the display
+        # manager at all: starting gdm beside a live lightdm session logs the colleague out.
+        result, commands = self._stage_desktop(1, "lightdm.service", "active")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("graphics_state=active", result.stdout)
+        self.assertIn("graphics_display_manager=lightdm.service", result.stdout)
+        self.assertNotIn("start", commands)
+        self.assertNotIn("stop", commands)
+
+        # An OFF run stops the unit that is actually serving the desktop, never gdm by name.
+        result, commands = self._stage_desktop(0, "lightdm.service", "active")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("graphics_state=inactive", result.stdout)
+        self.assertIn("stop lightdm.service", commands)
+        self.assertNotIn("gdm", commands)
+
+        # A GNOME host keeps working exactly as before.
+        result, commands = self._stage_desktop(1, "gdm.service", "inactive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("graphics_state=active", result.stdout)
+        self.assertIn("start gdm.service", commands)
+
+    def test_desktop_staging_tolerates_a_host_with_no_display_manager(self):
+        result, commands = self._stage_desktop(1, "display-manager.service", "inactive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("graphics_display_manager=none", result.stdout)
+        self.assertNotIn("start", commands)
+        self.assertNotIn("stop", commands)
 
     def test_viewer_preflight_accepts_private_gdm_authority(self):
         launcher = (ROOT / "scripts/run_app.sh").read_text(encoding="utf-8")

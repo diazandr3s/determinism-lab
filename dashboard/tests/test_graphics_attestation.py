@@ -205,11 +205,58 @@ class GraphicsAttestationTest(unittest.TestCase):
             self.assertEqual(code, 200, payload)
             self.assertFalse(payload["graphics_enabled"])
             self.assertEqual(payload["observation_source"], "control_verified")
-            self.assertIn("systemctl is-active gdm", run.call_args.args[0][-1])
+            command = run.call_args.args[0][-1]
+            # The desktop is whatever systemd calls the display manager on that host; naming gdm
+            # here would start a second one beside a live lightdm/sddm session.
+            self.assertIn(
+                "dm=$(systemctl show display-manager.service -p Id --value", command)
+            self.assertIn('systemctl is-active "$dm"', command)
+            self.assertIn('sudo -n systemctl stop "$dm"', command)
+            self.assertNotIn("gdm", command)
             self.assertEqual(
                 server.state[host_id]["graphics_observation_source"], "control_verified")
         finally:
             server.state.pop(host_id, None)
+
+    def test_graphics_control_refuses_a_target_without_a_display_manager(self):
+        class FakeHandler:
+            def _json(self, payload, code=200):
+                return code, payload
+
+        host_id = 254
+        profile = SimpleNamespace(target_fingerprint_sha256="a" * 64)
+        # Exit 44 is the target's own refusal when display-manager.service does not resolve.
+        completed = SimpleNamespace(
+            returncode=44, stdout="",
+            stderr="no display-manager.service on this target; refusing graphics mutation")
+        with (
+            mock.patch.object(server, "HOSTS", {host_id: ("device", "results")}),
+            mock.patch.object(server.platform_profile, "PROFILES", {host_id: profile}),
+            mock.patch.object(server.control, "validate_ssh_target", return_value="device"),
+            mock.patch.object(server.control, "ssh_argv", return_value=["ssh"]),
+            mock.patch.object(server.subprocess, "run", return_value=completed),
+        ):
+            code, payload = server.Handler._control(
+                FakeHandler(), host_id, "graphics", {"enabled": False})
+        try:
+            self.assertEqual(code, 502)
+            self.assertFalse(payload["ok"])
+            self.assertIn("no display-manager.service", payload["error"])
+            self.assertNotIn(host_id, server.state)
+        finally:
+            server.state.pop(host_id, None)
+
+    def test_host_probe_reports_the_resolved_display_manager_not_gdm(self):
+        fingerprint = "a" * 64
+        with mock.patch.object(
+                collector.subprocess, "run",
+                return_value=SimpleNamespace(stdout="active\n")) as run:
+            graphics, _gpu = collector.host_probe("device", 0, fingerprint)
+        self.assertIs(graphics, True)
+        command = run.call_args.args[0][-1]
+        self.assertIn("systemctl show display-manager.service -p Id --value", command)
+        self.assertIn('systemctl is-active "$dm"', command)
+        self.assertNotIn("is-active gdm", command)
 
     def test_strict_quiet_driver_emits_one_self_consistent_v2_attestation(self):
         with tempfile.TemporaryDirectory() as raw:

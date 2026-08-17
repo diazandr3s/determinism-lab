@@ -81,7 +81,7 @@ if [ "$ACTION" != "stop" ]; then
   esac
 fi
 # Graphical desktop is a RUN LIFECYCLE choice, not an immediate dashboard mutation.  A run may
-# temporarily stop GDM to keep desktop rendering off the measured GPU, but every terminal path
+# temporarily stop the desktop to keep its rendering off the measured GPU, but every terminal path
 # must leave the colleague's machine usable.  The primary transient unit therefore carries an
 # ExecStopPost recovery action, and explicit stop/failed launch recover it as well.
 GRAPHICAL_DESKTOP="${GRAPHICAL_DESKTOP:-1}"
@@ -92,9 +92,23 @@ case "$GRAPHICAL_DESKTOP" in
     exit 2
     ;;
 esac
+# Which service owns the desktop is host policy, not a lab constant: an Ubuntu machine runs gdm3 or
+# lightdm, KDE runs sddm, and a server install has none.  systemd's own display-manager.service
+# alias is the authority, so resolve it once instead of naming gdm.  Naming gdm starts a SECOND
+# display manager beside the one already driving the colleague's session, which takes their desktop
+# down and leaves them unable to log back in.
+resolve_display_manager_unit() {
+  local unit
+  unit=$(systemctl show display-manager.service -p Id --value 2>/dev/null || true)
+  # systemctl echoes the requested name back when the alias does not exist, so that is the sentinel
+  # for "this host has no display manager" rather than a unit to act on.
+  [ -n "$unit" ] && [ "$unit" != display-manager.service ] || return 0
+  printf '%s' "$unit"
+}
+DISPLAY_MANAGER_UNIT="$(resolve_display_manager_unit)"
 DESKTOP_RESTORE_PROPS=()
-if [ "$GRAPHICAL_DESKTOP" = 0 ]; then
-  DESKTOP_RESTORE_PROPS+=(--property=ExecStopPost=/usr/bin/systemctl\ start\ gdm)
+if [ "$GRAPHICAL_DESKTOP" = 0 ] && [ -n "$DISPLAY_MANAGER_UNIT" ]; then
+  DESKTOP_RESTORE_PROPS+=("--property=ExecStopPost=/usr/bin/systemctl start $DISPLAY_MANAGER_UNIT")
 fi
 # Finite smoke tests need the transient unit result to remain inspectable after the container
 # exits. Normal interactive/dashboard launches keep --collect so completed units do not linger.
@@ -988,24 +1002,35 @@ stop_app() {
 
 set_graphical_desktop() {
   local want="$1" observed expected
-  if [ "$want" = 1 ]; then
-    sudo -n systemctl start gdm
-    expected=active
-  else
-    sudo -n systemctl stop gdm
-    expected=inactive
+  if [ "$want" = 1 ]; then expected=active; else expected=inactive; fi
+  if [ -z "$DISPLAY_MANAGER_UNIT" ]; then
+    # No display manager: this host has no desktop to stage and none to restore, which satisfies an
+    # OFF run and leaves an ON run nothing to do.  Report it rather than failing every run here.
+    printf 'graphics_state=%s\ngraphics_display_manager=%s\n' inactive none
+    return 0
   fi
-  observed=$(systemctl is-active gdm 2>/dev/null || true)
-  printf 'graphics_state=%s\n' "$observed"
+  observed=$(systemctl is-active "$DISPLAY_MANAGER_UNIT" 2>/dev/null || true)
+  # Transition only when the host is not already in the requested state.  The default ON run must
+  # not touch a desktop that is already up: that is host state the colleague is currently using.
+  if [ "$observed" != "$expected" ]; then
+    if [ "$want" = 1 ]; then
+      sudo -n systemctl start "$DISPLAY_MANAGER_UNIT"
+    else
+      sudo -n systemctl stop "$DISPLAY_MANAGER_UNIT"
+    fi
+    observed=$(systemctl is-active "$DISPLAY_MANAGER_UNIT" 2>/dev/null || true)
+  fi
+  printf 'graphics_state=%s\ngraphics_display_manager=%s\n' "$observed" "$DISPLAY_MANAGER_UNIT"
   [ "$observed" = "$expected" ] || {
-    echo "run_app.sh: graphical desktop transition failed (wanted=$expected observed=${observed:-unknown})." >&2
+    echo "run_app.sh: graphical desktop transition failed (unit=$DISPLAY_MANAGER_UNIT wanted=$expected observed=${observed:-unknown})." >&2
     return 1
   }
 }
 
 restore_graphical_desktop() {
-  # Recovery is intentionally unconditional. A normal ON run is already in this state, while an
-  # OFF run may have failed before its transient unit (and ExecStopPost) existed.
+  # Recovery is intentionally called on every terminal path, because an OFF run may have failed
+  # before its transient unit (and ExecStopPost) existed. A host whose desktop is already up is
+  # left alone by the state guard in set_graphical_desktop.
   set_graphical_desktop 1
 }
 

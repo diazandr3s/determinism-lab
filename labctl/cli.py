@@ -839,6 +839,9 @@ def main(argv: list[str] | None = None) -> int:
                                             or default_binaries.get("distributed")),
                         },
                         clock_attestation=(readiness.get("clock_lock_attestation") or {}),
+                        nvsmi_index=workflow.measurement_gpu_index(
+                            str((host or {}).get("family", ""))
+                        ),
                         greenctx_total_sms=args.greenctx_total_sms,
                         greenctx_critical_sms=args.greenctx_critical_sms,
                     )

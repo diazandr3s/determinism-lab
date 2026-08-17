@@ -105,10 +105,21 @@ def v4l2_probe_evidence(*, device="/dev/video4", requested_device="/dev/video0",
     }
 
 
+def gpu_inventory_stdout(gpus):
+    """Answer the controller's `nvidia-smi --query-gpu=index,uuid,name` inventory query."""
+    return "".join(f"labctl_gpu_row={index}, {gpu_uuid}, {name}\n"
+                   for index, gpu_uuid, name in gpus)
+
+
 class FakeSSH:
+    # One discrete GPU by default: that is the host where the launcher must NOT be handed a UUID,
+    # so it is also the case every existing expectation was written against.
+    SINGLE_GPU = ((0, "GPU-11111111-1111-1111-1111-111111111111", "NVIDIA RTX"),)
+
     def __init__(self, *, hsb=False, usb=False, image=False, hsb_json=None,
                  nvidia_runtime=True, v4l2_ctl=True,
-                 usb_devices=("/dev/video2",), v4l2_rates=(30.0,)):
+                 usb_devices=("/dev/video2",), v4l2_rates=(30.0,), gpus=SINGLE_GPU):
+        self.gpus = tuple(gpus)
         self.options = SSHOptions()
         self.hsb = hsb
         self.usb = usb
@@ -187,6 +198,8 @@ class FakeSSH:
             return CompletedRemote(0, "labctl_usb_status=not_detected\n", "")
         if command.startswith("docker image inspect"):
             return CompletedRemote(0 if self.image else 1, "", "")
+        if "labctl_gpu_row=" in command:
+            return CompletedRemote(0, gpu_inventory_stdout(self.gpus), "")
         return CompletedRemote(0, "", "")
 
     def stream_file(self, target, command, source, **kwargs):
@@ -1751,6 +1764,8 @@ class WorkflowTests(unittest.TestCase):
                         )) + "\n",
                         "",
                     )
+                if "labctl_gpu_row=" in command:
+                    return CompletedRemote(0, gpu_inventory_stdout(self.gpus), "")
                 return CompletedRemote(0, "", "")
 
         device = str(uuid.uuid4())
@@ -1794,7 +1809,7 @@ class WorkflowTests(unittest.TestCase):
             for assignment in (
                 "SOURCE=sim", "IMAGE=sha256:" + "c" * 64, "GPU=0",
                 "SIM_TRANSPORT=memory", "SIM_WIDTH=640", "SIM_HEIGHT=480",
-                "SIM_BYTES=''", "SIM_CHUNK=8192", "MPS=0", "KNOBS=''",
+                "SIM_BYTES=''", "SIM_CHUNK=8192", "MPS=0", "DGPU_UUID=''", "KNOBS=''",
                 "KERNEL=roi", "BODIES=65536", "AI_SIZE=714", "TRANSPORT=''",
                 "PTP_MONITOR=''", "LATENCY_PROBE=''", "STATIC_ENGINE=''",
                 "CRITICAL_CORE=''", "LOAD_CORE=''", "CRITICAL_SMS=''", "LOAD_SMS=''",
@@ -1846,6 +1861,8 @@ class WorkflowTests(unittest.TestCase):
                         )) + "\n",
                         "",
                     )
+                if "labctl_gpu_row=" in command:
+                    return CompletedRemote(0, gpu_inventory_stdout(self.gpus), "")
                 return CompletedRemote(0, "", "")
 
         device = str(uuid.uuid4())
@@ -1899,6 +1916,8 @@ class WorkflowTests(unittest.TestCase):
                         "labctl_smoke_sidecar_b64=\n",
                         "",
                     )
+                if "labctl_gpu_row=" in command:
+                    return CompletedRemote(0, gpu_inventory_stdout(self.gpus), "")
                 return CompletedRemote(0, "", "")
 
         device = str(uuid.uuid4())
@@ -1929,6 +1948,95 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(fake.stop_calls, 2)
         self.assertTrue(any('run_app.sh" stop' in command and "SMOKE_MARKER=" in command
                             for _target, command, _kwargs in fake.calls))
+
+    def test_applied_smoke_pins_the_reviewed_measurement_gpu_on_a_multi_gpu_host(self):
+        class MultiGpuSmokeSSH(FakeSSH):
+            def __init__(self):
+                super().__init__(gpus=(
+                    (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "NVIDIA RTX PRO 6000"),
+                    (1, "GPU-bbbbbbbb-1111-1111-1111-111111111111", "NVIDIA RTX PRO 6000"),
+                ))
+                self.distributed = False
+
+            def run(self, target, command, **kwargs):
+                self.calls.append((target, command, kwargs))
+                if 'run_app.sh" start' in command:
+                    self.distributed = "DISTRIBUTED=1" in command
+                    return CompletedRemote(0, "", "")
+                if "labctl_smoke_critical_b64=" in command:
+                    sidecar = valid_sidecar(
+                        device, distributed=self.distributed, frames=frames)
+                    sidecar["run_id"] = "run"
+                    sidecar["binary_sha256"] = identities[
+                        "distributed" if self.distributed else "single_process"
+                    ]
+                    return CompletedRemote(0, "\n".join((
+                        "labctl_smoke_file=/tmp/run.bin",
+                        f"labctl_smoke_critical_b64={encoded_records(frames)}",
+                        f"labctl_smoke_sidecar_b64={encoded_sidecar(sidecar)}",
+                    )) + "\n", "")
+                if "labctl_gpu_row=" in command:
+                    return CompletedRemote(0, gpu_inventory_stdout(self.gpus), "")
+                return CompletedRemote(0, "", "")
+
+        device = str(uuid.uuid4())
+        frames = 30
+        identities = {"single_process": "a" * 64, "distributed": "b" * 64}
+        fake = MultiGpuSmokeSSH()
+        workflow = self.repository_workflow(fake)
+        result = workflow.smoke(
+            "device", host_id=1, device_uuid=device, apply=True, frames=frames,
+            nvsmi_index=1, image_id="sha256:" + "c" * 64,
+            deployment_manifest_sha256="d" * 64, binary_identities=identities,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["measurement_gpu_uuid"],
+                         "GPU-bbbbbbbb-1111-1111-1111-111111111111")
+        starts = [command for _target, command, _kwargs in fake.calls
+                  if 'run_app.sh" start' in command]
+        self.assertEqual(len(starts), 2)
+        for start in starts:
+            self.assertIn("DGPU_UUID=GPU-bbbbbbbb-1111-1111-1111-111111111111", start)
+
+    def test_applied_smoke_sends_no_gpu_pin_to_a_single_gpu_host(self):
+        # An integrated single-GPU host resolves its device through CDI, which rejects a UUID
+        # device id outright, so the launcher must be left to select all devices there.
+        fake = FakeSSH()
+        workflow = self.repository_workflow(fake)
+        self.assertEqual(
+            workflow._resolve_measurement_gpu_pin("device", nvsmi_index=0), "")
+
+    def test_smoke_gpu_pin_refuses_a_measurement_index_absent_from_the_inventory(self):
+        fake = FakeSSH(gpus=(
+            (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "NVIDIA RTX PRO 6000"),
+            (1, "GPU-bbbbbbbb-1111-1111-1111-111111111111", "NVIDIA RTX PRO 6000"),
+        ))
+        workflow = self.repository_workflow(fake)
+        with self.assertRaisesRegex(RemoteError, "index 3 is not present"):
+            workflow._resolve_measurement_gpu_pin("device", nvsmi_index=3)
+
+    def test_smoke_gpu_pin_refuses_to_disagree_with_the_clock_attestation(self):
+        # Clocks are qualified on one device. Pinning another would measure a GPU whose clock
+        # state was never attested, which is a stop rather than a warning.
+        fake = FakeSSH(gpus=(
+            (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "NVIDIA RTX PRO 6000"),
+            (1, "GPU-bbbbbbbb-1111-1111-1111-111111111111", "NVIDIA RTX PRO 6000"),
+        ))
+        workflow = self.repository_workflow(fake)
+        with self.assertRaisesRegex(RemoteError, "clock attestation was recorded on"):
+            workflow._resolve_measurement_gpu_pin(
+                "device", nvsmi_index=1,
+                expected_uuid="GPU-aaaaaaaa-0000-0000-0000-000000000000")
+
+    def test_smoke_gpu_pin_refuses_an_integrated_measurement_gpu(self):
+        fake = FakeSSH(gpus=(
+            (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "NVIDIA Thor"),
+            (1, "GPU-bbbbbbbb-1111-1111-1111-111111111111", "NVIDIA RTX PRO 6000"),
+        ))
+        workflow = self.repository_workflow(fake)
+        with self.assertRaisesRegex(RemoteError, "integrated"):
+            workflow._resolve_measurement_gpu_pin("device", nvsmi_index=0)
 
     def test_onboard_preflight_is_live_read_only_and_reports_source_plan(self):
         class PreflightWorkflow(LabWorkflow):

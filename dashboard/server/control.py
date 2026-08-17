@@ -1044,6 +1044,23 @@ def launch(host_id, action, body, hosts, state, lock):
         if sim_bytes:
             sim_env += f" SIM_BYTES={sim_bytes}"
     device_uuid = profile.device_uuid if profile else ""
+    # Name the measured device whenever the host has more than one GPU. The launcher will not guess
+    # between two discrete GPUs -- the distributed roles and MPS both refuse rather than measure an
+    # arbitrary one -- and it must NOT be handed a UUID on a single-GPU host, where an integrated
+    # part is selected through CDI, which rejects a UUID device id outright. So the live inventory
+    # decides whether to pin at all, and the platform's reviewed nvsmi_index decides which device.
+    # That index is an nvidia-smi ordinal, never the CUDA ordinal the app runs on.
+    gpu_pin_env = ""
+    inventory = [g for g in (state[host_id].get("gpus") or []) if isinstance(g, dict)]
+    if len(inventory) > 1:
+        measured = next(
+            (g for g in inventory if g.get("index") == profile.nvsmi_index), None)
+        pinned = str((measured or {}).get("uuid") or "")
+        if not re.fullmatch(r"GPU-[A-Za-z0-9-]{8,128}", pinned):
+            return {"ok": False, "action": action, "host_id": host_id,
+                    "error": (f"this device reports {len(inventory)} GPUs but index "
+                              f"{profile.nvsmi_index} is not among them; re-probe the device")}
+        gpu_pin_env = f" DGPU_UUID={pinned} MPS_GPU_UUID={pinned}"
     run_log_token = secrets.token_hex(16)
     env = (f"SOURCE={source} HOST_ID={host_id} DEVICE_UUID={device_uuid} "
            "APPROVE_UNMARKED_TAKEOVER=0 "
@@ -1061,7 +1078,7 @@ def launch(host_id, action, body, hosts, state, lock):
            f"DISTRIBUTED={distributed} MPS={mps} "
            f"RUN_LOG_TOKEN={run_log_token} APP_LOG={rdir}/logs/run-{run_log_token}.log "
            f"GRAPHICAL_DESKTOP={1 if graphical_desktop else 0}") + clock_env + hsb_env + engine_env \
-        + video_env + sim_env + hsb_transport_env
+        + video_env + sim_env + hsb_transport_env + gpu_pin_env
     # Green-context split: the slider request wins, otherwise use the platform default.  Do not
     # claim here that a geometrically valid split will activate; the device runtime is the
     # authority and its rejection is returned as a failed run with the command and log available.

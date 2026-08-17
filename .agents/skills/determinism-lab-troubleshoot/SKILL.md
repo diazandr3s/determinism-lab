@@ -42,6 +42,7 @@ Symptom routing:
 | Distributed alone fails | `dist-critical` first; then UCXX port and `dist-ai` lifecycle |
 | AI chart empty | both approved engines exist for the actual target architecture |
 | Camera/depth viewer rejects Xauthority | active seat X socket, Xorg `-auth` path, then sudo-backed read and no-argument `xhost` authentication; a GDM-owned `/run/user/<gdm-uid>/gdm/Xauthority` is normally not traversable by the SSH user and must not be chmod/chowned |
+| Launch or smoke reports an ambiguous multi-GPU inventory | the controller resolves this platform's reviewed nvidia-smi measurement index against the live inventory and pins that UUID, so treat an ambiguity report as a stale device probe or an unreviewed platform index, never as a reason to pick a GPU by hand |
 | Source→memory observation drifts | PTP evidence and timestamp coherence; keep HSB result experimental because receiver-event semantics are unresolved |
 | Results rejected | effective manifest mismatch, schema/wire version, invalid timestamp/frame counts |
 | Frame Prep invalid/empty | rebuild wire-v4 binaries; verify the shared event pool reaches Arrival, PrepStamp, and Instrumentation and frame IDs stay correlated |

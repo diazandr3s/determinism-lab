@@ -65,6 +65,24 @@ TARGET_ROOT = "$HOME/determinism-lab"
 _IMAGE_LABEL_PREFIX = "io.determinism-lab"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_GPU_UUID_RE = re.compile(r"GPU-[A-Za-z0-9-]{8,128}")
+# An integrated GPU is reached through CDI, whose runtime rejects a UUID device id outright, so it
+# can never be the pinned device even when it is the measurement device.
+_INTEGRATED_GPU_RE = re.compile(r"Thor|GB10")
+
+
+def _measurement_gpu_index(clock_profile: Any) -> int:
+    """Return the reviewed nvidia-smi index of a platform's measurement GPU.
+
+    A platform without a reviewed clock profile has no reviewed index either, and 0 is the only
+    defensible fallback: it is the sole device on a single-GPU host and the first device everywhere
+    else. It is a starting point for an experimental target, not a claim about that hardware.
+    """
+    if isinstance(clock_profile, dict):
+        index = clock_profile.get("nvsmi_index")
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index <= 15:
+            return index
+    return 0
 
 
 def _target_guard(expected: str | None) -> str:
@@ -1325,6 +1343,10 @@ fi
 
     def platform_clock_profile(self, family: str) -> dict[str, Any] | None:
         return catalog_clock_profile(self.repo, family)
+
+    def measurement_gpu_index(self, family: str) -> int:
+        """Return the nvidia-smi index of this platform family's measurement GPU."""
+        return _measurement_gpu_index(self.platform_clock_profile(family))
 
     def application_build_options(
         self, family: str, hololink_mode: str, cuda_arch: str | None
@@ -2650,7 +2672,7 @@ fi
             except (ValueError, UnicodeDecodeError, base64.binascii.Error):
                 continue
             if (not re.fullmatch(r"[0-9A-Fa-f-]{16,64}", parsed["boot_id"])
-                    or not re.fullmatch(r"GPU-[A-Za-z0-9-]{8,128}", parsed["gpu_uuid"])
+                    or not _GPU_UUID_RE.fullmatch(parsed["gpu_uuid"])
                     or not parsed["gpu_name"] or len(parsed["gpu_name"]) > 256):
                 continue
             if all(parsed[key] == expected_profile[key] for key in (
@@ -2665,6 +2687,81 @@ fi
         return {"target": target, "clock_service": "active", "verified": True,
                 "evidence": evidence, "selected_attestation": matches[0], "applied": True}
 
+    def _resolve_measurement_gpu_pin(
+        self,
+        target: str,
+        *,
+        nvsmi_index: int,
+        expected_uuid: str = "",
+        target_fingerprint_sha256: str | None = None,
+    ) -> str:
+        """Return the GPU UUID the launcher must pin here, or "" when it must not pin at all.
+
+        Which device a run measures is controller policy, and on a multi-GPU host the launcher
+        cannot recover it: two discrete GPUs leave the distributed roles with no unique candidate,
+        so it refuses to guess and waits for a UUID this side has validated. The policy is already
+        reviewed -- `nvsmi_index` is the platform's measurement device -- but it is an nvidia-smi
+        ordinal, and nvidia-smi and CUDA number the same GPUs differently, so the ordinal is
+        resolved against the live inventory rather than handed over as an index.
+
+        A single-GPU host must receive no UUID: its GPU may be integrated, and an integrated part
+        is reached through CDI, whose runtime rejects a UUID device id outright. That is why the
+        launcher takes `--gpus all` there, and why "" is a resolution rather than a failure.
+        """
+        target = validate_ssh_target(target)
+        if (isinstance(nvsmi_index, bool) or not isinstance(nvsmi_index, int)
+                or not 0 <= nvsmi_index <= 15):
+            raise ValidationError(
+                "measurement GPU index must be an integer from 0 through 15")
+        if expected_uuid and not _GPU_UUID_RE.fullmatch(str(expected_uuid)):
+            raise ValidationError("expected measurement GPU UUID is malformed")
+        result = self.ssh.run(
+            target,
+            _target_guard(target_fingerprint_sha256)
+            + "nvidia-smi --query-gpu=index,uuid,name --format=csv,noheader "
+            "| sed 's/^/labctl_gpu_row=/'",
+            timeout=30,
+        )
+        inventory = []
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() != "labctl_gpu_row":
+                continue
+            index, _, rest = value.partition(",")
+            gpu_uuid, _, gpu_name = rest.partition(",")
+            index, gpu_uuid, gpu_name = index.strip(), gpu_uuid.strip(), gpu_name.strip()[:64]
+            if index.isdigit() and _GPU_UUID_RE.fullmatch(gpu_uuid) and gpu_name:
+                inventory.append((int(index), gpu_uuid, gpu_name))
+        if not inventory:
+            raise RemoteError(
+                "could not read a live GPU inventory from the target; run "
+                "'nvidia-smi --query-gpu=index,uuid,name --format=csv,noheader' there"
+            )
+        if len(inventory) == 1:
+            return ""
+        visible = "; ".join(f"{index}: {name} ({gpu_uuid})"
+                            for index, gpu_uuid, name in sorted(inventory))
+        selected = next((row for row in inventory if row[0] == nvsmi_index), None)
+        if selected is None:
+            raise RemoteError(
+                f"measurement GPU index {nvsmi_index} is not present in the target's live "
+                f"inventory [{visible}]"
+            )
+        _index, gpu_uuid, gpu_name = selected
+        if _INTEGRATED_GPU_RE.search(gpu_name):
+            raise RemoteError(
+                f"measurement GPU index {nvsmi_index} names the integrated {gpu_name}, which "
+                "the container runtime cannot select by UUID; review this platform's profile"
+            )
+        # Clocks are qualified on one specific device. Pinning a different one would measure a GPU
+        # whose clock state was never attested, so a disagreement is a stop rather than a warning.
+        if expected_uuid and gpu_uuid != expected_uuid:
+            raise RemoteError(
+                f"measurement GPU index {nvsmi_index} resolves to {gpu_uuid}, but the clock "
+                f"attestation was recorded on {expected_uuid}"
+            )
+        return gpu_uuid
+
     @_leased_target_operation
     def smoke(
         self,
@@ -2673,6 +2770,7 @@ fi
         host_id: int,
         device_uuid: str,
         apply: bool,
+        nvsmi_index: int = 0,
         frames: int = 180,
         load: bool = False,
         image_id: str | None = None,
@@ -2747,6 +2845,18 @@ fi
             "EXPECTED_CLOCK_MEM_MHZ": str(clock_attestation.get("target_mem_mhz") if
                                           clock_attestation.get("target_mem_mhz") is not None else "-"),
         }
+        # The distributed topology is part of mandatory readiness, and on a multi-GPU host it does
+        # not launch without a validated device UUID. Resolve it once, from the attested clock
+        # index when clocks are locked and from this platform's reviewed measurement index
+        # otherwise, so both smoke topologies address the same GPU.
+        attested_index = clock_attestation.get("nvsmi_index")
+        measurement_gpu_uuid = self._resolve_measurement_gpu_pin(
+            target,
+            nvsmi_index=(attested_index if isinstance(attested_index, int)
+                         and not isinstance(attested_index, bool) else nvsmi_index),
+            expected_uuid=str(clock_attestation.get("gpu_uuid") or ""),
+            target_fingerprint_sha256=target_fingerprint_sha256,
+        )
         _wire_version, record_size = wire_record_contract(self.repo)
         expected_bytes = frames * record_size
         minimum_ai_bytes = min(30, frames) * record_size
@@ -2777,7 +2887,8 @@ fi
                 "SIM_BYTES": "", "SIM_FPS": "60", "SIM_PORT": "55200",
                 "SIM_CHUNK": "8192", "SMOKE_RETAIN_UNITS": "1",
                 "DISTRIBUTED": "1" if distributed else "", "UCXX_PORT": "13337",
-                "MPS": "0", "MPS_GPU_UUID": "", "DGPU_UUID": "",
+                "MPS": "0", "MPS_GPU_UUID": "",
+                "DGPU_UUID": measurement_gpu_uuid,
                 "PATTERN": "off", "HOLOLINK_IP": "", "EXPANDER": "",
                 "EXPOSURE": "", "ANALOG_GAIN": "", "DIGITAL_GAIN": "",
                 "VIDEO_DEVICE": "/dev/video0", "VIDEO_WIDTH": "1920",
@@ -2903,6 +3014,7 @@ fi
                         raise RemoteError(cleanup_error)
         return {"target": target, "source": "synthetic", "load": load,
                 "greenctx_split": list(greenctx_split) if greenctx_split else None,
+                "measurement_gpu_uuid": measurement_gpu_uuid,
                 "topologies": results,
                 "ok": all(result["ok"] for result in results), "applied": True}
 
@@ -3092,6 +3204,7 @@ fi
             smoke_result = self.smoke(
                 target, host_id=int(host["host_id"]),
                 device_uuid=str(host["device_uuid"]), apply=True, load=True,
+                nvsmi_index=_measurement_gpu_index(resolved_profile.get("clock_profile")),
                 image_id=str((image_result.get("identity") or {}).get("image_id") or ""),
                 deployment_manifest_sha256=str(
                     deployment_result.get("content_manifest_sha256") or ""

@@ -234,6 +234,35 @@ check("TRANSPORT" not in e and not any(k.startswith("VIDEO_") for k in e),
       f"sim host carried foreign env: {e}")
 print("ok  each front-end carries only its own dials")
 
+# --- which GPU a multi-GPU device measures ------------------------------------------------------
+# The launcher will not guess between two GPUs: the distributed roles and MPS both refuse rather
+# than measure an arbitrary one, so nothing launches until this side names the device. It must
+# equally NOT be handed a UUID on a single-GPU host, where an integrated part is selected through
+# CDI, whose runtime rejects a UUID device id outright. The live inventory decides whether to pin;
+# the platform's reviewed nvidia-smi index decides which device, and that is never the CUDA
+# ordinal the app itself runs on.
+IGPU_UUID = "GPU-11111111-1111-1111-1111-111111111111"
+DGPU_UUID = "GPU-22222222-2222-2222-2222-222222222222"
+STATE[1]["gpus"] = [{"index": 0, "uuid": IGPU_UUID, "name": "NVIDIA Thor"},
+                    {"index": 1, "uuid": DGPU_UUID, "name": "NVIDIA RTX PRO 6000"}]
+e = go(1, {})
+check(e.get("DGPU_UUID") == DGPU_UUID,
+      f"the T7000's reviewed measurement GPU was not pinned: {e.get('DGPU_UUID')}")
+check(e.get("MPS_GPU_UUID") == DGPU_UUID,
+      "MPS must bind the same device the application measures")
+STATE[1]["gpus"] = [{"index": 0, "uuid": IGPU_UUID, "name": "NVIDIA Thor"},
+                    {"index": 3, "uuid": DGPU_UUID, "name": "NVIDIA RTX PRO 6000"}]
+e = go(1, {})
+check("_ERROR" in e and "not among them" in e["_ERROR"],
+      f"a device missing its measurement index must be refused, not launched on a guess: {e}")
+STATE[1].pop("gpus", None)
+STATE[3]["gpus"] = [{"index": 0, "uuid": DGPU_UUID, "name": "NVIDIA GB10"}]
+e = go(3, {})
+check("DGPU_UUID" not in e and "MPS_GPU_UUID" not in e,
+      f"a single-GPU host must be sent no UUID at all: {e}")
+STATE[3].pop("gpus", None)
+print("ok  a multi-GPU device is told which GPU to measure, and a single-GPU one is not")
+
 # --- pre-schema queue compatibility -------------------------------------------------------------
 # Older dashboard releases persisted only the presentation aliases. Upgrading must translate
 # those requests before launch; accepting them in validation while launching a different config

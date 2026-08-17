@@ -10,8 +10,10 @@ import os
 import pathlib
 import platform
 import shlex
+import signal
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -26,7 +28,7 @@ import tools.sync_skills as sync_skills
 import tools.check_docs as check_docs
 from labctl import metrics_wire
 from labctl.api import DashboardClient, _DashboardHTTPError, _result_bundle_layout
-from labctl.cli import _record_lifecycle_readiness, build_parser, main
+from labctl.cli import _record_lifecycle_readiness, _run_supervised, build_parser, main
 from labctl.deploy import REMOTE_EXTRACT_COMMAND, build_archive, deployment_files
 from labctl.evidence import validate_smoke_evidence
 from labctl.errors import ApprovalRequired, LabctlError, RemoteError, ValidationError
@@ -3909,8 +3911,8 @@ class CliTests(unittest.TestCase):
             registry = root / "custom registry.json"
             config = root / "ssh config"
             identity = root / "identity key"
-            completed = mock.Mock(returncode=0)
-            with mock.patch("labctl.cli.subprocess.run", return_value=completed) as run:
+            child = mock.Mock(**{"wait.return_value": 0, "poll.return_value": 0})
+            with mock.patch("labctl.cli.subprocess.Popen", return_value=child) as run:
                 rc = main([
                     "--repo", str(REPO), "--registry", str(registry),
                     "--ssh-config", str(config), "--identity", str(identity),
@@ -3939,11 +3941,57 @@ class CliTests(unittest.TestCase):
 
     def test_dashboard_ctrl_c_exits_cleanly_without_a_traceback(self):
         stderr = io.StringIO()
-        with mock.patch("labctl.cli.subprocess.run", side_effect=KeyboardInterrupt), \
+        child = mock.Mock(**{"wait.side_effect": KeyboardInterrupt, "poll.return_value": -2})
+        with mock.patch("labctl.cli.subprocess.Popen", return_value=child), \
                 contextlib.redirect_stderr(stderr):
             rc = main(["--repo", str(REPO), "dashboard", "--http-port", "8123"])
         self.assertEqual(rc, 130)
         self.assertEqual(stderr.getvalue(), "labctl: interrupted\n")
+        # Ctrl-C reaches the child through the console process group, but the wrapper must not rely
+        # on that: a stop it observes is a stop it passes on.
+        child.terminate.assert_called_once_with()
+
+    def test_dashboard_child_does_not_survive_a_terminated_wrapper(self):
+        # A service manager, script, or agent stops the dashboard with SIGTERM. Before this was
+        # forwarded, the server kept the HTTP port, its SSH readers, and the single-dashboard
+        # lease, and the next start failed for a dashboard nobody could see.
+        if platform.system() != "Linux":
+            return
+        with tempfile.TemporaryDirectory() as raw:
+            marker = pathlib.Path(raw) / "child.pid"
+            child_program = (
+                "import os, pathlib, sys, time\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+                "time.sleep(120)\n"
+            )
+
+            def signal_once_the_child_is_up():
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and not marker.read_text().strip():
+                    time.sleep(0.02)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            marker.write_text("")
+            waiter = threading.Thread(target=signal_once_the_child_is_up)
+            waiter.start()
+            self.addCleanup(waiter.join)
+            returncode = _run_supervised(
+                [sys.executable, "-c", child_program, str(marker)],
+                cwd=REPO, env=dict(os.environ),
+            )
+
+            self.assertEqual(returncode, 128 + signal.SIGTERM)
+            child_pid = int(marker.read_text())
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(child_pid, signal.SIGKILL)
+                self.fail(f"the server child {child_pid} outlived the terminated wrapper")
 
     def test_host_add_dry_run_does_not_create_registry(self):
         with tempfile.TemporaryDirectory() as raw:

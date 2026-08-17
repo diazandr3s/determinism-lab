@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -602,6 +603,62 @@ def _record_lifecycle_readiness(
     return registry.mutate_readiness(device_uuid, mutate)
 
 
+class _StopRequested(Exception):
+    """A stop signal arrived while this process was supervising a foreground child."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _run_supervised(command: list[str], *, cwd: pathlib.Path, env: dict[str, str],
+                    grace_seconds: float = 15.0) -> int:
+    """Run a foreground child and never leave it behind when this process is asked to stop.
+
+    Python's default SIGTERM disposition ends only this wrapper, so a service manager, script, or
+    agent that stops `labctl dashboard` would otherwise leave the server holding the HTTP port,
+    its SSH readers, and the single-dashboard lease, which makes the next start fail for a
+    dashboard nobody can see. Ctrl-C hides that because the terminal signals the whole foreground
+    process group rather than this process alone.
+    """
+    def request_stop(signum: int, _frame: Any) -> None:
+        raise _StopRequested(signum)
+
+    # Install the handlers before spawning, so a stop that arrives during startup cannot end this
+    # process by its default disposition and leave the new child behind.
+    installed: dict[int, Any] = {}
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            installed[signum] = signal.signal(signum, request_stop)
+    child: subprocess.Popen[bytes] | None = None
+    try:
+        child = subprocess.Popen(command, cwd=cwd, env=env)
+        return child.wait()
+    except (_StopRequested, KeyboardInterrupt) as stop:
+        # Ask the child to shut down, then insist. Report the conventional signalled status so a
+        # supervisor sees the same outcome it would from a single process.
+        if child is not None:
+            child.terminate()
+            try:
+                child.wait(timeout=grace_seconds)
+            except (subprocess.TimeoutExpired, _StopRequested, KeyboardInterrupt):
+                child.kill()
+                child.wait()
+        if isinstance(stop, KeyboardInterrupt):
+            raise
+        return 128 + stop.signum
+    finally:
+        for signum, handler in installed.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signum, handler)
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     repo = args.repo.resolve()
@@ -664,9 +721,7 @@ def main(argv: list[str] | None = None) -> int:
             # environment silently carry that bypass into the public dashboard command.
             dashboard_env.pop("DETERMINISM_LAB_TEST_MODE", None)
             dashboard_env["DETERMINISM_LAB_REGISTRY"] = str(registry_path)
-            return subprocess.run(
-                command, cwd=server.parent, check=False, env=dashboard_env
-            ).returncode
+            return _run_supervised(command, cwd=server.parent, env=dashboard_env)
 
         if args.command == "host":
             if args.host_action == "list":

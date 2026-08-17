@@ -385,6 +385,10 @@ class CustomAppContractTests(unittest.TestCase):
         workspace = home / "apps/my-app"
         build = workspace / "build/release"
         build.mkdir(parents=True)
+        # The guard under test refuses a group/world-writable ancestor, so every level this
+        # fixture creates states its mode instead of inheriting the developer's umask.
+        for level in (guard_root, home, home / "apps", workspace, workspace / "build", build):
+            level.chmod(0o755)
         stat_shim_dir = guard_root / "bin"
         stat_shim_dir.mkdir()
         stat_shim = stat_shim_dir / "stat"

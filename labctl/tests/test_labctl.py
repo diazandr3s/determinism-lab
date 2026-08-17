@@ -195,6 +195,18 @@ class FakeSSH:
         return CompletedRemote(0, "all files: OK\n", "")
 
 
+def make_safe_target_directory(path: pathlib.Path) -> pathlib.Path:
+    """Create a fixture target directory with the mode `safe_user_directory` requires of a real one.
+
+    The installer refuses a group/world-writable HOME or deployment root, so a fixture left at the
+    mode the developer's umask happens to produce would fail that unrelated invariant instead of
+    exercising the case under test.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o755)
+    return path
+
+
 def make_deploy_repo(root: pathlib.Path) -> None:
     files = {
         "src/CMakeLists.txt": "project(test)\n",
@@ -953,8 +965,8 @@ class DeploymentTests(unittest.TestCase):
             (controller / "src/new.cpp").write_text("new\n")
             summary = build_archive(controller)
             self.addCleanup(summary.path.unlink, missing_ok=True)
-            home = base / "home"
-            target = home / "determinism-lab"
+            home = make_safe_target_directory(base / "home")
+            target = make_safe_target_directory(home / "determinism-lab")
             (target / "src").mkdir(parents=True)
             (target / "src/stale.cpp").write_text("stale\n")
             for name in ("build", "models", "results"):
@@ -1021,11 +1033,11 @@ class DeploymentTests(unittest.TestCase):
 
             for root_existed in (False, True):
                 with self.subTest(root_existed=root_existed):
-                    home = base / ("existing-home" if root_existed else "absent-home")
-                    home.mkdir()
+                    home = make_safe_target_directory(
+                        base / ("existing-home" if root_existed else "absent-home"))
                     target = home / "determinism-lab"
                     if root_existed:
-                        target.mkdir()
+                        make_safe_target_directory(target)
 
                     failed = subprocess.run(
                         ["bash", "-c", REMOTE_EXTRACT_COMMAND], input=b"truncated",
@@ -1058,8 +1070,7 @@ class DeploymentTests(unittest.TestCase):
             summary = build_archive(controller)
             self.addCleanup(summary.path.unlink, missing_ok=True)
 
-            home = base / "home"
-            home.mkdir()
+            home = make_safe_target_directory(base / "home")
             target = home / "determinism-lab"
             shadow_bin = base / "shadow-bin"
             shadow_bin.mkdir()
@@ -1084,6 +1095,17 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(retry.returncode, 0, retry.stderr.decode())
             self.assertTrue((target / ".labctl-root-owner").is_file())
 
+    def test_target_home_fixture_does_not_inherit_a_permissive_umask(self):
+        # A developer or CI image with umask 002 must not see deployment tests fail on the mode of
+        # their own fixtures rather than on the behaviour each test states.
+        previous = os.umask(0o002)
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                home = make_safe_target_directory(pathlib.Path(raw) / "home")
+                self.assertEqual(home.stat().st_mode & 0o022, 0)
+        finally:
+            os.umask(previous)
+
     def test_deploy_rejects_root_marker_with_unterminated_suffix(self):
         if platform.system() != "Linux":
             return
@@ -1095,9 +1117,8 @@ class DeploymentTests(unittest.TestCase):
             summary = build_archive(controller)
             self.addCleanup(summary.path.unlink, missing_ok=True)
 
-            home = base / "home"
-            target = home / "determinism-lab"
-            target.mkdir(parents=True)
+            home = make_safe_target_directory(base / "home")
+            target = make_safe_target_directory(home / "determinism-lab")
             marker = target / ".labctl-root-owner"
             marker.write_bytes(
                 b"schema=determinism-lab/deployment-root/v1\nforeign-without-newline"

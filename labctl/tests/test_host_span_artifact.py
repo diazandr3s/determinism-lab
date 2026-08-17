@@ -39,6 +39,17 @@ FIXTURE = ROOT / "labctl/tests/fixtures/host_span_instrumented_app.py"
 SCRIPT = ROOT / "scripts/run_instrumented_app.py"
 
 
+def make_workspace(path: pathlib.Path) -> pathlib.Path:
+    """Create a fixture workspace with the mode the runner requires of a real one.
+
+    The runner refuses a group/world-writable workspace, so a fixture left at the mode the
+    developer's umask happens to produce would fail that unrelated guard.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o755)
+    return path
+
+
 class HostSpanArtifactTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -78,8 +89,7 @@ class HostSpanArtifactTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.0)
 
     def test_source_state_digest_detects_changes_to_an_already_dirty_file(self):
-        workspace = self.directory / "dirty-workspace"
-        workspace.mkdir()
+        workspace = make_workspace(self.directory / "dirty-workspace")
         source = workspace / "app.py"
         source.write_text("value = 1\n", encoding="utf-8")
         commands = (
@@ -394,8 +404,7 @@ _bounded_process(
         self.assertTrue(json.loads(prepare.stdout)["ok"])
         prepared_sha256 = json.loads(prepare.stdout)["config_sha256"]
 
-        workspace = self.directory / "cli-workspace"
-        workspace.mkdir()
+        workspace = make_workspace(self.directory / "cli-workspace")
         fixture = workspace / FIXTURE.name
         shutil.copy2(FIXTURE, fixture)
         for command in (
